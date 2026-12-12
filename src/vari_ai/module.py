@@ -20,7 +20,7 @@ class Module(ABC):
     """
 
     name: ClassVar[str]
-    arity: ClassVar[int | tuple[int, int]] = 1
+    arity: ClassVar[int] = 1
     # Markers only: Variables listed here are parameters or persistent state.
     parameters: ClassVar[tuple[Variable, ...]] = ()
     state: ClassVar[tuple[Variable, ...]] = ()
@@ -32,12 +32,7 @@ class Module(ABC):
         return self.infer(inputs, output)
 
     def _check_arity(self, count: int) -> None:
-        if isinstance(self.arity, int):
-            ok = count == self.arity
-        else:
-            low, high = self.arity
-            ok = low <= count <= high
-        if not ok:
+        if count != self.arity:
             raise TypeError(f"{self.name} expects arity {self.arity}, got {count}")
 
     @abstractmethod

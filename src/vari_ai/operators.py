@@ -6,7 +6,6 @@ Operators are Modules with no parameters and no persistent state.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import ClassVar
 
 from .dtype import infer_output_dtype
 from .module import Module
@@ -15,9 +14,6 @@ from .variable import Variable
 
 class Operator(Module):
     """A parameterless, stateless Module: Variables in, one Variable out."""
-
-    parameters: ClassVar[tuple] = ()
-    state: ClassVar[tuple] = ()
 
 
 class ElementwiseUnary(Operator):
@@ -70,9 +66,8 @@ class MatMul(Operator):
             raise ValueError(f"batch shape mismatch: {left.shape[:-2]} vs {right.shape[:-2]}")
         if left.shape[-1] != right.shape[-2]:
             raise ValueError(f"inner shape mismatch: {left.shape[-1]} vs {right.shape[-2]}")
-        dtype = infer_output_dtype(self.name, inputs)
         shape = left.shape[:-2] + (left.shape[-2], right.shape[-1])
-        return Variable(output, dtype, shape)
+        return Variable(output, infer_output_dtype(self.name, inputs), shape)
 
 
 class Transpose(Operator):
@@ -92,14 +87,12 @@ class Transpose(Operator):
 
 class Concat(Operator):
     name = "concat"
-    arity = (1, 64)
+    arity = 2
 
     def __init__(self, axis: int):
         self.axis = axis
 
     def infer(self, inputs: Sequence[Variable], output: str) -> Variable:
-        if not inputs:
-            raise ValueError("concat requires at least one input")
         rank = len(inputs[0].shape)
         axis = self.axis if self.axis >= 0 else self.axis + rank
         if not 0 <= axis < rank:
