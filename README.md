@@ -49,3 +49,11 @@ tests/
 - 变量出现在 `Module.parameters` 中就是参数。
 - 变量出现在 `Module.state` 中就是持久状态。
 - `Operator.parameters` 和 `Operator.state` 恒为空。
+
+## 轻量原则
+
+- 核心只使用 Python 标准库：`abc`、`dataclasses`、`typing`、`collections.abc`。
+- 不引入 `numpy`、`pydantic`、`networkx` 等运行时依赖。
+- 测试使用标准库 `unittest`，不依赖 `pytest`。
+- 未来的 PyTorch/JAX/ONNX 支持作为可选适配器，不进入核心包。
+- 数据结构保持小而明确，优先 `dataclass` 和 `ABC`，不做重型封装。
