@@ -16,97 +16,78 @@ class Operator(Module):
     """A parameterless, stateless Module: Variables in, one Variable out."""
 
 
-class ElementwiseUnary(Operator):
-    arity = 1
-
+class Elementwise(Operator):
     def infer(self, inputs: Sequence[Variable], output: str) -> Variable:
-        x = inputs[0]
-        return Variable(output, infer_output_dtype(self.name, inputs), x.shape)
+        shape = inputs[0].shape
+        if any(x.shape != shape for x in inputs):
+            raise ValueError(f"shape mismatch: {[x.shape for x in inputs]}")
+        return Variable(output, infer_output_dtype(self.name, inputs), shape)
 
 
-class ElementwiseBinary(Operator):
-    arity = 2
-
-    def infer(self, inputs: Sequence[Variable], output: str) -> Variable:
-        left, right = inputs
-        if left.shape != right.shape:
-            raise ValueError(f"shape mismatch: {left.shape} vs {right.shape}")
-        return Variable(output, infer_output_dtype(self.name, inputs), left.shape)
+class Add(Elementwise):
+    name = "add"; arity = 2
 
 
-class Add(ElementwiseBinary):
-    name = "add"
+class Sub(Elementwise):
+    name = "sub"; arity = 2
 
 
-class Sub(ElementwiseBinary):
-    name = "sub"
+class Mul(Elementwise):
+    name = "mul"; arity = 2
 
 
-class Mul(ElementwiseBinary):
-    name = "mul"
+class Div(Elementwise):
+    name = "div"; arity = 2
 
 
-class Div(ElementwiseBinary):
-    name = "div"
-
-
-class Relu(ElementwiseUnary):
-    name = "relu"
+class Relu(Elementwise):
+    name = "relu"; arity = 1
 
 
 class MatMul(Operator):
-    name = "matmul"
-    arity = 2
+    name = "matmul"; arity = 2
 
     def infer(self, inputs: Sequence[Variable], output: str) -> Variable:
         left, right = inputs
         if len(left.shape) < 2 or len(right.shape) < 2:
-            raise ValueError("matmul requires both operands to have rank >= 2")
-        if left.shape[:-2] != right.shape[:-2]:
-            raise ValueError(f"batch shape mismatch: {left.shape[:-2]} vs {right.shape[:-2]}")
-        if left.shape[-1] != right.shape[-2]:
-            raise ValueError(f"inner shape mismatch: {left.shape[-1]} vs {right.shape[-2]}")
+            raise ValueError("matmul requires rank >= 2")
+        if left.shape[:-2] != right.shape[:-2] or left.shape[-1] != right.shape[-2]:
+            raise ValueError(f"matmul shape mismatch: {left.shape} vs {right.shape}")
         shape = left.shape[:-2] + (left.shape[-2], right.shape[-1])
         return Variable(output, infer_output_dtype(self.name, inputs), shape)
 
 
 class Transpose(Operator):
-    name = "transpose"
-    arity = 1
+    name = "transpose"; arity = 1
 
     def __init__(self, axes: tuple[int, ...]):
-        self.axes = tuple(axes)
+        self.axes = axes
 
     def infer(self, inputs: Sequence[Variable], output: str) -> Variable:
         x = inputs[0]
-        rank = len(x.shape)
-        if sorted(self.axes) != list(range(rank)):
-            raise ValueError(f"axes must be a permutation of 0..{rank - 1}")
-        return Variable(output, infer_output_dtype(self.name, inputs), tuple(x.shape[i] for i in self.axes))
+        if sorted(self.axes) != list(range(len(x.shape))):
+            raise ValueError(f"axes must permute 0..{len(x.shape) - 1}")
+        shape = tuple(x.shape[i] for i in self.axes)
+        return Variable(output, infer_output_dtype(self.name, inputs), shape)
 
 
 class Concat(Operator):
-    name = "concat"
-    arity = 2
+    name = "concat"; arity = 2
 
     def __init__(self, axis: int):
         self.axis = axis
 
     def infer(self, inputs: Sequence[Variable], output: str) -> Variable:
-        rank = len(inputs[0].shape)
+        left, right = inputs
+        rank = len(left.shape)
         axis = self.axis if self.axis >= 0 else self.axis + rank
-        if not 0 <= axis < rank:
-            raise ValueError(f"concat axis out of range: {self.axis}")
-        dtype = infer_output_dtype(self.name, inputs)
-        for x in inputs[1:]:
-            if len(x.shape) != rank:
-                raise ValueError("concat inputs must have the same rank")
-            for i, (a, b) in enumerate(zip(inputs[0].shape, x.shape)):
-                if i != axis and a != b:
-                    raise ValueError(f"concat shape mismatch on axis {i}: {a} vs {b}")
-        axis_dims = [x.shape[axis] for x in inputs]
-        if not all(isinstance(d, int) for d in axis_dims):
-            raise ValueError("concat requires concrete integer sizes on the concat axis")
-        shape = list(inputs[0].shape)
-        shape[axis] = sum(axis_dims)
-        return Variable(output, dtype, tuple(shape))
+        if not 0 <= axis < rank or len(right.shape) != rank:
+            raise ValueError(f"concat axis/rank mismatch: {left.shape} vs {right.shape}")
+        if left.shape[:axis] + left.shape[axis + 1:] != right.shape[:axis] + right.shape[axis + 1:]:
+            raise ValueError(f"concat shape mismatch: {left.shape} vs {right.shape}")
+        size = left.shape[axis]
+        if not isinstance(size, int) or not isinstance(right.shape[axis], int):
+            raise ValueError("concat axis must have concrete integer sizes")
+        shape = list(left.shape)
+        shape[axis] = size + right.shape[axis]
+        return Variable(output, infer_output_dtype(self.name, inputs), tuple(shape))
