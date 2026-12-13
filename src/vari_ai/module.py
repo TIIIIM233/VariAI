@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import ClassVar
@@ -18,6 +18,7 @@ class Module(ABC):
     """A leaf in the execution plan, whether built in or defined by a user."""
 
     ports: ClassVar[tuple[int | None, int | None]] = (1, 1)  # None: two or more ports
+    _binary_args = False
 
     inputs: tuple[Variable, ...]
     outputs: tuple[Variable, ...]
@@ -55,6 +56,33 @@ class Module(ABC):
         if any(x.dtype != self.inputs[0].dtype for x in self.inputs):
             raise ValueError(f"{type(self).__name__} requires equal input dtypes")
         return tuple(x.resolve_shape() for x in self.inputs)
+
+    @property
+    def _axis(self) -> int:
+        shape = self.inputs[0].shape
+        axis = self.axis or 0
+        if not -len(shape) <= axis < len(shape):
+            raise ValueError(f"invalid axis {axis} for shape {shape}")
+        return axis % len(shape)
+
+    def _elementwise_shape(self) -> Shape:
+        a, b = self._input_shapes()
+        if a and b and a != b:
+            raise ValueError(f"{type(self).__name__} requires equal shapes or a scalar: {a}, {b}")
+        return a or b
+
+    def _apply_elementwise(self, scalar: Callable) -> None:
+        def apply(a: Data, b: Data) -> Data:
+            if isinstance(a, list) and isinstance(b, list):
+                return [apply(x, y) for x, y in zip(a, b, strict=True)]
+            if isinstance(a, list):
+                return [apply(x, b) for x in a]
+            if isinstance(b, list):
+                return [apply(a, y) for y in b]
+            return scalar(a, b)
+
+        left, right = self.inputs
+        self.outputs[0].data = apply(left.data, right.data)
 
     def set_output(self, index: int, shape: Shape, dtype: str | None = None) -> None:
         """Update metadata in place, invalidating data only if the contract changed."""
@@ -123,6 +151,11 @@ class Module(ABC):
 
     @classmethod
     def _from_ports(cls, inputs, outputs, axis):
+        if cls._binary_args:
+            if axis is not None:
+                raise ValueError(f"{cls.__name__} does not accept an axis")
+            (left, right), (output,) = inputs, outputs
+            return cls(left, right, output)
         return cls(inputs, outputs, axis)
 
 
@@ -130,69 +163,43 @@ class Module(ABC):
 BaseModule = CustomModule = Module
 
 
-class _Elementwise(Module):
-    """Binary elementwise operations also accept one scalar operand."""
-
+class Add(Module):
     ports = (2, 1)
+    _binary_args = True
 
     def __init__(self, left: Variable, right: Variable, output: Variable):
         super().__init__((left, right), (output,))
 
-    @classmethod
-    def _from_ports(cls, inputs, outputs, axis):
-        if axis is not None:
-            raise ValueError(f"{cls.__name__} does not accept an axis")
-        (left, right), (output,) = inputs, outputs
-        return cls(left, right, output)
-
     def infer(self) -> None:
-        a, b = self._input_shapes()
-        if a and b and a != b:
-            raise ValueError(f"{type(self).__name__} requires equal shapes or a scalar: {a}, {b}")
-        self.set_output(0, a or b)
+        self.set_output(0, self._elementwise_shape())
 
-    @staticmethod
-    @abstractmethod
-    def scalar(a, b):
-        """Combine a single pair of numbers."""
-
-    def compute(self) -> None:
-        def apply(a: Data, b: Data) -> Data:
-            if isinstance(a, list) and isinstance(b, list):
-                return [apply(x, y) for x, y in zip(a, b, strict=True)]
-            if isinstance(a, list):
-                return [apply(x, b) for x in a]
-            if isinstance(b, list):
-                return [apply(a, y) for y in b]
-            return self.scalar(a, b)
-
-        left, right = self.inputs
-        self.outputs[0].data = apply(left.data, right.data)
-
-
-class Add(_Elementwise):
     @staticmethod
     def scalar(a, b):
         return a + b
 
+    def compute(self) -> None:
+        self._apply_elementwise(self.scalar)
 
-class Mul(_Elementwise):
+
+class Mul(Module):
+    ports = (2, 1)
+    _binary_args = True
+
+    def __init__(self, left: Variable, right: Variable, output: Variable):
+        super().__init__((left, right), (output,))
+
+    def infer(self) -> None:
+        self.set_output(0, self._elementwise_shape())
+
     @staticmethod
     def scalar(a, b):
         return a * b
 
-
-class _AxisModule(Module):
-    @property
-    def _axis(self) -> int:
-        shape = self.inputs[0].shape
-        axis = self.axis or 0
-        if not -len(shape) <= axis < len(shape):
-            raise ValueError(f"invalid axis {axis} for shape {shape}")
-        return axis % len(shape)
+    def compute(self) -> None:
+        self._apply_elementwise(self.scalar)
 
 
-class Concat(_AxisModule):
+class Concat(Module):
     ports = (None, 1)
 
     def __init__(self, inputs: tuple[Variable, ...], output: Variable, axis: int | None = None):
@@ -224,7 +231,7 @@ class Concat(_AxisModule):
         self.outputs[0].data = join([v.data for v in self.inputs], self._axis)
 
 
-class Split(_AxisModule):
+class Split(Module):
     ports = (1, None)
 
     def __init__(self, source: Variable, outputs: tuple[Variable, ...], axis: int | None = None):

@@ -99,6 +99,22 @@ class GraphTests(unittest.TestCase):
 
 
 class ModuleTests(unittest.TestCase):
+    def test_primitives_inherit_module_directly(self) -> None:
+        for cls in (Add, Mul, Concat, Split):
+            with self.subTest(module=cls.__name__):
+                self.assertEqual(cls.__bases__, (Module,))
+
+    def test_elementwise_matrix_and_scalar(self) -> None:
+        x = Variable("x", "int32", ("B", 2), [[1, 2], [3, 4]])
+        y = Variable("y", "int32", data=2)
+        result = Variable("result", "int32")
+        Add(x, y, result).execute()
+        self.assertEqual(result.shape, x.shape)
+        self.assertEqual(result.data, [[3, 4], [5, 6]])
+        product = Variable("product", "int32")
+        Mul(result, x, product).execute()
+        self.assertEqual(product.data, [[3, 8], [15, 24]])
+
     def test_atoms_share_variables_and_keep_their_types(self) -> None:
         x = Variable("x", "int32", data=2)
         a = Variable("a", "int32", data=3)
