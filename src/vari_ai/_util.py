@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 
 
 def as_mapping(value: object, name: str = "data") -> Mapping[str, object]:
@@ -16,15 +16,3 @@ def as_sequence(value: object, name: str) -> tuple[object, ...]:
         raise TypeError(f"{name} must be a list or tuple")
     return tuple(value)
 
-
-def port_names(items: Iterable) -> set[str]:
-    return {item.name for item in items}
-
-
-def as_dicts(items: Iterable) -> list[dict[str, object]]:
-    return [item.to_dict() for item in items]
-
-
-def bind_variable(target, source) -> None:
-    target.dtype = source.dtype
-    target.shape = source.shape
