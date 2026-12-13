@@ -2,27 +2,35 @@
 
 VariAI 是一个面向 AI 辅助建模的通用框架基础层。
 
-当前阶段只做“变量 + 模块 + 运算符”的形状与类型契约，不接具体训练后端。
+当前阶段只做“变量 + 模块”的形状与类型契约，不接具体训练后端。
 
 ## 当前能力
 
 - `Variable`：名称、dtype、符号化 shape
-- `Module`：输入变量、输出变量、可选参数和持久状态
-- `Operator`：无参数、无持久状态的 Module 子类
-- 形状推断与 dtype 推断
-- 基础运算符：`Add`、`Sub`、`Mul`、`Div`、`MatMul`、`Transpose`、`Concat`、`Relu`
+- 校验：名称/dtype 合法，shape 只能是非负整数或符号名
+- 属性：`rank`、`is_scalar`、`symbols`、`is_concrete`
+- 序列化：`to_dict()` / `from_dict()`
+- `Module`：输入契约、输出契约、参数、持久状态
+- `Module` 自动校验四组变量都是 `Variable` 且名称不重复
+
+运算符层暂时移除，后续重写。
 
 ## 示例
 
 ```python
-from vari_ai import Add, Variable
+from vari_ai import Module, Variable
 
-a = Variable("a", "float32", ("B", 4))
-b = Variable("b", "float32", ("B", 4))
-c = Add()(a, b, output="c")
 
-print(c)
-# Variable(name='c', dtype='float32', shape=('B', 4))
+class Bias(Module):
+    name = "bias"
+    inputs = (Variable("x", "float32", ("B", 4)),)
+    outputs = (Variable("y", "float32", ("B", 4)),)
+    parameters = (Variable("bias", "float32", ()),)
+    state = ()
+
+    def infer(self, inputs, output):
+        x = inputs[0]
+        return Variable(output, x.dtype, x.shape)
 ```
 
 ## 安装与测试
@@ -38,8 +46,7 @@ python -m unittest discover -s tests -v
 src/vari_ai/
   variable.py   变量
   module.py     模块基类
-  operators.py  无参数无状态运算符
-  dtype.py      输出 dtype 推断
+  dtype.py      输出 dtype 工具（保留给运算符重写）
 tests/
 ```
 
@@ -48,7 +55,8 @@ tests/
 - 参数和持久状态不单独建类型，直接使用 `Variable`。
 - 变量出现在 `Module.parameters` 中就是参数。
 - 变量出现在 `Module.state` 中就是持久状态。
-- `Operator.parameters` 和 `Operator.state` 恒为空。
+- `Module.inputs` / `Module.outputs` 描述模块对外契约。
+- 运算符将作为无参数、无状态的 `Module`，但当前暂不实现。
 
 ## 轻量原则
 

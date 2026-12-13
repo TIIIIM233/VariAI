@@ -2,37 +2,52 @@ from __future__ import annotations
 
 import unittest
 
-from vari_ai import Add, Module, Variable, infer_output_dtype
+from vari_ai import Module, Variable
 
 
 class Bias(Module):
     name = "bias"
+    inputs = (Variable("x", "float32", ("B", 4)),)
+    outputs = (Variable("y", "float32", ("B", 4)),)
     parameters = (Variable("bias", "float32", ()),)
     state = ()
-    arity = 1
 
     def infer(self, inputs, output):
         x = inputs[0]
-        return Variable(output, infer_output_dtype(self.name, inputs), x.shape)
+        return Variable(output, x.dtype, x.shape)
 
 
 class ModuleTests(unittest.TestCase):
-    def test_operator_is_empty_module(self) -> None:
-        op = Add()
-        self.assertIsInstance(op, Module)
-        self.assertEqual(op.parameters, ())
-        self.assertEqual(op.state, ())
-
-    def test_module_parameters(self) -> None:
+    def test_contract(self) -> None:
         module = Bias()
+        self.assertEqual(module.arity, 1)
         self.assertEqual(module.parameters[0].name, "bias")
         self.assertEqual(module.state, ())
 
-    def test_module_infer(self) -> None:
+    def test_infer(self) -> None:
         x = Variable("x", "float32", ("B", 4))
         y = Bias()(x, output="y")
         self.assertEqual(y.shape, ("B", 4))
         self.assertEqual(y.dtype, "float32")
+
+    def test_input_count(self) -> None:
+        with self.assertRaises(TypeError):
+            Bias()(Variable("x", "float32", ("B", 4)), Variable("z", "float32"), output="y")
+
+    def test_to_dict(self) -> None:
+        data = Bias().to_dict()
+        self.assertEqual(data["name"], "bias")
+        self.assertEqual(data["parameters"][0]["name"], "bias")
+
+    def test_invalid_contract(self) -> None:
+        with self.assertRaises(TypeError):
+            class Bad(Module):
+                parameters = []
+
+    def test_invalid_name(self) -> None:
+        with self.assertRaises(ValueError):
+            class BadName(Module):
+                name = "bad name"
 
 
 if __name__ == "__main__":
