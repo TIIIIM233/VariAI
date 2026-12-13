@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from typing import ClassVar
 
 from ._util import as_sequence, check_identifier, fields
-from .shape import Shape, resolve_dim
+from .broadcast import map_broadcast
+from .shape import Shape, broadcast_shape, resolve_dim
 from .variable import BaseVariable
 
 
@@ -19,6 +20,7 @@ class Module(ABC):
 
     ports: ClassVar[tuple[int | None, int | None]] = (1, 1)  # None: two or more ports
     _binary_args = False
+    symbol: ClassVar[str | None] = None
 
     inputs: tuple[BaseVariable, ...]
     outputs: tuple[BaseVariable, ...]
@@ -36,6 +38,27 @@ class Module(ABC):
         if self.axis is not None and type(self.axis) is not int:
             raise TypeError("axis must be an integer")
         self._check_ports()
+        if self.symbol is not None or self._binary_args:
+            if not self.symbol or not callable(getattr(self, "math", None)):
+                raise TypeError("arithmetic modules must define symbol and math(a, b)")
+            if (len(self.inputs), len(self.outputs)) != (2, 1):
+                raise ValueError("infix arithmetic requires two inputs and one output")
+
+    @property
+    def expression(self) -> str:
+        """Describe the computation using port names, without reading sample data."""
+        args = [v.name for v in self.inputs]
+        if self.symbol is not None:
+            left, right = args
+            rhs = f"{left} {self.symbol} {right}"
+        else:
+            if self.axis is not None:
+                args.append(f"axis={self.axis}")
+            rhs = f"{type(self).__name__}({', '.join(args)})"
+        return f"{', '.join(v.name for v in self.outputs)} = {rhs}"
+
+    def __str__(self) -> str:
+        return self.expression
 
     def _check_ports(self) -> None:
         counts = len(self.inputs), len(self.outputs)
@@ -125,76 +148,68 @@ class Module(ABC):
 BaseModule = CustomModule = Module
 
 
+def _binary_init(self, left: BaseVariable, right: BaseVariable, output: BaseVariable):
+    Module.__init__(self, (left, right), (output,))
+
+
+def _binary_infer(self) -> None:
+    self.set_output(0, broadcast_shape(*BaseVariable.input_shapes(*self.inputs)))
+
+
+def _binary_compute(self) -> None:
+    self.outputs[0].data = map_broadcast(self.math, *self.inputs)
+
+
 class Add(Module):
     ports = (2, 1)
     _binary_args = True
-
-    def __init__(self, left: BaseVariable, right: BaseVariable, output: BaseVariable):
-        super().__init__((left, right), (output,))
-
-    def infer(self) -> None:
-        self.outputs[0].infer_elementwise(*self.inputs)
+    symbol = "+"
+    __init__ = _binary_init
+    infer = _binary_infer
+    compute = _binary_compute
 
     @staticmethod
     def math(a, b):
         return a + b
 
-    def compute(self) -> None:
-        self.outputs[0].add(*self.inputs)
-
 
 class Sub(Module):
     ports = (2, 1)
     _binary_args = True
-
-    def __init__(self, left: BaseVariable, right: BaseVariable, output: BaseVariable):
-        super().__init__((left, right), (output,))
-
-    def infer(self) -> None:
-        self.outputs[0].infer_elementwise(*self.inputs)
+    symbol = "-"
+    __init__ = _binary_init
+    infer = _binary_infer
+    compute = _binary_compute
 
     @staticmethod
     def math(a, b):
         return a - b
 
-    def compute(self) -> None:
-        self.outputs[0].sub(*self.inputs)
-
 
 class Mul(Module):
     ports = (2, 1)
     _binary_args = True
-
-    def __init__(self, left: BaseVariable, right: BaseVariable, output: BaseVariable):
-        super().__init__((left, right), (output,))
-
-    def infer(self) -> None:
-        self.outputs[0].infer_elementwise(*self.inputs)
+    symbol = "*"
+    __init__ = _binary_init
+    infer = _binary_infer
+    compute = _binary_compute
 
     @staticmethod
     def math(a, b):
         return a * b
 
-    def compute(self) -> None:
-        self.outputs[0].mul(*self.inputs)
-
 
 class Div(Module):
     ports = (2, 1)
     _binary_args = True
-
-    def __init__(self, left: BaseVariable, right: BaseVariable, output: BaseVariable):
-        super().__init__((left, right), (output,))
-
-    def infer(self) -> None:
-        self.outputs[0].infer_elementwise(*self.inputs)
+    symbol = "/"
+    __init__ = _binary_init
+    infer = _binary_infer
+    compute = _binary_compute
 
     @staticmethod
     def math(a, b):
         return a / b
-
-    def compute(self) -> None:
-        self.outputs[0].div(*self.inputs)
 
 
 class Concat(Module):

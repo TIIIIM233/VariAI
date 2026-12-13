@@ -108,27 +108,51 @@ class ModuleTests(unittest.TestCase):
         x = Variable("x", "float32", ("B", 1), [[6], [12]])
         y = Variable("y", "float32", (3,), [1, 2, 3])
         result = Variable("result", "float32")
-        for cls, method, expected in [
-            (Add, result.add, [[7, 8, 9], [13, 14, 15]]),
-            (Sub, result.sub, [[5, 4, 3], [11, 10, 9]]),
-            (Mul, result.mul, [[6, 12, 18], [12, 24, 36]]),
-            (Div, result.div, [[6, 3, 2], [12, 6, 4]]),
+        before = x.to_dict(), y.to_dict()
+        for cls, symbol, expected in [
+            (Add, "+", [[7, 8, 9], [13, 14, 15]]),
+            (Sub, "-", [[5, 4, 3], [11, 10, 9]]),
+            (Mul, "*", [[6, 12, 18], [12, 24, 36]]),
+            (Div, "/", [[6, 3, 2], [12, 6, 4]]),
         ]:
             with self.subTest(module=cls.__name__):
-                method(x, y)
-                self.assertEqual(result.data, expected)
                 result.data = None
-                graph = Graph({"op": cls(x, y, result)})
+                node = cls(x, y, result)
+                self.assertEqual(node.expression, f"result = x {symbol} y")
+                self.assertEqual(cls.math(6, 2), expected[0][1])
+                graph = Graph({"op": node})
                 self.assertEqual(result.shape, ("B", 3))
                 self.assertIsNone(result.data)
                 graph.execute()
                 self.assertEqual(result.data, expected)
+                self.assertEqual((x.to_dict(), y.to_dict()), before)
                 doc = graph.to_dict()
                 clone = Graph.from_dict(json.loads(json.dumps(doc)))
+                self.assertEqual(str(clone.steps[0]), node.expression)
                 self.assertIs(type(clone.steps[0]), cls)
                 clone.execute()
                 self.assertEqual(clone.outputs["result"].data, expected)
                 self.assertEqual(clone.to_dict(), doc)
+
+    def test_arithmetic_owns_its_rule_and_reads_live_port_names(self) -> None:
+        class Power(Add):
+            symbol = "**"
+
+            @staticmethod
+            def math(a, b):
+                return a ** b
+
+        x, a, y = (Variable(name, "int32") for name in ("x", "a", "y"))
+        node = Power(x, a, y)
+        self.assertEqual(str(node), "y = x ** a")
+        a.name = "bias"
+        self.assertEqual(str(node), "y = x ** bias")
+        x.data, a.data = 2, 3
+        node.execute()
+        self.assertEqual(y.data, 8)
+        with self.assertRaisesRegex(ValueError, "overwrite"):
+            Add(x, a, x)
+        self.assertEqual(x.data, 2)
 
     def test_dynamic_broadcast_rebinds_between_executions(self) -> None:
         x = Variable("x", "int32", ("N",))

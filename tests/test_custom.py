@@ -4,6 +4,7 @@ from graphlib import CycleError
 
 from vari_ai import (
     Add, BaseGraph, BaseModule, BaseVariable, Concat, CustomModule, Graph, Module, Mul, Split, Variable,
+    broadcast_shape, map_broadcast,
 )
 
 
@@ -54,43 +55,39 @@ class CustomTests(unittest.TestCase):
         self.assertIsInstance(Add(self.x, self.y, self.a), BaseModule)
         self.assertIsInstance(Graph(modules={}), BaseGraph)
 
-    def test_math_methods_are_required_for_new_variable_types(self):
-        class MissingArithmetic(BaseVariable):
-            @property
-            def data_shape(self):
-                return ()
+    def test_arithmetic_rule_is_required_on_the_operator(self):
+        class Incomplete(Add):
+            math = None
 
-            def _map(self, fn, shape, *inputs):
-                return fn(*(x.data for x in inputs))
+        with self.assertRaisesRegex(TypeError, "math"):
+            Incomplete(self.x, self.y, self.a)
 
-        self.assertEqual(MissingArithmetic.__abstractmethods__, {"add", "sub", "mul", "div"})
-        with self.assertRaises(TypeError):
-            MissingArithmetic("x", "int32")
+    def test_custom_arithmetic_symbol_does_not_change_port_construction(self):
+        class Remainder(Module):
+            ports = (2, 1)
+            symbol = "%"
 
-    def test_variable_math_survives_nested_graph_restore(self):
-        calls = []
+            @staticmethod
+            def math(a, b):
+                return a % b
 
+            def infer(self):
+                self.set_output(0, broadcast_shape(*BaseVariable.input_shapes(*self.inputs)))
+
+            def compute(self):
+                self.outputs[0].data = map_broadcast(self.math, *self.inputs)
+
+        graph = Graph({"remainder": Remainder((self.x, self.y), (self.a,))})
+        restored = Graph.from_dict(graph.to_dict(), custom_modules=[Remainder])
+        self.assertEqual(restored.steps[0].expression, "a = x % y")
+        restored.execute()
+        self.assertEqual(restored.outputs["a"].data, 1)
+
+    def test_storage_only_variable_survives_nested_graph_restore(self):
         class Scalar(BaseVariable):
             @property
             def data_shape(self):
                 return None if self.data is None else ()
-
-            def _map(self, fn, shape, *inputs):
-                return fn(*(x.data for x in inputs))
-
-            def add(self, left, right):
-                calls.append(("add", self.name))
-                self.apply(lambda a, b: a + b, left, right)
-
-            def sub(self, left, right):
-                self.apply(lambda a, b: a - b, left, right)
-
-            def mul(self, left, right):
-                calls.append(("mul", self.name))
-                self.apply(lambda a, b: a * b, left, right)
-
-            def div(self, left, right):
-                self.apply(lambda a, b: a / b, left, right)
 
         x, y = Scalar("x", "int32", data=3), Scalar("y", "int32", data=2)
         temp, out = Scalar("temp", "int32"), Scalar("out", "int32")
@@ -98,14 +95,14 @@ class CustomTests(unittest.TestCase):
         graph = Graph({"block": child})
         doc = json.loads(json.dumps(graph.to_dict()))
         restored = Graph.from_dict(doc, variable_cls=Scalar)
-        self.assertEqual(calls, [])  # Shape inference must not execute arithmetic.
+        self.assertIsNone(temp.data)
+        self.assertIsNone(restored.outputs["out"].data)
         self.assertIsInstance(restored.modules["block"].variables["temp"], Scalar)
         self.assertIs(restored.steps[0].outputs[0], restored.steps[1].inputs[0])
         for g in (graph, restored):
             g.execute()
             self.assertEqual(g.outputs["out"].data, 10)
             self.assertEqual(g.to_dict(), doc)
-        self.assertEqual(calls, [("add", "temp"), ("mul", "out")] * 2)
         with self.assertRaises(TypeError):
             Graph.from_dict(doc, variable_cls=dict)
 

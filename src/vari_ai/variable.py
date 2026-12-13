@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
-from itertools import repeat
 from math import isfinite
 from typing import Self
 
 from ._util import as_sequence, check_identifier, fields
-from .shape import Shape, broadcast_shape, resolve_shape
+from .shape import Shape, resolve_shape
 
 Number = int | float
 Data = Number | list["Data"]
@@ -89,70 +88,6 @@ class BaseVariable(ABC):
             raise ValueError("input dtypes must be equal")
         return tuple(x.resolve_shape() for x in inputs)
 
-    def infer_elementwise(self, *inputs: BaseVariable) -> None:
-        """Infer the broadcast shape without touching any input data."""
-        shape = broadcast_shape(*self.input_shapes(*inputs))
-        self.set_spec(shape, inputs[0].dtype)
-
-    def broadcast(
-        self, source: BaseVariable, shape: Shape, *, symbols: Mapping[str, int] | None = None,
-    ) -> None:
-        """Write an independent copy of source expanded to exactly shape."""
-        self._broadcast(lambda value: value, (source,), shape, symbols)
-
-    def apply(self, fn: Callable[..., Number], *inputs: BaseVariable) -> None:
-        """Map a scalar function over the common broadcast shape."""
-        self._broadcast(fn, inputs)
-
-    def _broadcast(
-        self, fn: Callable[..., Number], inputs: tuple[BaseVariable, ...],
-        shape: Shape | None = None, symbols: Mapping[str, int] | None = None,
-    ) -> None:
-        if any(x is self for x in inputs):
-            raise ValueError("cannot overwrite an input variable")
-        self.data = None
-        if not callable(fn):
-            raise TypeError("fn must be callable")
-        if shape is None:
-            self.infer_elementwise(*inputs)
-            sizes = self.bind_shapes(inputs, partial=True)
-            target = self.resolve_shape(sizes)
-        else:
-            (source,) = self.input_shapes(*inputs)
-            sizes = self.bind_shapes(inputs, symbols, partial=True)
-            target = resolve_shape(shape, sizes)
-            if any(isinstance(d, str) for d in target):
-                raise ValueError(f"unresolved broadcast target {target}")
-            source = resolve_shape(source, sizes)
-            if any(isinstance(d, str) for d in source):
-                # Use observed extents without solving compound expressions for symbols.
-                actual = inputs[0].data_shape
-                source = actual + source[len(actual):]
-            if broadcast_shape(source, target) != target:
-                raise ValueError(f"cannot broadcast {source} to {target}")
-            self.set_spec(shape, inputs[0].dtype)
-        self.data = self._map(fn, target, *inputs)
-
-    @abstractmethod
-    def _map(self, fn: Callable[..., Number], shape: Shape, *inputs: BaseVariable) -> Data:
-        """Apply fn to scalar values aligned to shape in this storage format."""
-
-    @abstractmethod
-    def add(self, left: BaseVariable, right: BaseVariable) -> None:
-        """Write left + right using the broadcast shape."""
-
-    @abstractmethod
-    def sub(self, left: BaseVariable, right: BaseVariable) -> None:
-        """Write left - right using the broadcast shape."""
-
-    @abstractmethod
-    def mul(self, left: BaseVariable, right: BaseVariable) -> None:
-        """Write left * right using the broadcast shape."""
-
-    @abstractmethod
-    def div(self, left: BaseVariable, right: BaseVariable) -> None:
-        """Write left / right using the broadcast shape."""
-
     def visualize(self, *, limit: int = 12) -> str:
         from .visualize import visualize
 
@@ -215,26 +150,6 @@ class Variable(BaseVariable):
 
     __slots__ = ()
 
-    def add(self, left: BaseVariable, right: BaseVariable) -> None:
-        from .module import Add
-
-        self.apply(Add.math, left, right)
-
-    def sub(self, left: BaseVariable, right: BaseVariable) -> None:
-        from .module import Sub
-
-        self.apply(Sub.math, left, right)
-
-    def mul(self, left: BaseVariable, right: BaseVariable) -> None:
-        from .module import Mul
-
-        self.apply(Mul.math, left, right)
-
-    def div(self, left: BaseVariable, right: BaseVariable) -> None:
-        from .module import Div
-
-        self.apply(Div.math, left, right)
-
     @property
     def data_shape(self) -> tuple[int, ...] | None:
         if self.data is None:
@@ -245,25 +160,3 @@ class Variable(BaseVariable):
             if all(isinstance(d, int) for d in tail):
                 return actual + tail
         return actual
-
-    def _map(self, fn: Callable[..., Number], shape: Shape, *inputs: BaseVariable) -> Data:
-        # Pad only the leading axes. Singleton rows are read repeatedly, not copied.
-        aligned = []
-        for x in inputs:
-            value = x.data
-            for _ in range(len(shape) - len(x.shape)):
-                value = [value]
-            aligned.append(value)
-
-        def visit(axis, *values):
-            if axis == len(shape):
-                return _number(fn(*values))
-            width = shape[axis]
-            if isinstance(width, str):  # A compound dimension may lack a local binding.
-                width = next((len(v) for v in values if len(v) != 1), 1)
-            if any(len(v) not in (1, width) for v in values):
-                raise ValueError(f"cannot broadcast input sizes on axis {axis}")
-            rows = (repeat(v[0], width) if len(v) == 1 else v for v in values)
-            return [visit(axis + 1, *row) for row in zip(*rows, strict=True)]
-
-        return visit(0, *aligned)

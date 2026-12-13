@@ -4,7 +4,7 @@ VariAI 用 Python 标准库描述和试算模型。**数据只存在 `Variable.d
 
 ## 变量、模块和图的分工
 
-- `Variable` 保存数据、类型和形状，并提供逐元素运算。上游输出和下游输入引用同一个对象。
+- `Variable` 保存名称、数据、类型和形状，不负责广播或数学运算。上游输出和下游输入引用同一个对象。
 - `Module` 是不可再拆的计算单元。`Add`、`Sub`、`Mul`、`Div`、`Concat` 和 `Split` 都直接继承它。
 - `Graph` 只组合已有模块或子图。`graph.modules` 保存当前层的节点，`graph.steps` 是按依赖顺序展开的所有叶子模块。
 
@@ -25,41 +25,43 @@ graph = Graph({"sum": add, "product": mul})
 graph.execute()
 assert add.outputs[0] is mul.inputs[0] is temp
 assert temp.data == 5 and y.data == 20
+assert [step.expression for step in graph.steps] == ["temp = x + a", "y = temp * b"]
 assert graph.steps == (add, mul)
 ```
 
 在 Python 中直接使用具体模块。只有在 JSON 读写时，内置模块才用 `"op": "add"` 等稳定名称表示；原有模型文件无需迁移。
 
-## 变量广播与四则运算
+## 外部广播与四则运算
 
-从最后一维向前对齐，缺失的轴按 `1` 处理。每一轴上的长度必须相同，或其中一个为 `1`。例如 `(2, 1)` 与 `(3,)` 可以扩展为 `(2, 3)`；`(2, 3)` 与 `(2,)` 不兼容。长度 `0` 与 `1` 对齐后仍是 `0`。
+`broadcast(x, shape)` 返回新变量，不修改 `x` 的形状或数据。只想推导形状时，用 `broadcast_shape`。形状从最后一维向前对齐，缺失的轴按 `1` 处理。每一轴上的长度必须相同，或其中一个为 `1`。长度 `0` 与 `1` 对齐后仍是 `0`。
 
 ```python
-from vari_ai import Div, Variable, broadcast_shape
+from vari_ai import Div, Sub, Variable, broadcast, broadcast_shape
 
 x = Variable("x", "float32", ("B", 1), [[6], [12]])
 a = Variable("a", "float32", (3,), [1, 2, 3])
 y = Variable("y", "float32")
 
-# 单独推导形状，或把一个变量广播到指定形状。
 assert broadcast_shape(x.shape, a.shape) == ("B", 3)
-y.broadcast(a, ("B", 3), symbols={"B": 2})
-assert y.data == [[1, 2, 3], [1, 2, 3]]
+expanded = broadcast(a, ("B", 3), symbols={"B": 2})
+assert expanded.data == [[1, 2, 3], [1, 2, 3]]
+assert a.shape == (3,) and a.data == [1, 2, 3]
 
-# 多输入计算会自动对齐，无须预先把输入扩展成矩阵。
-y.sub(x, a)
+# 模块直接接收原始输入，无须提前生成 expanded。
+node = Sub(x, a, y)
+assert node.expression == "y = x - a"
+assert Sub.math(6, 2) == 4
+node.execute()
 assert y.data == [[5, 4, 3], [11, 10, 9]]
-y.apply(lambda u, v: u + 2 * v, x, a)
-assert y.data == [[8, 10, 12], [14, 16, 18]]
 
 Div(x, a, y).execute()
 assert y.shape == ("B", 3)
 assert y.data == [[6, 3, 2], [12, 6, 4]]
 ```
 
-`y.add(x, a)`、`y.sub(x, a)`、`y.mul(x, a)` 和 `y.div(x, a)` 立即写入 `y`。对应的模块 `Add`、`Sub`、`Mul`、`Div` 在执行时调用同一套接口。`Div` 使用 Python 的 `/`，除以零时抛出 `ZeroDivisionError`。输入类型必须相同，输出不能兼作输入。
+`Add`、`Sub`、`Mul`、`Div` 各自定义运算符号 `symbol` 和标量规则 `math(a, b)`。`str(node)` 和 `node.expression` 只读端口名称，无需样本数据。执行时，模块通过 `map_broadcast` 逐元素取值，不复制整份输入，只把结果写入输出变量。输入类型须相同，输出不能兼作输入。`Div` 使用 Python 的 `/`，除以零时抛出 `ZeroDivisionError`。
 
-`y.broadcast(x, shape)` 写入独立的结果，不共享可变行。`y.apply(fn, *inputs)` 则按广播规则逐个取值，不为每个输入复制整张矩阵。直接计算不会记录图节点；需要保存或重算时使用模块。
+旧调用 `y.broadcast(x, shape)` 改为 `y = broadcast(x, shape, name="y")`；`y.add(x, a)` 改为 `Add(x, a, y).execute()`，其余三种运算同理。已有图需要更新同一个输出变量时，请执行模块，不要重新绑定变量名。
 
 恢复模型时，`Graph.from_dict(doc, variable_cls=MyVariable)` 会用指定的类创建所有变量，包括子图内部变量。不指定时默认使用 `Variable`。变量类由调用者选择，不从 JSON 动态导入。
 
@@ -107,11 +109,11 @@ print(y.data[0])    # [1, 2, 3, 2, 4, 6]
 
 | 继承 | 用户实现 | 基类负责 |
 | --- | --- | --- |
-| `BaseVariable` | `data_shape` 属性、`_map(fn, shape, *inputs)`、`add`、`sub`、`mul`、`div` | 校验、形状绑定、广播、映射和 JSON 读写 |
+| `BaseVariable` | `data_shape` 属性 | 校验、形状绑定和 JSON 读写 |
 | `Module` | `infer()`、`compute()` | 端口校验、输出更新、执行和 JSON 读写 |
 | `BaseGraph` | `build()` 返回节点字典 | 变量共享、依赖排序、嵌套、执行和 JSON 读写 |
 
-直接继承 `BaseVariable` 时，四则运算都是必实现方法。原来的 `_map(fn, *values)` 现在接收目标形状和输入变量，以便按轴对齐。如果沿用 Python 数字和嵌套列表，只需继承 `Variable`，再按需重写运算。默认实现把各运算模块的 `math(a, b)` 交给 `apply` 逐元素计算。
+自定义变量只描述存储，不需要实现 `_map` 或四则运算。自定义的二元算术模块要同时定义 `symbol` 和 `math(a, b)`。在 `infer()` 中用 `broadcast_shape` 推导形状，在 `compute()` 中用 `self.outputs[0].data = map_broadcast(self.math, *self.inputs)` 写入结果。其他模块不需要提供算术规则。
 
 `BaseModule` 和 `CustomModule` 保留为 `Module` 的兼容别名。`ports` 指定输入和输出的个数，默认 `(1, 1)`。`None` 表示两个或更多，例如 `Concat` 是 `(None, 1)`，`Split` 是 `(1, None)`。可变参数仍通过变量传入。
 
