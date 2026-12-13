@@ -9,9 +9,9 @@ VariAI 是一个面向 AI 辅助建模的通用框架基础层。
 - `Variable`：名称、dtype、符号化 shape
 - 校验：名称/dtype 合法，shape 只能是非负整数或符号名
 - 序列化：`to_dict()` / `from_dict()`
-- `Module`：输入契约、输出契约、参数、持久状态
+- `Module`：多输入/多输出契约、参数、持久状态；`infer` 返回输出端口字典
 - `Module` 序列化：`to_dict()` / `from_dict()`，按注册名恢复模块类
-- `Graph`：`nodes` 直接存模块实例，`edges` 存目标端口到源端口，支持端口校验、拓扑排序、环检测、序列化和按序执行
+- `Graph`：`nodes` 直接存模块实例，`edges` 存目标端口到源端口，支持多输入/多输出、端口校验、拓扑排序、环检测、序列化和按序执行
 
 运算符层暂时移除，后续重写。
 
@@ -28,9 +28,9 @@ class Bias(Module):
     parameters = (Variable("bias", "float32", ()),)
     state = ()
 
-    def infer(self, inputs, output):
+    def infer(self, inputs):
         x = inputs[0]
-        return Variable(output, x.dtype, x.shape)
+        return {"y": Variable("y", x.dtype, x.shape)}
 ```
 
 ## 安装与测试

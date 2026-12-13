@@ -107,10 +107,9 @@ class Graph:
                     args.append(local[src_port])
                 else:
                     args.append(local[(src_id, src_port)])
-            if len(module.outputs) != 1:
-                raise ValueError(f"{node_id} must have exactly one output")
-            out_name = module.outputs[0].name
-            local[(node_id, out_name)] = module(*args, output=out_name)
+            outputs = module(*args)
+            for port in module.outputs:
+                local[(node_id, port.name)] = outputs[port.name]
         result: dict[str, Variable] = {}
         for (dst_id, dst_port), (src_id, src_port) in self.edges.items():
             if dst_id == OUTPUT:

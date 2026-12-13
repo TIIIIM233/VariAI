@@ -12,9 +12,9 @@ class Bias(Module):
     parameters = (Variable("bias", "float32", ()),)
     state = ()
 
-    def infer(self, inputs, output):
+    def infer(self, inputs):
         x = inputs[0]
-        return Variable(output, x.dtype, x.shape)
+        return {"y": Variable("y", x.dtype, x.shape)}
 
 
 class ModuleTests(unittest.TestCase):
@@ -26,7 +26,7 @@ class ModuleTests(unittest.TestCase):
 
     def test_infer(self) -> None:
         x = Variable("x", "float32", ("B", 4))
-        y = Bias()(x, output="y")
+        y = Bias()(x)["y"]
         self.assertEqual(y.shape, ("B", 4))
         self.assertEqual(y.dtype, "float32")
 
@@ -42,7 +42,7 @@ class ModuleTests(unittest.TestCase):
 
     def test_input_count(self) -> None:
         with self.assertRaises(TypeError):
-            Bias()(Variable("x", "float32", ("B", 4)), Variable("z", "float32"), output="y")
+            Bias()(Variable("x", "float32", ("B", 4)), Variable("z", "float32"))
 
 
 if __name__ == "__main__":

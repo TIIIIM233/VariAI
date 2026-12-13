@@ -11,9 +11,28 @@ class Pass(Module):
     inputs = (Variable("in", "float32", ("B", 4)),)
     outputs = (Variable("out", "float32", ("B", 4)),)
 
-    def infer(self, inputs, output):
+    def infer(self, inputs):
         x = inputs[0]
-        return Variable(output, x.dtype, x.shape)
+        return {"out": Variable("out", x.dtype, x.shape)}
+
+
+class Pair(Module):
+    name = "graph_pair"
+    inputs = (Variable("in", "float32", ("B", 4)),)
+    outputs = (Variable("a", "float32", ("B", 4)), Variable("b", "float32", ("B", 4)))
+
+    def infer(self, inputs):
+        x = inputs[0]
+        return {"a": Variable("a", x.dtype, x.shape), "b": Variable("b", x.dtype, x.shape)}
+
+
+class Merge(Module):
+    name = "graph_merge"
+    inputs = (Variable("a", "float32", ("B", 4)), Variable("b", "float32", ("B", 4)))
+    outputs = (Variable("out", "float32", ("B", 4)),)
+
+    def infer(self, inputs):
+        return {"out": Variable("out", inputs[0].dtype, inputs[0].shape)}
 
 
 class GraphTests(unittest.TestCase):
@@ -53,30 +72,41 @@ class GraphTests(unittest.TestCase):
 
     def test_serialization_roundtrip(self) -> None:
         graph = Graph(
-            nodes={"a": Pass(), "b": Pass()},
+            nodes={"p": Pair()},
             edges={
-                ("a", "in"): (INPUT, "x"),
-                ("b", "in"): ("a", "out"),
-                (OUTPUT, "y"): ("b", "out"),
+                ("p", "in"): (INPUT, "x"),
+                (OUTPUT, "a"): ("p", "a"),
+                (OUTPUT, "b"): ("p", "b"),
             },
         )
         restored = Graph.from_dict(json.loads(json.dumps(graph.to_dict())))
-        self.assertEqual(restored.topological_order(), ("a", "b"))
-        self.assertIsInstance(restored.nodes["a"], Pass)
+        self.assertEqual(restored.topological_order(), ("p",))
+        self.assertEqual([v.name for v in restored.nodes["p"].outputs], ["a", "b"])
 
-    def test_execute(self) -> None:
+    def test_execute_multi_input(self) -> None:
         graph = Graph(
-            nodes={"a": Pass(), "b": Pass()},
+            nodes={"m": Merge()},
             edges={
-                ("a", "in"): (INPUT, "x"),
-                ("b", "in"): ("a", "out"),
-                (OUTPUT, "y"): ("b", "out"),
+                ("m", "a"): (INPUT, "x"),
+                ("m", "b"): (INPUT, "y"),
+                (OUTPUT, "z"): ("m", "out"),
             },
         )
-        x = Variable("x", "float32", ("B", 4))
-        result = graph.execute({"x": x})
-        self.assertEqual(result["y"].shape, ("B", 4))
-        self.assertEqual(result["y"].dtype, "float32")
+        result = graph.execute({"x": Variable("x", "float32", ("B", 4)), "y": Variable("y", "float32", ("B", 4))})
+        self.assertEqual(result["z"].shape, ("B", 4))
+
+    def test_execute_multi_output(self) -> None:
+        graph = Graph(
+            nodes={"p": Pair()},
+            edges={
+                ("p", "in"): (INPUT, "x"),
+                (OUTPUT, "a"): ("p", "a"),
+                (OUTPUT, "b"): ("p", "b"),
+            },
+        )
+        result = graph.execute({"x": Variable("x", "float32", ("B", 4))})
+        self.assertEqual(set(result), {"a", "b"})
+        self.assertEqual(result["a"].shape, ("B", 4))
 
 
 if __name__ == "__main__":

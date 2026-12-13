@@ -30,16 +30,22 @@ class Module(ABC):
     def arity(self) -> int:
         return len(self.inputs)
 
-    def __call__(self, *inputs: Variable, output: str) -> Variable:
+    def __call__(self, *inputs: Variable) -> dict[str, Variable]:
         if len(inputs) != self.arity:
             raise TypeError(f"{self.name} expects {self.arity} inputs, got {len(inputs)}")
         if not all(isinstance(v, Variable) for v in inputs):
             raise TypeError("all module inputs must be Variable instances")
-        return self.infer(inputs, output)
+        outputs = self.infer(inputs)
+        expected = {v.name for v in self.outputs}
+        if set(outputs) != expected:
+            raise ValueError(f"{self.name} returned {set(outputs)}, expected {expected}")
+        if not all(isinstance(v, Variable) for v in outputs.values()):
+            raise TypeError("all module outputs must be Variable instances")
+        return outputs
 
     @abstractmethod
-    def infer(self, inputs: Sequence[Variable], output: str) -> Variable:
-        """Return a new Variable with inferred dtype and shape."""
+    def infer(self, inputs: Sequence[Variable]) -> dict[str, Variable]:
+        """Return Variables keyed by output port name."""
 
     def to_dict(self) -> dict[str, object]:
         return {
