@@ -54,6 +54,19 @@ class CustomTests(unittest.TestCase):
         self.assertIsInstance(Add(self.x, self.y, self.a), BaseModule)
         self.assertIsInstance(Graph(modules={}), BaseGraph)
 
+    def test_math_methods_are_required_for_new_variable_types(self):
+        class MissingArithmetic(BaseVariable):
+            @property
+            def data_shape(self):
+                return ()
+
+            def _map(self, fn, shape, *inputs):
+                return fn(*(x.data for x in inputs))
+
+        self.assertEqual(MissingArithmetic.__abstractmethods__, {"add", "sub", "mul", "div"})
+        with self.assertRaises(TypeError):
+            MissingArithmetic("x", "int32")
+
     def test_variable_math_survives_nested_graph_restore(self):
         calls = []
 
@@ -62,16 +75,22 @@ class CustomTests(unittest.TestCase):
             def data_shape(self):
                 return None if self.data is None else ()
 
-            def _map(self, fn, *values):
-                return fn(*values)
+            def _map(self, fn, shape, *inputs):
+                return fn(*(x.data for x in inputs))
 
             def add(self, left, right):
                 calls.append(("add", self.name))
-                super().add(left, right)
+                self.apply(lambda a, b: a + b, left, right)
+
+            def sub(self, left, right):
+                self.apply(lambda a, b: a - b, left, right)
 
             def mul(self, left, right):
                 calls.append(("mul", self.name))
-                super().mul(left, right)
+                self.apply(lambda a, b: a * b, left, right)
+
+            def div(self, left, right):
+                self.apply(lambda a, b: a / b, left, right)
 
         x, y = Scalar("x", "int32", data=3), Scalar("y", "int32", data=2)
         temp, out = Scalar("temp", "int32"), Scalar("out", "int32")

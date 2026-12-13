@@ -6,6 +6,46 @@ from vari_ai import Variable
 
 
 class VariableTests(unittest.TestCase):
+    def test_explicit_broadcast_copies_only_into_output(self) -> None:
+        x = Variable("x", "int32", (3,), [1, 2, 3])
+        out = Variable("out", "float32")
+        out.broadcast(x, ("B", 3), symbols={"B": 2})
+        self.assertEqual(out.data, [[1, 2, 3], [1, 2, 3]])
+        self.assertEqual((out.dtype, out.shape), (x.dtype, ("B", 3)))
+        out.data[0][0] = 10
+        self.assertEqual(x.data[0], 1)
+        self.assertEqual(out.data[1][0], 1)
+        out.broadcast(x, (0, 3))
+        self.assertEqual((out.data, out.data_shape), ([], (0, 3)))
+        for shape in [(3, 1), (2,), (), ("B", 3), (-1, 3)]:
+            out.data = []
+            with self.subTest(shape=shape), self.assertRaises(ValueError):
+                out.broadcast(x, shape)
+            self.assertIsNone(out.data)
+        with self.assertRaises(ValueError):
+            x.broadcast(x, (2, 3))
+
+    def test_explicit_broadcast_uses_observed_compound_extent(self) -> None:
+        x = Variable("x", "int32", ("2 * N",), [1, 2, 3, 4])
+        out = Variable("out", "int32")
+        out.broadcast(x, (2, 4))
+        self.assertEqual(out.data, [[1, 2, 3, 4], [1, 2, 3, 4]])
+        self.assertEqual(x.shape, ("2 * N",))
+        with self.assertRaises(ValueError):
+            out.broadcast(x, (2, 3))
+        self.assertIsNone(out.data)
+
+    def test_multi_input_broadcast_aligns_trailing_axes(self) -> None:
+        x = Variable("x", "int32", ("B", 1, 1), [[[1]], [[2]]])
+        y = Variable("y", "int32", (2, 1), [[10], [20]])
+        z = Variable("z", "int32", (3,), [1, 2, 3])
+        out = Variable("out", "int32")
+        out.apply(lambda a, b, c: a * b - c, x, y, z)
+        self.assertEqual(out.shape, ("B", 2, 3))
+        self.assertEqual(out.data, [[[9, 8, 7], [19, 18, 17]], [[19, 18, 17], [39, 38, 37]]])
+        out.apply(lambda a, b: a + b, z, Variable("empty", "int32", (0, 1), []))
+        self.assertEqual((out.shape, out.data), ((0, 3), []))
+
     def test_output_variable_owns_elementwise_math(self) -> None:
         x = Variable("x", "int32", ("B", 2), [[1, 2], [3, 4]])
         a = Variable("a", "int32", data=3)
@@ -30,7 +70,7 @@ class VariableTests(unittest.TestCase):
             x.add(x, x)
         self.assertEqual(x.data, [1, 2])
         for bad in [
-            Variable("a", "float32", data=2), Variable("b", "int32", (2,), [1, 2]),
+            Variable("a", "float32", data=2), Variable("b", "int32", (3,), [1, 2, 3]),
             Variable("c", "int32", ("N",), [1]), Variable("d", "int32"),
         ]:
             with self.subTest(var=bad.name):

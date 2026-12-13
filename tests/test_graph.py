@@ -5,7 +5,7 @@ import unittest
 from graphlib import CycleError
 from pathlib import Path
 
-from vari_ai import Add, Concat, Graph, Module, Mul, Split, Variable, resolve_shape
+from vari_ai import Add, Concat, Div, Graph, Module, Mul, Split, Sub, Variable, resolve_shape
 
 
 def example():
@@ -100,9 +100,71 @@ class GraphTests(unittest.TestCase):
 
 class ModuleTests(unittest.TestCase):
     def test_primitives_inherit_module_directly(self) -> None:
-        for cls in (Add, Mul, Concat, Split):
+        for cls in (Add, Sub, Mul, Div, Concat, Split):
             with self.subTest(module=cls.__name__):
                 self.assertEqual(cls.__bases__, (Module,))
+
+    def test_arithmetic_broadcast_and_roundtrip(self) -> None:
+        x = Variable("x", "float32", ("B", 1), [[6], [12]])
+        y = Variable("y", "float32", (3,), [1, 2, 3])
+        result = Variable("result", "float32")
+        for cls, method, expected in [
+            (Add, result.add, [[7, 8, 9], [13, 14, 15]]),
+            (Sub, result.sub, [[5, 4, 3], [11, 10, 9]]),
+            (Mul, result.mul, [[6, 12, 18], [12, 24, 36]]),
+            (Div, result.div, [[6, 3, 2], [12, 6, 4]]),
+        ]:
+            with self.subTest(module=cls.__name__):
+                method(x, y)
+                self.assertEqual(result.data, expected)
+                result.data = None
+                graph = Graph({"op": cls(x, y, result)})
+                self.assertEqual(result.shape, ("B", 3))
+                self.assertIsNone(result.data)
+                graph.execute()
+                self.assertEqual(result.data, expected)
+                doc = graph.to_dict()
+                clone = Graph.from_dict(json.loads(json.dumps(doc)))
+                self.assertIs(type(clone.steps[0]), cls)
+                clone.execute()
+                self.assertEqual(clone.outputs["result"].data, expected)
+                self.assertEqual(clone.to_dict(), doc)
+
+    def test_dynamic_broadcast_rebinds_between_executions(self) -> None:
+        x = Variable("x", "int32", ("N",))
+        y = Variable("y", "int32", ("M",))
+        total, out = (Variable(name, x.dtype) for name in ("total", "out"))
+        graph = Graph({"join": Concat((total, total), out), "sum": Add(x, y, total)})
+        shape = total.shape
+        self.assertEqual(total.resolve_shape({"N": 1, "M": 3}), (3,))
+        for x.data, y.data, expected in [([1], [2, 3, 4], [3, 4, 5]), ([5, 6], [1], [6, 7])]:
+            graph.execute()
+            self.assertEqual(total.shape, shape)
+            self.assertEqual(out.data, expected * 2)
+            snapshot = graph.to_dict(snapshot=True)
+            clone = Graph.from_dict(json.loads(json.dumps(snapshot)))
+            clone.execute()
+            self.assertEqual(clone.to_dict(snapshot=True), snapshot)
+        y.data = [1, 2, 3]
+        with self.assertRaisesRegex(ValueError, "broadcast"):
+            graph.execute()
+        self.assertIsNone(total.data)
+        self.assertIsNone(out.data)
+
+    def test_division_preserves_order_and_rejects_zero(self) -> None:
+        x = Variable("x", "float32", data=1)
+        y = Variable("y", "float32", (2,), [2, 4])
+        out = Variable("out", x.dtype)
+        div = Div(x, y, out)
+        div.execute()
+        self.assertEqual(out.data, [0.5, 0.25])
+        y.data = [2, 0]
+        with self.assertRaises(ZeroDivisionError):
+            div.execute()
+        self.assertIsNone(out.data)
+        y.data = [1, 2]
+        div.execute()
+        self.assertEqual(out.data, [1, 0.5])
 
     def test_elementwise_matrix_and_scalar(self) -> None:
         x = Variable("x", "int32", ("B", 2), [[1, 2], [3, 4]])

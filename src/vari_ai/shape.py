@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import operator
 from collections.abc import Mapping
+from itertools import zip_longest
 
 Dim = int | str
 Shape = tuple[Dim, ...]
@@ -43,12 +44,21 @@ def _fold(node: ast.expr, symbols: Mapping[str, int]) -> ast.expr:
         return node
     if isinstance(node, ast.Constant) and type(node.value) is int:
         return node
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "broadcast" and len(node.args) >= 2 and not node.keywords):
+        # A dimension constraint, never a Python function call.
+        args = [_fold(arg, symbols) for arg in node.args]
+        dims = [_size(a.value) if isinstance(a, ast.Constant) else ast.unparse(a) for a in args]
+        result = _broadcast_dim(*dims)
+        if isinstance(result, int):
+            return ast.Constant(result)
+        return ast.parse(result, mode="eval").body
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
         value = _fold(node.operand, symbols)
         if isinstance(value, ast.Constant):
             return ast.Constant(-value.value)
     if not isinstance(node, ast.BinOp) or type(node.op) not in _OPS:
-        raise ValueError("only dimension names, integers and + - * // % are allowed")
+        raise ValueError("expected integers, names, broadcast(...) or + - * // %")
 
     left, right = _fold(node.left, symbols), _fold(node.right, symbols)
     if isinstance(node.op, (ast.FloorDiv, ast.Mod)) and isinstance(right, ast.Constant):
@@ -88,3 +98,21 @@ def resolve_shape(shape: Shape, symbols: Mapping[str, int] | None = None) -> Sha
     if not isinstance(shape, tuple):
         raise TypeError("shape must be a tuple")
     return tuple(resolve_dim(dim, symbols) for dim in shape)
+
+
+def _broadcast_dim(*dims: Dim) -> Dim:
+    # Zero is a real extent: (0, 1) broadcasts to 0, not max(0, 1).
+    active = tuple(dict.fromkeys(d for d in dims if d != 1))
+    if not active:
+        return 1
+    if len(active) == 1:
+        return active[0]
+    if sum(isinstance(d, int) for d in active) > 1:
+        raise ValueError(f"cannot broadcast dimensions {dims}")
+    return "broadcast(" + ", ".join(map(str, active)) + ")"
+
+
+def broadcast_shape(*shapes: Shape) -> Shape:
+    """Align trailing axes and keep ambiguous symbolic dimensions until binding."""
+    axes = zip_longest(*(reversed(resolve_shape(s)) for s in shapes), fillvalue=1)
+    return tuple(_broadcast_dim(*dims) for dims in axes)[::-1]

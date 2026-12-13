@@ -5,7 +5,7 @@ VariAI 用 Python 标准库描述和试算模型。**数据只存在 `Variable.d
 ## 变量、模块和图的分工
 
 - `Variable` 保存数据、类型和形状，并提供逐元素运算。上游输出和下游输入引用同一个对象。
-- `Module` 是不可再拆的计算单元。`Add`、`Mul`、`Concat`、`Split` 和用户定义的模块都遵循同一接口。
+- `Module` 是不可再拆的计算单元。`Add`、`Sub`、`Mul`、`Div`、`Concat` 和 `Split` 都直接继承它。
 - `Graph` 只组合已有模块或子图。`graph.modules` 保存当前层的节点，`graph.steps` 是按依赖顺序展开的所有叶子模块。
 
 例如 `(x + a) * b` 是一张由两个模块组成的图：
@@ -30,32 +30,36 @@ assert graph.steps == (add, mul)
 
 在 Python 中直接使用具体模块。只有在 JSON 读写时，内置模块才用 `"op": "add"` 等稳定名称表示；原有模型文件无需迁移。
 
-## 直接计算与图中计算
+## 变量广播与四则运算
 
-`y.add(x, a)` 立即计算并写入 `y`。`Add(x, a, y)` 只建立连接，执行模块或图时才调用同一个 `y.add(x, a)`。乘法同理。
+从最后一维向前对齐，缺失的轴按 `1` 处理。每一轴上的长度必须相同，或其中一个为 `1`。例如 `(2, 1)` 与 `(3,)` 可以扩展为 `(2, 3)`；`(2, 3)` 与 `(2,)` 不兼容。长度 `0` 与 `1` 对齐后仍是 `0`。
 
 ```python
-from vari_ai import Add, Variable
+from vari_ai import Div, Variable, broadcast_shape
 
-x = Variable("x", "int32", ("N",), [1, 2, 3])
-a = Variable("a", "int32", data=2)
-y = Variable("y", "int32")
+x = Variable("x", "float32", ("B", 1), [[6], [12]])
+a = Variable("a", "float32", (3,), [1, 2, 3])
+y = Variable("y", "float32")
 
-y.add(x, a)
-assert y.data == [3, 4, 5] and y.shape == ("N",)
-y.mul(x, a)
-assert y.data == [2, 4, 6]
-y.apply(lambda u, v: u - v, x, a)
-assert y.data == [-1, 0, 1]
+# 单独推导形状，或把一个变量广播到指定形状。
+assert broadcast_shape(x.shape, a.shape) == ("B", 3)
+y.broadcast(a, ("B", 3), symbols={"B": 2})
+assert y.data == [[1, 2, 3], [1, 2, 3]]
 
-node = Add(x, a, y)
-node.execute()
-assert y.data == [3, 4, 5]
+# 多输入计算会自动对齐，无须预先把输入扩展成矩阵。
+y.sub(x, a)
+assert y.data == [[5, 4, 3], [11, 10, 9]]
+y.apply(lambda u, v: u + 2 * v, x, a)
+assert y.data == [[8, 10, 12], [14, 16, 18]]
+
+Div(x, a, y).execute()
+assert y.shape == ("B", 3)
+assert y.data == [[6, 3, 2], [12, 6, 4]]
 ```
 
-`apply(fn, *inputs)` 对每组对应元素调用 `fn`。输入类型须一致，非标量形状须相同，标量自动广播。输出不能兼作输入。直接调用不记录图节点；需要保存、重算或编辑连接时，请使用模块。
+`y.add(x, a)`、`y.sub(x, a)`、`y.mul(x, a)` 和 `y.div(x, a)` 立即写入 `y`。对应的模块 `Add`、`Sub`、`Mul`、`Div` 在执行时调用同一套接口。`Div` 使用 Python 的 `/`，除以零时抛出 `ZeroDivisionError`。输入类型必须相同，输出不能兼作输入。
 
-`BaseVariable` 定义 `add`、`mul` 和 `apply`。默认的 `Variable` 用 Python 数字和嵌套列表实现 `data_shape` 与 `_map`。若只想改变某项运算，可继承 `Variable` 并重写对应方法。
+`y.broadcast(x, shape)` 写入独立的结果，不共享可变行。`y.apply(fn, *inputs)` 则按广播规则逐个取值，不为每个输入复制整张矩阵。直接计算不会记录图节点；需要保存或重算时使用模块。
 
 恢复模型时，`Graph.from_dict(doc, variable_cls=MyVariable)` 会用指定的类创建所有变量，包括子图内部变量。不指定时默认使用 `Variable`。变量类由调用者选择，不从 JSON 动态导入。
 
@@ -103,9 +107,11 @@ print(y.data[0])    # [1, 2, 3, 2, 4, 6]
 
 | 继承 | 用户实现 | 基类负责 |
 | --- | --- | --- |
-| `BaseVariable` | `data_shape` 属性、`_map(fn, *values)` | 变量校验、形状绑定、运算接口和 JSON 读写 |
+| `BaseVariable` | `data_shape` 属性、`_map(fn, shape, *inputs)`、`add`、`sub`、`mul`、`div` | 校验、形状绑定、广播、映射和 JSON 读写 |
 | `Module` | `infer()`、`compute()` | 端口校验、输出更新、执行和 JSON 读写 |
 | `BaseGraph` | `build()` 返回节点字典 | 变量共享、依赖排序、嵌套、执行和 JSON 读写 |
+
+直接继承 `BaseVariable` 时，四则运算都是必实现方法。原来的 `_map(fn, *values)` 现在接收目标形状和输入变量，以便按轴对齐。如果沿用 Python 数字和嵌套列表，只需继承 `Variable`，再按需重写运算。默认实现把各运算模块的 `math(a, b)` 交给 `apply` 逐元素计算。
 
 `BaseModule` 和 `CustomModule` 保留为 `Module` 的兼容别名。`ports` 指定输入和输出的个数，默认 `(1, 1)`。`None` 表示两个或更多，例如 `Concat` 是 `(None, 1)`，`Split` 是 `(1, None)`。可变参数仍通过变量传入。
 
@@ -173,7 +179,9 @@ assert resolve_shape(("B", "2 * N"), {"N": 3}) == ("B", 6)
 assert resolve_dim("(H + 2 * P - K) // S + 1", {"H": 9, "P": 1, "K": 3, "S": 2}) == 5
 ```
 
-维度仅允许整数、符号、括号和 `+ - * // %`。用语法树逐项计算，不执行表达式中的 Python 代码。先用输入的单个符号绑定尺寸，再核对复合表达式。若只有 `2 * N` 而没有独立的 `N`，用 `graph.execute({"N": 3})` 指定；不猜测方程的解。
+维度支持整数、符号、括号、`+ - * // %` 以及广播约束。`broadcast(B, M)` 表示两个轴的长度未定，绑定尺寸后再检查是否相等或其中一个为 `1`。同名符号在一次执行中必须取相同的值。所有表达式都只解析语法树，不执行 Python 调用。
+
+先用输入的单个符号绑定尺寸，再核对复合表达式。若只有 `2 * N` 而没有独立的 `N`，用 `graph.execute({"N": 3})` 指定；不猜测方程的解。
 
 ## 让 AI 编辑模型
 
@@ -191,4 +199,4 @@ assert edited.variables["y"].data_shape == (4, 3)
 
 `to_dict()` 默认保留源数据，省略可重算的结果；`to_dict(snapshot=True)` 连同中间值和输出一起保存。`from_dict()` 按名称恢复共享引用并重新推导形状。编辑时修改源变量或连接，不要手改推导结果。
 
-当前试算使用 Python 数字和规则嵌套列表，`dtype` 是类型标记，不模拟硬件精度。`Add`、`Mul` 支持同形输入或标量；`Concat((x, y), z, axis=1)` 沿指定轴拼接，`Split(z, (a, b), axis=1)` 沿指定轴等分。内置模块要求输入类型一致。
+当前试算使用 Python 数字和规则嵌套列表，`dtype` 是类型标记，不模拟硬件精度。`Concat((x, y), z, axis=1)` 沿指定轴拼接，`Split(z, (a, b), axis=1)` 沿指定轴等分。这两个操作不会自动广播。

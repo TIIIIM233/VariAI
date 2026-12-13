@@ -135,8 +135,30 @@ class Add(Module):
     def infer(self) -> None:
         self.outputs[0].infer_elementwise(*self.inputs)
 
+    @staticmethod
+    def math(a, b):
+        return a + b
+
     def compute(self) -> None:
         self.outputs[0].add(*self.inputs)
+
+
+class Sub(Module):
+    ports = (2, 1)
+    _binary_args = True
+
+    def __init__(self, left: BaseVariable, right: BaseVariable, output: BaseVariable):
+        super().__init__((left, right), (output,))
+
+    def infer(self) -> None:
+        self.outputs[0].infer_elementwise(*self.inputs)
+
+    @staticmethod
+    def math(a, b):
+        return a - b
+
+    def compute(self) -> None:
+        self.outputs[0].sub(*self.inputs)
 
 
 class Mul(Module):
@@ -149,8 +171,30 @@ class Mul(Module):
     def infer(self) -> None:
         self.outputs[0].infer_elementwise(*self.inputs)
 
+    @staticmethod
+    def math(a, b):
+        return a * b
+
     def compute(self) -> None:
         self.outputs[0].mul(*self.inputs)
+
+
+class Div(Module):
+    ports = (2, 1)
+    _binary_args = True
+
+    def __init__(self, left: BaseVariable, right: BaseVariable, output: BaseVariable):
+        super().__init__((left, right), (output,))
+
+    def infer(self) -> None:
+        self.outputs[0].infer_elementwise(*self.inputs)
+
+    @staticmethod
+    def math(a, b):
+        return a / b
+
+    def compute(self) -> None:
+        self.outputs[0].div(*self.inputs)
 
 
 class Concat(Module):
@@ -234,4 +278,4 @@ class Split(Module):
 
 
 # JSON tags are resolved only at the serialization boundary, never during execution.
-_BUILTINS = {cls.__name__.lower(): cls for cls in (Add, Mul, Concat, Split)}
+_BUILTINS = {cls.__name__.lower(): cls for cls in (Add, Sub, Mul, Div, Concat, Split)}
