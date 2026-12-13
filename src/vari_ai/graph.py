@@ -10,6 +10,7 @@ from types import MappingProxyType
 
 from ._util import as_mapping, check_identifier, fields
 from .module import Module
+from .serialize import module_from_dict, module_to_dict
 from .variable import BaseVariable, Variable
 
 
@@ -68,13 +69,6 @@ class BaseGraph(ABC):
         for module in self.steps:
             module.infer()
 
-    def execute(self, symbols: Mapping[str, int] | None = None) -> None:
-        for module in self.steps:
-            module.clear_outputs()
-        sizes = BaseVariable.bind_shapes(self.inputs.values(), symbols)
-        for module in self.steps:
-            sizes = module._run(sizes)
-
     def _local(self, nested: bool) -> Mapping[str, BaseVariable]:
         if not nested:
             return self.variables
@@ -92,7 +86,7 @@ class BaseGraph(ABC):
                 raise ValueError(f"rebuild graph after renaming {name!r}")
             variables[name] = spec
         modules = {
-            name: node._body(snapshot, nested=True) if isinstance(node, BaseGraph) else node.to_dict()
+            name: node._body(snapshot, nested=True) if isinstance(node, BaseGraph) else module_to_dict(node)
             for name, node in self.modules.items()
         }
         return {"variables": variables, "modules": modules}
@@ -125,7 +119,7 @@ class BaseGraph(ABC):
                 if "modules" in node:
                     nodes[name] = restore(fields(node, {"variables", "modules"}), scope)
                 else:
-                    nodes[name] = Module.from_dict(node, scope, custom_modules=custom_modules)
+                    nodes[name] = module_from_dict(node, scope, custom_modules=custom_modules)
             nested = outer is not None
             graph = Graph(nodes, defer_inference=nested)
             invalid = specs.keys() ^ graph._local(nested).keys()

@@ -12,9 +12,6 @@ class RowSum(Module):
             raise ValueError("RowSum expects a matrix")
         self.set_output(0, x.shape[:1])
 
-    def compute(self):
-        self.outputs[0].data = [sum(row) for row in self.inputs[0].data]
-
 
 class SquaredRowSum(BaseGraph):
     def build(self, x, y):
@@ -34,11 +31,8 @@ if __name__ == "__main__":
         "double": Add(y, y, out),
     })
     print("Shape:", out.shape)
-    graph.execute()
-    print("2 * sum(row)^2:", out.data)
 
     doc = json.loads(json.dumps(graph.to_dict()))
     doc["modules"]["block"]["modules"]["square"]["op"] = "add"
     edited = Graph.from_dict(doc, custom_modules=[RowSum])
-    edited.execute()
-    print("4 * sum(row):", edited.outputs["out"].data)
+    print("Edited shape:", edited.outputs["out"].shape)
