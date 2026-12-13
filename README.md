@@ -8,8 +8,6 @@ VariAI 是一个面向 AI 辅助建模的通用框架基础层。
 
 - `Variable`：名称、dtype、符号化 shape
 - 校验：名称/dtype 合法，shape 只能是非负整数或符号名
-- 属性：`rank`、`is_scalar`、`symbols`、`is_concrete`
-- 序列化：`to_dict()` / `from_dict()`
 - `Module`：输入契约、输出契约、参数、持久状态
 - `Module` 自动校验四组变量都是 `Variable` 且名称不重复
 

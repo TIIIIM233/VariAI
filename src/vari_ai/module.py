@@ -44,12 +44,3 @@ class Module(ABC):
     @abstractmethod
     def infer(self, inputs: Sequence[Variable], output: str) -> Variable:
         """Return a new Variable with inferred dtype and shape."""
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "name": self.name,
-            "inputs": [v.to_dict() for v in self.inputs],
-            "outputs": [v.to_dict() for v in self.outputs],
-            "parameters": [v.to_dict() for v in self.parameters],
-            "state": [v.to_dict() for v in self.state],
-        }

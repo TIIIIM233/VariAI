@@ -34,11 +34,6 @@ class ModuleTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             Bias()(Variable("x", "float32", ("B", 4)), Variable("z", "float32"), output="y")
 
-    def test_to_dict(self) -> None:
-        data = Bias().to_dict()
-        self.assertEqual(data["name"], "bias")
-        self.assertEqual(data["parameters"][0]["name"], "bias")
-
     def test_invalid_contract(self) -> None:
         with self.assertRaises(TypeError):
             class Bad(Module):
