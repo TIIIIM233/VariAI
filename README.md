@@ -11,6 +11,7 @@ VariAI 是一个面向 AI 辅助建模的通用框架基础层。
 - 序列化：`to_dict()` / `from_dict()`
 - `Module`：输入契约、输出契约、参数、持久状态
 - `Module` 序列化：`to_dict()` / `from_dict()`，按注册名恢复模块类
+- `Graph`：子模块 `Child`、端口连接 `Connection`、拓扑排序和环检测
 
 运算符层暂时移除，后续重写。
 
@@ -45,6 +46,7 @@ python -m unittest discover -s tests -v
 src/vari_ai/
   variable.py   变量
   module.py     模块基类
+  graph.py      子模块图基础类
   dtype.py      输出 dtype 工具（保留给运算符重写）
 tests/
 ```
