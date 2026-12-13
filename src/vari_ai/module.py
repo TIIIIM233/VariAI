@@ -8,7 +8,6 @@ from typing import ClassVar
 
 from .variable import Variable
 
-_FIELDS = ("inputs", "outputs", "parameters", "state")
 _REGISTRY: dict[str, type] = {}
 
 
@@ -23,15 +22,6 @@ class Module(ABC):
 
     def __init_subclass__(cls, **kwargs) -> None:
         super().__init_subclass__(**kwargs)
-        if not isinstance(cls.name, str) or not cls.name.isidentifier():
-            raise ValueError(f"{cls.__name__}.name must be a valid identifier")
-        for field in _FIELDS:
-            items = getattr(cls, field)
-            if not isinstance(items, tuple) or not all(isinstance(v, Variable) for v in items):
-                raise TypeError(f"{cls.__name__}.{field} must be a tuple of Variable")
-            names = [v.name for v in items]
-            if len(names) != len(set(names)):
-                raise ValueError(f"{cls.__name__}.{field} has duplicate names")
         if cls.name in _REGISTRY:
             raise ValueError(f"duplicate module name: {cls.name}")
         _REGISTRY[cls.name] = cls
@@ -52,28 +42,18 @@ class Module(ABC):
         """Return a new Variable with inferred dtype and shape."""
 
     def to_dict(self) -> dict[str, object]:
-        data: dict[str, object] = {"name": self.name}
-        data.update({field: [v.to_dict() for v in getattr(self, field)] for field in _FIELDS})
-        return data
+        return {
+            "name": self.name,
+            "inputs": [v.to_dict() for v in self.inputs],
+            "outputs": [v.to_dict() for v in self.outputs],
+            "parameters": [v.to_dict() for v in self.parameters],
+            "state": [v.to_dict() for v in self.state],
+        }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> Module:
-        if not isinstance(data, Mapping):
-            raise TypeError("data must be a mapping")
-        try:
-            name = data["name"]
-            raw_fields = {field: data[field] for field in _FIELDS}
-        except KeyError as exc:
-            raise ValueError(f"missing field: {exc.args[0]}") from exc
-        if not isinstance(name, str):
-            raise ValueError("name must be a string")
-        module_cls = _REGISTRY.get(name)
-        if module_cls is None:
-            raise ValueError(f"unknown module: {name}")
-        for field, raw in raw_fields.items():
-            if not isinstance(raw, (list, tuple)):
-                raise TypeError(f"{field} must be a list")
-            values = tuple(Variable.from_dict(item) for item in raw)
-            if values != getattr(module_cls, field):
-                raise ValueError(f"{name}.{field} does not match the registered module")
-        return module_cls()
+        """Restore a registered module by name; the class defines the contract."""
+        name = data.get("name")
+        if not isinstance(name, str) or name not in _REGISTRY:
+            raise ValueError(f"unknown module: {name!r}")
+        return _REGISTRY[name]()
