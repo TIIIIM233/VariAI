@@ -2,7 +2,9 @@ import json
 import unittest
 from graphlib import CycleError
 
-from vari_ai import Add, BaseGraph, BaseModule, Concat, CustomModule, Graph, Module, Mul, Split, Variable
+from vari_ai import (
+    Add, BaseGraph, BaseModule, BaseVariable, Concat, CustomModule, Graph, Module, Mul, Split, Variable,
+)
 
 
 class PlusMinus(Module):
@@ -36,6 +38,10 @@ class CustomTests(unittest.TestCase):
         self.b = Variable("b", "float32")
 
     def test_abstract_contracts(self):
+        with self.assertRaises(TypeError):
+            BaseVariable("x", "int32")
+        self.assertIsInstance(self.x, BaseVariable)
+
         class MissingCompute(BaseModule):
             def infer(self):
                 self.set_output(0, ())
@@ -47,6 +53,42 @@ class CustomTests(unittest.TestCase):
         self.assertIs(CustomModule, BaseModule)
         self.assertIsInstance(Add(self.x, self.y, self.a), BaseModule)
         self.assertIsInstance(Graph(modules={}), BaseGraph)
+
+    def test_variable_math_survives_nested_graph_restore(self):
+        calls = []
+
+        class Scalar(BaseVariable):
+            @property
+            def data_shape(self):
+                return None if self.data is None else ()
+
+            def _map(self, fn, *values):
+                return fn(*values)
+
+            def add(self, left, right):
+                calls.append(("add", self.name))
+                super().add(left, right)
+
+            def mul(self, left, right):
+                calls.append(("mul", self.name))
+                super().mul(left, right)
+
+        x, y = Scalar("x", "int32", data=3), Scalar("y", "int32", data=2)
+        temp, out = Scalar("temp", "int32"), Scalar("out", "int32")
+        child = Graph({"sum": Add(x, y, temp), "product": Mul(temp, y, out)})
+        graph = Graph({"block": child})
+        doc = json.loads(json.dumps(graph.to_dict()))
+        restored = Graph.from_dict(doc, variable_cls=Scalar)
+        self.assertEqual(calls, [])  # Shape inference must not execute arithmetic.
+        self.assertIsInstance(restored.modules["block"].variables["temp"], Scalar)
+        self.assertIs(restored.steps[0].outputs[0], restored.steps[1].inputs[0])
+        for g in (graph, restored):
+            g.execute()
+            self.assertEqual(g.outputs["out"].data, 10)
+            self.assertEqual(g.to_dict(), doc)
+        self.assertEqual(calls, [("add", "temp"), ("mul", "out")] * 2)
+        with self.assertRaises(TypeError):
+            Graph.from_dict(doc, variable_cls=dict)
 
     def test_build_once_and_defer_inference(self):
         builds = []

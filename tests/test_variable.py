@@ -6,6 +6,56 @@ from vari_ai import Variable
 
 
 class VariableTests(unittest.TestCase):
+    def test_output_variable_owns_elementwise_math(self) -> None:
+        x = Variable("x", "int32", ("B", 2), [[1, 2], [3, 4]])
+        a = Variable("a", "int32", data=3)
+        y = Variable("y", "float32")
+        y.add(x, a)
+        self.assertEqual((y.shape, y.dtype), (x.shape, x.dtype))
+        self.assertEqual(y.data, [[4, 5], [6, 7]])
+        y.mul(a, x)
+        self.assertEqual(y.data, [[3, 6], [9, 12]])
+        y.data[0][0] = -1
+        self.assertEqual(x.data, [[1, 2], [3, 4]])
+        x.data = [[5, 6]]
+        y.apply(lambda u, v, w: u * v - w, x, a, x)
+        self.assertEqual((y.shape, y.data), (("B", 2), [[10, 12]]))
+        y.apply(abs, a)
+        self.assertEqual((y.shape, y.data), ((), 3))
+
+    def test_mapping_validates_inputs_and_never_overwrites_them(self) -> None:
+        x = Variable("x", "int32", ("N",), [1, 2])
+        y = Variable("y", "int32")
+        with self.assertRaisesRegex(ValueError, "overwrite"):
+            x.add(x, x)
+        self.assertEqual(x.data, [1, 2])
+        for bad in [
+            Variable("a", "float32", data=2), Variable("b", "int32", (2,), [1, 2]),
+            Variable("c", "int32", ("N",), [1]), Variable("d", "int32"),
+        ]:
+            with self.subTest(var=bad.name):
+                y.add(x, x)
+                with self.assertRaises(ValueError):
+                    y.mul(x, bad)
+                self.assertIsNone(y.data)
+        with self.assertRaises(TypeError):
+            y.add(x, 2)
+        with self.assertRaises(ValueError):
+            y.apply(abs)
+
+    def test_mapping_scalar_results_and_empty_dimensions(self) -> None:
+        x = Variable("x", "float32", ("N",), [])
+        a = Variable("a", "float32", data=10)
+        y = Variable("y", "float32")
+        y.add(a, x)
+        self.assertEqual((y.shape, y.data), (("N",), []))
+        with self.assertRaises(TypeError):
+            y.apply(None, x)
+        for bad in [True, [1], None, float("inf"), float("nan")]:
+            with self.subTest(value=bad), self.assertRaises((TypeError, ValueError)):
+                y.apply(lambda _: bad, a)
+            self.assertIsNone(y.data)
+
     def test_valid(self) -> None:
         v = Variable("P", "float32", ("B", "N_o", 2))
         self.assertEqual(v.name, "P")

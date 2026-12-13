@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from html import escape
 
-from .variable import Variable
+from .variable import BaseVariable
 
 
-def visualize(var: Variable, *, limit: int = 12) -> str:
+def visualize(var: BaseVariable, *, limit: int = 12) -> str:
     """Render a scalar, vector or the top left of the first matrix slice."""
     if type(limit) is not int or limit < 1:
         raise ValueError("limit must be a positive integer")

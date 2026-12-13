@@ -4,7 +4,7 @@ VariAI 用 Python 标准库描述和试算模型。**数据只存在 `Variable.d
 
 ## 变量、模块和图的分工
 
-- `Variable` 保存数据、类型和形状。上游输出和下游输入引用同一个对象。
+- `Variable` 保存数据、类型和形状，并提供逐元素运算。上游输出和下游输入引用同一个对象。
 - `Module` 是不可再拆的计算单元。`Add`、`Mul`、`Concat`、`Split` 和用户定义的模块都遵循同一接口。
 - `Graph` 只组合已有模块或子图。`graph.modules` 保存当前层的节点，`graph.steps` 是按依赖顺序展开的所有叶子模块。
 
@@ -29,6 +29,35 @@ assert graph.steps == (add, mul)
 ```
 
 在 Python 中直接使用具体模块。只有在 JSON 读写时，内置模块才用 `"op": "add"` 等稳定名称表示；原有模型文件无需迁移。
+
+## 直接计算与图中计算
+
+`y.add(x, a)` 立即计算并写入 `y`。`Add(x, a, y)` 只建立连接，执行模块或图时才调用同一个 `y.add(x, a)`。乘法同理。
+
+```python
+from vari_ai import Add, Variable
+
+x = Variable("x", "int32", ("N",), [1, 2, 3])
+a = Variable("a", "int32", data=2)
+y = Variable("y", "int32")
+
+y.add(x, a)
+assert y.data == [3, 4, 5] and y.shape == ("N",)
+y.mul(x, a)
+assert y.data == [2, 4, 6]
+y.apply(lambda u, v: u - v, x, a)
+assert y.data == [-1, 0, 1]
+
+node = Add(x, a, y)
+node.execute()
+assert y.data == [3, 4, 5]
+```
+
+`apply(fn, *inputs)` 对每组对应元素调用 `fn`。输入类型须一致，非标量形状须相同，标量自动广播。输出不能兼作输入。直接调用不记录图节点；需要保存、重算或编辑连接时，请使用模块。
+
+`BaseVariable` 定义 `add`、`mul` 和 `apply`。默认的 `Variable` 用 Python 数字和嵌套列表实现 `data_shape` 与 `_map`。若只想改变某项运算，可继承 `Variable` 并重写对应方法。
+
+恢复模型时，`Graph.from_dict(doc, variable_cls=MyVariable)` 会用指定的类创建所有变量，包括子图内部变量。不指定时默认使用 `Variable`。变量类由调用者选择，不从 JSON 动态导入。
 
 ## 从一个例子开始
 
@@ -68,12 +97,13 @@ print(y.data[0])    # [1, 2, 3, 2, 4, 6]
 - `y.resolve_shape({"N": 3})` 得到 `('B', 6)`，不改写变量的符号形状。
 - `y.visualize()` 返回 SVG 文本。矩阵显示数值和颜色，高维数据预览第一个二维切片，默认最多显示 12 行、12 列。
 
-## 自定义模块与子图
+## 自定义变量、模块与子图
 
 只需实现抽象方法，不用重写构造、执行和序列化流程：
 
 | 继承 | 用户实现 | 基类负责 |
 | --- | --- | --- |
+| `BaseVariable` | `data_shape` 属性、`_map(fn, *values)` | 变量校验、形状绑定、运算接口和 JSON 读写 |
 | `Module` | `infer()`、`compute()` | 端口校验、输出更新、执行和 JSON 读写 |
 | `BaseGraph` | `build()` 返回节点字典 | 变量共享、依赖排序、嵌套、执行和 JSON 读写 |
 
