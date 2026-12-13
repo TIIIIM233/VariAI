@@ -6,14 +6,10 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from typing import ClassVar
 
-from ._util import as_mapping
+from ._util import as_dicts, as_mapping, port_names
 from .variable import Variable
 
 _REGISTRY: dict[str, type] = {}
-
-
-def _as_dicts(items: Sequence[Variable]) -> list[dict[str, object]]:
-    return [v.to_dict() for v in items]
 
 
 class Module(ABC):
@@ -41,7 +37,7 @@ class Module(ABC):
         if not all(isinstance(v, Variable) for v in inputs):
             raise TypeError("all module inputs must be Variable instances")
         outputs = self.infer(inputs)
-        expected = {v.name for v in self.outputs}
+        expected = port_names(self.outputs)
         if set(outputs) != expected:
             raise ValueError(f"{self.name} returned {set(outputs)}, expected {expected}")
         if not all(isinstance(v, Variable) for v in outputs.values()):
@@ -55,10 +51,10 @@ class Module(ABC):
     def to_dict(self) -> dict[str, object]:
         return {
             "name": self.name,
-            "inputs": _as_dicts(self.inputs),
-            "outputs": _as_dicts(self.outputs),
-            "parameters": _as_dicts(self.parameters),
-            "state": _as_dicts(self.state),
+            "inputs": as_dicts(self.inputs),
+            "outputs": as_dicts(self.outputs),
+            "parameters": as_dicts(self.parameters),
+            "state": as_dicts(self.state),
         }
 
     @classmethod

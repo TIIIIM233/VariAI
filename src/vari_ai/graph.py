@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from ._util import as_mapping
+from ._util import as_mapping, as_sequence, port_names
 from .module import Module
 from .variable import Variable
 
@@ -35,7 +35,7 @@ class Graph:
                 if (node_id, port.name) not in self.edges:
                     raise ValueError(f"unconnected input: {node_id}.{port.name}")
         ports = {
-            node_id: ({v.name for v in module.inputs}, {v.name for v in module.outputs})
+            node_id: (port_names(module.inputs), port_names(module.outputs))
             for node_id, module in self.nodes.items()
         }
         for (dst_id, dst_port), (src_id, src_port) in self.edges.items():
@@ -85,9 +85,7 @@ class Graph:
     def from_dict(cls, data: Mapping[str, object]) -> Graph:
         data = as_mapping(data)
         nodes_raw = as_mapping(data["nodes"], "nodes")
-        edges_raw = data["edges"]
-        if not isinstance(edges_raw, (list, tuple)):
-            raise TypeError("edges must be a list")
+        edges_raw = as_sequence(data["edges"], "edges")
         nodes = {node_id: Module.from_dict(module) for node_id, module in nodes_raw.items()}
         edges: dict[tuple[str, str], tuple[str, str]] = {}
         for edge in edges_raw:

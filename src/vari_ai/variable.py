@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from ._util import as_mapping
+from ._util import as_mapping, as_sequence
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,7 +42,5 @@ class Variable:
             dtype = data["dtype"]
         except KeyError as exc:
             raise ValueError(f"missing field: {exc.args[0]}") from exc
-        shape = data.get("shape", ())
-        if not isinstance(shape, (list, tuple)):
-            raise TypeError("shape must be a list or tuple")
-        return cls(name, dtype, tuple(shape))
+        shape = as_sequence(data.get("shape", ()), "shape")
+        return cls(name, dtype, shape)
