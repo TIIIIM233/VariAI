@@ -2,10 +2,10 @@ import json
 import unittest
 from graphlib import CycleError
 
-from vari_ai import CustomModule, Graph, Module, Variable
+from vari_ai import BaseGraph, BaseModule, CustomModule, Graph, Module, Variable
 
 
-class PlusMinus(CustomModule):
+class PlusMinus(BaseModule):
     ports = (2, 2)
 
     def infer(self):
@@ -18,14 +18,14 @@ class PlusMinus(CustomModule):
         self.outputs[1].data = a.data - b.data
 
 
-class DifferenceOfSquares(Graph):
-    def __init__(self, x, y, result):
+class DifferenceOfSquares(BaseGraph):
+    def build(self, x, y, result):
         total = Variable("total", x.dtype)
         diff = Variable("diff", x.dtype)
-        super().__init__({
+        return {
             "pair": PlusMinus((x, y), (total, diff)),
             "product": Module("mul", (total, diff), (result,)),
-        })
+        }
 
 
 class CustomTests(unittest.TestCase):
@@ -34,6 +34,47 @@ class CustomTests(unittest.TestCase):
         self.y = Variable("y", "int32", data=2)
         self.a = Variable("a", "float32")
         self.b = Variable("b", "float32")
+
+    def test_abstract_contracts(self):
+        class MissingCompute(BaseModule):
+            def infer(self):
+                self.set_output(0, ())
+
+        with self.assertRaises(TypeError):
+            MissingCompute((self.x,), (self.a,))
+        with self.assertRaises(TypeError):
+            BaseGraph({})
+        self.assertIs(CustomModule, BaseModule)
+        self.assertIsInstance(Module("add", (self.x, self.y), (self.a,)), BaseModule)
+        self.assertIsInstance(Graph(modules={}), BaseGraph)
+
+    def test_build_once_and_defer_inference(self):
+        builds = []
+
+        class PairGraph(BaseGraph):
+            def build(self, x, y, *, outputs):
+                builds.append(x)
+                return {"pair": PlusMinus((x, y), outputs)}
+
+        block = PairGraph(self.x, self.y, outputs=(self.a, self.b), defer_inference=True)
+        self.assertEqual(self.a.dtype, "float32")
+        block.infer()
+        self.assertEqual(self.a.dtype, "int32")
+        block.execute()
+        self.assertEqual((self.a.data, self.b.data), (5, 1))
+        self.x.data = 6
+        block.execute()
+        self.assertEqual((self.a.data, self.b.data), (8, 4))
+        self.assertEqual(builds, [self.x])
+        self.assertIs(block.outputs["b"], self.b)
+
+    def test_legacy_graph_constructor(self):
+        class LegacyGraph(Graph):
+            def __init__(self, x, y):
+                super().__init__({"double": Module("add", (x, x), (y,))})
+
+        LegacyGraph(self.x, self.a).execute()
+        self.assertEqual(self.a.data, 6)
 
     def test_standalone_module(self):
         pair = PlusMinus((self.x, self.y), (self.a, self.b))
@@ -44,6 +85,7 @@ class CustomTests(unittest.TestCase):
         self.assertEqual((self.a.data, self.b.data), (5, 1))
         variables = {v.name: v for v in (*pair.inputs, *pair.outputs)}
         restored = Module.from_dict(pair.to_dict(), variables, custom_modules=[PlusMinus])
+        self.assertIsInstance(restored, PlusMinus)
         self.assertIs(restored.outputs[1], self.b)
         self.x.data = 10
         restored.execute()
@@ -83,6 +125,7 @@ class CustomTests(unittest.TestCase):
         restored = Graph.from_dict(json.loads(json.dumps(snapshot)), custom_modules=[PlusMinus])
         self.assertEqual(restored.to_dict(snapshot=True), snapshot)
         nodes = restored.modules["pipeline"].modules
+        self.assertIsInstance(nodes["left"].modules["pair"], PlusMinus)
         self.assertIs(nodes["left"].outputs["a"], nodes["right"].inputs["a"])
         self.assertIsNot(nodes["left"].variables["total"], nodes["right"].variables["total"])
         restored.inputs["x"].data = 4

@@ -2,10 +2,10 @@
 
 import json
 
-from vari_ai import CustomModule, Graph, Module, Variable
+from vari_ai import BaseGraph, BaseModule, Graph, Module, Variable
 
 
-class RowSum(CustomModule):
+class RowSum(BaseModule):
     def infer(self):
         (x,) = self.inputs
         if len(x.shape) != 2:
@@ -16,13 +16,13 @@ class RowSum(CustomModule):
         self.outputs[0].data = [sum(row) for row in self.inputs[0].data]
 
 
-class SquaredRowSum(Graph):
-    def __init__(self, x, y):
+class SquaredRowSum(BaseGraph):
+    def build(self, x, y):
         sums = Variable("sums", x.dtype)
-        super().__init__({
+        return {
             "reduce": RowSum((x,), (sums,)),
             "square": Module("mul", (sums, sums), (y,)),
-        })
+        }
 
 
 if __name__ == "__main__":

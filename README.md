@@ -41,13 +41,20 @@ print(y.data[0])    # [1, 2, 3, 2, 4, 6]
 
 ## 自定义模块与子图
 
-继承 `CustomModule`，分别定义不依赖数据的形状规则和实际计算。默认 `ports = (1, 1)` 表示一个输入、一个输出；例如两入两出时改成 `(2, 2)`。可变参数也通过输入变量传入。
+只需实现抽象方法，不用重写构造、执行和序列化流程：
+
+| 继承 | 用户实现 | 基类负责 |
+| --- | --- | --- |
+| `BaseModule` | `infer()`、`compute()` | 端口校验、输出更新、执行和 JSON 读写 |
+| `BaseGraph` | `build()` 返回节点字典 | 变量共享、依赖排序、嵌套、执行和 JSON 读写 |
+
+`Module` 和 `Graph` 是这两个基类的内置实现。原来的 `CustomModule` 是 `BaseModule` 的兼容别名。默认 `ports = (1, 1)` 表示一入一出；两入两出时改成 `(2, 2)`。可变参数仍通过变量传入。
 
 ```python
-from vari_ai import CustomModule, Graph, Module, Variable
+from vari_ai import BaseGraph, BaseModule, Graph, Module, Variable
 
 
-class RowSum(CustomModule):
+class RowSum(BaseModule):
     def infer(self):
         (x,) = self.inputs
         if len(x.shape) != 2:
@@ -60,16 +67,16 @@ class RowSum(CustomModule):
 
 `set_output(序号, 形状, dtype)` 原地更新变量，`dtype` 默认取第一个输入的类型。调用 `execute()` 时框架会校验实际输出与声明的形状是否一致。
 
-图可以直接作为另一个图的节点。用函数返回 `Graph` 或继承 `Graph` 即可复用一段连接：
+构图参数会传给 `build()`。它只在创建图时调用一次，后续执行复用同一批变量和连接：
 
 ```python
-class SquaredRowSum(Graph):
-    def __init__(self, x, y):
+class SquaredRowSum(BaseGraph):
+    def build(self, x, y):
         sums = Variable("sums", x.dtype)
-        super().__init__({
+        return {
             "reduce": RowSum((x,), (sums,)),
             "square": Module("mul", (sums, sums), (y,)),
-        })
+        }
 
 
 x = Variable("x", "float32", ("B", "N"), [[1, 2], [3, 4]])

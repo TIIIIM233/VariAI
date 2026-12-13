@@ -2,31 +2,37 @@
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from collections import ChainMap
 from collections.abc import Collection, Mapping
 from graphlib import TopologicalSorter
 from types import MappingProxyType
 
 from ._util import as_mapping, check_identifier, fields
-from .module import CustomModule, Module, execute_plan
+from .module import BaseModule, execute_plan
 from .variable import Variable
 
 
-class Graph:
-    """Sources and terminal outputs cross graph boundaries. Intermediates stay local."""
+class BaseGraph(ABC):
+    """Subclasses describe wiring once. The base validates and schedules the nodes."""
 
-    def __init__(self, modules: Mapping[str, Module | Graph], *, defer_inference: bool = False):
+    @abstractmethod
+    def build(self, *args, **kwargs) -> Mapping[str, BaseModule | BaseGraph]:
+        """Return named nodes referencing the provided boundary variables."""
+
+    def __init__(self, *args, defer_inference: bool = False, **kwargs):
+        modules = as_mapping(self.build(*args, **kwargs), "modules")
         variables: dict[str, Variable] = {}
         writers: dict[str, str] = {}
         reads: dict[str, set[str]] = {}
         for name, node in modules.items():
             check_identifier(name, "module name")
-            if isinstance(node, Graph):
+            if isinstance(node, BaseGraph):
                 inputs, outputs = node.inputs.values(), node.outputs.values()
-            elif isinstance(node, Module):
+            elif isinstance(node, BaseModule):
                 inputs, outputs = node.inputs, node.outputs
             else:
-                raise TypeError(f"{name} must be a Module or Graph")
+                raise TypeError(f"{name} must be a BaseModule or BaseGraph")
             reads[name] = {v.name for v in inputs}
             for v in (*inputs, *outputs):
                 if variables.setdefault(v.name, v) is not v:
@@ -47,7 +53,7 @@ class Graph:
         # Keep the hierarchy for editing, but run every leaf exactly once.
         self._plan = tuple(
             step for node in self.modules.values()
-            for step in (node._plan if isinstance(node, Graph) else (node,))
+            for step in (node._plan if isinstance(node, BaseGraph) else (node,))
         )
         seen = {id(v) for v in self.inputs.values()}
         for step in self._plan:
@@ -82,21 +88,21 @@ class Graph:
                 raise ValueError(f"rebuild graph after renaming {name!r}")
             variables[name] = spec
         modules = {
-            name: node._body(snapshot, nested=True) if isinstance(node, Graph) else node.to_dict()
+            name: node._body(snapshot, nested=True) if isinstance(node, BaseGraph) else node.to_dict()
             for name, node in self.modules.items()
         }
         return {"variables": variables, "modules": modules}
 
     @staticmethod
     def from_dict(
-        data: Mapping[str, object], *, custom_modules: Collection[type[CustomModule]] = (),
+        data: Mapping[str, object], *, custom_modules: Collection[type[BaseModule]] = (),
     ) -> Graph:
         """Rebuild graphs structurally; only explicitly supplied custom classes can run."""
         data = fields(data, {"version", "variables", "modules"})
         if type(data["version"]) is not int or data["version"] != 1:
             raise ValueError("unsupported graph version")
 
-        def build(body: Mapping[str, object], outer: ChainMap[str, Variable] | None = None) -> Graph:
+        def restore(body: Mapping[str, object], outer: ChainMap[str, Variable] | None = None) -> Graph:
             specs = as_mapping(body["variables"], "variables")
             scope = ChainMap() if outer is None else outer.new_child()
             for name, spec in specs.items():
@@ -108,9 +114,9 @@ class Graph:
             for name, node in as_mapping(body["modules"], "modules").items():
                 node = as_mapping(node, "module")
                 if "modules" in node:
-                    nodes[name] = build(fields(node, {"variables", "modules"}), scope)
+                    nodes[name] = restore(fields(node, {"variables", "modules"}), scope)
                 else:
-                    nodes[name] = Module.from_dict(node, scope, custom_modules=custom_modules)
+                    nodes[name] = BaseModule.from_dict(node, scope, custom_modules=custom_modules)
             nested = outer is not None
             graph = Graph(nodes, defer_inference=nested)
             invalid = specs.keys() ^ graph._local(nested).keys()
@@ -118,4 +124,11 @@ class Graph:
                 raise ValueError(f"unreferenced or incorrectly scoped variables: {invalid}")
             return graph
 
-        return build(data)
+        return restore(data)
+
+
+class Graph(BaseGraph):
+    """A graph specified by a mapping instead of a custom build method."""
+
+    def build(self, modules: Mapping[str, BaseModule | BaseGraph]) -> Mapping[str, BaseModule | BaseGraph]:
+        return modules
