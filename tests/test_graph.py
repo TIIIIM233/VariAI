@@ -5,7 +5,7 @@ import unittest
 from graphlib import CycleError
 from pathlib import Path
 
-from vari_ai import Graph, Module, Variable, resolve_shape
+from vari_ai import Add, Concat, Graph, Module, Mul, Split, Variable, resolve_shape
 
 
 def example():
@@ -18,9 +18,9 @@ class GraphTests(unittest.TestCase):
         x = Variable("x", "float32", ("B", "N"), [[1, 2]])
         wide, a, b, result = (Variable(name, x.dtype) for name in ("wide", "a", "b", "result"))
         g = Graph({
-            "concat": Module("concat", (x, x), (wide,), -1),
-            "split": Module("split", (wide,), (a, b), -1),
-            "add": Module("add", (x, a), (result,)),
+            "concat": Concat((x, x), wide, axis=-1),
+            "split": Split(wide, (a, b), axis=-1),
+            "add": Add(x, a, result),
         })
         g.execute()
         self.assertEqual(a.shape, x.shape)
@@ -91,23 +91,89 @@ class GraphTests(unittest.TestCase):
 
     def test_unique_names_and_one_writer(self) -> None:
         a, b, c = (Variable(name, "int32") for name in "abc")
-        add = Module("add", (a, b), (c,))
+        add = Add(a, b, c)
         with self.assertRaisesRegex(ValueError, "multiple writers"):
             Graph({"first": add, "second": add})
         with self.assertRaisesRegex(ValueError, "different variables"):
-            Graph({"first": add, "second": Module("mul", (a, c), (Variable("b", "int32"),))})
+            Graph({"first": add, "second": Mul(a, c, Variable("b", "int32"))})
 
 
 class ModuleTests(unittest.TestCase):
+    def test_atoms_share_variables_and_keep_their_types(self) -> None:
+        x = Variable("x", "int32", data=2)
+        a = Variable("a", "int32", data=3)
+        b = Variable("b", "int32", data=4)
+        temp, y = Variable("temp", "int32"), Variable("y", "int32")
+        add, mul = Add(x, a, temp), Mul(temp, b, y)
+        self.assertIsInstance(add, Module)
+        self.assertIs(add.outputs[0], mul.inputs[0])
+        add.execute()
+        self.assertEqual(temp.data, 5)
+        self.assertIsNone(y.data)
+
+        child = Graph({"sum": add})
+        graph = Graph({"product": mul, "child": child})
+        self.assertIs(graph.modules["child"], child)
+        self.assertEqual(graph.steps, (add, mul))
+        graph.execute()
+        self.assertEqual(y.data, 20)
+        x.data = 10
+        graph.execute()
+        self.assertEqual((temp.data, y.data), (13, 52))
+
+        restored = Graph.from_dict(json.loads(json.dumps(graph.to_dict())))
+        first, second = restored.steps
+        self.assertIs(type(first), Add)
+        self.assertIs(type(second), Mul)
+        self.assertIs(first.outputs[0], second.inputs[0])
+        restored.execute()
+        self.assertEqual(restored.outputs["y"].data, 52)
+
+    def test_module_is_abstract_and_json_resolves_concrete_types(self) -> None:
+        x = Variable("x", "float32", ("N",), [1, 2])
+        scale = Variable("scale", "float32", data=3)
+        y = Variable("y", "float32")
+        with self.assertRaises(TypeError):
+            Module((x,), (y,))
+        for op, result in [(Add, [4, 5]), (Mul, [3, 6])]:
+            with self.subTest(op=op):
+                node = op(scale, x, y)
+                node.execute()
+                self.assertEqual(y.data, result)
+                self.assertEqual(y.shape, x.shape)
+                doc = node.to_dict()
+                self.assertEqual(doc["op"], op.__name__.lower())
+                variables = {v.name: v for v in (x, scale, y)}
+                self.assertIs(type(Module.from_dict(doc, variables)), op)
+                with self.assertRaisesRegex(ValueError, "axis"):
+                    Module.from_dict({**doc, "axis": 0}, variables)
+
+    def test_axis_modules_roundtrip_and_validate_ports(self) -> None:
+        x = Variable("x", "int32", ("N",), [1, 2])
+        wide = Variable("wide", "int32")
+        parts = tuple(Variable(name, "int32") for name in "abc")
+        with self.assertRaises(ValueError):
+            Concat((x,), wide)
+        with self.assertRaises(ValueError):
+            Split(wide, (x,))
+        graph = Graph({"join": Concat((x, x, x), wide, -1), "cut": Split(wide, parts, -1)})
+        restored = Graph.from_dict(graph.to_dict())
+        self.assertEqual([type(step) for step in restored.steps], [Concat, Split])
+        self.assertEqual(restored.to_dict(), graph.to_dict())
+        restored.execute()
+        for part in restored.outputs.values():
+            self.assertEqual(part.shape, x.shape)
+            self.assertEqual(part.data, x.data)
+
     def test_compound_dimensions(self) -> None:
         a = Variable("a", "int32", ("2 * N",), [1, 2, 3, 4])
         b = Variable("b", "int32", ("N",), [5, 6])
         y = Variable("y", "float32")
-        Module("concat", (a, b), (y,)).execute()
+        Concat((a, b), y).execute()
         self.assertEqual(resolve_shape(y.shape, {"N": 2}), (6,))
         self.assertEqual(y.dtype, "int32")
         self.assertEqual(y.data, [1, 2, 3, 4, 5, 6])
-        add = Module("add", (a, a), (y,))
+        add = Add(a, a, y)
         with self.assertRaisesRegex(ValueError, "unresolved"):
             add.execute()
         add.execute({"N": 2})
@@ -118,7 +184,7 @@ class ModuleTests(unittest.TestCase):
     def test_split_multiple_outputs_and_odd_sizes(self) -> None:
         x = Variable("x", "int32", ("B", "N"), [[1, 2, 3, 4]])
         a, b = Variable("a", "int32"), Variable("b", "int32")
-        split = Module("split", (x,), (a, b), axis=-1)
+        split = Split(x, (a, b), axis=-1)
         split.execute()
         self.assertEqual(a.shape, ("B", "N // 2"))
         self.assertEqual((a.data, b.data), ([[1, 2]], [[3, 4]]))
@@ -132,4 +198,4 @@ class ModuleTests(unittest.TestCase):
         y = Variable("y", "int32", ("N",), [1])
         out = Variable("out", "int32")
         with self.assertRaisesRegex(ValueError, "y: expected shape"):
-            Module("concat", (x, y), (out,)).execute()
+            Concat((x, y), out).execute()

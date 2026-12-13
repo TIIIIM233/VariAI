@@ -45,9 +45,18 @@ class Variable:
         check_identifier(self.name, "variable name")
         check_identifier(self.dtype, "dtype")
         if self.data is None:
-            resolve_shape(self.shape)
+            self.resolve_shape()
         else:
-            bind_shapes((self,), partial=True)
+            self.bind_shapes((self,), partial=True)
+
+    def resolve_shape(self, symbols: Mapping[str, int] | None = None) -> Shape:
+        """Resolve known dimensions without specializing the stored formula."""
+        return resolve_shape(self.shape, symbols)
+
+    def visualize(self, *, limit: int = 12) -> str:
+        from .visualize import visualize
+
+        return visualize(self, limit=limit)
 
     @property
     def data_shape(self) -> tuple[int, ...] | None:
@@ -66,31 +75,31 @@ class Variable:
         shape = as_sequence(data.get("shape", ()), "shape")
         return cls(data["name"], data["dtype"], shape, deepcopy(data.get("data")))
 
+    @staticmethod
+    def bind_shapes(
+        variables: Iterable[Variable], symbols: Mapping[str, int] | None = None, *, partial: bool = False
+    ) -> dict[str, int]:
+        """Bind bare names across variables first, then check compound dimensions."""
+        sizes = dict(symbols or {})
+        checks = []
+        for var in variables:
+            actual = var.data_shape
+            if actual is None:
+                raise ValueError(f"{var.name}: missing data")
+            shape = var.resolve_shape()
+            if len(shape) != len(actual):
+                raise ValueError(f"{var.name}: expected shape {shape}, got {actual}")
+            for dim, size in zip(shape, actual):
+                if isinstance(dim, str) and dim.isidentifier():
+                    sizes.setdefault(dim, size)
+            checks.append((var.name, shape, actual))
 
-def bind_shapes(
-    variables: Iterable[Variable], symbols: Mapping[str, int] | None = None, *, partial: bool = False
-) -> dict[str, int]:
-    """Bind bare names across variables first, then check compound dimensions."""
-    sizes = dict(symbols or {})
-    checks = []
-    for var in variables:
-        actual = var.data_shape
-        if actual is None:
-            raise ValueError(f"{var.name}: missing data")
-        shape = resolve_shape(var.shape)
-        if len(shape) != len(actual):
-            raise ValueError(f"{var.name}: expected shape {shape}, got {actual}")
-        for dim, size in zip(shape, actual):
-            if isinstance(dim, str) and dim.isidentifier():
-                sizes.setdefault(dim, size)
-        checks.append((var.name, shape, actual))
-
-    for name, shape, actual in checks:
-        expected = resolve_shape(shape, sizes)
-        for dim, size in zip(expected, actual):
-            if isinstance(dim, str):
-                if not partial:
-                    raise ValueError(f"{name}: unresolved dimension {dim!r}")
-            elif dim != size:
-                raise ValueError(f"{name}: expected shape {expected}, got {actual}")
-    return sizes
+        for name, shape, actual in checks:
+            expected = resolve_shape(shape, sizes)
+            for dim, size in zip(expected, actual):
+                if isinstance(dim, str):
+                    if not partial:
+                        raise ValueError(f"{name}: unresolved dimension {dim!r}")
+                elif dim != size:
+                    raise ValueError(f"{name}: expected shape {expected}, got {actual}")
+        return sizes

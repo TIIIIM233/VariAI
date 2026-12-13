@@ -2,6 +2,34 @@
 
 VariAI 用 Python 标准库描述和试算模型。**数据只存在 `Variable.data` 中。** 模块引用变量，图根据读写关系排序；没有端口副本、边表或计算结果缓存。
 
+## 变量、模块和图的分工
+
+- `Variable` 保存数据、类型和形状。上游输出和下游输入引用同一个对象。
+- `Module` 是不可再拆的计算单元。`Add`、`Mul`、`Concat`、`Split` 和用户定义的模块都遵循同一接口。
+- `Graph` 只组合已有模块或子图。`graph.modules` 保存当前层的节点，`graph.steps` 是按依赖顺序展开的所有叶子模块。
+
+例如 `(x + a) * b` 是一张由两个模块组成的图：
+
+```python
+from vari_ai import Add, Graph, Mul, Variable
+
+x = Variable("x", "float32", data=2)
+a = Variable("a", "float32", data=3)
+b = Variable("b", "float32", data=4)
+temp = Variable("temp", "float32")
+y = Variable("y", "float32")
+
+add = Add(x, a, temp)
+mul = Mul(temp, b, y)
+graph = Graph({"sum": add, "product": mul})
+graph.execute()
+assert add.outputs[0] is mul.inputs[0] is temp
+assert temp.data == 5 and y.data == 20
+assert graph.steps == (add, mul)
+```
+
+在 Python 中直接使用具体模块。只有在 JSON 读写时，内置模块才用 `"op": "add"` 等稳定名称表示；原有模型文件无需迁移。
+
 ## 从一个例子开始
 
 ```bash
@@ -17,7 +45,7 @@ python -m unittest discover -s tests -v
 用 Python 构建同一个图：
 
 ```python
-from vari_ai import Graph, Module, Variable, visualize
+from vari_ai import Concat, Graph, Mul, Variable
 
 x = Variable("x", "float32", ("B", "N"), [[1, 2, 3], [4, 5, 6]])
 gain = Variable("gain", "float32", data=2)
@@ -25,8 +53,8 @@ scaled = Variable("scaled", "float32")
 y = Variable("y", "float32")
 
 graph = Graph({
-    "scale": Module("mul", (x, gain), (scaled,)),
-    "join": Module("concat", (x, scaled), (y,), axis=1),
+    "scale": Mul(x, gain, scaled),
+    "join": Concat((x, scaled), y, axis=1),
 })
 
 print(y.shape)      # 构图时已推导 ('B', '2 * N')，无需数据
@@ -37,7 +65,8 @@ print(y.data[0])    # [1, 2, 3, 2, 4, 6]
 
 - `x` 被两个模块读取，`scaled` 既是一个模块的输出也是另一个模块的输入。图中同名变量必须是同一对象，最多有一个写入者，不允许环。
 - `graph.inputs` 是没有写入者的变量（包括参数 `gain`）。改动输入形状后可以用 `graph.infer()` 单独推导；修改数据后再次 `execute()`，原有的 `y` 引用仍然有效。
-- `visualize(y)` 返回 SVG 文本。矩阵显示数值和颜色，高维数据预览第一个二维切片，默认最多显示 12 行、12 列。
+- `y.resolve_shape({"N": 3})` 得到 `('B', 6)`，不改写变量的符号形状。
+- `y.visualize()` 返回 SVG 文本。矩阵显示数值和颜色，高维数据预览第一个二维切片，默认最多显示 12 行、12 列。
 
 ## 自定义模块与子图
 
@@ -45,16 +74,16 @@ print(y.data[0])    # [1, 2, 3, 2, 4, 6]
 
 | 继承 | 用户实现 | 基类负责 |
 | --- | --- | --- |
-| `BaseModule` | `infer()`、`compute()` | 端口校验、输出更新、执行和 JSON 读写 |
+| `Module` | `infer()`、`compute()` | 端口校验、输出更新、执行和 JSON 读写 |
 | `BaseGraph` | `build()` 返回节点字典 | 变量共享、依赖排序、嵌套、执行和 JSON 读写 |
 
-`Module` 和 `Graph` 是这两个基类的内置实现。原来的 `CustomModule` 是 `BaseModule` 的兼容别名。默认 `ports = (1, 1)` 表示一入一出；两入两出时改成 `(2, 2)`。可变参数仍通过变量传入。
+`BaseModule` 和 `CustomModule` 保留为 `Module` 的兼容别名。`ports` 指定输入和输出的个数，默认 `(1, 1)`。`None` 表示两个或更多，例如 `Concat` 是 `(None, 1)`，`Split` 是 `(1, None)`。可变参数仍通过变量传入。
 
 ```python
-from vari_ai import BaseGraph, BaseModule, Graph, Module, Variable
+from vari_ai import Add, BaseGraph, Graph, Module, Mul, Variable
 
 
-class RowSum(BaseModule):
+class RowSum(Module):
     def infer(self):
         (x,) = self.inputs
         if len(x.shape) != 2:
@@ -75,7 +104,7 @@ class SquaredRowSum(BaseGraph):
         sums = Variable("sums", x.dtype)
         return {
             "reduce": RowSum((x,), (sums,)),
-            "square": Module("mul", (sums, sums), (y,)),
+            "square": Mul(sums, sums, y),
         }
 
 
@@ -84,7 +113,7 @@ y = Variable("y", "float32")
 out = Variable("out", "float32")
 custom_graph = Graph({
     "block": SquaredRowSum(x, y),
-    "double": Module("add", (y, y), (out,)),
+    "double": Add(y, y, out),
 })
 custom_graph.execute()
 assert out.data == [18, 98]
@@ -132,4 +161,4 @@ assert edited.variables["y"].data_shape == (4, 3)
 
 `to_dict()` 默认保留源数据，省略可重算的结果；`to_dict(snapshot=True)` 连同中间值和输出一起保存。`from_dict()` 按名称恢复共享引用并重新推导形状。编辑时修改源变量或连接，不要手改推导结果。
 
-当前试算使用 Python 数字和规则嵌套列表，`dtype` 是类型标记，不模拟硬件精度。`add`、`mul` 支持同形输入或标量；`concat` 和 `split` 支持沿指定轴拼接或等分。输入类型必须一致。
+当前试算使用 Python 数字和规则嵌套列表，`dtype` 是类型标记，不模拟硬件精度。`Add`、`Mul` 支持同形输入或标量；`Concat((x, y), z, axis=1)` 沿指定轴拼接，`Split(z, (a, b), axis=1)` 沿指定轴等分。内置模块要求输入类型一致。

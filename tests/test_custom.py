@@ -2,10 +2,10 @@ import json
 import unittest
 from graphlib import CycleError
 
-from vari_ai import BaseGraph, BaseModule, CustomModule, Graph, Module, Variable
+from vari_ai import Add, BaseGraph, BaseModule, Concat, CustomModule, Graph, Module, Mul, Split, Variable
 
 
-class PlusMinus(BaseModule):
+class PlusMinus(Module):
     ports = (2, 2)
 
     def infer(self):
@@ -24,7 +24,7 @@ class DifferenceOfSquares(BaseGraph):
         diff = Variable("diff", x.dtype)
         return {
             "pair": PlusMinus((x, y), (total, diff)),
-            "product": Module("mul", (total, diff), (result,)),
+            "product": Mul(total, diff, result),
         }
 
 
@@ -45,7 +45,7 @@ class CustomTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             BaseGraph({})
         self.assertIs(CustomModule, BaseModule)
-        self.assertIsInstance(Module("add", (self.x, self.y), (self.a,)), BaseModule)
+        self.assertIsInstance(Add(self.x, self.y, self.a), BaseModule)
         self.assertIsInstance(Graph(modules={}), BaseGraph)
 
     def test_build_once_and_defer_inference(self):
@@ -71,7 +71,7 @@ class CustomTests(unittest.TestCase):
     def test_legacy_graph_constructor(self):
         class LegacyGraph(Graph):
             def __init__(self, x, y):
-                super().__init__({"double": Module("add", (x, x), (y,))})
+                super().__init__({"double": Add(x, x, y)})
 
         LegacyGraph(self.x, self.a).execute()
         self.assertEqual(self.a.data, 6)
@@ -154,11 +154,11 @@ class CustomTests(unittest.TestCase):
         x = Variable("x", "int32", ("B", "N"), [[1, 2, 3]])
         wide = Variable("wide", x.dtype)
         child = Graph({
-            "split": Module("split", (wide,), (self.a, self.b), axis=1),
+            "split": Split(wide, (self.a, self.b), axis=1),
         }, defer_inference=True)
         graph = Graph({
             "child": child,
-            "join": Module("concat", (x, x), (wide,), axis=1),
+            "join": Concat((x, x), wide, axis=1),
         })
         self.assertEqual(self.a.shape, x.shape)
         doc = graph.to_dict()
@@ -169,8 +169,8 @@ class CustomTests(unittest.TestCase):
 
     def test_private_leak_and_subgraph_cycle(self):
         left = DifferenceOfSquares(self.x, self.y, self.a)
-        leak = Module("add", (left.variables["total"], self.y), (self.b,))
+        leak = Add(left.variables["total"], self.y, self.b)
         with self.assertRaisesRegex(ValueError, "private"):
             Graph({"block": left, "leak": leak})
         with self.assertRaises(CycleError):
-            Graph({"block": left, "cycle": Module("add", (self.a, self.y), (self.x,))})
+            Graph({"block": left, "cycle": Add(self.a, self.y, self.x)})

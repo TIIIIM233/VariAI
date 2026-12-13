@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-from vari_ai import Graph, visualize
+from vari_ai import Graph
 
 
 if __name__ == "__main__":
@@ -14,4 +14,4 @@ if __name__ == "__main__":
     graph.execute()
     print("Sample shape:", y.data_shape)
     print("Data:", y.data)
-    model.with_name("y.svg").write_text(visualize(y), encoding="utf-8")
+    model.with_name("y.svg").write_text(y.visualize(), encoding="utf-8")

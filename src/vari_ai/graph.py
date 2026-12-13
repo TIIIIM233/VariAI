@@ -9,7 +9,7 @@ from graphlib import TopologicalSorter
 from types import MappingProxyType
 
 from ._util import as_mapping, check_identifier, fields
-from .module import BaseModule, execute_plan
+from .module import Module
 from .variable import Variable
 
 
@@ -17,7 +17,7 @@ class BaseGraph(ABC):
     """Subclasses describe wiring once. The base validates and schedules the nodes."""
 
     @abstractmethod
-    def build(self, *args, **kwargs) -> Mapping[str, BaseModule | BaseGraph]:
+    def build(self, *args, **kwargs) -> Mapping[str, Module | BaseGraph]:
         """Return named nodes referencing the provided boundary variables."""
 
     def __init__(self, *args, defer_inference: bool = False, **kwargs):
@@ -29,10 +29,10 @@ class BaseGraph(ABC):
             check_identifier(name, "module name")
             if isinstance(node, BaseGraph):
                 inputs, outputs = node.inputs.values(), node.outputs.values()
-            elif isinstance(node, BaseModule):
+            elif isinstance(node, Module):
                 inputs, outputs = node.inputs, node.outputs
             else:
-                raise TypeError(f"{name} must be a BaseModule or BaseGraph")
+                raise TypeError(f"{name} must be a Module or BaseGraph")
             reads[name] = {v.name for v in inputs}
             for v in (*inputs, *outputs):
                 if variables.setdefault(v.name, v) is not v:
@@ -51,12 +51,12 @@ class BaseGraph(ABC):
         self.outputs = MappingProxyType({k: v for k, v in variables.items() if k not in consumed})
 
         # Keep the hierarchy for editing, but run every leaf exactly once.
-        self._plan = tuple(
+        self.steps = tuple(
             step for node in self.modules.values()
-            for step in (node._plan if isinstance(node, BaseGraph) else (node,))
+            for step in (node.steps if isinstance(node, BaseGraph) else (node,))
         )
         seen = {id(v) for v in self.inputs.values()}
-        for step in self._plan:
+        for step in self.steps:
             for v in step.outputs:
                 if id(v) in seen:
                     raise ValueError(f"shared private variable: {v.name!r}")
@@ -65,11 +65,15 @@ class BaseGraph(ABC):
             self.infer()
 
     def infer(self) -> None:
-        for module in self._plan:
+        for module in self.steps:
             module.infer()
 
     def execute(self, symbols: Mapping[str, int] | None = None) -> None:
-        execute_plan(self._plan, self.inputs.values(), symbols)
+        for module in self.steps:
+            module.clear_outputs()
+        sizes = Variable.bind_shapes(self.inputs.values(), symbols)
+        for module in self.steps:
+            sizes = module._run(sizes)
 
     def _local(self, nested: bool) -> Mapping[str, Variable]:
         if not nested:
@@ -95,7 +99,7 @@ class BaseGraph(ABC):
 
     @staticmethod
     def from_dict(
-        data: Mapping[str, object], *, custom_modules: Collection[type[BaseModule]] = (),
+        data: Mapping[str, object], *, custom_modules: Collection[type[Module]] = (),
     ) -> Graph:
         """Rebuild graphs structurally; only explicitly supplied custom classes can run."""
         data = fields(data, {"version", "variables", "modules"})
@@ -116,7 +120,7 @@ class BaseGraph(ABC):
                 if "modules" in node:
                     nodes[name] = restore(fields(node, {"variables", "modules"}), scope)
                 else:
-                    nodes[name] = BaseModule.from_dict(node, scope, custom_modules=custom_modules)
+                    nodes[name] = Module.from_dict(node, scope, custom_modules=custom_modules)
             nested = outer is not None
             graph = Graph(nodes, defer_inference=nested)
             invalid = specs.keys() ^ graph._local(nested).keys()
@@ -130,5 +134,5 @@ class BaseGraph(ABC):
 class Graph(BaseGraph):
     """A graph specified by a mapping instead of a custom build method."""
 
-    def build(self, modules: Mapping[str, BaseModule | BaseGraph]) -> Mapping[str, BaseModule | BaseGraph]:
+    def build(self, modules: Mapping[str, Module | BaseGraph]) -> Mapping[str, Module | BaseGraph]:
         return modules

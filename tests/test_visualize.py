@@ -13,7 +13,9 @@ class VisualizationTests(unittest.TestCase):
         ]:
             with self.subTest(shape=shape):
                 var = Variable("sample", "float32", shape, data)
-                svg = ElementTree.fromstring(visualize(var, limit=2))
+                preview = var.visualize(limit=2)
+                self.assertEqual(preview, visualize(var, limit=2))
+                svg = ElementTree.fromstring(preview)
                 texts = svg.findall("{*}text")
                 self.assertIn("sample", texts[0].text)
                 self.assertEqual([cell.text for cell in texts[2:]], expected)

@@ -2,10 +2,10 @@
 
 import json
 
-from vari_ai import BaseGraph, BaseModule, Graph, Module, Variable
+from vari_ai import Add, BaseGraph, Graph, Module, Mul, Variable
 
 
-class RowSum(BaseModule):
+class RowSum(Module):
     def infer(self):
         (x,) = self.inputs
         if len(x.shape) != 2:
@@ -21,7 +21,7 @@ class SquaredRowSum(BaseGraph):
         sums = Variable("sums", x.dtype)
         return {
             "reduce": RowSum((x,), (sums,)),
-            "square": Module("mul", (sums, sums), (y,)),
+            "square": Mul(sums, sums, y),
         }
 
 
@@ -31,7 +31,7 @@ if __name__ == "__main__":
     out = Variable("out", "float32")
     graph = Graph({
         "block": SquaredRowSum(x, y),
-        "double": Module("add", (y, y), (out,)),
+        "double": Add(y, y, out),
     })
     print("Shape:", out.shape)
     graph.execute()

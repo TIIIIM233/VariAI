@@ -12,6 +12,11 @@ class VariableTests(unittest.TestCase):
         self.assertEqual(v.dtype, "float32")
         self.assertEqual(v.shape, ("B", "N_o", 2))
 
+    def test_resolve_shape_without_overwriting_symbols(self) -> None:
+        x = Variable("x", "float32", ("B", "2 * N"))
+        self.assertEqual(x.resolve_shape({"N": 3}), ("B", 6))
+        self.assertEqual(x.shape, ("B", "2 * N"))
+
     def test_invalid_name(self) -> None:
         with self.assertRaises(ValueError):
             Variable("", "float32")
