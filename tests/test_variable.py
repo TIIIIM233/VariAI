@@ -37,6 +37,32 @@ class VariableTests(unittest.TestCase):
         self.assertEqual(v.to_dict(), {"name": "P", "dtype": "float32", "shape": ["B", "N_o", 2]})
         self.assertEqual(Variable.from_dict(v.to_dict()), v)
 
+    def test_data_roundtrip_is_independent(self) -> None:
+        x = Variable("x", "float32", ("B", "N"), [[1, 2], [3, 4]])
+        self.assertEqual(x.data_shape, (2, 2))
+        doc = x.to_dict()
+        y = Variable.from_dict(doc)
+        self.assertEqual(x, y)
+        doc["data"][0][0] = 99
+        self.assertEqual(x.data[0][0], 1)
+        self.assertEqual(y.data[0][0], 1)
+        self.assertNotIn("data", x.to_dict(include_data=False))
+        x.data = [[0]]
+        self.assertEqual(x.data_shape, (1, 1))
+        self.assertEqual(x.shape, ("B", "N"))
+
+    def test_scalar_empty_and_missing_are_distinct(self) -> None:
+        self.assertEqual(Variable("s", "int32", (), 0).data_shape, ())
+        self.assertEqual(Variable("v", "int32", (0,), []).data_shape, (0,))
+        self.assertIsNone(Variable("x", "int32").data_shape)
+
+    def test_data_validation(self) -> None:
+        for data in [True, 1, [[1], []], [[1, 2]], [[1], [float("inf")]], [["1"]]]:
+            with self.subTest(data=data), self.assertRaises((TypeError, ValueError)):
+                Variable("x", "float32", ("B", "B"), data)
+        with self.assertRaises(ValueError):
+            Variable("x", "float32", ("B", "2 * B"), [[1]])
+
     def test_from_dict_invalid(self) -> None:
         with self.assertRaises(ValueError):
             Variable.from_dict({"name": "P"})
