@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import unittest
 
 from vari_ai import INPUT, OUTPUT, Graph, Module, Variable
@@ -49,6 +50,33 @@ class GraphTests(unittest.TestCase):
     def test_invalid_boundary(self) -> None:
         with self.assertRaises(ValueError):
             Graph(nodes={"a": Pass()}, edges={(INPUT, "x"): ("a", "out")})
+
+    def test_serialization_roundtrip(self) -> None:
+        graph = Graph(
+            nodes={"a": Pass(), "b": Pass()},
+            edges={
+                ("a", "in"): (INPUT, "x"),
+                ("b", "in"): ("a", "out"),
+                (OUTPUT, "y"): ("b", "out"),
+            },
+        )
+        restored = Graph.from_dict(json.loads(json.dumps(graph.to_dict())))
+        self.assertEqual(restored.topological_order(), ("a", "b"))
+        self.assertIsInstance(restored.nodes["a"], Pass)
+
+    def test_execute(self) -> None:
+        graph = Graph(
+            nodes={"a": Pass(), "b": Pass()},
+            edges={
+                ("a", "in"): (INPUT, "x"),
+                ("b", "in"): ("a", "out"),
+                (OUTPUT, "y"): ("b", "out"),
+            },
+        )
+        x = Variable("x", "float32", ("B", 4))
+        result = graph.execute({"x": x})
+        self.assertEqual(result["y"].shape, ("B", 4))
+        self.assertEqual(result["y"].dtype, "float32")
 
 
 if __name__ == "__main__":

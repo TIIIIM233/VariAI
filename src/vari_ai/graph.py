@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from .module import Module
+from .variable import Variable
 
 INPUT = "$in"
 OUTPUT = "$out"
@@ -64,3 +66,53 @@ class Graph:
         if len(order) != len(ids):
             raise ValueError("graph contains a cycle")
         return tuple(order)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "nodes": {node_id: module.to_dict() for node_id, module in self.nodes.items()},
+            "edges": [
+                {"src": src_id, "src_port": src_port, "dst": dst_id, "dst_port": dst_port}
+                for (dst_id, dst_port), (src_id, src_port) in self.edges.items()
+            ],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> Graph:
+        if not isinstance(data, Mapping):
+            raise TypeError("data must be a mapping")
+        nodes_raw = data["nodes"]
+        edges_raw = data["edges"]
+        if not isinstance(nodes_raw, Mapping) or not isinstance(edges_raw, (list, tuple)):
+            raise TypeError("nodes must be an object and edges must be a list")
+        nodes = {node_id: Module.from_dict(module) for node_id, module in nodes_raw.items()}
+        edges: dict[tuple[str, str], tuple[str, str]] = {}
+        for edge in edges_raw:
+            if not isinstance(edge, Mapping):
+                raise TypeError("each edge must be an object")
+            key = (edge["dst"], edge["dst_port"])
+            if key in edges:
+                raise ValueError(f"duplicate edge target: {key}")
+            edges[key] = (edge["src"], edge["src_port"])
+        return cls(nodes=nodes, edges=edges)
+
+    def execute(self, values: Mapping[str, Variable]) -> dict[str, Variable]:
+        self.validate()
+        local = dict(values)
+        for node_id in self.topological_order():
+            module = self.nodes[node_id]
+            args = []
+            for port in module.inputs:
+                src_id, src_port = self.edges[(node_id, port.name)]
+                if src_id == INPUT:
+                    args.append(local[src_port])
+                else:
+                    args.append(local[(src_id, src_port)])
+            if len(module.outputs) != 1:
+                raise ValueError(f"{node_id} must have exactly one output")
+            out_name = module.outputs[0].name
+            local[(node_id, out_name)] = module(*args, output=out_name)
+        result: dict[str, Variable] = {}
+        for (dst_id, dst_port), (src_id, src_port) in self.edges.items():
+            if dst_id == OUTPUT:
+                result[dst_port] = local[src_port] if src_id == INPUT else local[(src_id, src_port)]
+        return result
