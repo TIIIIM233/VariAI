@@ -17,6 +17,23 @@ class Bias(Module):
         return {"y": Variable("y", x.dtype, x.shape)}
 
 
+class Invert(Module):
+    name = "test_invert"
+    inputs = (Variable("x", "float32", ("B", 4)),)
+    outputs = (Variable("y", "float32", ("B", 4)),)
+
+    def infer(self, inputs):
+        return {"y": Variable("y", inputs[0].dtype, inputs[0].shape)}
+
+    def infer_partial(self, known):
+        result = dict(known)
+        if "x" in known:
+            result["y"] = Variable("y", known["x"].dtype, known["x"].shape)
+        elif "y" in known:
+            result["x"] = Variable("x", known["y"].dtype, known["y"].shape)
+        return result
+
+
 class ModuleTests(unittest.TestCase):
     def test_contract(self) -> None:
         module = Bias()
@@ -29,6 +46,18 @@ class ModuleTests(unittest.TestCase):
         y = Bias()(x)["y"]
         self.assertEqual(y.shape, ("B", 4))
         self.assertEqual(y.dtype, "float32")
+
+    def test_execute_forward(self) -> None:
+        result = Bias().execute({"x": Variable("x", "float32", ("B", 4))})
+        self.assertEqual(result["y"].shape, ("B", 4))
+
+    def test_execute_partial(self) -> None:
+        result = Invert().execute({"y": Variable("y", "float32", ("B", 4))})
+        self.assertEqual(result["x"].shape, ("B", 4))
+
+    def test_execute_partial_unsupported(self) -> None:
+        with self.assertRaises(NotImplementedError):
+            Bias().execute({"y": Variable("y", "float32", ("B", 4))})
 
     def test_dict_roundtrip(self) -> None:
         data = Bias().to_dict()

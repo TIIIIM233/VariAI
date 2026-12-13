@@ -103,8 +103,8 @@ class Graph:
             return local[port] if node_id == INPUT else local[(node_id, port)]
         for node_id in self.topological_order():
             module = self.nodes[node_id]
-            args = [get(*self.edges[(node_id, port.name)]) for port in module.inputs]
-            outputs = module(*args)
+            inputs = {port.name: get(*self.edges[(node_id, port.name)]) for port in module.inputs}
+            outputs = module.execute(inputs)
             for port in module.outputs:
                 local[(node_id, port.name)] = outputs[port.name]
         return {

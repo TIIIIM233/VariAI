@@ -36,13 +36,38 @@ class Module(ABC):
             raise TypeError(f"{self.name} expects {self.arity} inputs, got {len(inputs)}")
         if not all(isinstance(v, Variable) for v in inputs):
             raise TypeError("all module inputs must be Variable instances")
-        outputs = self.infer(inputs)
-        expected = port_names(self.outputs)
-        if set(outputs) != expected:
-            raise ValueError(f"{self.name} returned {set(outputs)}, expected {expected}")
-        if not all(isinstance(v, Variable) for v in outputs.values()):
-            raise TypeError("all module outputs must be Variable instances")
-        return outputs
+        known = {port.name: value for port, value in zip(self.inputs, inputs)}
+        result = self.execute(known)
+        return {port.name: result[port.name] for port in self.outputs}
+
+    def execute(self, values: Mapping[str, Variable]) -> dict[str, Variable]:
+        """Infer ports from any known input/output subset.
+
+        With all inputs known, this runs ``infer``. Otherwise, subclasses may
+        override ``infer_partial`` to infer the remaining input/output shapes.
+        """
+        known = dict(as_mapping(values))
+        input_names = port_names(self.inputs)
+        output_names = port_names(self.outputs)
+        if not set(known) <= input_names | output_names:
+            raise ValueError(f"unknown ports: {set(known) - input_names - output_names}")
+        if not input_names <= set(known):
+            return dict(self.infer_partial(known))
+        inferred = self.infer([known[port.name] for port in self.inputs])
+        if set(inferred) != output_names:
+            raise ValueError(f"{self.name} returned {set(inferred)}, expected {output_names}")
+        result = dict(known)
+        for port in self.outputs:
+            if port.name in known:
+                if (known[port.name].dtype, known[port.name].shape) != (inferred[port.name].dtype, inferred[port.name].shape):
+                    raise ValueError(f"inconsistent output: {port.name}")
+            else:
+                result[port.name] = inferred[port.name]
+        return result
+
+    def infer_partial(self, known: Mapping[str, Variable]) -> dict[str, Variable]:
+        """Override for modules that can infer from a partial port set."""
+        raise NotImplementedError(f"{self.name} cannot infer partially")
 
     @abstractmethod
     def infer(self, inputs: Sequence[Variable]) -> dict[str, Variable]:
