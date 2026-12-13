@@ -6,10 +6,10 @@ VariAI 是一个面向 AI 辅助建模的通用框架基础层。
 
 ## 当前能力
 
-- `Variable`：名称、dtype、符号化 shape
+- `Variable`：名称、dtype、符号化 shape；创建后可修改 dtype/shape
 - 校验：名称/dtype 合法，shape 只能是非负整数或符号名
 - 序列化：`to_dict()` / `from_dict()`
-- `Module`：多输入/多输出契约、参数、持久状态；`execute()` 支持全输入前向和部分端口推断
+- `Module`：多输入/多输出契约、参数、持久状态；`execute()` 支持全输入前向、部分端口推断，并直接回写已知端口的 shape
 - `Module` 序列化：`to_dict()` / `from_dict()`，按注册名恢复模块类
 - `Graph`：`nodes` 直接存模块实例，`edges` 存目标端口到源端口，支持多输入/多输出、部分边界端口反推、端口校验、拓扑排序、环检测、序列化，并按模块 `execute()` 执行
 

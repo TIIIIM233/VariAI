@@ -23,3 +23,8 @@ def port_names(items: Iterable) -> set[str]:
 
 def as_dicts(items: Iterable) -> list[dict[str, object]]:
     return [item.to_dict() for item in items]
+
+
+def bind_variable(target, source) -> None:
+    target.dtype = source.dtype
+    target.shape = source.shape

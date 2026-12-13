@@ -6,7 +6,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from typing import ClassVar
 
-from ._util import as_dicts, as_mapping, port_names
+from ._util import as_dicts, as_mapping, bind_variable, port_names
 from .variable import Variable
 
 _REGISTRY: dict[str, type] = {}
@@ -52,15 +52,20 @@ class Module(ABC):
         if not set(known) <= input_names | output_names:
             raise ValueError(f"unknown ports: {set(known) - input_names - output_names}")
         if not input_names <= set(known):
-            return dict(self.infer_partial(known))
+            inferred = self.infer_partial(known)
+            for name, value in inferred.items():
+                if name in known:
+                    bind_variable(known[name], value)
+                else:
+                    known[name] = value
+            return known
         inferred = self.infer([known[port.name] for port in self.inputs])
         if set(inferred) != output_names:
             raise ValueError(f"{self.name} returned {set(inferred)}, expected {output_names}")
         result = dict(known)
         for port in self.outputs:
             if port.name in known:
-                if (known[port.name].dtype, known[port.name].shape) != (inferred[port.name].dtype, inferred[port.name].shape):
-                    raise ValueError(f"inconsistent output: {port.name}")
+                bind_variable(known[port.name], inferred[port.name])
             else:
                 result[port.name] = inferred[port.name]
         return result

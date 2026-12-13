@@ -25,6 +25,13 @@ class VariableTests(unittest.TestCase):
             with self.assertRaises((ValueError, TypeError)):
                 Variable("P", "float32", shape)
 
+    def test_mutable(self) -> None:
+        v = Variable("P", "float32", ("B", 4))
+        v.shape = ("B", 8)
+        v.dtype = "float16"
+        self.assertEqual(v.shape, ("B", 8))
+        self.assertEqual(v.dtype, "float16")
+
     def test_dict_roundtrip(self) -> None:
         v = Variable("P", "float32", ("B", "N_o", 2))
         self.assertEqual(v.to_dict(), {"name": "P", "dtype": "float32", "shape": ["B", "N_o", 2]})

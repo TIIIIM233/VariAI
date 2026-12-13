@@ -51,6 +51,11 @@ class ModuleTests(unittest.TestCase):
         result = Bias().execute({"x": Variable("x", "float32", ("B", 4))})
         self.assertEqual(result["y"].shape, ("B", 4))
 
+    def test_execute_mutates_known_output(self) -> None:
+        y = Variable("y", "float32", ())
+        Bias().execute({"x": Variable("x", "float32", ("B", 4)), "y": y})
+        self.assertEqual(y.shape, ("B", 4))
+
     def test_execute_partial(self) -> None:
         result = Invert().execute({"y": Variable("y", "float32", ("B", 4))})
         self.assertEqual(result["x"].shape, ("B", 4))

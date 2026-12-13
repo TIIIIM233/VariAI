@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from ._util import as_mapping, as_sequence
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class Variable:
     """A name, dtype, and symbolic shape."""
 
