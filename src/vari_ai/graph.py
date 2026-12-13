@@ -2,69 +2,57 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+from .module import Module
 
 INPUT = "$in"
 OUTPUT = "$out"
 
 
-@dataclass(frozen=True, slots=True)
-class Child:
-    """A module instance inside a graph."""
-
-    id: str
-    module: str
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.id, str) or not self.id.isidentifier() or self.id in (INPUT, OUTPUT):
-            raise ValueError(f"invalid child id: {self.id!r}")
-        if not isinstance(self.module, str) or not self.module.isidentifier():
-            raise ValueError(f"invalid module name: {self.module!r}")
-
-
-@dataclass(frozen=True, slots=True)
-class Connection:
-    """A directed port connection between children or graph boundaries."""
-
-    src: str
-    src_port: str
-    dst: str
-    dst_port: str
-
-
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class Graph:
-    """A directed graph of child modules and port connections."""
+    """A directed graph of module instances connected by typed ports."""
 
-    children: tuple[Child, ...] = ()
-    connections: tuple[Connection, ...] = ()
+    nodes: dict[str, Module] = field(default_factory=dict)
+    edges: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.validate()
 
     def validate(self) -> None:
-        ids = [child.id for child in self.children]
-        if len(ids) != len(set(ids)):
-            raise ValueError("duplicate child id")
-        known = set(ids)
-        for edge in self.connections:
-            if edge.src != INPUT and edge.src not in known:
-                raise ValueError(f"unknown connection source: {edge.src}")
-            if edge.dst != OUTPUT and edge.dst not in known:
-                raise ValueError(f"unknown connection target: {edge.dst}")
-            if edge.src == OUTPUT or edge.dst == INPUT:
+        if not isinstance(self.nodes, dict) or not isinstance(self.edges, dict):
+            raise TypeError("nodes and edges must be dicts")
+        for node_id, module in self.nodes.items():
+            if not isinstance(node_id, str) or not node_id.isidentifier() or node_id in (INPUT, OUTPUT):
+                raise ValueError(f"invalid node id: {node_id!r}")
+            if not isinstance(module, Module):
+                raise TypeError(f"{node_id} must be a Module")
+            for port in module.inputs:
+                if (node_id, port.name) not in self.edges:
+                    raise ValueError(f"unconnected input: {node_id}.{port.name}")
+        for (dst_id, dst_port), (src_id, src_port) in self.edges.items():
+            if dst_id != OUTPUT and dst_id not in self.nodes:
+                raise ValueError(f"unknown edge target: {dst_id}")
+            if src_id != INPUT and src_id not in self.nodes:
+                raise ValueError(f"unknown edge source: {src_id}")
+            if dst_id == INPUT or src_id == OUTPUT:
                 raise ValueError("invalid boundary direction")
+            if dst_id in self.nodes and dst_port not in {v.name for v in self.nodes[dst_id].inputs}:
+                raise ValueError(f"unknown input port: {dst_id}.{dst_port}")
+            if src_id in self.nodes and src_port not in {v.name for v in self.nodes[src_id].outputs}:
+                raise ValueError(f"unknown output port: {src_id}.{src_port}")
         self.topological_order()
 
     def topological_order(self) -> tuple[str, ...]:
-        ids = {child.id for child in self.children}
-        indegree = {child_id: 0 for child_id in ids}
-        outgoing: dict[str, list[str]] = {child_id: [] for child_id in ids}
-        for edge in self.connections:
-            if edge.src in ids and edge.dst in ids:
-                outgoing[edge.src].append(edge.dst)
-                indegree[edge.dst] += 1
-        queue = [child.id for child in self.children if indegree[child.id] == 0]
+        ids = set(self.nodes)
+        indegree = {node_id: 0 for node_id in ids}
+        outgoing: dict[str, list[str]] = {node_id: [] for node_id in ids}
+        for (dst_id, _), (src_id, _) in self.edges.items():
+            if src_id in ids and dst_id in ids:
+                outgoing[src_id].append(dst_id)
+                indegree[dst_id] += 1
+        queue = [node_id for node_id in self.nodes if indegree[node_id] == 0]
         order: list[str] = []
         while queue:
             current = queue.pop(0)

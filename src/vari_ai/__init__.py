@@ -1,5 +1,5 @@
-from .graph import INPUT, OUTPUT, Child, Connection, Graph
+from .graph import INPUT, OUTPUT, Graph
 from .module import Module
 from .variable import Variable
 
-__all__ = ["Variable", "Module", "INPUT", "OUTPUT", "Child", "Connection", "Graph"]
+__all__ = ["Variable", "Module", "INPUT", "OUTPUT", "Graph"]
