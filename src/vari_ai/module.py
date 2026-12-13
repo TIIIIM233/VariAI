@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 
 from . import _ops
-from ._util import as_sequence, fields
-from .shape import resolve_shape
+from ._util import as_sequence, check_identifier, fields
+from .shape import Shape, resolve_shape
 from .variable import Variable, bind_shapes
 
 
 @dataclass(frozen=True, slots=True)
 class Module:
+    _key = "op"
+
     op: str
     inputs: tuple[Variable, ...]
     outputs: tuple[Variable, ...]
@@ -27,7 +30,22 @@ class Module:
             raise ValueError("duplicate output variable")
         if any(x is y for x in self.inputs for y in self.outputs):
             raise ValueError("a module cannot overwrite its own input")
+        if self.axis is not None and type(self.axis) is not int:
+            raise TypeError("axis must be an integer")
+        self._check_ports()
+
+    def _check_ports(self) -> None:
         _ops.check_ports(self.op, len(self.inputs), len(self.outputs), self.axis)
+
+    def set_output(self, index: int, shape: Shape, dtype: str | None = None) -> None:
+        """Update metadata in place, invalidating data only if the contract changed."""
+        output = self.outputs[index]
+        dtype = self.inputs[0].dtype if dtype is None else dtype
+        check_identifier(dtype, "dtype")
+        shape = resolve_shape(shape)
+        if (output.dtype, output.shape) != (dtype, shape):
+            output.data = None
+            output.dtype, output.shape = dtype, shape
 
     def infer(self) -> None:
         """Update symbolic metadata on the actual outputs, without reading data."""
@@ -36,15 +54,13 @@ class Module:
             raise ValueError(f"{self.op} requires equal input dtypes")
         shapes = tuple(resolve_shape(x.shape) for x in self.inputs)
         inferred = _ops.infer_shapes(self.op, shapes, len(self.outputs), self.axis or 0)
-        for output, shape in zip(self.outputs, inferred, strict=True):
-            if (output.dtype, output.shape) != (dtype, shape):
-                output.data = None
-                output.dtype, output.shape = dtype, shape
+        for index, shape in enumerate(inferred):
+            self.set_output(index, shape, dtype)
 
     def execute(self, symbols: Mapping[str, int] | None = None) -> None:
         execute_plan((self,), self.inputs, symbols)
 
-    def _compute(self) -> None:
+    def compute(self) -> None:
         axis = self.axis % len(self.inputs[0].shape) if self.axis else 0
         values = _ops.compute(self.op, tuple(x.data for x in self.inputs), len(self.outputs), axis)
         for output, value in zip(self.outputs, values, strict=True):
@@ -52,7 +68,7 @@ class Module:
 
     def to_dict(self) -> dict[str, object]:
         result = {
-            "op": self.op,
+            self._key: self.op,
             "inputs": [v.name for v in self.inputs],
             "outputs": [v.name for v in self.outputs],
         }
@@ -60,9 +76,13 @@ class Module:
             result["axis"] = self.axis
         return result
 
-    @classmethod
-    def from_dict(cls, data: Mapping[str, object], variables: Mapping[str, Variable]) -> Module:
-        data = fields(data, {"op", "inputs", "outputs"}, ("axis",))
+    @staticmethod
+    def from_dict(
+        data: Mapping[str, object], variables: Mapping[str, Variable], *,
+        custom_modules: Collection[type[CustomModule]] = (),
+    ) -> Module:
+        key = "custom" if "custom" in data else "op"
+        data = fields(data, {key, "inputs", "outputs"}, ("axis",))
 
         def ports(key: str) -> tuple[Variable, ...]:
             names = as_sequence(data[key], key)
@@ -71,7 +91,37 @@ class Module:
                     raise ValueError(f"unknown variable in {key}: {name!r}")
             return tuple(variables[name] for name in names)
 
-        return cls(data["op"], ports("inputs"), ports("outputs"), data.get("axis"))
+        args = ports("inputs"), ports("outputs"), data.get("axis")
+        if key == "op":
+            return Module(data[key], *args)
+        matches = [m for m in custom_modules if m.__name__ == data[key]]
+        if len(matches) != 1 or not issubclass(matches[0], CustomModule):
+            raise ValueError(f"unknown or ambiguous custom module: {data[key]!r}")
+        return matches[0](*args)
+
+
+class CustomModule(Module, ABC):
+    """Define infer() and compute() on shared variables, without a global registry."""
+
+    ports = (1, 1)
+    _key = "custom"
+
+    def __init__(
+        self, inputs: tuple[Variable, ...], outputs: tuple[Variable, ...], axis: int | None = None,
+    ):
+        super().__init__(type(self).__name__, inputs, outputs, axis)
+
+    def _check_ports(self) -> None:
+        if (len(self.inputs), len(self.outputs)) != self.ports:
+            raise ValueError(f"{self.op} expects {self.ports} (input, output) ports")
+
+    @abstractmethod
+    def infer(self) -> None:
+        """Set metadata with set_output(index, shape, dtype) without reading data."""
+
+    @abstractmethod
+    def compute(self) -> None:
+        """Read input data and write to self.outputs[i].data."""
 
 
 def execute_plan(
@@ -84,5 +134,5 @@ def execute_plan(
     sizes = bind_shapes(inputs, symbols)
     for module in modules:
         module.infer()
-        module._compute()
-        bind_shapes(module.outputs, sizes)
+        module.compute()
+        sizes = bind_shapes(module.outputs, sizes)

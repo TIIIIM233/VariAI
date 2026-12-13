@@ -39,6 +39,62 @@ print(y.data[0])    # [1, 2, 3, 2, 4, 6]
 - `graph.inputs` 是没有写入者的变量（包括参数 `gain`）。改动输入形状后可以用 `graph.infer()` 单独推导；修改数据后再次 `execute()`，原有的 `y` 引用仍然有效。
 - `visualize(y)` 返回 SVG 文本。矩阵显示数值和颜色，高维数据预览第一个二维切片，默认最多显示 12 行、12 列。
 
+## 自定义模块与子图
+
+继承 `CustomModule`，分别定义不依赖数据的形状规则和实际计算。默认 `ports = (1, 1)` 表示一个输入、一个输出；例如两入两出时改成 `(2, 2)`。可变参数也通过输入变量传入。
+
+```python
+from vari_ai import CustomModule, Graph, Module, Variable
+
+
+class RowSum(CustomModule):
+    def infer(self):
+        (x,) = self.inputs
+        if len(x.shape) != 2:
+            raise ValueError("RowSum expects a matrix")
+        self.set_output(0, x.shape[:1])
+
+    def compute(self):
+        self.outputs[0].data = [sum(row) for row in self.inputs[0].data]
+```
+
+`set_output(序号, 形状, dtype)` 原地更新变量，`dtype` 默认取第一个输入的类型。调用 `execute()` 时框架会校验实际输出与声明的形状是否一致。
+
+图可以直接作为另一个图的节点。用函数返回 `Graph` 或继承 `Graph` 即可复用一段连接：
+
+```python
+class SquaredRowSum(Graph):
+    def __init__(self, x, y):
+        sums = Variable("sums", x.dtype)
+        super().__init__({
+            "reduce": RowSum((x,), (sums,)),
+            "square": Module("mul", (sums, sums), (y,)),
+        })
+
+
+x = Variable("x", "float32", ("B", "N"), [[1, 2], [3, 4]])
+y = Variable("y", "float32")
+out = Variable("out", "float32")
+custom_graph = Graph({
+    "block": SquaredRowSum(x, y),
+    "double": Module("add", (y, y), (out,)),
+})
+custom_graph.execute()
+assert out.data == [18, 98]
+
+doc = custom_graph.to_dict()
+doc["modules"]["block"]["modules"]["square"]["op"] = "add"
+edited = Graph.from_dict(doc, custom_modules=[RowSum])
+edited.execute()
+assert edited.outputs["out"].data == [12, 28]
+```
+
+- 子图的源变量 `inputs` 和未被内部使用的结果 `outputs` 与父图共享。中间变量 `sums` 只存在于子图内部，不同实例可以使用相同的局部名称。
+- 若子图输入的形状需要父图先推导，构建子图时传入 `defer_inference=True`。执行时所有模块按依赖顺序统一调度。
+- JSON 保存子图结构和自定义模块类名，不保存 Python 代码。加载后子图是普通 `Graph`，自定义模块只从显式传入的可信类列表中查找；未提供或重名都会报错。
+
+运行 [自定义示例](examples/custom.py)：`python examples/custom.py`。
+
 ## 符号形状
 
 `shape` 保存推导公式，`data_shape` 从当前数据读取实际尺寸。每次执行重新绑定 `B`、`N` 等符号，不把一次试算的值写死在公式里。
@@ -55,7 +111,7 @@ assert resolve_dim("(H + 2 * P - K) // S + 1", {"H": 9, "P": 1, "K": 3, "S": 2})
 
 ## 让 AI 编辑模型
 
-JSON 中 `variables` 按名称保存变量，每个模块只写操作名、变量名和可选的 `axis`。例如，将拼接方向从按列改为按行：
+JSON 中 `variables` 按名称保存变量，模块用 `op` 或 `custom` 指定操作，`inputs` 和 `outputs` 引用变量名。以最开始的拼接示例为例，将拼接方向从按列改为按行：
 
 ```python
 import json

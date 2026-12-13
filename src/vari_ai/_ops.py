@@ -12,8 +12,6 @@ ELEMENTWISE = {"add": operator.add, "mul": operator.mul}
 
 
 def check_ports(op: str, inputs: int, outputs: int, axis: int | None) -> None:
-    if axis is not None and type(axis) is not int:
-        raise TypeError("axis must be an integer")
     if op in ELEMENTWISE:
         valid = (inputs, outputs) == (2, 1) and axis is None
     elif op == "concat":
