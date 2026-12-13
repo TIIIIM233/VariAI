@@ -30,6 +30,20 @@ class ModuleTests(unittest.TestCase):
         self.assertEqual(y.shape, ("B", 4))
         self.assertEqual(y.dtype, "float32")
 
+    def test_dict_roundtrip(self) -> None:
+        data = Bias().to_dict()
+        self.assertEqual(data["name"], "bias")
+        self.assertEqual(data["parameters"][0]["name"], "bias")
+        self.assertIsInstance(Module.from_dict(data), Bias)
+
+    def test_from_dict_errors(self) -> None:
+        with self.assertRaises(ValueError):
+            Module.from_dict({"name": "missing", "inputs": [], "outputs": [], "parameters": [], "state": []})
+        data = Bias().to_dict()
+        data["parameters"][0]["shape"] = [4]
+        with self.assertRaises(ValueError):
+            Module.from_dict(data)
+
     def test_input_count(self) -> None:
         with self.assertRaises(TypeError):
             Bias()(Variable("x", "float32", ("B", 4)), Variable("z", "float32"), output="y")
