@@ -6,8 +6,7 @@ from graphlib import CycleError
 from pathlib import Path
 
 from vari_ai import (
-    Add, Concat, Div, Graph, Module, Mul, Split, Sub, Variable, module_from_dict,
-    module_to_dict, resolve_shape,
+    Add, Concat, Div, Graph, Module, Mul, Split, Sub, Variable, resolve_shape,
 )
 
 
@@ -90,7 +89,7 @@ class ModuleTests(unittest.TestCase):
                 self.assertEqual(result.shape, ("B", 3))
                 self.assertEqual(str(node), f"result = x {symbol} y")
                 variables = {v.name: v for v in (x, y, result)}
-                restored = module_from_dict(module_to_dict(node), variables)
+                restored = Module.from_dict(node.to_dict(), variables)
                 self.assertIs(type(restored), cls)
                 self.assertEqual(restored.expression, node.expression)
 
@@ -144,12 +143,12 @@ class ModuleTests(unittest.TestCase):
                 node = op(scale, x, y)
                 node.infer()
                 self.assertEqual(y.shape, ("N",))
-                doc = module_to_dict(node)
+                doc = node.to_dict()
                 self.assertEqual(doc["op"], op.__name__.lower())
                 variables = {v.name: v for v in (x, scale, y)}
-                self.assertIs(type(module_from_dict(doc, variables)), op)
+                self.assertIs(type(Module.from_dict(doc, variables)), op)
                 with self.assertRaisesRegex(ValueError, "axis"):
-                    module_from_dict({**doc, "axis": 0}, variables)
+                    Module.from_dict({**doc, "axis": 0}, variables)
 
 
 if __name__ == "__main__":

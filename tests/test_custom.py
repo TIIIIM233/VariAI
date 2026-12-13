@@ -3,8 +3,7 @@ import unittest
 from graphlib import CycleError
 
 from vari_ai import (
-    Add, BaseGraph, BaseModule, Concat, CustomModule, Graph, Module, Mul, Variable,
-    module_from_dict, module_to_dict,
+    Add, BaseGraph, Concat, Graph, Module, Mul, Variable,
 )
 
 
@@ -35,15 +34,14 @@ class CustomTests(unittest.TestCase):
         self.b = Variable("b", "float32")
 
     def test_abstract_contracts(self):
-        class MissingInfer(BaseModule):
+        class MissingInfer(Module):
             pass
 
         with self.assertRaises(TypeError):
             MissingInfer((self.x,), (self.a,))
         with self.assertRaises(TypeError):
             BaseGraph({})
-        self.assertIs(CustomModule, BaseModule)
-        self.assertIsInstance(Add(self.x, self.y, self.a), BaseModule)
+        self.assertIsInstance(Add(self.x, self.y, self.a), Module)
         self.assertIsInstance(Graph(modules={}), BaseGraph)
 
     def test_custom_module_shares_variables_with_the_graph(self):
@@ -51,12 +49,12 @@ class CustomTests(unittest.TestCase):
         pair.infer()
         self.assertEqual((self.a.shape, self.b.shape), ((), ()))
         variables = {v.name: v for v in (*pair.inputs, *pair.outputs)}
-        restored = module_from_dict(module_to_dict(pair), variables, custom_modules=[SumAndDiff])
+        restored = Module.from_dict(pair.to_dict(), variables, custom_modules=[SumAndDiff])
         self.assertIsInstance(restored, SumAndDiff)
         self.assertIs(restored.outputs[1], self.b)
         self.assertEqual(restored.expression, "a, b = SumAndDiff(x, y)")
         with self.assertRaisesRegex(ValueError, "ambiguous"):
-            module_from_dict(module_to_dict(pair), variables)
+            Module.from_dict(pair.to_dict(), variables)
 
     def test_custom_module_checks(self):
         with self.assertRaisesRegex(ValueError, "ports"):

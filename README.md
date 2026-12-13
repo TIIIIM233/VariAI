@@ -105,10 +105,10 @@ assert y.resolve_shape({"N": 3}) == ("B", 6)
 
 | 继承 | 用户实现 | 基类负责 |
 | --- | --- | --- |
-| `Module` | `infer()` | 端口校验、输出更新；JSON 由 `serialize` 负责 |
+| `Module` | `infer()` | 端口校验、输出更新和 JSON 读写 |
 | `BaseGraph` | `build()` 返回节点字典 | 变量共享、依赖排序、嵌套和 JSON 读写 |
 
-`BaseModule` 和 `CustomModule` 保留为 `Module` 的兼容别名。`ports` 指定输入和输出的个数，默认 `(1, 1)`。`None` 表示两个或更多，例如 `Concat` 是 `(None, 1)`，`Split` 是 `(1, None)`。可变参数仍通过变量传入。
+`ports` 指定输入和输出的个数，默认 `(1, 1)`。`None` 表示两个或更多，例如 `Concat` 是 `(None, 1)`，`Split` 是 `(1, None)`。可变参数仍通过变量传入。
 
 ```python
 from vari_ai import Add, BaseGraph, Graph, Module, Mul, Variable

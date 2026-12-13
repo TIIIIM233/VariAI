@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import ClassVar
 
+from ._util import as_sequence, fields
 from .shape import Shape, broadcast_shape, resolve_dim
 from .variable import Variable
 
@@ -40,7 +42,7 @@ class Module(ABC):
 
     @property
     def expression(self) -> str:
-        """Describe the computation by port names, never by data."""
+        """Describe the computation by port names, never by shape."""
         if self.symbol is None:
             args = [v.name for v in self.inputs]
             if self.axis is not None:
@@ -61,6 +63,50 @@ class Module(ABC):
         """Update the existing output variable, preserving every reader's reference."""
         self.outputs[index].set_spec(shape, self.inputs[0].dtype if dtype is None else dtype)
 
+    def to_dict(self) -> dict[str, object]:
+        """Store the operation tag and port names, never the shape."""
+        name = type(self).__name__
+        result: dict[str, object] = (
+            {"op": name.lower()} if _BUILTINS.get(name.lower()) is type(self) else {"custom": name}
+        )
+        result["inputs"] = [v.name for v in self.inputs]
+        result["outputs"] = [v.name for v in self.outputs]
+        if self.axis is not None:
+            result["axis"] = self.axis
+        return result
+
+    @staticmethod
+    def from_dict(
+        data: Mapping[str, object], variables: Mapping[str, Variable], *,
+        custom_modules: Collection[type[Module]] = (),
+    ) -> Module:
+        """Resolve a stored operation to a class and rebuild its ports."""
+        key = "custom" if "custom" in data else "op"
+        data = fields(data, {key, "inputs", "outputs"}, ("axis",))
+
+        def ports(name: str) -> tuple[Variable, ...]:
+            names = as_sequence(data[name], name)
+            for variable in names:
+                if not isinstance(variable, str) or variable not in variables:
+                    raise ValueError(f"unknown variable in {name}: {variable!r}")
+            return tuple(variables[variable] for variable in names)
+
+        name = data[key]
+        if key == "op":
+            if not isinstance(name, str) or name not in _BUILTINS:
+                raise ValueError(f"unknown module: {name!r}")
+            module = _BUILTINS[name]
+        else:
+            matches = [
+                cls for cls in custom_modules
+                if issubclass(cls, Module) and cls not in _BUILTINS.values()
+                and cls.__name__ == name
+            ]
+            if len(matches) != 1:
+                raise ValueError(f"unknown or ambiguous custom module: {name!r}")
+            module = matches[0]
+        return module._from_ports(ports("inputs"), ports("outputs"), data.get("axis"))
+
     @classmethod
     def _from_ports(cls, inputs, outputs, axis):
         if cls._binary_args:
@@ -69,10 +115,6 @@ class Module(ABC):
             (left, right), (output,) = inputs, outputs
             return cls(left, right, output)
         return cls(inputs, outputs, axis)
-
-
-# Compatibility names refer to the same abstract class, not separate module types.
-BaseModule = CustomModule = Module
 
 
 class Add(Module):
@@ -182,3 +224,7 @@ class Split(Module):
             width = resolve_dim(f"({dim}) // {count}")
         for i in range(count):
             self.set_output(i, (*shape[:axis], width, *shape[axis + 1:]))
+
+
+# JSON tags are resolved only at the serialization boundary, never during inference.
+_BUILTINS = {cls.__name__.lower(): cls for cls in (Add, Sub, Mul, Div, Concat, Split)}

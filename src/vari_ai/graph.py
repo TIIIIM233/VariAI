@@ -10,7 +10,6 @@ from types import MappingProxyType
 
 from ._util import as_mapping, check_identifier, fields
 from .module import Module
-from .serialize import module_from_dict, module_to_dict
 from .variable import Variable
 
 
@@ -86,7 +85,7 @@ class BaseGraph(ABC):
                 raise ValueError(f"rebuild graph after renaming {name!r}")
             variables[name] = spec
         modules = {
-            name: node._body(nested=True) if isinstance(node, BaseGraph) else module_to_dict(node)
+            name: node._body(nested=True) if isinstance(node, BaseGraph) else node.to_dict()
             for name, node in self.modules.items()
         }
         return {"variables": variables, "modules": modules}
@@ -116,7 +115,7 @@ class BaseGraph(ABC):
                 if "modules" in node:
                     nodes[name] = restore(fields(node, {"variables", "modules"}), scope)
                 else:
-                    nodes[name] = module_from_dict(node, scope, custom_modules=custom_modules)
+                    nodes[name] = Module.from_dict(node, scope, custom_modules=custom_modules)
             nested = outer is not None
             graph = Graph(nodes, defer_inference=nested)
             invalid = specs.keys() ^ graph._local(nested).keys()
