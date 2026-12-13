@@ -97,18 +97,55 @@ class Graph:
         return cls(nodes=nodes, edges=edges)
 
     def execute(self, values: Mapping[str, Variable]) -> dict[str, Variable]:
+        """Infer graph boundary ports from any known input/output subset."""
         self.validate()
-        local = dict(values)
-        def get(node_id: str, port: str) -> Variable:
-            return local[port] if node_id == INPUT else local[(node_id, port)]
-        for node_id in self.topological_order():
-            module = self.nodes[node_id]
-            inputs = {port.name: get(*self.edges[(node_id, port.name)]) for port in module.inputs}
-            outputs = module.execute(inputs)
-            for port in module.outputs:
-                local[(node_id, port.name)] = outputs[port.name]
-        return {
-            dst_port: get(src_id, src_port)
-            for (dst_id, dst_port), (src_id, src_port) in self.edges.items()
-            if dst_id == OUTPUT
-        }
+        known = dict(as_mapping(values))
+        input_ports = {src_port for (_, _), (src_id, src_port) in self.edges.items() if src_id == INPUT}
+        output_ports = {dst_port for (dst_id, dst_port), _ in self.edges.items() if dst_id == OUTPUT}
+        if input_ports & output_ports:
+            raise ValueError("ambiguous boundary port name")
+        unknown = set(known) - input_ports - output_ports
+        if unknown:
+            raise ValueError(f"unknown boundary ports: {unknown}")
+        endpoints = {(INPUT, name): value for name, value in known.items() if name in input_ports}
+        endpoints.update({(OUTPUT, name): value for name, value in known.items() if name in output_ports})
+        solved = self.solve(endpoints)
+        return {port: value for (side, port), value in solved.items() if side in (INPUT, OUTPUT)}
+
+    def solve(self, known: Mapping[tuple[str, str], Variable]) -> dict[tuple[str, str], Variable]:
+        """Propagate known endpoint shapes through edges and module execute()."""
+        values = dict(known)
+
+        def store(key: tuple[str, str], value: Variable) -> bool:
+            if key in values:
+                old = values[key]
+                if (old.dtype, old.shape) != (value.dtype, value.shape):
+                    raise ValueError(f"inconsistent shape at {key}")
+                return False
+            values[key] = value
+            return True
+
+        changed = True
+        while changed:
+            changed = False
+            for (dst_id, dst_port), (src_id, src_port) in self.edges.items():
+                src, dst = (src_id, src_port), (dst_id, dst_port)
+                if src in values:
+                    changed |= store(dst, values[src])
+                if dst in values:
+                    changed |= store(src, values[dst])
+            for node_id, module in self.nodes.items():
+                local = {
+                    port.name: values[(node_id, port.name)]
+                    for port in (*module.inputs, *module.outputs)
+                    if (node_id, port.name) in values
+                }
+                if not local:
+                    continue
+                try:
+                    inferred = module.execute(local)
+                except NotImplementedError:
+                    continue
+                for name, value in inferred.items():
+                    changed |= store((node_id, name), value)
+        return values

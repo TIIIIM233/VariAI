@@ -25,6 +25,13 @@ class Pair(Module):
         x = inputs[0]
         return {"a": Variable("a", x.dtype, x.shape), "b": Variable("b", x.dtype, x.shape)}
 
+    def infer_partial(self, known):
+        result = dict(known)
+        source = known.get("a") or known.get("b")
+        if source is not None and "in" not in result:
+            result["in"] = Variable("in", source.dtype, source.shape)
+        return result
+
 
 class Merge(Module):
     name = "graph_merge"
@@ -105,8 +112,21 @@ class GraphTests(unittest.TestCase):
             },
         )
         result = graph.execute({"x": Variable("x", "float32", ("B", 4))})
-        self.assertEqual(set(result), {"a", "b"})
+        self.assertEqual(set(result), {"x", "a", "b"})
         self.assertEqual(result["a"].shape, ("B", 4))
+
+    def test_execute_partial_output(self) -> None:
+        graph = Graph(
+            nodes={"p": Pair()},
+            edges={
+                ("p", "in"): (INPUT, "x"),
+                (OUTPUT, "a"): ("p", "a"),
+                (OUTPUT, "b"): ("p", "b"),
+            },
+        )
+        result = graph.execute({"a": Variable("a", "float32", ("B", 4))})
+        self.assertEqual(result["x"].shape, ("B", 4))
+        self.assertEqual(result["b"].shape, ("B", 4))
 
 
 if __name__ == "__main__":
