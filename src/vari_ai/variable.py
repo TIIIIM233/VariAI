@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from ._util import as_mapping
+
 
 @dataclass(frozen=True, slots=True)
 class Variable:
@@ -34,8 +36,7 @@ class Variable:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> Variable:
-        if not isinstance(data, Mapping):
-            raise TypeError("data must be a mapping")
+        data = as_mapping(data)
         try:
             name = data["name"]
             dtype = data["dtype"]

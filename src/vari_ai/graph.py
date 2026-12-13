@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+from ._util import as_mapping
 from .module import Module
 from .variable import Variable
 
@@ -82,17 +83,15 @@ class Graph:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> Graph:
-        if not isinstance(data, Mapping):
-            raise TypeError("data must be a mapping")
-        nodes_raw = data["nodes"]
+        data = as_mapping(data)
+        nodes_raw = as_mapping(data["nodes"], "nodes")
         edges_raw = data["edges"]
-        if not isinstance(nodes_raw, Mapping) or not isinstance(edges_raw, (list, tuple)):
-            raise TypeError("nodes must be an object and edges must be a list")
+        if not isinstance(edges_raw, (list, tuple)):
+            raise TypeError("edges must be a list")
         nodes = {node_id: Module.from_dict(module) for node_id, module in nodes_raw.items()}
         edges: dict[tuple[str, str], tuple[str, str]] = {}
         for edge in edges_raw:
-            if not isinstance(edge, Mapping):
-                raise TypeError("each edge must be an object")
+            edge = as_mapping(edge, "edge")
             key = (edge["dst"], edge["dst_port"])
             if key in edges:
                 raise ValueError(f"duplicate edge target: {key}")

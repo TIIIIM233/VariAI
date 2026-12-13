@@ -6,9 +6,14 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from typing import ClassVar
 
+from ._util import as_mapping
 from .variable import Variable
 
 _REGISTRY: dict[str, type] = {}
+
+
+def _as_dicts(items: Sequence[Variable]) -> list[dict[str, object]]:
+    return [v.to_dict() for v in items]
 
 
 class Module(ABC):
@@ -50,15 +55,16 @@ class Module(ABC):
     def to_dict(self) -> dict[str, object]:
         return {
             "name": self.name,
-            "inputs": [v.to_dict() for v in self.inputs],
-            "outputs": [v.to_dict() for v in self.outputs],
-            "parameters": [v.to_dict() for v in self.parameters],
-            "state": [v.to_dict() for v in self.state],
+            "inputs": _as_dicts(self.inputs),
+            "outputs": _as_dicts(self.outputs),
+            "parameters": _as_dicts(self.parameters),
+            "state": _as_dicts(self.state),
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> Module:
         """Restore a registered module by name; the class defines the contract."""
+        data = as_mapping(data)
         name = data.get("name")
         if not isinstance(name, str) or name not in _REGISTRY:
             raise ValueError(f"unknown module: {name!r}")
