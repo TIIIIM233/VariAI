@@ -3,8 +3,8 @@ import unittest
 from graphlib import CycleError
 
 from vari_ai import (
-    Add, BaseGraph, BaseModule, BaseVariable, Concat, CustomModule, Graph, Module, Mul,
-    Split, Variable, module_from_dict, module_to_dict,
+    Add, BaseGraph, BaseModule, Concat, CustomModule, Graph, Module, Mul, Variable,
+    module_from_dict, module_to_dict,
 )
 
 
@@ -29,16 +29,12 @@ class DifferenceOfSquares(BaseGraph):
 
 class CustomTests(unittest.TestCase):
     def setUp(self):
-        self.x = Variable("x", "int32", (), 3)
-        self.y = Variable("y", "int32", (), 2)
+        self.x = Variable("x", "int32")
+        self.y = Variable("y", "int32")
         self.a = Variable("a", "float32")
         self.b = Variable("b", "float32")
 
     def test_abstract_contracts(self):
-        with self.assertRaises(TypeError):
-            BaseVariable("x", "int32")
-        self.assertIsInstance(self.x, BaseVariable)
-
         class MissingInfer(BaseModule):
             pass
 
@@ -77,10 +73,8 @@ class CustomTests(unittest.TestCase):
         self.assertNotIn("total", graph.variables)
         self.assertIs(left.modules["pair"].outputs[0], left.modules["product"].inputs[0])
         self.assertIsNot(left.variables["total"], right.variables["total"])
-        self.assertEqual(graph.variables["b"].shape, ())
-        snapshot = graph.to_dict(snapshot=True)
-        restored = Graph.from_dict(json.loads(json.dumps(snapshot)), custom_modules=[SumAndDiff])
-        self.assertEqual(restored.to_dict(snapshot=True), snapshot)
+        restored = Graph.from_dict(json.loads(json.dumps(graph.to_dict())), custom_modules=[SumAndDiff])
+        self.assertEqual(restored.to_dict(), graph.to_dict())
         self.assertIsNot(
             restored.modules["left"].variables["total"],
             restored.modules["right"].variables["total"],
@@ -110,23 +104,16 @@ class CustomTests(unittest.TestCase):
         self.assertEqual(self.a.shape, ())
         self.assertEqual(graph.steps[0].expression, "a = x + x")
 
-    def test_storage_only_variable_survives_nested_graph_restore(self):
-        class Scalar(BaseVariable):
-            @property
-            def data_shape(self):
-                return None if self.data is None else ()
-
-        x, y = Scalar("x", "int32", (), 3), Scalar("y", "int32", (), 2)
-        temp, out = Scalar("temp", "int32"), Scalar("out", "int32")
+    def test_nested_restore_keeps_shared_references(self):
+        x, y = Variable("x", "int32"), Variable("y", "int32")
+        temp, out = Variable("temp", "int32"), Variable("out", "int32")
         child = Graph({"sum": Add(x, y, temp), "product": Mul(temp, y, out)})
         graph = Graph({"block": child})
         doc = json.loads(json.dumps(graph.to_dict()))
-        restored = Graph.from_dict(doc, variable_cls=Scalar)
-        self.assertIsInstance(restored.modules["block"].variables["temp"], Scalar)
+        restored = Graph.from_dict(doc)
         self.assertIs(restored.steps[0].outputs[0], restored.steps[1].inputs[0])
         self.assertEqual(restored.to_dict(), doc)
-        with self.assertRaises(TypeError):
-            Graph.from_dict(doc, variable_cls=dict)
+        self.assertEqual(restored.outputs["out"].shape, ())
 
     def test_edit_structure_without_running_modules(self):
         block = DifferenceOfSquares(self.x, self.y, self.a)

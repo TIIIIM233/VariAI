@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import ClassVar
 
 from .shape import Shape, broadcast_shape, resolve_dim
-from .variable import BaseVariable
+from .variable import Variable
 
 
 @dataclass(frozen=True, slots=True)
@@ -18,14 +18,14 @@ class Module(ABC):
     _binary_args = False
     symbol: ClassVar[str | None] = None
 
-    inputs: tuple[BaseVariable, ...]
-    outputs: tuple[BaseVariable, ...]
+    inputs: tuple[Variable, ...]
+    outputs: tuple[Variable, ...]
     axis: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.inputs, tuple) or not isinstance(self.outputs, tuple):
             raise TypeError("inputs and outputs must be tuples")
-        if not all(isinstance(v, BaseVariable) for v in (*self.inputs, *self.outputs)):
+        if not all(isinstance(v, Variable) for v in (*self.inputs, *self.outputs)):
             raise TypeError("module ports must reference variables")
         if len({id(v) for v in self.outputs}) != len(self.outputs):
             raise ValueError("duplicate output variable")
@@ -81,12 +81,12 @@ class Add(Module):
     symbol = "+"
 
     def __init__(
-        self, left: BaseVariable, right: BaseVariable, output: BaseVariable,
+        self, left: Variable, right: Variable, output: Variable,
     ) -> None:
         super().__init__((left, right), (output,))
 
     def infer(self) -> None:
-        self.set_output(0, broadcast_shape(*BaseVariable.input_shapes(*self.inputs)))
+        self.set_output(0, broadcast_shape(*Variable.input_shapes(*self.inputs)))
 
 
 class Sub(Module):
@@ -95,12 +95,12 @@ class Sub(Module):
     symbol = "-"
 
     def __init__(
-        self, left: BaseVariable, right: BaseVariable, output: BaseVariable,
+        self, left: Variable, right: Variable, output: Variable,
     ) -> None:
         super().__init__((left, right), (output,))
 
     def infer(self) -> None:
-        self.set_output(0, broadcast_shape(*BaseVariable.input_shapes(*self.inputs)))
+        self.set_output(0, broadcast_shape(*Variable.input_shapes(*self.inputs)))
 
 
 class Mul(Module):
@@ -109,12 +109,12 @@ class Mul(Module):
     symbol = "*"
 
     def __init__(
-        self, left: BaseVariable, right: BaseVariable, output: BaseVariable,
+        self, left: Variable, right: Variable, output: Variable,
     ) -> None:
         super().__init__((left, right), (output,))
 
     def infer(self) -> None:
-        self.set_output(0, broadcast_shape(*BaseVariable.input_shapes(*self.inputs)))
+        self.set_output(0, broadcast_shape(*Variable.input_shapes(*self.inputs)))
 
 
 class Div(Module):
@@ -123,19 +123,19 @@ class Div(Module):
     symbol = "/"
 
     def __init__(
-        self, left: BaseVariable, right: BaseVariable, output: BaseVariable,
+        self, left: Variable, right: Variable, output: Variable,
     ) -> None:
         super().__init__((left, right), (output,))
 
     def infer(self) -> None:
-        self.set_output(0, broadcast_shape(*BaseVariable.input_shapes(*self.inputs)))
+        self.set_output(0, broadcast_shape(*Variable.input_shapes(*self.inputs)))
 
 
 class Concat(Module):
     ports = (None, 1)
 
     def __init__(
-        self, inputs: tuple[BaseVariable, ...], output: BaseVariable, axis: int | None = None,
+        self, inputs: tuple[Variable, ...], output: Variable, axis: int | None = None,
     ):
         super().__init__(inputs, (output,), axis)
 
@@ -145,7 +145,7 @@ class Concat(Module):
         return cls(inputs, output, axis)
 
     def infer(self) -> None:
-        first, *others = BaseVariable.input_shapes(*self.inputs)
+        first, *others = Variable.input_shapes(*self.inputs)
         axis = self.inputs[0].normalize_axis(self.axis)
         dim = first[axis]
         for shape in others:
@@ -161,7 +161,7 @@ class Split(Module):
     ports = (1, None)
 
     def __init__(
-        self, source: BaseVariable, outputs: tuple[BaseVariable, ...], axis: int | None = None,
+        self, source: Variable, outputs: tuple[Variable, ...], axis: int | None = None,
     ):
         super().__init__((source,), outputs, axis)
 

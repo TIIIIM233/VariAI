@@ -11,7 +11,7 @@ from types import MappingProxyType
 from ._util import as_mapping, check_identifier, fields
 from .module import Module
 from .serialize import module_from_dict, module_to_dict
-from .variable import BaseVariable, Variable
+from .variable import Variable
 
 
 class BaseGraph(ABC):
@@ -23,7 +23,7 @@ class BaseGraph(ABC):
 
     def __init__(self, *args, defer_inference: bool = False, **kwargs):
         modules = as_mapping(self.build(*args, **kwargs), "modules")
-        variables: dict[str, BaseVariable] = {}
+        variables: dict[str, Variable] = {}
         writers: dict[str, str] = {}
         reads: dict[str, set[str]] = {}
         for name, node in modules.items():
@@ -69,24 +69,24 @@ class BaseGraph(ABC):
         for module in self.steps:
             module.infer()
 
-    def _local(self, nested: bool) -> Mapping[str, BaseVariable]:
+    def _local(self, nested: bool) -> Mapping[str, Variable]:
         if not nested:
             return self.variables
         return {k: v for k, v in self.variables.items() if k not in self.inputs and k not in self.outputs}
 
-    def to_dict(self, *, snapshot: bool = False) -> dict[str, object]:
+    def to_dict(self) -> dict[str, object]:
         """Store each variable once, at the outermost scope where it is visible."""
-        return {"version": 1, **self._body(snapshot, nested=False)}
+        return {"version": 1, **self._body(nested=False)}
 
-    def _body(self, snapshot: bool, *, nested: bool) -> dict[str, object]:
+    def _body(self, *, nested: bool) -> dict[str, object]:
         variables = {}
         for name, var in self._local(nested).items():
-            spec = var.to_dict(include_data=snapshot or name in self.inputs)
+            spec = var.to_dict()
             if spec.pop("name") != name:
                 raise ValueError(f"rebuild graph after renaming {name!r}")
             variables[name] = spec
         modules = {
-            name: node._body(snapshot, nested=True) if isinstance(node, BaseGraph) else module_to_dict(node)
+            name: node._body(nested=True) if isinstance(node, BaseGraph) else module_to_dict(node)
             for name, node in self.modules.items()
         }
         return {"variables": variables, "modules": modules}
@@ -94,17 +94,14 @@ class BaseGraph(ABC):
     @staticmethod
     def from_dict(
         data: Mapping[str, object], *, custom_modules: Collection[type[Module]] = (),
-        variable_cls: type[BaseVariable] = Variable,
     ) -> Graph:
         """Rebuild graphs structurally; only explicitly supplied custom classes can run."""
-        if not isinstance(variable_cls, type) or not issubclass(variable_cls, BaseVariable):
-            raise TypeError("variable_cls must inherit BaseVariable")
         data = fields(data, {"version", "variables", "modules"})
         if type(data["version"]) is not int or data["version"] != 1:
             raise ValueError("unsupported graph version")
 
         def restore(
-            body: Mapping[str, object], outer: ChainMap[str, BaseVariable] | None = None,
+            body: Mapping[str, object], outer: ChainMap[str, Variable] | None = None,
         ) -> Graph:
             specs = as_mapping(body["variables"], "variables")
             scope = ChainMap() if outer is None else outer.new_child()
@@ -112,7 +109,7 @@ class BaseGraph(ABC):
                 spec = as_mapping(spec, "variable")
                 if "name" in spec:
                     raise ValueError("variable names are defined by their keys")
-                scope[name] = variable_cls.from_dict({"name": name, **spec})
+                scope[name] = Variable.from_dict({"name": name, **spec})
             nodes = {}
             for name, node in as_mapping(body["modules"], "modules").items():
                 node = as_mapping(node, "module")

@@ -1,10 +1,10 @@
 # VariAI
 
-VariAI 用 Python 标准库描述模型结构并推导形状。**数据只存在 `Variable.data` 中**，作为样例用于校验尺寸；模块不读取数据，也不写回任何计算结果。
+VariAI 用 Python 标准库描述模型结构并推导形状。**变量只有名称、类型和形状**；模块不读取数据，也不做任何计算。
 
 ## 变量、模块和图的分工
 
-- `Variable` 保存名称、数据、类型和形状。
+- `Variable` 只有名称、类型和符号形状。
 - `Module` 是不可再拆的算子。`Add`、`Sub`、`Mul`、`Div`、`Concat` 和 `Split` 都直接继承它，各自只回答一个问题：输出应有什么形状。
 - `Graph` 只组合已有模块或子图。`graph.modules` 保存当前层的节点，`graph.steps` 是按依赖顺序展开的所有叶子模块。
 
@@ -81,8 +81,8 @@ python -m unittest discover -s tests -v
 ```python
 from vari_ai import Concat, Graph, Mul, Variable
 
-x = Variable("x", "float32", ("B", "N"), [[1, 2, 3], [4, 5, 6]])
-gain = Variable("gain", "float32", data=2)
+x = Variable("x", "float32", ("B", "N"))
+gain = Variable("gain", "float32")
 scaled = Variable("scaled", "float32")
 y = Variable("y", "float32")
 
@@ -93,14 +93,11 @@ graph = Graph({
 
 assert y.shape == ("B", "2 * N")    # 构图时推导，无需数据
 assert y.resolve_shape({"N": 3}) == ("B", 6)
-assert y.data is None               # 输出变量不带样例数据
-assert x.data_shape == (2, 3)
 ```
 
 - `x` 被两个模块读取，`scaled` 既是一个模块的输出也是另一个模块的输入。图中同名变量必须是同一对象，最多有一个写入者，不允许环。
 - `graph.inputs` 是没有写入者的变量（包括参数 `gain`）。改动输入形状后调用 `graph.infer()` 重新推导，原有的 `y` 引用仍然有效。
 - `y.resolve_shape({"N": 3})` 代入符号得到具体尺寸，不改写变量的符号形状。
-- `x.visualize()` 返回 SVG 文本，用于查看样例数据。矩阵显示数值和颜色，高维数据预览第一个二维切片，默认最多显示 12 行、12 列。
 
 ## 自定义变量、模块与子图
 
@@ -108,7 +105,6 @@ assert x.data_shape == (2, 3)
 
 | 继承 | 用户实现 | 基类负责 |
 | --- | --- | --- |
-| `BaseVariable` | `data_shape` 属性 | 校验、形状绑定和 JSON 读写 |
 | `Module` | `infer()` | 端口校验、输出更新；JSON 由 `serialize` 负责 |
 | `BaseGraph` | `build()` 返回节点字典 | 变量共享、依赖排序、嵌套和 JSON 读写 |
 
@@ -140,7 +136,7 @@ class SquaredRowSum(BaseGraph):
         }
 
 
-x = Variable("x", "float32", ("B", "N"), [[1, 2], [3, 4]])
+x = Variable("x", "float32", ("B", "N"))
 y = Variable("y", "float32")
 out = Variable("out", "float32")
 custom_graph = Graph({
@@ -163,7 +159,7 @@ assert edited.outputs["out"].shape == ("B",)
 
 ## 符号形状
 
-`shape` 保存推导公式，`data_shape` 从当前样例数据读取实际尺寸。推导只做符号运算，不把某次样例的尺寸写死进公式。
+`shape` 保存推导公式。推导只做符号运算，不把某次具体尺寸写死进公式。
 
 ```python
 from vari_ai import resolve_dim, resolve_shape
@@ -190,6 +186,6 @@ edited = Graph.from_dict(json.loads(json.dumps(doc)))
 assert edited.variables["y"].shape == ("2 * B", "N")
 ```
 
-`to_dict()` 默认保留输入样例，省略推导出的中间结果；`to_dict(snapshot=True)` 连同样例数据一起保存。`from_dict()` 按名称恢复共享引用并重新推导形状。编辑时修改源变量或连接，不要手改推导结果。
+`to_dict()` 只保存名称、类型和形状，不保存任何数据。`from_dict()` 按名称恢复共享引用并重新推导形状。编辑时修改源变量或连接，不要手改推导结果。
 
 `Concat((x, y), z, axis=1)` 沿指定轴拼接，`Split(z, (a, b), axis=1)` 沿指定轴等分。这两个操作不接受广播。

@@ -1,8 +1,8 @@
 {
   "version": 1,
   "variables": {
-    "x": {"dtype": "float32", "shape": ["B", "N"], "data": [[1, 2, 3], [4, 5, 6]]},
-    "gain": {"dtype": "float32", "shape": [], "data": 2},
+    "x": {"dtype": "float32", "shape": ["B", "N"]},
+    "gain": {"dtype": "float32", "shape": []},
     "scaled": {"dtype": "float32", "shape": ["B", "N"]},
     "y": {"dtype": "float32", "shape": ["B", "2 * N"]}
   },

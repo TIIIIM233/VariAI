@@ -1,73 +1,36 @@
-"""Mutable variables own both the symbolic description and the sample data."""
+"""A variable is a name, a dtype and a symbolic shape."""
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
-from collections.abc import Iterable, Mapping
-from copy import deepcopy
+from collections.abc import Mapping
 from dataclasses import dataclass
-from math import isfinite
 from typing import Self
 
 from ._util import as_sequence, check_identifier, fields
 from .shape import Shape, resolve_shape
 
-Number = int | float
-Data = Number | list["Data"]
-
-
-def _data_shape(data: Data) -> tuple[int, ...]:
-    if isinstance(data, list):
-        if not data:
-            return (0,)
-        items = iter(data)
-        child = _data_shape(next(items))
-        if any(_data_shape(item) != child for item in items):
-            raise ValueError("ragged data: all items must have the same shape")
-        return (len(data), *child)
-    _number(data)
-    return ()
-
-
-def _number(value: Number) -> Number:
-    if type(value) not in (int, float):
-        raise TypeError("a scalar must be an int or float")
-    if isinstance(value, float) and not isfinite(value):
-        raise ValueError("sample data must be finite")
-    return value
-
 
 @dataclass(slots=True)
-class BaseVariable(ABC):
-    """A symbolic shape survives changes of the concrete data between runs."""
+class Variable:
+    """Two modules share one object; updating it updates every reader."""
 
     name: str
     dtype: str
     shape: Shape = ()
-    data: Data | None = None
 
     def __post_init__(self) -> None:
-        self.validate()
-
-    def validate(self) -> None:
         check_identifier(self.name, "variable name")
         check_identifier(self.dtype, "dtype")
-        if self.data is None:
-            self.resolve_shape()
-        else:
-            self.bind_shapes((self,), partial=True)
+        self.resolve_shape()
 
     def resolve_shape(self, symbols: Mapping[str, int] | None = None) -> Shape:
         """Resolve known dimensions without specializing the stored formula."""
         return resolve_shape(self.shape, symbols)
 
     def set_spec(self, shape: Shape, dtype: str) -> None:
-        """Keep the same variable, dropping data only when its contract changes."""
+        """Update this object so every reader keeps the same reference."""
         check_identifier(dtype, "dtype")
-        shape = resolve_shape(shape)
-        if (self.dtype, self.shape) != (dtype, shape):
-            self.data = None
-            self.dtype, self.shape = dtype, shape
+        self.dtype, self.shape = dtype, resolve_shape(shape)
 
     def normalize_axis(self, axis: int | None) -> int:
         axis = 0 if axis is None else axis
@@ -79,84 +42,20 @@ class BaseVariable(ABC):
         return axis % rank
 
     @staticmethod
-    def input_shapes(*inputs: BaseVariable) -> tuple[Shape, ...]:
+    def input_shapes(*inputs: Variable) -> tuple[Shape, ...]:
         if not inputs:
             raise ValueError("at least one input is required")
-        if not all(isinstance(x, BaseVariable) for x in inputs):
+        if not all(isinstance(x, Variable) for x in inputs):
             raise TypeError("inputs must be variables")
         if any(x.dtype != inputs[0].dtype for x in inputs):
             raise ValueError("input dtypes must be equal")
         return tuple(x.resolve_shape() for x in inputs)
 
-    def visualize(self, *, limit: int = 12) -> str:
-        from .visualize import visualize
-
-        return visualize(self, limit=limit)
-
-    @property
-    @abstractmethod
-    def data_shape(self) -> tuple[int, ...] | None:
-        """Return the shape of the current data, or None when not populated."""
-
-    def to_dict(self, *, include_data: bool = True) -> dict[str, object]:
-        self.validate()
-        result = {"name": self.name, "dtype": self.dtype, "shape": list(self.shape)}
-        if include_data and self.data is not None:
-            result["data"] = deepcopy(self.data)
-        return result
+    def to_dict(self) -> dict[str, object]:
+        return {"name": self.name, "dtype": self.dtype, "shape": list(self.shape)}
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> Self:
-        data = fields(data, {"name", "dtype"}, ("shape", "data"))
+        data = fields(data, {"name", "dtype"}, ("shape",))
         shape = as_sequence(data.get("shape", ()), "shape")
-        return cls(data["name"], data["dtype"], shape, deepcopy(data.get("data")))
-
-    @staticmethod
-    def bind_shapes(
-        variables: Iterable[BaseVariable], symbols: Mapping[str, int] | None = None, *,
-        partial: bool = False,
-    ) -> dict[str, int]:
-        """Bind bare names across variables first, then check compound dimensions."""
-        sizes = dict(symbols or {})
-        checks = []
-        for var in variables:
-            actual = var.data_shape
-            if actual is None:
-                raise ValueError(f"{var.name}: missing data")
-            shape = var.resolve_shape()
-            # Empty lists expose no axes after the first zero-length dimension.
-            if len(shape) != len(actual) and not (actual[-1:] == (0,) and len(actual) < len(shape)):
-                raise ValueError(f"{var.name}: expected shape {shape}, got {actual}")
-            for dim, size in zip(shape, actual):
-                if isinstance(dim, str) and dim.isidentifier():
-                    sizes.setdefault(dim, size)
-            checks.append((var.name, shape, actual))
-
-        for name, shape, actual in checks:
-            expected = resolve_shape(shape, sizes)
-            if not partial and any(isinstance(d, str) for d in expected[len(actual):]):
-                raise ValueError(f"{name}: unresolved dimension after empty axis in {expected}")
-            for dim, size in zip(expected, actual):
-                if isinstance(dim, str):
-                    if not partial:
-                        raise ValueError(f"{name}: unresolved dimension {dim!r}")
-                elif dim != size:
-                    raise ValueError(f"{name}: expected shape {expected}, got {actual}")
-        return sizes
-
-
-class Variable(BaseVariable):
-    """Default storage: numbers and rectangular nested Python lists."""
-
-    __slots__ = ()
-
-    @property
-    def data_shape(self) -> tuple[int, ...] | None:
-        if self.data is None:
-            return None
-        actual = _data_shape(self.data)
-        if actual[-1:] == (0,) and len(actual) < len(self.shape):
-            tail = self.resolve_shape()[len(actual):]
-            if all(isinstance(d, int) for d in tail):
-                return actual + tail
-        return actual
+        return cls(data["name"], data["dtype"], shape)

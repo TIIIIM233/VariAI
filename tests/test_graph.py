@@ -46,12 +46,11 @@ class GraphTests(unittest.TestCase):
         self.assertEqual(y.shape, ("B", 10))
         self.assertIs(graph.variables["y"], y)
 
-    def test_model_and_snapshot(self) -> None:
+    def test_model_roundtrip(self) -> None:
         graph = Graph.from_dict(example())
         self.assertEqual(graph.to_dict(), example())
-        snapshot = graph.to_dict(snapshot=True)
-        restored = Graph.from_dict(json.loads(json.dumps(snapshot)))
-        self.assertEqual(restored.to_dict(snapshot=True), snapshot)
+        restored = Graph.from_dict(json.loads(json.dumps(graph.to_dict())))
+        self.assertEqual(restored.to_dict(), graph.to_dict())
 
     def test_bad_edits_are_rejected(self) -> None:
         for change in [{"op": "import"}, {"inputs": ["x", "typo"]}, {"axes": 1},

@@ -6,7 +6,7 @@ from collections.abc import Collection, Mapping
 
 from ._util import as_sequence, fields
 from .module import Add, Concat, Div, Module, Mul, Split, Sub
-from .variable import BaseVariable
+from .variable import Variable
 
 _BUILTINS = {cls.__name__.lower(): cls for cls in (Add, Sub, Mul, Div, Concat, Split)}
 
@@ -25,14 +25,14 @@ def module_to_dict(module: Module) -> dict[str, object]:
 
 
 def module_from_dict(
-    data: Mapping[str, object], variables: Mapping[str, BaseVariable], *,
+    data: Mapping[str, object], variables: Mapping[str, Variable], *,
     custom_modules: Collection[type[Module]] = (),
 ) -> Module:
     """Resolve a stored operation to a class and rebuild its ports."""
     key = "custom" if "custom" in data else "op"
     data = fields(data, {key, "inputs", "outputs"}, ("axis",))
 
-    def ports(name: str) -> tuple[BaseVariable, ...]:
+    def ports(name: str) -> tuple[Variable, ...]:
         names = as_sequence(data[name], name)
         for variable in names:
             if not isinstance(variable, str) or variable not in variables:

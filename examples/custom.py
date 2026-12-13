@@ -23,7 +23,7 @@ class SquaredRowSum(BaseGraph):
 
 
 if __name__ == "__main__":
-    x = Variable("x", "float32", ("B", "N"), [[1, 2], [3, 4]])
+    x = Variable("x", "float32", ("B", "N"))
     y = Variable("y", "float32")
     out = Variable("out", "float32")
     graph = Graph({
