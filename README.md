@@ -47,7 +47,6 @@ src/vari_ai/
   variable.py   变量
   module.py     模块基类
   graph.py      子模块图基础类
-  dtype.py      输出 dtype 工具（保留给运算符重写）
 tests/
 ```
 

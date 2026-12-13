@@ -33,6 +33,10 @@ class Graph:
             for port in module.inputs:
                 if (node_id, port.name) not in self.edges:
                     raise ValueError(f"unconnected input: {node_id}.{port.name}")
+        ports = {
+            node_id: ({v.name for v in module.inputs}, {v.name for v in module.outputs})
+            for node_id, module in self.nodes.items()
+        }
         for (dst_id, dst_port), (src_id, src_port) in self.edges.items():
             if dst_id != OUTPUT and dst_id not in self.nodes:
                 raise ValueError(f"unknown edge target: {dst_id}")
@@ -40,9 +44,9 @@ class Graph:
                 raise ValueError(f"unknown edge source: {src_id}")
             if dst_id == INPUT or src_id == OUTPUT:
                 raise ValueError("invalid boundary direction")
-            if dst_id in self.nodes and dst_port not in {v.name for v in self.nodes[dst_id].inputs}:
+            if dst_id in ports and dst_port not in ports[dst_id][0]:
                 raise ValueError(f"unknown input port: {dst_id}.{dst_port}")
-            if src_id in self.nodes and src_port not in {v.name for v in self.nodes[src_id].outputs}:
+            if src_id in ports and src_port not in ports[src_id][1]:
                 raise ValueError(f"unknown output port: {src_id}.{src_port}")
         self.topological_order()
 
@@ -98,20 +102,16 @@ class Graph:
     def execute(self, values: Mapping[str, Variable]) -> dict[str, Variable]:
         self.validate()
         local = dict(values)
+        def get(node_id: str, port: str) -> Variable:
+            return local[port] if node_id == INPUT else local[(node_id, port)]
         for node_id in self.topological_order():
             module = self.nodes[node_id]
-            args = []
-            for port in module.inputs:
-                src_id, src_port = self.edges[(node_id, port.name)]
-                if src_id == INPUT:
-                    args.append(local[src_port])
-                else:
-                    args.append(local[(src_id, src_port)])
+            args = [get(*self.edges[(node_id, port.name)]) for port in module.inputs]
             outputs = module(*args)
             for port in module.outputs:
                 local[(node_id, port.name)] = outputs[port.name]
-        result: dict[str, Variable] = {}
-        for (dst_id, dst_port), (src_id, src_port) in self.edges.items():
-            if dst_id == OUTPUT:
-                result[dst_port] = local[src_port] if src_id == INPUT else local[(src_id, src_port)]
-        return result
+        return {
+            dst_port: get(src_id, src_port)
+            for (dst_id, dst_port), (src_id, src_port) in self.edges.items()
+            if dst_id == OUTPUT
+        }
