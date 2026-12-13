@@ -31,6 +31,14 @@ class Module(ABC):
     def arity(self) -> int:
         return len(self.inputs)
 
+    def _variables(self) -> dict[str, Variable]:
+        if not hasattr(self, "_port_vars"):
+            self._port_vars = {
+                var.name: Variable(var.name, var.dtype, var.shape)
+                for var in (*self.inputs, *self.outputs)
+            }
+        return self._port_vars
+
     def __call__(self, *inputs: Variable) -> dict[str, Variable]:
         if len(inputs) != self.arity:
             raise TypeError(f"{self.name} expects {self.arity} inputs, got {len(inputs)}")
@@ -57,7 +65,12 @@ class Module(ABC):
                 if name in known:
                     bind_variable(known[name], value)
                 else:
-                    known[name] = value
+                    target = self._variables().get(name)
+                    if target is None:
+                        known[name] = value
+                    else:
+                        bind_variable(target, value)
+                        known[name] = target
             return known
         inferred = self.infer([known[port.name] for port in self.inputs])
         if set(inferred) != output_names:
@@ -67,7 +80,9 @@ class Module(ABC):
             if port.name in known:
                 bind_variable(known[port.name], inferred[port.name])
             else:
-                result[port.name] = inferred[port.name]
+                target = self._variables()[port.name]
+                bind_variable(target, inferred[port.name])
+                result[port.name] = target
         return result
 
     def infer_partial(self, known: Mapping[str, Variable]) -> dict[str, Variable]:
