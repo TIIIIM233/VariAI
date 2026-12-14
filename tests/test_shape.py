@@ -31,7 +31,7 @@ class ResolveTests(unittest.TestCase):
         self.assertEqual(resolve_dim(canonical, {"N": 3, "M": 2}), 1)
         self.assertEqual(resolve_dim("2 - N % M", {"N": 5, "M": 3}), 0)
         self.assertEqual(resolve_dim("2 - 2 * (N // M)"), "-2 * (N // M) + 2")
-        self.assertEqual(resolve_dim("2 + -1 * (N + M)"), "-(N + M) + 2")
+        self.assertEqual(resolve_dim("2 + -1 * (N + M)"), "-(M + N) + 2")
         self.assertEqual(resolve_dim("2 + -1 * (N + M)", {"N": 1, "M": 1}), 0)
 
     def test_broadcast_and_global_limits(self):
@@ -99,3 +99,31 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual(resolve_dim("broadcast(B, 1)"), "B")
         with self.assertRaises(ShapeError):
             resolve_dim("broadcast(B, M)", {"B": 2, "M": 3})
+
+
+class CommutativeCanonicalTests(unittest.TestCase):
+    """R19: commutative operands fold in one order, so equal shapes render alike."""
+
+    def test_addition_folds_its_terms_in_one_order(self):
+        self.assertEqual(resolve_dim("N + M"), resolve_dim("M + N"))
+        self.assertEqual(resolve_dim("N + M"), "M + N")
+        self.assertEqual(resolve_dim("2 + N + M"), resolve_dim("M + 2 + N"))
+
+    def test_multiplication_folds_its_factors_in_one_order(self):
+        self.assertEqual(resolve_dim("N * M"), resolve_dim("M * N"))
+        self.assertEqual(resolve_dim("N * M"), "M * N")
+        self.assertEqual(resolve_dim("2 * (N + M)"),
+                         resolve_dim("2 * (M + N)"))
+
+    def test_broadcast_arguments_fold_and_dedupe_in_one_order(self):
+        self.assertEqual(resolve_dim("broadcast(B, M)"),
+                         resolve_dim("broadcast(M, B)"))
+        self.assertEqual(resolve_dim("broadcast(M, B)"), "broadcast(B, M)")
+        self.assertEqual(resolve_dim("broadcast(N + M, B)"),
+                         resolve_dim("broadcast(B, N + M)"))
+
+    def test_nested_expressions_canonicalise_bottom_up(self):
+        self.assertEqual(resolve_dim("(N + M) // 2"),
+                         resolve_dim("(M + N) // 2"))
+        self.assertEqual(resolve_dim("2 - (N + M)"),
+                         resolve_dim("2 - (M + N)"))

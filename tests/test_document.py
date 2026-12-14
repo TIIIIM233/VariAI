@@ -9,6 +9,7 @@ from unittest import mock
 from vari_ai import solver
 from vari_ai.document import Document
 from vari_ai.errors import DocumentError, SolverMissing, Unsolved
+from vari_ai.module import Module
 
 MODEL = {
     "version": 2,
@@ -152,6 +153,61 @@ NESTED_UNWIRED = {
         },
     },
 }
+
+
+REORDERED_SUM = {
+    "version": 2,
+    "variables": {
+        "a": {"dtype": "float32", "shape": ["N"]},
+        "b": {"dtype": "float32", "shape": ["M"]},
+        "y": {"dtype": "float32", "shape": ["M + N"]},
+    },
+    "modules": {
+        "join": {"op": "concat", "inputs": ["a", "b"], "outputs": ["y"], "axis": 0}
+    },
+}
+
+REORDERED_BROADCAST = {
+    "version": 2,
+    "variables": {
+        "a": {"dtype": "float32", "shape": ["B"]},
+        "b": {"dtype": "float32", "shape": ["M"]},
+        "y": {"dtype": "float32", "shape": ["broadcast(M, B)"]},
+    },
+    "modules": {"scale": {"op": "mul", "inputs": ["a", "b"], "outputs": ["y"]}},
+}
+
+SHADOWED_BOUNDARY = {
+    "version": 2,
+    "variables": {
+        "x": {"dtype": "float32", "shape": [2]},
+        "y": {"dtype": "float32"},
+    },
+    "modules": {
+        "block": {
+            "variables": {"x": {"dtype": "float32"}},
+            "modules": {
+                "double": {"op": "add", "inputs": ["x", "x"], "outputs": ["y"]}
+            },
+        },
+    },
+}
+
+DECLARED_AND_WIRED = {
+    "version": 2,
+    "variables": {
+        "x": {"dtype": "float32", "shape": [2]},
+        "y": {"dtype": "float32"},
+    },
+    "modules": {"m": {"op": "add", "inputs": ["x", "x"], "outputs": ["y"]}},
+}
+
+
+class RejectAll(Module):
+    """A user module whose infer() leaks a plain ValueError (C1 regression)."""
+
+    def infer(self) -> None:
+        raise ValueError("自定义模块拒绝推导")
 
 
 class DocumentTests(unittest.TestCase):
@@ -410,6 +466,113 @@ class SolverIntegrationTests(unittest.TestCase):
                 Document.load(json.dumps(SOLVED))
         self.assertEqual(ctx.exception.issues[0]["path"], "variables.y")
         self.assertEqual(ctx.exception.issues[0]["code"], "solver-missing")
+
+
+class InferenceLeakTests(unittest.TestCase):
+    """C1: no raw ValueError/IndexError may escape Document.load."""
+
+    @staticmethod
+    def _concat(axis=None, shapes=None):
+        variables = {}
+        for name in ("x", "y", "z"):
+            body = {"dtype": "float32"}
+            if name in (shapes or {}):
+                body["shape"] = (shapes or {})[name]
+            variables[name] = body
+        module = {"op": "concat", "inputs": ["x", "y"], "outputs": ["z"]}
+        if axis is not None:
+            module["axis"] = axis
+        return {"version": 2, "variables": variables, "modules": {"join": module}}
+
+    def test_unshaped_concat_with_an_axis_is_a_located_shape_issue(self):
+        with self.assertRaises(DocumentError) as ctx:
+            Document.load(json.dumps(self._concat(axis=1)))
+        self.assertEqual(ctx.exception.issues[0]["path"], "modules.join")
+        self.assertEqual(ctx.exception.issues[0]["code"], "shape")
+
+    def test_unshaped_concat_without_an_axis_is_a_located_shape_issue(self):
+        with self.assertRaises(DocumentError) as ctx:
+            Document.load(json.dumps(self._concat()))
+        self.assertEqual(ctx.exception.issues[0]["path"], "modules.join")
+        self.assertEqual(ctx.exception.issues[0]["code"], "shape")
+
+    def test_unshaped_split_is_a_located_shape_issue(self):
+        payload = {
+            "version": 2,
+            "variables": {
+                "s": {"dtype": "float32"},
+                "a": {"dtype": "float32"},
+                "b": {"dtype": "float32"},
+            },
+            "modules": {
+                "split": {"op": "split", "inputs": ["s"], "outputs": ["a", "b"]}
+            },
+        }
+        with self.assertRaises(DocumentError) as ctx:
+            Document.load(json.dumps(payload))
+        self.assertEqual(ctx.exception.issues[0]["path"], "modules.split")
+        self.assertEqual(ctx.exception.issues[0]["code"], "shape")
+
+    def test_out_of_range_concat_axis_is_a_located_shape_issue(self):
+        payload = self._concat(axis=5, shapes={"x": [2, 3], "y": [2, 3]})
+        with self.assertRaises(DocumentError) as ctx:
+            Document.load(json.dumps(payload))
+        self.assertEqual(ctx.exception.issues[0]["path"], "modules.join")
+        self.assertEqual(ctx.exception.issues[0]["code"], "shape")
+
+    def test_custom_module_value_error_is_a_located_shape_issue(self):
+        payload = {
+            "version": 2,
+            "variables": {
+                "x": {"dtype": "float32"},
+                "y": {"dtype": "float32"},
+            },
+            "modules": {
+                "m": {"op": "RejectAll", "inputs": ["x"], "outputs": ["y"]}
+            },
+        }
+        with self.assertRaises(DocumentError) as ctx:
+            Document.load(json.dumps(payload))
+        self.assertEqual(ctx.exception.issues[0]["path"], "modules.m")
+        self.assertEqual(ctx.exception.issues[0]["code"], "shape")
+
+
+class CommutativeConflictTests(unittest.TestCase):
+    """I1: reordered but algebraically equal pins are not conflicts."""
+
+    def test_reordered_pins_do_not_conflict_without_solving(self):
+        cases = (
+            (REORDERED_SUM, ("M + N",)),
+            (REORDERED_BROADCAST, ("broadcast(B, M)",)),
+        )
+        for payload, expected in cases:
+            with self.subTest(expected=expected):
+                doc = Document.load(json.dumps(payload))
+                self.assertEqual(doc.shapes()["y"], expected)
+                self.assertEqual(Document.load(doc.dump()).dump(), doc.dump())
+
+    def test_reordered_pins_load_with_solving_enabled(self):
+        doc = Document.load(json.dumps({**REORDERED_SUM, "solve": True}))
+        self.assertTrue(doc.solve)
+        self.assertEqual(doc.shapes()["y"], ("M + N",))
+
+
+class DeclarationCollisionTests(unittest.TestCase):
+    """I3: a declaration can never be silently dropped by a wiring collision."""
+
+    def test_duplicate_declaration_and_wiring_is_rejected(self):
+        with self.assertRaises(DocumentError) as ctx:
+            Document.load(json.dumps(SHADOWED_BOUNDARY))
+        self.assertEqual(ctx.exception.issues[0]["path"], "variables.x")
+        self.assertEqual(ctx.exception.issues[0]["code"], "wire")
+
+    def test_declaration_survives_when_it_is_the_wired_object(self):
+        doc = Document.load(json.dumps(DECLARED_AND_WIRED))
+        body = json.loads(doc.dump())
+        self.assertEqual(
+            body["variables"]["x"], {"dtype": "float32", "shape": [2]}
+        )
+        self.assertEqual(Document.load(doc.dump()).dump(), doc.dump())
 
 
 if __name__ == "__main__":

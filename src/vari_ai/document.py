@@ -97,12 +97,15 @@ class Document:
         return json.dumps(data, ensure_ascii=False, indent=2)
 
     def shapes(self) -> dict[str, Shape]:
-        """Return the known shape of every root-scope variable.
+        """Return the current shape of every root-scope variable that has one.
 
-        A shape is known when inference filled one in or when the variable
-        was declared with one; a rank-0 ``()`` declaration is a known shape
-        too.  Declarations not yet wired into any node still count, so the
-        declare-first-wire-later flow keeps its shapes.
+        A shape counts as known when the variable was declared with one (a
+        rank-0 ``()`` declaration included) or when inference produced a
+        non-empty current shape; declarations not yet wired into any node
+        still count, so the declare-first-wire-later flow keeps its shapes.
+        This is deliberately a partial view: rank-0 placeholders that were
+        never declared are omitted, and so are variables that only exist
+        inside nested scopes.
         """
         detached = getattr(self.graph, "detached", {})
         variables = [*self.graph.variables.values(), *detached.values()]
@@ -155,9 +158,11 @@ class _ScopeLoader:
         # Only wiring failures are caught here; a TypeError from this point
         # on would be an internal bug, not a document problem.
         try:
-            return _ScopeGraph(nodes, local)
+            graph = _ScopeGraph(nodes, local)
         except (WireError, CycleError) as exc:
             raise _issue(_scope_path(prefix), exc.code, exc.message) from exc
+        _check_declaration_collision(local, graph, prefix)
+        return graph
 
     def _variables(self, raw: Any, prefix: str) -> dict[str, Variable]:
         """Create every variable declared in this scope; names live in keys."""
@@ -273,6 +278,11 @@ class _ScopeGraph(Graph):
     real document content even though no port references it.  It stays out
     of ``variables`` (which describes the wiring) and is re-emitted by
     ``_scope``, so dump never loses it and reload never invents it.
+
+    A declaration whose name already resolved to a *different* wired object
+    cannot be represented at all — v2 keeps one variable entry per name per
+    scope — so the loader rejects that collision instead of dropping the
+    declaration (see ``_check_declaration_collision``).
     """
 
     def __init__(
@@ -297,6 +307,31 @@ class _ScopeGraph(Graph):
         return scope
 
 
+def _check_declaration_collision(
+    declared: Mapping[str, Variable], graph: Graph, prefix: str
+) -> None:
+    """Reject a declaration that a different wired variable shadows.
+
+    The ``variables`` table of a scope is both where declarations live and
+    where module ports resolve names from.  When wiring resolved a name to a
+    different object — the only way is a nested scope declaring its own
+    boundary variable of that name — the document would hold two competing
+    variables for one entry, and re-emitting it would silently drop the
+    declaration.  The document error points at the declaration instead.
+    """
+    for name in sorted(declared):
+        variable = declared[name]
+        wired = graph.variables.get(name)
+        if wired is None or wired is variable:
+            continue
+        raise _issue(
+            f"{prefix}variables.{name}",
+            "wire",
+            f"变量 {name!r} 在同一作用域内既有声明又被接线到另一个变量对象: "
+            "声明会被静默丢弃，v2 无法同时表示两者",
+        )
+
+
 def _infer(graph: BaseGraph, paths: Mapping[int, str]) -> None:
     """Infer every leaf module once, locating any failure by its node name."""
     for module in graph.steps:
@@ -305,6 +340,10 @@ def _infer(graph: BaseGraph, paths: Mapping[int, str]) -> None:
         except VariError as exc:
             raise _issue(paths.get(id(module), ""), exc.code,
                          exc.message) from exc
+        except ValueError as exc:
+            # A user module may leak a plain ValueError; the document boundary
+            # still reports it as a located shape problem instead of crashing.
+            raise _issue(paths.get(id(module), ""), "shape", str(exc)) from exc
         except TypeError as exc:
             raise _issue(paths.get(id(module), ""), "type", str(exc)) from exc
 

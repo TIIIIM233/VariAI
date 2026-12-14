@@ -20,6 +20,7 @@ from .shape import Dim, Shape, broadcast_shape, resolve_dim
 from .variable import Variable
 
 _PORTS = ("inputs", "outputs")
+_RESERVED_CONFIG_FIELDS = frozenset({"op", *_PORTS})
 _REGISTRY: dict[str, type[Module]] = {}
 
 
@@ -49,6 +50,9 @@ class Module(ABC):
         _REGISTRY[key] = cls
 
     def __post_init__(self) -> None:
+        # The field schema is validated first: a config field that shadows the
+        # wire keys or the port fields would otherwise break serialisation.
+        _config_fields(type(self))
         for port in _PORTS:
             value = getattr(self, port)
             if not isinstance(value, tuple):
@@ -148,13 +152,21 @@ def _config_fields(cls: type[Module]) -> dict[str, dataclasses.Field[object]]:
     """Return configuration fields by name: every dataclass field but the ports.
 
     The dataclass fields are the single schema source for both ``to_dict`` and
-    ``from_dict``; there is deliberately no overridable hook here.
+    ``from_dict``; there is deliberately no overridable hook here.  Field names
+    that the wire format already owns (the op key and the port keys) are
+    rejected: a config field with one of those names could not round-trip.
     """
-    return {
-        field.name: field
-        for field in dataclasses.fields(cls)
-        if field.name not in _PORTS
-    }
+    fields: dict[str, dataclasses.Field[object]] = {}
+    for field in dataclasses.fields(cls):
+        base = Module.__dataclass_fields__.get(field.name)
+        if field.name in _PORTS and field is base:
+            continue
+        fields[field.name] = field
+    reserved = sorted(set(fields) & _RESERVED_CONFIG_FIELDS)
+    if reserved:
+        names = ", ".join(reserved)
+        raise WireError(f"模块配置字段不能使用保留名: {names}")
+    return fields
 
 
 def _resolve_ports(
@@ -282,6 +294,24 @@ def _validate_axis(axis: int | None) -> None:
         raise TypeMismatch(f"axis 必须是整数或 None，收到 {type(axis).__name__}")
 
 
+def _axis_for(variable: Variable, shape: Shape, axis: int | None) -> int:
+    """Normalise one axis, reporting every misuse as a ``ShapeError``.
+
+    A rank-0 shape is either a scalar or an input whose shape is still unknown;
+    neither has an axis to operate on, so ``normalize_axis`` must not be asked
+    to index one.  Its out-of-range ``ValueError`` is translated here so the
+    module boundary only ever raises ``VariError`` subclasses.
+    """
+    if not shape:
+        raise ShapeError(
+            f"变量 {variable.name!r} 的形状未知或为标量，无法确定 axis"
+        )
+    try:
+        return variable.normalize_axis(axis)
+    except ValueError as exc:
+        raise ShapeError(str(exc)) from exc
+
+
 def _axis_expression(node: Module) -> str:
     """Render ports by name, appending the ``axis`` field when it is set."""
     outputs = ", ".join(port.name for port in node.outputs)
@@ -330,7 +360,7 @@ class Concat(Module):
 
     def infer(self) -> None:
         first, *others = (port.resolve_shape() for port in self.inputs)
-        axis = self.inputs[0].normalize_axis(self.axis)
+        axis = _axis_for(self.inputs[0], first, self.axis)
         total = first[axis]
         for shape in others:
             self._check_compatible(first, shape, axis)
@@ -383,7 +413,7 @@ class Split(Module):
 
     def infer(self) -> None:
         shape = self.inputs[0].resolve_shape()
-        axis = self.inputs[0].normalize_axis(self.axis)
+        axis = _axis_for(self.inputs[0], shape, self.axis)
         width = self._width(shape[axis], len(self.outputs))
         piece = (*shape[:axis], width, *shape[axis + 1:])
         for index in range(len(self.outputs)):

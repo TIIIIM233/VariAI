@@ -69,6 +69,27 @@ class _Sum(_Expr):
 _Value = int | _Expr
 
 
+# --- canonical order -------------------------------------------------------
+
+
+def _order_key(value: _Value) -> tuple[int, int | str]:
+    """Give one operand a total, deterministic sort position.
+
+    Integers come first and sort numerically; expressions follow and sort by
+    their canonical rendering.  The key is derived only from the folded
+    structure, so it is stable across processes (unlike object hashes) and
+    makes commutative operands fold to one canonical spelling.
+    """
+    if isinstance(value, int):
+        return (0, value)
+    return (1, _render(value))
+
+
+def _canonical_order(values: tuple[_Expr, ...]) -> tuple[_Expr, ...]:
+    """Return the operands of a commutative operation in canonical order."""
+    return tuple(sorted(values, key=_order_key))
+
+
 # --- folding ---------------------------------------------------------------
 
 
@@ -82,6 +103,7 @@ def _product_parts(value: _Value) -> tuple[int, tuple[_Expr, ...]]:
 
 
 def _make_mul(coeff: int, factors: tuple[_Expr, ...]) -> _Value:
+    factors = _canonical_order(factors)
     if coeff == 0 or not factors:
         return coeff
     if coeff == 1 and len(factors) == 1:
@@ -113,6 +135,7 @@ def _to_sum(value: _Value) -> tuple[int, tuple[_Term, ...]]:
 
 
 def _make_sum(const: int, terms: tuple[_Term, ...]) -> _Value:
+    terms = tuple(sorted(terms, key=lambda term: _order_key(term.body)))
     if not terms:
         return const
     if const == 0 and len(terms) == 1 and terms[0].coeff == 1:
@@ -308,6 +331,7 @@ def _broadcast_dim(*dims: _Value) -> _Value:
             continue
         if dim not in distinct:
             distinct.append(dim)
+    distinct.sort(key=_order_key)
     if not distinct:
         return 1
     if len(distinct) == 1:

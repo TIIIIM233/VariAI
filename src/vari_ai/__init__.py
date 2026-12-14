@@ -4,6 +4,7 @@ from .document import Document
 from .errors import (
     Ambiguous,
     CycleError,
+    DocumentError,
     ShapeConflict,
     ShapeError,
     SolverMissing,
@@ -27,6 +28,7 @@ __all__ = [
     "CycleError",
     "Div",
     "Document",
+    "DocumentError",
     "Graph",
     "Module",
     "Mul",

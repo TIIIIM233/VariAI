@@ -284,7 +284,7 @@ class AxisModuleTests(unittest.TestCase):
         z = Variable("z", "float32")
         node = Concat((x, y), z, axis=1)
         node.infer()
-        self.assertEqual(z.shape, ("B", "N + M"))
+        self.assertEqual(z.shape, ("B", "M + N"))
         self.assertEqual(node.to_dict()["axis"], 1)
         self.assertEqual(node.to_dict()["op"], "concat")
 
@@ -343,7 +343,7 @@ class AxisModuleTests(unittest.TestCase):
         self.assertIs(rebuilt.outputs[0], z)
         self.assertEqual(rebuilt.axis, -1)
         rebuilt.infer()
-        self.assertEqual(z.shape, ("B", "N + M"))
+        self.assertEqual(z.shape, ("B", "M + N"))
 
         s = Variable("s", "float32", (2, 6))
         a, b = Variable("a", "float32"), Variable("b", "float32")
@@ -353,6 +353,67 @@ class AxisModuleTests(unittest.TestCase):
         self.assertEqual(restored.axis, -1)
         restored.infer()
         self.assertEqual((a.shape, b.shape), ((2, 3), (2, 3)))
+
+
+class AxisShapeGuardTests(unittest.TestCase):
+    """C1: axis misuse on unknown or out-of-range shapes is a ShapeError."""
+
+    def test_unknown_shape_never_leaks_value_or_index_errors(self):
+        builders = {
+            "concat with axis": lambda: Concat(
+                (v("x"), v("y")), v("z"), axis=1
+            ).infer(),
+            "concat without axis": lambda: Concat(
+                (v("x"), v("y")), v("z")
+            ).infer(),
+            "split without axis": lambda: Split(
+                v("s"), (v("a"), v("b"))
+            ).infer(),
+        }
+        for label, build in builders.items():
+            with self.subTest(label=label):
+                with self.assertRaises(ShapeError):
+                    build()
+
+    def test_out_of_range_axis_is_a_shape_error(self):
+        x = Variable("x", "float32", (2, 3))
+        y = Variable("y", "float32", (2, 3))
+        z = Variable("z", "float32")
+        with self.assertRaises(ShapeError):
+            Concat((x, y), z, axis=5).infer()
+        with self.assertRaises(ShapeError):
+            Concat((x, y), z, axis=-3).infer()
+        s = Variable("s", "float32", (2, 6))
+        a, b = Variable("a", "float32"), Variable("b", "float32")
+        with self.assertRaises(ShapeError):
+            Split(s, (a, b), axis=4).infer()
+
+
+class ReservedConfigFieldTests(unittest.TestCase):
+    """M3: config fields may not shadow the wire keys or the port fields."""
+
+    def test_op_field_is_refused(self):
+        @dataclass
+        class BadOp(Module):
+            op: str = "x"
+
+            def infer(self):
+                self.set_output(0, ())
+
+        with self.assertRaises(WireError):
+            BadOp((), ())
+
+    def test_port_field_is_refused(self):
+        @dataclass
+        class BadPorts(Module):
+            inputs: str = "x"
+            outputs: tuple = ()
+
+            def infer(self):
+                self.set_output(0, ())
+
+        with self.assertRaises(WireError):
+            BadPorts()
 
 
 if __name__ == "__main__":
