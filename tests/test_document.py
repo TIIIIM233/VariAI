@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import unittest
+from unittest import mock
 
+from vari_ai import solver
 from vari_ai.document import Document
-from vari_ai.errors import DocumentError
+from vari_ai.errors import DocumentError, SolverMissing, Unsolved
 
 MODEL = {
     "version": 2,
@@ -54,6 +56,67 @@ SHADOWED = {
                 "double": {"op": "add", "inputs": ["x", "x"], "outputs": ["inner"]},
             },
         },
+    },
+}
+
+SOLVED = {
+    "version": 2,
+    "solve": True,
+    "variables": {
+        "x": {"dtype": "float32", "shape": ["B", "2 * N"]},
+        "one": {"dtype": "float32"},
+        "y": {"dtype": "float32", "shape": ["B", 6]},
+    },
+    "modules": {"m": {"op": "mul", "inputs": ["x", "one"], "outputs": ["y"]}},
+}
+
+CONSISTENT = {
+    "version": 2,
+    "solve": True,
+    "variables": {
+        "x": {"dtype": "float32", "shape": ["B", 3]},
+        "one": {"dtype": "float32"},
+        "y": {"dtype": "float32", "shape": ["B", 3]},
+    },
+    "modules": {"m": {"op": "mul", "inputs": ["x", "one"], "outputs": ["y"]}},
+}
+
+UNWIRED_SOLVED = {
+    "version": 2,
+    "solve": True,
+    "variables": {
+        "x": {"dtype": "float32", "shape": ["B", "2 * N"]},
+        "one": {"dtype": "float32"},
+        "y": {"dtype": "float32", "shape": ["B", 6]},
+        "unwired": {"dtype": "float32", "shape": ["N"]},
+    },
+    "modules": {"m": {"op": "mul", "inputs": ["x", "one"], "outputs": ["y"]}},
+}
+
+AMBIGUOUS = {
+    "version": 2,
+    "solve": True,
+    "variables": {
+        "a": {"dtype": "float32", "shape": ["N"]},
+        "b": {"dtype": "float32", "shape": ["M"]},
+        "y": {"dtype": "float32", "shape": [10]},
+    },
+    "modules": {
+        "c": {"op": "concat", "inputs": ["a", "b"], "outputs": ["y"], "axis": 0}
+    },
+}
+
+CONTRADICTORY = {
+    "version": 2,
+    "solve": True,
+    "variables": {
+        "x": {"dtype": "float32", "shape": ["N"]},
+        "y": {"dtype": "float32", "shape": [3]},
+        "z": {"dtype": "float32", "shape": [4]},
+    },
+    "modules": {
+        "one": {"op": "add", "inputs": ["x", "x"], "outputs": ["y"]},
+        "two": {"op": "add", "inputs": ["x", "x"], "outputs": ["z"]},
     },
 }
 
@@ -288,6 +351,65 @@ class LocatedErrorTests(unittest.TestCase):
                     )
             self.assertEqual(ctx.exception.issues[0]["path"], path)
             self.assertEqual(ctx.exception.issues[0]["code"], "type")
+
+
+@unittest.skipUnless(solver.SOLVER_AVAILABLE, "需要 pip install vari_ai[solver]")
+class SolveDocumentTests(unittest.TestCase):
+    def test_conflict_becomes_an_equation(self) -> None:
+        doc = Document.load(json.dumps(SOLVED))
+        self.assertEqual(doc.shapes()["x"], ("B", 6))
+        self.assertEqual(doc.shapes()["y"], ("B", 6))
+
+    def test_solved_document_roundtrips(self) -> None:
+        doc = Document.load(json.dumps(SOLVED))
+        self.assertEqual(Document.load(doc.dump()).dump(), doc.dump())
+
+    def test_unwired_declaration_survives_solving(self) -> None:
+        doc = Document.load(json.dumps(UNWIRED_SOLVED))
+        self.assertEqual(doc.shapes()["unwired"], (3,))
+        body = json.loads(doc.dump())
+        self.assertEqual(
+            body["variables"]["unwired"],
+            {"dtype": "float32", "shape": [3]},
+        )
+        self.assertEqual(Document.load(doc.dump()).dump(), doc.dump())
+
+    def test_ambiguous_conflict_is_reported(self) -> None:
+        with self.assertRaises(DocumentError) as ctx:
+            Document.load(json.dumps(AMBIGUOUS))
+        self.assertEqual(ctx.exception.issues[0]["path"], "variables.y")
+        self.assertEqual(ctx.exception.issues[0]["code"], "ambiguous")
+
+    def test_unsolvable_conflict_is_reported(self) -> None:
+        with self.assertRaises(DocumentError) as ctx:
+            Document.load(json.dumps(CONTRADICTORY))
+        self.assertEqual(ctx.exception.issues[0]["path"], "variables.y")
+        self.assertEqual(ctx.exception.issues[0]["code"], "unsolved")
+
+
+class SolverIntegrationTests(unittest.TestCase):
+    def test_solve_without_conflict_never_runs_the_solver(self) -> None:
+        with mock.patch.object(
+            solver, "solve", side_effect=AssertionError("求解器不应被调用")
+        ):
+            doc = Document.load(json.dumps(CONSISTENT))
+        self.assertEqual(doc.shapes()["y"], ("B", 3))
+        self.assertTrue(json.loads(doc.dump())["solve"])
+
+    def test_unsolved_conflict_is_located(self) -> None:
+        with mock.patch.object(solver, "solve", side_effect=Unsolved("无解")):
+            with self.assertRaises(DocumentError) as ctx:
+                Document.load(json.dumps(SOLVED))
+        self.assertEqual(ctx.exception.issues[0]["path"], "variables.y")
+        self.assertEqual(ctx.exception.issues[0]["code"], "unsolved")
+
+    def test_missing_solver_is_located(self) -> None:
+        missing = SolverMissing("pip install vari_ai[solver]")
+        with mock.patch.object(solver, "solve", side_effect=missing):
+            with self.assertRaises(DocumentError) as ctx:
+                Document.load(json.dumps(SOLVED))
+        self.assertEqual(ctx.exception.issues[0]["path"], "variables.y")
+        self.assertEqual(ctx.exception.issues[0]["code"], "solver-missing")
 
 
 if __name__ == "__main__":

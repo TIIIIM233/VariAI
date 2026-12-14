@@ -14,13 +14,13 @@ from __future__ import annotations
 
 import json
 from collections import ChainMap
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 from .errors import CycleError, DocumentError, VariError, WireError
 from .graph import BaseGraph, Graph
 from .module import Module
-from .shape import Shape, resolve_dim
+from .shape import Shape, resolve_dim, resolve_shape
 from .variable import Variable
 
 _VERSION = 2
@@ -78,8 +78,12 @@ class Document:
         _infer(graph, paths)
         solve = payload.get("solve", False)
         conflicts = _conflicts(graph, "", nested=False)
-        if conflicts and not solve:
-            raise DocumentError(_summarise(conflicts), conflicts)
+        if conflicts:
+            if not solve:
+                raise DocumentError(_summarise(conflicts), conflicts)
+            conflicts = _solve_conflicts(graph, paths)
+            if conflicts:
+                raise DocumentError(_summarise(conflicts), conflicts)
         return cls(graph, solve)
 
     def dump(self) -> str:
@@ -305,11 +309,10 @@ def _infer(graph: BaseGraph, paths: Mapping[int, str]) -> None:
             raise _issue(paths.get(id(module), ""), "type", str(exc)) from exc
 
 
-def _conflicts(
+def _conflict_pairs(
     graph: BaseGraph, prefix: str, *, nested: bool
-) -> list[_Issue]:
-    """Collect every declared-vs-inferred disagreement, most local first."""
-    issues: list[_Issue] = []
+) -> Iterator[tuple[str, str, Shape, Shape]]:
+    """Yield each declared-vs-inferred disagreement, most local first."""
     for name in sorted(graph.variables):
         variable = graph.variables[name]
         if nested and (name in graph.inputs or name in graph.outputs):
@@ -318,15 +321,89 @@ def _conflicts(
         if conflict is None:
             continue
         computed, declared = conflict
-        message = f"{name}: 推导得到 {computed}，固定为 {declared}"
-        issues.append({"path": f"{prefix}variables.{name}",
-                       "code": "shape-conflict", "message": message})
+        yield f"{prefix}variables.{name}", name, computed, declared
     for name in sorted(graph.modules):
         node = graph.modules[name]
         if isinstance(node, BaseGraph):
-            issues.extend(_conflicts(node, f"{prefix}modules.{name}.",
-                                     nested=True))
+            yield from _conflict_pairs(node, f"{prefix}modules.{name}.",
+                                       nested=True)
+
+
+def _conflicts(
+    graph: BaseGraph, prefix: str, *, nested: bool
+) -> list[_Issue]:
+    """Collect every declared-vs-inferred disagreement, most local first."""
+    issues: list[_Issue] = []
+    for path, name, computed, declared in _conflict_pairs(
+        graph, prefix, nested=nested
+    ):
+        message = f"{name}: 推导得到 {computed}，固定为 {declared}"
+        issues.append({"path": path, "code": "shape-conflict",
+                       "message": message})
     return issues
+
+
+def _solve_conflicts(
+    graph: BaseGraph, paths: Mapping[int, str]
+) -> list[_Issue]:
+    """Turn shape conflicts into equations, solve, and infer once more.
+
+    Each conflicting axis becomes one equation unless both sides already
+    agree.  The solved symbols specialise every declaration (wired or not),
+    then inference runs again; whatever still disagrees is returned.
+    """
+    pairs = list(_conflict_pairs(graph, "", nested=False))
+    equations = [
+        f"{axis} = {pinned}"
+        for _, _, computed, declared in pairs
+        for axis, pinned in zip(computed, declared)
+        if axis != pinned
+    ]
+    if not equations:
+        return _conflicts(graph, "", nested=False)
+    from . import solver
+
+    try:
+        bindings = solver.solve(equations)
+    except VariError as exc:
+        raise _issue(pairs[0][0], exc.code, exc.message) from exc
+
+    try:
+        _specialise_declarations(graph, bindings)
+    except VariError as exc:
+        # The solution puts a declaration outside the dimension domain.
+        raise _issue(pairs[0][0], "unsolved", exc.message) from exc
+    _infer(graph, paths)
+    return _conflicts(graph, "", nested=False)
+
+
+def _specialise_declarations(
+    graph: BaseGraph, bindings: Mapping[str, int]
+) -> None:
+    """Substitute solved symbols into every declaration in every scope."""
+    for variable in _variables_in(graph):
+        if variable.declared is None:
+            continue
+        declared = resolve_shape(variable.declared, bindings)
+        variable.declared = declared
+        variable.set_shape(declared)
+
+
+def _variables_in(graph: BaseGraph) -> list[Variable]:
+    """Every variable in this scope tree, including unwired declarations."""
+    seen: dict[int, Variable] = {}
+    pending = [graph]
+    while pending:
+        current = pending.pop()
+        for variable in current.variables.values():
+            seen.setdefault(id(variable), variable)
+        detached = getattr(current, "detached", {})
+        for variable in detached.values():
+            seen.setdefault(id(variable), variable)
+        for node in current.modules.values():
+            if isinstance(node, BaseGraph):
+                pending.append(node)
+    return list(seen.values())
 
 
 def _sorted_scope(scope: Mapping[str, Any]) -> dict[str, Any]:
