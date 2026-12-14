@@ -901,20 +901,17 @@ select:disabled {
 .op-reference {
   margin: 0;
   color: var(--muted);
-  background: var(--canvas-bg);
-  border: 1px solid var(--border);
-  border-radius: 7px;
   font-size: 12px;
   line-height: 1.55;
 }
 
 .op-reference summary {
-  padding: 6px 9px;
+  padding: 1px 0;
   color: var(--text);
   font-weight: 600;
   cursor: pointer;
   list-style-position: inside;
-  border-radius: 7px;
+  border-radius: 4px;
 }
 
 .op-reference summary:focus-visible {
@@ -923,8 +920,14 @@ select:disabled {
 }
 
 .op-reference-body {
-  padding: 7px 10px 9px;
-  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 0 2px 12px;
+}
+
+.op-reference-body p {
+  margin: 0;
 }
 
 .op-reference-body .op-steps {
@@ -940,15 +943,35 @@ select:disabled {
 }
 
 .op-examples {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
+  min-width: 0;
 }
 
 .op-example {
+  display: block;
   height: 28px;
+  min-width: 0;
   padding: 0 9px;
   font-size: 12px;
+  line-height: 26px;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 540px) {
+  .op-examples {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 360px) {
+  .op-examples {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .op-form {

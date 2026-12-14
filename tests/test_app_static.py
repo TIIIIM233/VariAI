@@ -626,22 +626,32 @@ class PythonOpRegistrationContractTests(StaticTestCase):
         self.assertNotRegex(tutorial, r"<details[^>]*\bopen\b")
         self.assertIn("<summary>支持的语法与限制</summary>", tutorial)
         visible, _, reference = tutorial.partition("<details")
+        # At most one accent emphasis in the short opening copy.
+        self.assertEqual(visible.count("<strong>"), 1)
+        self.assertIn("<strong>受限 Python</strong>", visible)
+        self.assertEqual(visible.count("<li>"), 2, "two compact steps outside the reference")
         for fragment in (
-            "受限 Python 形状函数",
-            "不是通用 Python",
-            "不会执行任意代码",
+            "描述输入形状如何变成输出形状",
+            "不执行任意脚本",
             "行号",
             "预览形状",
             ".ops.json",
             "算子下拉",
-            "局部变量",
-            "if/for",
-            "无法证明",
         ):
             self.assertIn(fragment, visible)
-        self.assertLess(len(visible), 700, "dialog must open with only a short hint")
         for fragment in (
+            "不是通用 Python",
+            "不会执行任意代码",
+            "只解析形状数据",
+            "也不会把 Python 写进模型文件",
+        ):
+            self.assertNotIn(fragment, visible)
+            self.assertIn(fragment, reference)
+        self.assertLess(len(visible), 600, "dialog must open with only a short hint")
+        for fragment in (
+            "受限 Python 形状函数",
             "1–8",
+            "局部变量",
             "if/elif/else",
             "for",
             "len",
@@ -654,6 +664,9 @@ class PythonOpRegistrationContractTests(StaticTestCase):
             "64 次循环",
             "16 个局部变量",
             "任意调用",
+            "无法证明",
+            "预览形状",
+            "行号",
             "--import",
         ):
             self.assertIn(fragment, reference)
@@ -675,11 +688,34 @@ class PythonOpRegistrationContractTests(StaticTestCase):
         self.assertIn('data-example="rowsum"', html)
         self.assertIn('data-example="flatten"', html)
         self.assertEqual(html.count('data-example="'), 6)
+        self.assertEqual(
+            re.findall(r'data-example="([^"]+)"', html),
+            ["rowsum", "transpose", "keep", "adddim", "joindims", "flatten"],
+        )
+        for label in (
+            "RowSum · 行求和",
+            "Transpose · 转置",
+            "Keep · 保形",
+            "AddDim · 扩维",
+            "JoinDims · 拼接多输入",
+            "Flatten · 展平尾维",
+        ):
+            self.assertIn(label, html)
         self.assertIn("OP_EXAMPLES", app)
         self.assertIn('inputs: ["B, N, M"]', app)
         apply_example = function_body(app, "applyOpExample")
         self.assertIn("els.opSource.value", apply_example)
         self.assertIn("setOpCases", apply_example)
+        # Switching examples clears the previous error jump's scroll/selection
+        # and never steals focus back to the textarea.
+        self.assertIn("els.opSource.setSelectionRange(0, 0)", apply_example)
+        self.assertIn("els.opSource.scrollTop = 0", apply_example)
+        self.assertIn("els.opSource.scrollLeft = 0", apply_example)
+        self.assertNotIn(".focus(", apply_example)
+        locate = function_body(app, "locateOpLine")
+        self.assertIn("els.opSource.focus()", locate)
+        self.assertIn("setSelectionRange", locate)
+        self.assertIn("scrollTop", locate)
 
     def test_preview_and_register_use_bounded_api_without_touching_the_model(self):
         app = self._app()
@@ -769,13 +805,29 @@ class PythonOpRegistrationContractTests(StaticTestCase):
         self.assertRegex(css, r"\.op-preview-result\s*\{")
         self.assertRegex(css, r"\.op-errors\s*\{")
         reference = css_rule(css, r"\.op-reference")
-        self.assertIn("var(--canvas-bg)", reference)
-        self.assertIn("var(--border)", reference)
+        self.assertNotIn("background", reference)
+        self.assertNotIn("border", reference)
         summary = css_rule(css, r"\.op-reference summary")
         self.assertIn("var(--text)", summary)
         self.assertIn("cursor: pointer", summary)
         self.assertRegex(css, r"\.op-reference summary:focus-visible\s*\{")
         self.assertIn("outline: 2px solid var(--accent)", css_rule(css, r"\.op-reference summary:focus-visible"))
+        examples = css_rule(css, r"\.op-examples")
+        self.assertIn("display: grid", examples)
+        self.assertIn("repeat(3, minmax(0, 1fr))", examples)
+        example = css_rule(css, r"\.op-example")
+        self.assertIn("min-width: 0", example)
+        self.assertIn("white-space: nowrap", example)
+        self.assertIn("overflow: hidden", example)
+        self.assertIn("text-overflow: ellipsis", example)
+        self.assertRegex(
+            css,
+            r"@media \(max-width: 540px\)\s*\{\s*\.op-examples\s*\{[^}]*repeat\(2, minmax\(0, 1fr\)\)",
+        )
+        self.assertRegex(
+            css,
+            r"@media \(max-width: 360px\)\s*\{\s*\.op-examples\s*\{[^}]*grid-template-columns: minmax\(0, 1fr\)",
+        )
         self.assertGreaterEqual(css.count("--accent-soft:"), 2)
         self.assertGreaterEqual(css.count("--accent-soft-border:"), 2)
         self.assertRegex(css, r"#op-register-open:focus-visible|#op-register-open\s*\{")

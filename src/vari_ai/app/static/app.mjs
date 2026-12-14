@@ -618,10 +618,15 @@ function applyOpExample(key) {
     return;
   }
   els.opSource.value = example.source;
+  // Switching examples must not inherit a previous error jump's scroll or
+  // selection: show the new source from its first line. Focus stays on the
+  // example button the user clicked; there is no surprise focus grab.
+  els.opSource.setSelectionRange(0, 0);
+  els.opSource.scrollTop = 0;
+  els.opSource.scrollLeft = 0;
   setOpCases(example.inputs);
   clearOpErrors();
   els.opPreviewResult.textContent = "";
-  els.opSource.focus();
 }
 
 function formatOpOutput(output) {
