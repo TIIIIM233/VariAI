@@ -50,6 +50,25 @@ class ModuleBaseTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             NoInfer((v("x"),), (v("y"),))
 
+    def test_inherited_concrete_infer_registers_and_round_trips(self):
+        class BinaryBase(Module):
+            def infer(self):
+                self.set_output(0, ())
+
+        class Inherits(BinaryBase):
+            pass
+
+        self.assertIs(registered()["Inherits"], Inherits)
+        x, output = v("x"), v("out")
+        node = Inherits((x,), (output,))
+        self.assertEqual(
+            node.to_dict(),
+            {"op": "Inherits", "inputs": ["x"], "outputs": ["out"]},
+        )
+        rebuilt = Module.from_dict(node.to_dict(), {"x": x, "out": output})
+        self.assertIsInstance(rebuilt, Inherits)
+        self.assertIs(rebuilt.inputs[0], x)
+
     def test_ports_are_structural_only(self):
         class Triple(Module):
             def infer(self):
@@ -172,6 +191,23 @@ class ModuleSchemaContractTests(unittest.TestCase):
         output = v("out")
         Maker((), (output,)).infer()
         self.assertEqual(output.shape, (2, 3))
+
+    def test_schema_is_dataclass_fields_only(self):
+        class Odd(Module):
+            stray = "not a field"
+
+            def infer(self):
+                pass
+
+        x, output = v("x"), v("out")
+        node = Odd((x,), (output,))
+        self.assertEqual(
+            node.to_dict(), {"op": "Odd", "inputs": ["x"], "outputs": ["out"]}
+        )
+        with self.assertRaises(UnknownField):
+            Odd.from_dict(
+                {"op": "Odd", "inputs": [], "outputs": [], "stray": "x"}, {}
+            )
 
 
 if __name__ == "__main__":

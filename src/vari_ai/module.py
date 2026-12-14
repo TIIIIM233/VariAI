@@ -39,7 +39,7 @@ class Module(ABC):
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         super().__init_subclass__(**kwargs)
-        infer = cls.__dict__.get("infer")
+        infer = getattr(cls, "infer", None)
         if infer is None or getattr(infer, "__isabstractmethod__", False):
             return
         key = cls.name or cls.__name__
@@ -82,15 +82,6 @@ class Module(ABC):
         op = self.name or type(self).__name__
         return f"{outputs} = {op}({sources})"
 
-    @classmethod
-    def config_fields(cls) -> tuple[str, ...]:
-        """Return the configuration field names: every field except the ports."""
-        return tuple(
-            field.name
-            for field in dataclasses.fields(cls)
-            if field.name not in _PORTS
-        )
-
     def to_dict(self) -> dict[str, object]:
         """Serialise the op key, port names, and every configuration field."""
         data: dict[str, object] = {
@@ -98,9 +89,8 @@ class Module(ABC):
             "inputs": [port.name for port in self.inputs],
             "outputs": [port.name for port in self.outputs],
         }
-        for field in dataclasses.fields(type(self)):
-            if field.name not in _PORTS:
-                data[field.name] = getattr(self, field.name)
+        for name in _config_fields(type(self)):
+            data[name] = getattr(self, name)
         return data
 
     @classmethod
@@ -119,24 +109,19 @@ class Module(ABC):
         if module_cls is None:
             raise UnknownOp(f"未登记的模块: {op}")
 
-        config_names = module_cls.config_fields()
+        fields = _config_fields(module_cls)
         provided = set(data) - {"op", *_PORTS}
-        unknown = provided - set(config_names)
+        unknown = provided - set(fields)
         if unknown:
             names = ", ".join(sorted(unknown))
             raise UnknownField(f"模块配置包含未知字段: {names}")
 
-        fields = {
-            field.name: field
-            for field in dataclasses.fields(module_cls)
-            if field.name not in _PORTS
-        }
         missing = [
             name
-            for name in config_names
+            for name, field in fields.items()
             if name not in data
-            and fields[name].default is dataclasses.MISSING
-            and fields[name].default_factory is dataclasses.MISSING
+            and field.default is dataclasses.MISSING
+            and field.default_factory is dataclasses.MISSING
         ]
         if missing:
             names = ", ".join(missing)
@@ -147,8 +132,7 @@ class Module(ABC):
         object.__setattr__(
             node, "outputs", _resolve_ports(data, "outputs", variables)
         )
-        for name in config_names:
-            field = fields[name]
+        for name, field in fields.items():
             if name in data:
                 value = data[name]
             elif field.default is not dataclasses.MISSING:
@@ -158,6 +142,19 @@ class Module(ABC):
             object.__setattr__(node, name, value)
         node.__post_init__()
         return node
+
+
+def _config_fields(cls: type[Module]) -> dict[str, dataclasses.Field[object]]:
+    """Return configuration fields by name: every dataclass field but the ports.
+
+    The dataclass fields are the single schema source for both ``to_dict`` and
+    ``from_dict``; there is deliberately no overridable hook here.
+    """
+    return {
+        field.name: field
+        for field in dataclasses.fields(cls)
+        if field.name not in _PORTS
+    }
 
 
 def _resolve_ports(
