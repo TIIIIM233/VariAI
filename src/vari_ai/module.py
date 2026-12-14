@@ -16,7 +16,7 @@ from types import MappingProxyType
 from typing import ClassVar
 
 from .errors import UnknownField, UnknownOp, WireError
-from .shape import Shape
+from .shape import Shape, broadcast_shape
 from .variable import Variable
 
 _PORTS = ("inputs", "outputs")
@@ -176,4 +176,104 @@ def _resolve_ports(
     return tuple(ports)
 
 
-__all__ = ["Module", "registered"]
+class _Elementwise:
+    """Shared contract for the four elementwise binary operators.
+
+    A plain mixin, deliberately not a ``Module`` subclass: it adds the
+    ``symbol``, the 2-in/1-out plus single-dtype validation, and infix
+    expression rendering, while each concrete operator keeps its own ``infer``
+    so only those four classes reach the registry.  ``__post_init__`` is the
+    only hook ``from_dict`` is guaranteed to run, so every check lives here.
+    """
+
+    symbol: ClassVar[str] = ""
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if len(self.inputs) != 2 or len(self.outputs) != 1:
+            raise WireError(
+                f"{type(self).__name__} 必须是 2 进 1 出，"
+                f"收到 {len(self.inputs)} 进 {len(self.outputs)} 出"
+            )
+        dtypes = {port.dtype for port in (*self.inputs, *self.outputs)}
+        if len(dtypes) != 1:
+            names = ", ".join(sorted(dtypes))
+            raise WireError(f"逐元素算子要求端口 dtype 一致，收到: {names}")
+
+    @property
+    def expression(self) -> str:
+        """Render infix arithmetic from port names only."""
+        outputs = ", ".join(port.name for port in self.outputs)
+        left, right = (port.name for port in self.inputs)
+        return f"{outputs} = {left} {self.symbol} {right}"
+
+
+class Add(_Elementwise, Module):
+    """Elementwise addition with trailing-axis broadcasting."""
+
+    name = "add"
+    symbol = "+"
+
+    def __init__(
+        self, left: Variable, right: Variable, output: Variable
+    ) -> None:
+        super().__init__((left, right), (output,))
+
+    def infer(self) -> None:
+        self.set_output(
+            0, broadcast_shape(*[port.resolve_shape() for port in self.inputs])
+        )
+
+
+class Sub(_Elementwise, Module):
+    """Elementwise subtraction with trailing-axis broadcasting."""
+
+    name = "sub"
+    symbol = "-"
+
+    def __init__(
+        self, left: Variable, right: Variable, output: Variable
+    ) -> None:
+        super().__init__((left, right), (output,))
+
+    def infer(self) -> None:
+        self.set_output(
+            0, broadcast_shape(*[port.resolve_shape() for port in self.inputs])
+        )
+
+
+class Mul(_Elementwise, Module):
+    """Elementwise multiplication with trailing-axis broadcasting."""
+
+    name = "mul"
+    symbol = "*"
+
+    def __init__(
+        self, left: Variable, right: Variable, output: Variable
+    ) -> None:
+        super().__init__((left, right), (output,))
+
+    def infer(self) -> None:
+        self.set_output(
+            0, broadcast_shape(*[port.resolve_shape() for port in self.inputs])
+        )
+
+
+class Div(_Elementwise, Module):
+    """Elementwise division with trailing-axis broadcasting."""
+
+    name = "div"
+    symbol = "/"
+
+    def __init__(
+        self, left: Variable, right: Variable, output: Variable
+    ) -> None:
+        super().__init__((left, right), (output,))
+
+    def infer(self) -> None:
+        self.set_output(
+            0, broadcast_shape(*[port.resolve_shape() for port in self.inputs])
+        )
+
+
+__all__ = ["Add", "Div", "Module", "Mul", "Sub", "registered"]

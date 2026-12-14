@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from vari_ai.errors import UnknownField, UnknownOp, WireError
-from vari_ai.module import Module, registered
+from vari_ai.module import Add, Div, Module, Mul, Sub, registered
 from vari_ai.variable import Variable
 
 
@@ -207,6 +207,68 @@ class ModuleSchemaContractTests(unittest.TestCase):
         with self.assertRaises(UnknownField):
             Odd.from_dict(
                 {"op": "Odd", "inputs": [], "outputs": [], "stray": "x"}, {}
+            )
+
+
+class ArithmeticTests(unittest.TestCase):
+    def test_infers_broadcast_shape(self):
+        x = Variable("x", "float32", ("B", 1))
+        a = Variable("a", "float32", (3,))
+        y = Variable("y", "float32")
+        node = Add(x, a, y)
+        node.infer()
+        self.assertEqual(y.shape, ("B", 3))
+        self.assertEqual(node.expression, "y = x + a")
+        self.assertEqual(node.to_dict()["op"], "add")
+
+    def test_pinned_output_records_conflict(self):
+        x = Variable("x", "float32", (2, 3))
+        y = Variable("y", "float32", (2, 1))
+        r = Variable("r", "float32", (), pinned=True)
+        Add(x, y, r).infer()
+        self.assertEqual(r.conflict(), ((2, 3), ()))
+
+    def test_dtypes_must_match_for_elementwise(self):
+        with self.assertRaises(WireError):
+            Div(
+                Variable("a", "float32"),
+                Variable("b", "int32"),
+                Variable("c", "float32"),
+            )
+
+    def test_each_operator_exposes_its_name_symbol_and_expression(self):
+        for cls, op, symbol in (
+            (Add, "add", "+"),
+            (Sub, "sub", "-"),
+            (Mul, "mul", "*"),
+            (Div, "div", "/"),
+        ):
+            with self.subTest(op=op):
+                x, y, out = (v(name) for name in ("x", "y", "out"))
+                node = cls(x, y, out)
+                self.assertEqual(node.name, op)
+                self.assertEqual(node.symbol, symbol)
+                self.assertEqual(node.expression, f"out = x {symbol} y")
+                self.assertEqual(node.to_dict()["op"], op)
+                self.assertIs(registered()[op], cls)
+
+    def test_infers_a_symbolic_broadcast_constraint(self):
+        x, a, out = v("x", ("B",)), v("a", ("M",)), v("out")
+        Add(x, a, out).infer()
+        self.assertEqual(out.shape, ("broadcast(B, M)",))
+
+    def test_from_dict_restores_and_revalidates(self):
+        x, y, out = (v(name) for name in ("x", "y", "out"))
+        rebuilt = Module.from_dict(
+            {"op": "add", "inputs": ["x", "y"], "outputs": ["out"]},
+            {"x": x, "y": y, "out": out},
+        )
+        self.assertIsInstance(rebuilt, Add)
+        self.assertEqual(rebuilt.expression, "out = x + y")
+        with self.assertRaises(WireError):
+            Add.from_dict(
+                {"op": "add", "inputs": ["x"], "outputs": ["out"]},
+                {"x": x, "out": out},
             )
 
 
