@@ -7,7 +7,7 @@ import {
   parseShapeInput, formatShape,
   catalogFieldDefault, isFactoryField, emptyFieldValue, seedModuleFields,
   withoutModules, withModules,
-  setPort, renameVariable,
+  setPort, removePort, renameVariable,
 } from "../../src/vari_ai/app/static/doc.mjs";
 
 test("variables live in a scope and round-trip shape text", () => {
@@ -107,12 +107,27 @@ test("catalog defaults seed missing fields while setModuleField stays strict", (
   addModule(doc, [], "conv", "CatalogProbe", [], [], { kernel: 3 });
   seedModuleFields(doc, [], "conv", fields);
   assert.deepEqual(getScope(doc, []).modules.conv, {
-    op: "CatalogProbe", inputs: [], outputs: [], kernel: 3, tags: null, axis: null, note: null,
+    op: "CatalogProbe", inputs: [], outputs: [], kernel: 3, axis: null, note: null,
   });
+  // R8: a factory default is omitted, never materialised as a substitute.
+  assert.equal(Object.hasOwn(getScope(doc, []).modules.conv, "tags"), false);
   setModuleField(doc, [], "conv", "kernel", 9);
   seedModuleFields(doc, [], "conv", fields);
   assert.equal(getScope(doc, []).modules.conv.kernel, 9);
   assert.throws(() => seedModuleFields(doc, [], "missing", fields));
+
+  // Editing seeds only the targeted field; a factory field gets a
+  // type-appropriate empty placeholder that the edit overwrites at once.
+  const edit = emptyDoc();
+  addModule(edit, [], "conv", "CatalogProbe", [], [], {});
+  seedModuleFields(edit, [], "conv", fields, "tags");
+  assert.deepEqual(getScope(edit, []).modules.conv.tags, []);
+  assert.equal(Object.hasOwn(getScope(edit, []).modules.conv, "kernel"), false);
+  setModuleField(edit, [], "conv", "tags", [64]);
+  assert.deepEqual(getScope(edit, []).modules.conv.tags, [64]);
+  seedModuleFields(edit, [], "conv", fields, "kernel");
+  assert.equal(getScope(edit, []).modules.conv.kernel, 3);
+  assert.deepEqual(getScope(edit, []).modules.conv.tags, [64]);
 });
 
 test("draft helpers strip and re-merge modules at scoped paths", () => {
@@ -232,4 +247,38 @@ test("setPort appends a port and rejects bad indices and ports", () => {
   assert.throws(() => setPort(doc, [], "copy", "outputs", 0, "x"));
   assert.deepEqual(node.inputs, ["x", "x", "a"]);
   assert.deepEqual(node.outputs, ["y"]);
+});
+
+test("removePort removes a port, shifts indices, and guards references", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addVariable(doc, [], "a", { dtype: "float32" });
+  addVariable(doc, [], "b", { dtype: "float32" });
+  addVariable(doc, [], "y", { dtype: "float32" });
+  addVariable(doc, [], "z", { dtype: "float32" });
+  addModule(doc, [], "join", "concat", ["x", "a", "b"], ["y"], { axis: 1 });
+  addModule(doc, [], "read", "add", ["y", "y"], ["z"], {});
+  const join = getScope(doc, []).modules.join;
+
+  removePort(doc, [], "join", "inputs", 1);
+  assert.deepEqual(join.inputs, ["x", "b"]);
+  assert.throws(() => removePort(doc, [], "join", "ports", 0));
+  assert.throws(() => removePort(doc, [], "join", "inputs", 2));
+  assert.throws(() => removePort(doc, [], "join", "inputs", -1));
+  assert.throws(() => removePort(doc, [], "join", "inputs", 0.5));
+  assert.throws(() => removePort(doc, [], "bogus", "inputs", 0));
+  // An output still read by another module in this scope cannot be removed.
+  assert.throws(() => removePort(doc, [], "join", "outputs", 0), /仍被/);
+  removeModule(doc, [], "read");
+  removePort(doc, [], "join", "outputs", 0);
+  assert.deepEqual(join.outputs, []);
+  assert.deepEqual(join.inputs, ["x", "b"]);
+
+  // A node loaded without a port key gets the new array attached back.
+  const sparse = emptyDoc();
+  addVariable(sparse, [], "q", { dtype: "float32" });
+  addModule(sparse, [], "m", "add", [], [], {});
+  delete getScope(sparse, []).modules.m.inputs;
+  setPort(sparse, [], "m", "inputs", 0, "q");
+  assert.deepEqual(getScope(sparse, []).modules.m.inputs, ["q"]);
 });

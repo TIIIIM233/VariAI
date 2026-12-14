@@ -136,6 +136,17 @@ body {
   background: var(--border);
 }
 
+/* The solve switch edits the document's `solve` field, so it lives in the
+   toolbar next to save rather than in the inspector. */
+.toolbar-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text);
+  white-space: nowrap;
+}
+
 .busy {
   color: var(--muted);
   font-size: 12px;

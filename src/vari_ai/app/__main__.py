@@ -40,6 +40,13 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _url(host: str, port: int) -> str:
+    """The URL a browser can open; an IPv6 literal needs square brackets."""
+    if ":" in host:
+        host = f"[{host}]"
+    return f"http://{host}:{port}/"
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the server until interrupted; returns the process exit code."""
     args = _parser().parse_args(argv)
@@ -62,7 +69,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"无法监听 {args.host}:{args.port}: {exc}", file=sys.stderr)
         return 1
     host, port = server.server_address[0], server.server_address[1]
-    print(f"http://{host}:{port}/", flush=True)
+    print(_url(host, port), flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

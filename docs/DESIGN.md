@@ -225,7 +225,7 @@ import_modules(names: list[str]) -> None   # 加载模型前 import 自定义模
 
 | 方法 | 路径 | 行为 |
 | --- | --- | --- |
-| GET | `/api/model` | 当前文档与形状表：`{"ok": true, "doc": ..., "shapes": {...}, "errors": []}` |
+| GET | `/api/model` | 当前文档与形状表：`{"ok": true, "doc": ..., "shapes": {...}, "scope_shapes": {作用域路径: {...}}, "errors": []}`；`shapes` 保持根作用域视图，`scope_shapes` 按 `""`、`block`、`block/deep` 给出各作用域可见变量的形状 |
 | GET | `/api/ops` | 算子目录：内置算子与已登记自定义算子的字段 schema |
 | PUT | `/api/model` | 校验整份 v2 文档并替换内存；失败 400，每条错误带 `path` / `code` / `message`，文件与旧状态不变 |
 | POST | `/api/model/save` | 把内存里的规范文档写回文件；失败 500，文件不变 |
@@ -235,7 +235,7 @@ import_modules(names: list[str]) -> None   # 加载模型前 import 自定义模
 
 - 服务只绑定回环地址，没有鉴权；绑定其它地址在启动时就失败。
 - 浏览器只持有服务端最后一次受理的文档，校验与形状推导永远在服务端。
-- 每个响应都发 `Connection: close`：服务是单线程的，空闲的 keep-alive 会挡住浏览器并行的模块与接口请求。
+- 每个响应都发 `Connection: close` 并主动关闭连接（`close_connection = True`）：服务是单线程的，空闲的 keep-alive 会挡住浏览器并行的模块与接口请求。
 - 前端无构建、无 npm 依赖，`static/` 由 Python 标准库直接提供。
 - `PUT` 不写文件；`POST /api/model/save` 不做校验，只把已受理的规范文本落盘。
 

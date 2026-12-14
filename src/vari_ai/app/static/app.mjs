@@ -14,7 +14,10 @@
  * Escape, and #add-subgraph navigate the scope tree. The header tracks whether
  * the in-memory document differs from the saved file; #save writes it out and
  * located errors jump to the node they belong to. Ctrl/Cmd+S saves and Delete
- * removes the selected item.
+ * removes the selected item (a subgraph box included: one click selects it).
+ * Right-clicking an existing port circle removes that port. #solve-toggle edits
+ * the document's own `solve` switch, so the checkbox is server state, not UI
+ * state.
  */
 
 import {
@@ -31,6 +34,7 @@ import {
   parseShapeInput,
   renameVariable,
   removeModule,
+  removePort,
   removeVariable,
   seedModuleFields,
   setModuleField,
@@ -68,6 +72,9 @@ const LABEL_PAD_BOTTOM = 32;
 const state = {
   doc: null,
   shapes: {},
+  // Per-scope shape tables keyed by the scope path ("" is the root), so a
+  // variable inside a subgraph shows its own shape instead of the root one.
+  scopeShapes: {},
   ops: [],
   path: [],
   selected: null,
@@ -116,6 +123,7 @@ const els = {
   busy: document.getElementById("busy"),
   dirty: document.getElementById("dirty"),
   save: document.getElementById("save"),
+  solveToggle: document.getElementById("solve-toggle"),
   opPicker: document.getElementById("op-picker"),
   addNode: document.getElementById("add-node"),
   removeNode: document.getElementById("remove-node"),
@@ -164,7 +172,7 @@ async function load() {
     errors.push(...payloadErrors(payload, "无法加载模型"));
     if (payload && payload.ok && payload.doc) {
       state.doc = payload.doc;
-      state.shapes = shapeTable(payload.shapes);
+      adoptShapes(payload);
     }
   } else {
     errors.push(issue("", `无法加载模型: ${messageOf(modelResult.reason)}`));
@@ -281,6 +289,12 @@ function catalogFields(op) {
 function catalogDefaults(op) {
   const fields = {};
   for (const field of catalogFields(op)) {
+    // R8: the catalog reports a factory default as null because calling the
+    // factory would run user code. Omit it so the server applies the class's
+    // real default instead of a seeded substitute.
+    if (isFactoryField(field)) {
+      continue;
+    }
     fields[field.name] = catalogFieldDefault(field);
   }
   return fields;
@@ -500,7 +514,7 @@ async function saveModel() {
       return;
     }
     // Only now is the reply known to describe the current document.
-    state.shapes = shapeTable(payload.shapes);
+    adoptShapes(payload);
     state.doc = withDrafts(payload.doc, state.doc);
     state.docVersion += 1;
     state.dirty = false;
@@ -516,6 +530,64 @@ async function saveModel() {
     state.saving = false;
     renderBusy();
   }
+}
+
+/**
+ * Toggle the document's own `solve` switch: the checkbox edits the document,
+ * never UI-private state (spec: 顶部一个解方程开关). The local document changes
+ * first, the whole document is PUT without drafts, and a rejected reply
+ * restores the snapshot and repaints the checkbox from the restored document.
+ * R9's busy state blocks the toggle while another mutation is in flight.
+ */
+async function toggleSolve() {
+  if (!state.doc || documentBusy()) {
+    renderSolveToggle();
+    return;
+  }
+  const enabled = els.solveToggle.checked;
+  const previous = snapshotLocal();
+  const draft = cloneDoc(state.doc);
+  if (enabled) {
+    draft.solve = true;
+  } else {
+    delete draft.solve;
+  }
+  state.doc = draft;
+  state.docVersion += 1;
+  const solveVersion = state.docVersion;
+  renderErrors([]);
+  render();
+  try {
+    const payload = await putModel(() => withoutDrafts(state.doc), "solve");
+    if (!accepted(payload)) {
+      failSolveToggle(previous, solveVersion, payloadErrors(payload, "无法切换 solve"));
+      return;
+    }
+    adoptShapes(payload);
+    if (state.docVersion === solveVersion) {
+      state.doc = withDrafts(payload.doc, state.doc);
+      state.docVersion += 1;
+    }
+    renderErrors([]);
+    render();
+  } catch (error) {
+    failSolveToggle(previous, solveVersion, [
+      issue("", `无法切换 solve: ${messageOf(error)}`),
+    ]);
+  }
+}
+
+/**
+ * Undo an optimistic solve toggle only while no newer edit landed; the
+ * repaint reads the checkbox back from whichever document won.
+ */
+function failSolveToggle(previous, solveVersion, errors) {
+  renderErrors(errors);
+  if (state.docVersion === solveVersion) {
+    state.doc = restoreLocal(previous, state.doc);
+    state.docVersion += 1;
+  }
+  render();
 }
 
 // --- rendering ------------------------------------------------------------
@@ -610,6 +682,12 @@ function busyMessage() {
   if (state.putKind === "subgraph") {
     return "正在新建子图…";
   }
+  if (state.putKind === "port") {
+    return "正在移除端口…";
+  }
+  if (state.putKind === "solve") {
+    return "正在切换 solve…";
+  }
   if (state.putKind === "field" || state.editBase !== null) {
     return "正在保存模块参数…";
   }
@@ -646,10 +724,21 @@ function renderBusy() {
   renderModuleControls();
   renderVariableControls();
   renderHeader();
+  renderSolveToggle();
   if (!busy && state.pendingJump !== null) {
     // No jump from inside a paint: let this render finish, then replay it.
     window.setTimeout(flushPendingJump, 0);
   }
+}
+
+/** Bind #solve-toggle to the document's own `solve` switch, never to UI state. */
+function renderSolveToggle() {
+  const hasDoc = Boolean(state.doc);
+  els.solveToggle.checked = hasDoc && state.doc.solve === true;
+  els.solveToggle.disabled = !hasDoc || documentBusy();
+  els.solveToggle.title = hasDoc
+    ? "打开后，声明与推导的差交给 z3 当方程解"
+    : "模型尚未加载";
 }
 
 function renderVariableControls() {
@@ -817,7 +906,7 @@ function deleteSelected() {
   if (state.wireDrag || documentBusy()) {
     return;
   }
-  if (selectedModule() !== null) {
+  if (selectedNode() !== null) {
     deleteSelectedModule();
     return;
   }
@@ -860,6 +949,25 @@ function selectModule(name) {
   render();
 }
 
+/** Click a subgraph box: select it so Delete / #remove-node can remove it. */
+function selectSubgraph(name) {
+  if (!state.doc) {
+    return;
+  }
+  let scope;
+  try {
+    scope = getScope(state.doc, state.path);
+  } catch {
+    return;
+  }
+  const node = scope.modules[name];
+  if (!node || !isSubgraph(node)) {
+    return;
+  }
+  state.selected = { kind: "subgraph", path: [...state.path], name };
+  render();
+}
+
 function selectedVariable() {
   const selection = state.selected;
   if (!selection || selection.kind !== "variable" || !state.doc) {
@@ -895,6 +1003,44 @@ function selectedModule() {
     return null;
   }
   return { name: selection.name, node };
+}
+
+/** The selected subgraph box in the current scope, or null. */
+function selectedSubgraph() {
+  const selection = state.selected;
+  if (!selection || selection.kind !== "subgraph" || !state.doc) {
+    return null;
+  }
+  if (!samePath(selection.path, state.path)) {
+    return null;
+  }
+  let scope;
+  try {
+    scope = getScope(state.doc, state.path);
+  } catch {
+    return null;
+  }
+  if (!Object.hasOwn(scope.modules, selection.name)) {
+    return null;
+  }
+  const node = scope.modules[selection.name];
+  if (!node || !isSubgraph(node)) {
+    return null;
+  }
+  return { name: selection.name, node };
+}
+
+/** The selected node, leaf module or subgraph box, as one delete target. */
+function selectedNode() {
+  const module = selectedModule();
+  if (module !== null) {
+    return { kind: "module", ...module };
+  }
+  const subgraph = selectedSubgraph();
+  if (subgraph !== null) {
+    return { kind: "subgraph", ...subgraph };
+  }
+  return null;
 }
 
 function samePath(left, right) {
@@ -949,7 +1095,7 @@ function renderModuleForm() {
 /** Enable create/delete controls from the current document and selection. */
 function renderModuleControls() {
   const hasDoc = Boolean(state.doc);
-  const selected = selectedModule();
+  const selected = selectedNode();
   const noOps = state.ops.length === 0;
   const busy = documentBusy();
   els.opPicker.disabled = noOps;
@@ -1133,10 +1279,11 @@ function moduleNode(module) {
     "data-name": module.name,
   });
   const title = svgEl("title");
-  title.textContent = isSubgraph ? `${module.name}（子图，双击进入）` : label;
+  title.textContent = isSubgraph ? `${module.name}（子图，单击选中，双击进入）` : label;
   if (!isSubgraph) {
     group.addEventListener("click", () => selectModule(module.name));
   } else {
+    group.addEventListener("click", () => selectSubgraph(module.name));
     group.addEventListener("dblclick", () => enterSubgraph(module.name));
   }
   group.append(
@@ -1243,7 +1390,7 @@ function portHotspot(module, x, y, kind, index, name) {
     "data-port-append": "false",
   });
   const title = svgEl("title");
-  title.textContent = `${kind === "inputs" ? "输入" : "输出"} ${index + 1}: ${name}`;
+  title.textContent = `${kind === "inputs" ? "输入" : "输出"} ${index + 1}: ${name}（右键移除）`;
   circle.append(title);
   circle.addEventListener("click", (event) => {
     event.stopPropagation();
@@ -1251,6 +1398,11 @@ function portHotspot(module, x, y, kind, index, name) {
       return;
     }
     connectSelectedVariable({ module: module.name, kind, index });
+  });
+  circle.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    removePortAt({ module: module.name, kind, index });
   });
   return circle;
 }
@@ -1467,10 +1619,11 @@ function putModel(makeBody, kind) {
 }
 
 /**
- * Replace null defaults of factory fields (R8) with type-appropriate empty
- * values. Returns true when anything changed so the caller can retry once.
+ * Drop any materialised null factory field (R8) so the server applies the
+ * class's real factory default instead of validating a null this editor
+ * invented. Returns true when anything changed so the caller can retry once.
  */
-function fillFactoryNulls(doc) {
+function omitFactoryNulls(doc) {
   let changed = false;
   const visit = (scope) => {
     for (const node of Object.values(scope.modules)) {
@@ -1485,7 +1638,7 @@ function fillFactoryNulls(doc) {
         if (!Object.hasOwn(node, field.name) || node[field.name] !== null) {
           continue;
         }
-        node[field.name] = emptyFieldValue(field.type);
+        delete node[field.name];
         changed = true;
       }
     }
@@ -1612,13 +1765,13 @@ async function pushFieldEdit() {
   }
   if (!accepted(payload)) {
     // R8: factory defaults arrive as null; if the server rejects one, retry
-    // once with a type-appropriate empty value before reporting the error.
-    const needsFallback = fillFactoryNulls(withoutDrafts(state.doc));
+    // once after dropping them so the server applies its own default.
+    const needsFallback = omitFactoryNulls(withoutDrafts(state.doc));
     if (needsFallback) {
       try {
         const retry = await putModel(() => {
           const fallback = withoutDrafts(state.doc);
-          fillFactoryNulls(fallback);
+          omitFactoryNulls(fallback);
           return fallback;
         }, "field");
         if (accepted(retry)) {
@@ -1640,7 +1793,7 @@ function acceptedBase(payload) {
 }
 
 function adoptFieldPayload(payload, version) {
-  state.shapes = shapeTable(payload.shapes);
+  adoptShapes(payload);
   if (state.docVersion === version) {
     // No newer server-relevant edit exists: adopt the canonical non-draft
     // document and re-merge the current drafts (R7). Draft-only local
@@ -1735,7 +1888,7 @@ function applyFieldInput(event) {
   let draft;
   try {
     draft = cloneDoc(state.doc);
-    seedModuleFields(draft, state.path, selected.name, fields);
+    seedModuleFields(draft, state.path, selected.name, fields, fieldName);
     setModuleField(draft, state.path, selected.name, fieldName, value);
   } catch (error) {
     renderErrors([issue("", messageOf(error))]);
@@ -1860,7 +2013,7 @@ async function addSubgraphFromForm(event) {
       renderErrors(payloadErrors(payload, "无法新建子图"));
       return;
     }
-    state.shapes = shapeTable(payload.shapes);
+    adoptShapes(payload);
     if (state.docVersion === version) {
       state.doc = withDrafts(payload.doc, state.doc);
       state.docVersion += 1;
@@ -1883,12 +2036,13 @@ async function addSubgraphFromForm(event) {
 }
 
 /**
- * Delete the selected module. Draft nodes are removed locally only (R7); a
- * real module is deleted optimistically, with the PUT body stripped of drafts.
- * A rejected PUT restores the old document only when no newer edit landed.
+ * Delete the selected module or subgraph box. Draft nodes are removed locally
+ * only (R7); a real module or subgraph is deleted optimistically, with the PUT
+ * body stripped of drafts. A rejected PUT restores the old document only when
+ * no newer edit landed.
  */
 async function deleteSelectedModule() {
-  const initial = selectedModule();
+  const initial = selectedNode();
   if (!initial || !state.doc || documentBusy()) {
     return;
   }
@@ -1896,8 +2050,12 @@ async function deleteSelectedModule() {
   if (!flushed || !state.doc) {
     return;
   }
-  const selected = selectedModule();
-  if (!selected || selected.name !== initial.name) {
+  const selected = selectedNode();
+  if (
+    !selected
+    || selected.name !== initial.name
+    || selected.kind !== initial.kind
+  ) {
     return;
   }
   const previous = snapshotLocal();
@@ -1930,7 +2088,7 @@ async function deleteSelectedModule() {
       renderErrors(payloadErrors(payload, "无法删除节点"));
       return;
     }
-    state.shapes = shapeTable(payload.shapes);
+    adoptShapes(payload);
     if (state.docVersion === deleteVersion) {
       state.doc = withDrafts(payload.doc, state.doc);
       state.docVersion += 1;
@@ -1954,7 +2112,11 @@ function restoreAfterFailedDelete(previous, selected, deleteVersion) {
   state.doc = restoreLocal(previous, state.doc);
   state.docVersion += 1;
   if (state.selected === null) {
-    state.selected = { kind: "module", path: [...state.path], name: selected.name };
+    state.selected = {
+      kind: selected.kind,
+      path: [...state.path],
+      name: selected.name,
+    };
   }
   render();
 }
@@ -2006,7 +2168,7 @@ async function deleteSelectedVariable() {
       renderErrors(payloadErrors(payload, "无法删除变量"));
       return;
     }
-    state.shapes = shapeTable(payload.shapes);
+    adoptShapes(payload);
     if (state.docVersion === deleteVersion) {
       state.doc = withDrafts(payload.doc, state.doc);
       state.docVersion += 1;
@@ -2072,7 +2234,7 @@ async function applyVariableEdit(event) {
       renderErrors(payloadErrors(payload, "无法更新模型"));
       return;
     }
-    state.shapes = shapeTable(payload.shapes);
+    adoptShapes(payload);
     state.doc = withDrafts(payload.doc, state.doc);
     state.docVersion += 1;
     render();
@@ -2121,7 +2283,7 @@ async function wireVariable(variableName, target) {
       restoreAfterFailedWire(previous, wireVersion, payloadErrors(payload, "无法连线"));
       return;
     }
-    state.shapes = shapeTable(payload.shapes);
+    adoptShapes(payload);
     if (state.docVersion === wireVersion) {
       state.doc = withDrafts(payload.doc, state.doc);
       state.docVersion += 1;
@@ -2142,6 +2304,56 @@ function restoreAfterFailedWire(previous, failedVersion, errors) {
 }
 
 /**
+ * Right-click one existing port circle to remove that port. A local draft
+ * keeps the change local and re-promotes (R7); a real module goes through the
+ * same serialized PUT path as wiring, reverting to the snapshot if the server
+ * rejects the shorter port list (for example an op that requires two inputs).
+ */
+async function removePortAt(target) {
+  if (!state.doc || documentBusy()) {
+    renderBusy();
+    return;
+  }
+  const previous = snapshotLocal();
+  let draft;
+  try {
+    draft = cloneDoc(state.doc);
+    removePort(draft, state.path, target.module, target.kind, target.index);
+  } catch (error) {
+    renderErrors([issue("", messageOf(error))]);
+    return;
+  }
+  state.doc = draft;
+  state.docVersion += 1;
+  renderErrors([]);
+  if (isDraft(state.path, target.module)) {
+    // R7: draft-targeted edits stay local until promotion accepts them.
+    render();
+    await promoteDraft(target.module);
+    return;
+  }
+  const removeVersion = state.docVersion;
+  render();
+  try {
+    const payload = await putModel(() => withoutDrafts(state.doc), "port");
+    if (!accepted(payload)) {
+      restoreAfterFailedWire(previous, removeVersion, payloadErrors(payload, "无法移除端口"));
+      return;
+    }
+    adoptShapes(payload);
+    if (state.docVersion === removeVersion) {
+      state.doc = withDrafts(payload.doc, state.doc);
+      state.docVersion += 1;
+    }
+    render();
+  } catch (error) {
+    restoreAfterFailedWire(previous, removeVersion, [
+      issue("", `无法移除端口: ${messageOf(error)}`),
+    ]);
+  }
+}
+
+/**
  * Promote a local draft node once wiring has made it valid: send it together
  * with the server document (other drafts excluded, R8 factory-null fallback
  * applied), and drop its draft key only after the server accepted it. A
@@ -2155,7 +2367,7 @@ async function promoteDraft(name) {
   }
   const body = () => {
     const wire = withoutOtherDrafts(state.doc, path, name);
-    fillFactoryNulls(wire);
+    omitFactoryNulls(wire);
     return wire;
   };
   try {
@@ -2166,7 +2378,7 @@ async function promoteDraft(name) {
       renderBusy();
       return;
     }
-    state.shapes = shapeTable(payload.shapes);
+    adoptShapes(payload);
     const remaining = new Set(state.drafts);
     remaining.delete(key);
     state.doc = withModules(payload.doc, state.doc, draftRefsFrom(remaining));
@@ -2259,7 +2471,7 @@ async function pushVariableChange(previous, previousSelection, version, fallback
       failVariableChange(previous, previousSelection, version, payloadErrors(payload, fallback));
       return;
     }
-    state.shapes = shapeTable(payload.shapes);
+    adoptShapes(payload);
     if (state.docVersion === version) {
       state.doc = withDrafts(payload.doc, state.doc);
       state.docVersion += 1;
@@ -2308,11 +2520,23 @@ function variableCenter(variable) {
 
 /** Shape text for one variable: the server-derived shape first, then the pin. */
 function displayedShape(variable, body) {
-  const fromServer = state.shapes[variable.name];
+  // Scope shapes only: a nested variable that shadows a root name must never
+  // borrow the root shape, so the root table is not a fallback below the root.
+  const fromServer = currentScopeShapes()[variable.name];
   const shape = Array.isArray(fromServer)
     ? fromServer
     : (body && Array.isArray(body.shape) ? body.shape : variable.shape);
   return formatShape(shape) || "?";
+}
+
+/** The server's per-scope shape table for the scope currently shown. */
+function currentScopeShapes() {
+  const key = state.path.join("/");
+  if (Object.hasOwn(state.scopeShapes, key)) {
+    return state.scopeShapes[key];
+  }
+  // A legacy reply without scope tables still serves the root scope.
+  return state.path.length === 0 ? state.shapes : {};
 }
 
 /** A non-empty shape declaration is a pin; unpinned inputs keep an empty []. */
@@ -2323,6 +2547,26 @@ function isPinned(body) {
 /** Keep only a plain name -> shape table from an API reply. */
 function shapeTable(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+
+/** Keep only plain `scope path -> name -> shape` tables from an API reply. */
+function scopeTable(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return {};
+  }
+  const table = {};
+  for (const [key, shapes] of Object.entries(value)) {
+    if (shapes && typeof shapes === "object" && !Array.isArray(shapes)) {
+      table[key] = shapes;
+    }
+  }
+  return table;
+}
+
+/** Adopt both shape views from an accepted reply: root-only and per-scope. */
+function adoptShapes(payload) {
+  state.shapes = shapeTable(payload.shapes);
+  state.scopeShapes = scopeTable(payload.scope_shapes);
 }
 
 /** Vertical center of port `index` out of `total` on a module edge. */
@@ -2415,6 +2659,7 @@ els.opPicker.addEventListener("change", () => setPendingOp(els.opPicker.value));
 els.nodeOp.addEventListener("change", () => setPendingOp(els.nodeOp.value));
 els.fieldList.addEventListener("input", applyFieldInput);
 els.save.addEventListener("click", saveModel);
+els.solveToggle.addEventListener("change", toggleSolve);
 els.errorList.addEventListener("click", (event) => {
   const jump = event.target instanceof Element
     ? event.target.closest("[data-path]")

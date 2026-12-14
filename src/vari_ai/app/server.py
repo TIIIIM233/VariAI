@@ -20,6 +20,7 @@ from urllib.parse import unquote, urlsplit
 
 from ..document import Document
 from ..errors import DocumentError
+from ..graph import BaseGraph
 from .catalog import catalog
 
 _STATIC_ROOT = Path(__file__).resolve().parent / "static"
@@ -66,6 +67,43 @@ def _shape_table(document: Document) -> dict[str, list[Any]]:
     return {name: list(shape) for name, shape in document.shapes().items()}
 
 
+def _scope_shapes(document: Document) -> dict[str, dict[str, list[Any]]]:
+    """Render per-scope shape tables keyed by the scope path.
+
+    The root table (key ``""``) stays root-compatible with the flat ``shapes``
+    field.  Every nested subgraph gets its own table holding the shapes visible
+    from that scope: the nearest declaration wins, so a private variable that
+    shadows an outer name reports its own shape instead of the outer one.  A
+    shape counts as known when the variable was declared with one or inference
+    produced a non-empty shape, exactly as :meth:`Document.shapes` decides.
+    """
+    table: dict[str, dict[str, list[Any]]] = {}
+    _walk_scope_shapes(document.graph, "", {}, table)
+    return table
+
+
+def _walk_scope_shapes(
+    graph: BaseGraph,
+    key: str,
+    inherited: dict[str, Any],
+    table: dict[str, dict[str, list[Any]]],
+) -> None:
+    """Record one scope's visible shapes, then recurse into every subgraph."""
+    visible = dict(inherited)
+    variables = [*graph.variables.values(), *getattr(graph, "detached", {}).values()]
+    for variable in variables:
+        visible[variable.name] = variable
+    table[key] = {
+        name: list(variable.shape)
+        for name, variable in visible.items()
+        if variable.declared is not None or variable.shape
+    }
+    for name, node in graph.modules.items():
+        if isinstance(node, BaseGraph):
+            child = f"{key}/{name}" if key else name
+            _walk_scope_shapes(node, child, visible, table)
+
+
 def _unreadable(path: Path, exc: Exception) -> DocumentError:
     """Locate a model-file read failure by path, so the CLI can report it."""
     code = "encoding" if isinstance(exc, UnicodeDecodeError) else "io"
@@ -100,6 +138,7 @@ class AppState:
         self.document = Document.load(source)
         self.text = self.document.dump()
         self.shapes = _shape_table(self.document)
+        self.scope_shapes = _scope_shapes(self.document)
 
     def payload(self) -> dict[str, Any]:
         """The one response envelope shared by GET and a successful PUT."""
@@ -107,6 +146,7 @@ class AppState:
             "ok": True,
             "doc": json.loads(self.text),
             "shapes": self.shapes,
+            "scope_shapes": self.scope_shapes,
             "errors": [],
         }
 
@@ -128,6 +168,7 @@ class AppState:
         self.document = document
         self.text = document.dump()
         self.shapes = _shape_table(document)
+        self.scope_shapes = _scope_shapes(document)
         return self.payload()
 
     def save(self) -> None:
@@ -375,6 +416,7 @@ class _Handler(BaseHTTPRequestHandler):
         # One request per connection: the server is single-threaded, so an idle
         # keep-alive socket would block a second browser connection forever.
         self.send_header("Connection", "close")
+        self.close_connection = True
         self.end_headers()
         self.wfile.write(body)
 

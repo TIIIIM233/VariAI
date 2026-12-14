@@ -6,6 +6,7 @@ import contextlib
 import importlib
 import io
 import json
+import socket
 import sys
 import tempfile
 import threading
@@ -15,7 +16,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 from unittest import mock
 
-from vari_ai.app.__main__ import import_modules, main
+from vari_ai.app.__main__ import _url, import_modules, main
 from vari_ai.app.server import AppState, LoopbackOnlyError, create_server
 from vari_ai.errors import DocumentError
 from vari_ai.module import Module, registered
@@ -107,6 +108,22 @@ class ConnectionCloseTests(ServerTestCase):
                 response.read()
                 self.assertEqual(response.getheader("Connection"), "close")
 
+    def test_server_closes_its_own_end_of_the_connection(self) -> None:
+        """The R5 contract is the socket, not just the response header."""
+        host = self.server.server_address[0]
+        port = self.server.server_address[1]
+        with socket.create_connection((host, port), timeout=5) as raw:
+            raw.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            chunks = []
+            while True:
+                chunk = raw.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        response = b"".join(chunks)
+        self.assertIn(b"200", response.split(b"\r\n", 1)[0])
+        self.assertIn(b"VariAI", response)
+
 
 class ImportTests(unittest.TestCase):
     def test_import_modules_makes_custom_ops_available(self) -> None:
@@ -189,6 +206,65 @@ class MissingModelTests(unittest.TestCase):
             self.assertFalse(path.exists())
 
 
+class ScopeShapeTests(unittest.TestCase):
+    """The envelope carries per-scope shape tables (nearest declaration wins).
+
+    The root table stays compatible with ``shapes``; each subgraph gets a table
+    keyed by its path, so a private variable that shadows an outer name reports
+    its own shape and an inferred private shape is visible inside the scope.
+    """
+
+    model = {
+        "version": 2,
+        "variables": {"x": {"dtype": "float32", "shape": ["B", "N"]}},
+        "modules": {
+            "block": {
+                "variables": {
+                    "x": {"dtype": "int32", "shape": [4]},
+                    "a": {"dtype": "int32", "shape": [2, 3]},
+                    "inner": {"dtype": "int32"},
+                },
+                "modules": {
+                    "copy": {
+                        "op": "add",
+                        "inputs": ["a", "a"],
+                        "outputs": ["inner"],
+                    },
+                    "deep": {
+                        "variables": {"x": {"dtype": "int32", "shape": [2]}},
+                        "modules": {},
+                    },
+                },
+            },
+        },
+    }
+
+    def payload(self) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model.json"
+            path.write_text(json.dumps(self.model), encoding="utf-8")
+            return AppState(path).payload()
+
+    def test_root_table_stays_compatible_with_shapes(self) -> None:
+        payload = self.payload()
+        self.assertEqual(
+            payload["shapes"],
+            {"x": ["B", "N"], "a": [2, 3], "inner": [2, 3]},
+        )
+        self.assertEqual(payload["scope_shapes"][""], payload["shapes"])
+
+    def test_nested_scopes_report_their_own_visible_shapes(self) -> None:
+        scopes = self.payload()["scope_shapes"]
+        self.assertEqual(set(scopes), {"", "block", "block/deep"})
+        # Pinned shadow declaration and inferred private shape, no root leak.
+        self.assertEqual(scopes["block"]["x"], [4])
+        self.assertEqual(scopes["block"]["inner"], [2, 3])
+        self.assertNotEqual(scopes["block"]["x"], scopes[""]["x"])
+        # A deeper shadow wins again; the inherited private shape stays visible.
+        self.assertEqual(scopes["block/deep"]["x"], [2])
+        self.assertEqual(scopes["block/deep"]["inner"], [2, 3])
+
+
 class UnreadableModelTests(unittest.TestCase):
     """A read failure is a located document error, never a traceback."""
 
@@ -213,6 +289,10 @@ class UnreadableModelTests(unittest.TestCase):
 
 class MainTests(unittest.TestCase):
     """The CLI maps every startup failure to an exit code and a message."""
+
+    def test_ipv6_hosts_are_bracketed_in_the_printed_url(self) -> None:
+        self.assertEqual(_url("::1", 8000), "http://[::1]:8000/")
+        self.assertEqual(_url("127.0.0.1", 8000), "http://127.0.0.1:8000/")
 
     def test_main_exits_two_on_non_loopback_host(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

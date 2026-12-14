@@ -273,6 +273,54 @@ export function setPort(doc, path, moduleName, kind, index, variableName) {
   } else {
     ports[index] = variableName;
   }
+  // A node loaded without the key has no array to mutate in place, so the
+  // new array is attached back; assigning an existing array is a no-op.
+  node[kind] = ports;
+  return doc;
+}
+
+/**
+ * Remove one port from a module. `kind` is "inputs" or "outputs" and
+ * `index` must address an existing port. Removing an output is refused while
+ * another module in the same scope still reads that variable, because the
+ * document would then hold a reader with no writer. Ports after the removed
+ * one shift down, so an index is never silently reused.
+ */
+export function removePort(doc, path, moduleName, kind, index) {
+  const scope = getScope(doc, path);
+  if (!PORT_KEYS.includes(kind)) {
+    fail(path, `模块 "${moduleName}" 的端口类型必须是 inputs 或 outputs`);
+  }
+  if (!Object.hasOwn(scope.modules, moduleName)) {
+    fail(path, `模块 "${moduleName}" 不存在`);
+  }
+  const node = scope.modules[moduleName];
+  if (isSubgraph(node)) {
+    fail(path, `节点 "${moduleName}" 不是模块`);
+  }
+  const ports = node[kind];
+  if (!Array.isArray(ports)) {
+    fail(path, `模块 "${moduleName}" 没有 ${kind} 端口可移除`);
+  }
+  if (!Number.isInteger(index) || index < 0 || index >= ports.length) {
+    fail(path, `模块 "${moduleName}" 的 ${kind} 端口下标 ${index} 越界`);
+  }
+  const removed = ports[index];
+  if (kind === "outputs") {
+    for (const [otherName, other] of Object.entries(scope.modules)) {
+      if (otherName === moduleName || isSubgraph(other)) {
+        continue;
+      }
+      const inputs = Array.isArray(other.inputs) ? other.inputs : [];
+      if (inputs.includes(removed)) {
+        fail(
+          path,
+          `变量 "${removed}" 仍被模块 "${otherName}" 读取，不能移除输出端口`,
+        );
+      }
+    }
+  }
+  ports.splice(index, 1);
   return doc;
 }
 
@@ -341,11 +389,17 @@ export function emptyFieldValue(type) {
 }
 
 /**
- * Seed every catalog field missing from a module node with its catalog
- * default (`null` for factory defaults), so `setModuleField` can stay strict
- * while a node loaded without optional fields is still editable.
+ * Seed the catalog fields missing from a module node so `setModuleField` can
+ * stay strict while a node loaded without optional fields is still editable.
+ *
+ * Without a `target`, every missing non-factory field gets its catalog
+ * default; factory defaults are omitted because the wire cannot carry them
+ * and the server must apply the real factory value itself (R8). With a
+ * `target` naming the field the user is editing, only that field is seeded,
+ * and a factory field gets a type-appropriate empty until the typed value
+ * arrives.
  */
-export function seedModuleFields(doc, path, name, fields) {
+export function seedModuleFields(doc, path, name, fields, target = null) {
   const scope = getScope(doc, path);
   if (!Object.hasOwn(scope.modules, name)) {
     fail(path, `模块 "${name}" 不存在`);
@@ -367,7 +421,23 @@ export function seedModuleFields(doc, path, name, fields) {
     if (Object.hasOwn(node, field.name)) {
       continue;
     }
-    node[field.name] = catalogFieldDefault(field);
+    // A factory default is not callable here, and materialising an empty
+    // value would silently replace the real default, so it is omitted unless
+    // the user is editing exactly that field: then a type-appropriate empty
+    // stands in until the typed value arrives.
+    if (target === null) {
+      if (isFactoryField(field)) {
+        continue;
+      }
+      node[field.name] = catalogFieldDefault(field);
+      continue;
+    }
+    if (field.name !== target) {
+      continue;
+    }
+    node[field.name] = isFactoryField(field)
+      ? emptyFieldValue(field.type)
+      : catalogFieldDefault(field);
   }
   return doc;
 }

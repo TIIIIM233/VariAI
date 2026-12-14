@@ -177,5 +177,84 @@ class UXContractTests(StaticTestCase):
         self.assertIn("flushPendingJump", app)
 
 
+class SolveSwitchContractTests(StaticTestCase):
+    def test_solve_toggle_edits_the_document_field(self) -> None:
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="solve-toggle"', html)
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        toggle = function_body(app, "toggleSolve")
+        # The switch edits the document, not UI-private state; drafts never
+        # ride in its PUT and R9's busy state gates it.
+        self.assertIn("documentBusy()", toggle)
+        self.assertIn("draft.solve", toggle)
+        self.assertIn("withoutDrafts", toggle)
+        self.assertIn('putModel(', toggle)
+        self.assertIn("failSolveToggle", toggle)
+        self.assertIn("withDrafts(payload.doc", toggle)
+        self.assertIn("renderSolveToggle", app)
+        self.assertIn("scope_shapes", app)
+
+
+class ScopeShapeContractTests(StaticTestCase):
+    def test_shapes_are_looked_up_in_the_current_scope_only(self) -> None:
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        self.assertIn("scopeShapes", app)
+        shape = function_body(app, "displayedShape")
+        self.assertIn("currentScopeShapes()", shape)
+        self.assertNotIn("state.shapes", shape)
+        lookup = function_body(app, "currentScopeShapes")
+        self.assertIn("state.path.join", lookup)
+        server = (
+            Path(__file__).parent.parent / "src" / "vari_ai" / "app" / "server.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn('"scope_shapes": self.scope_shapes', server)
+
+
+class SubgraphNodeContractTests(StaticTestCase):
+    def test_subgraphs_can_be_selected_and_deleted(self) -> None:
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        for fragment in (
+            "function selectSubgraph",
+            "function selectedSubgraph",
+            "selectedSubgraph()",
+            'selectSubgraph(module.name)',
+            'addEventListener("dblclick"',
+        ):
+            self.assertIn(fragment, app)
+        delete = function_body(app, "deleteSelectedModule")
+        self.assertIn("selectedNode()", delete)
+        self.assertIn("removeModule", delete)
+        self.assertIn("adoptShapes(payload)", delete)
+
+
+class PortRemovalContractTests(StaticTestCase):
+    def test_ports_can_be_removed_from_the_context_menu(self) -> None:
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        doc = (self.root / "doc.mjs").read_text(encoding="utf-8")
+        self.assertIn("export function removePort", doc)
+        self.assertIn("removePort,", app)
+        self.assertIn('addEventListener("contextmenu"', app)
+        self.assertIn("右键移除", app)
+        self.assertIn("function removePortAt", app)
+        remove = function_body(app, "removePortAt")
+        self.assertIn("removePort(", remove)
+        self.assertIn("withoutDrafts", remove)
+        self.assertIn("restoreAfterFailedWire", remove)
+
+
+class FactoryDefaultContractTests(StaticTestCase):
+    def test_factory_defaults_are_omitted_not_substituted(self) -> None:
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        defaults = function_body(app, "catalogDefaults")
+        self.assertIn("isFactoryField", defaults)
+        self.assertIn("continue", defaults)
+        self.assertIn("function omitFactoryNulls", app)
+        self.assertNotIn("function fillFactoryNulls", app)
+        seed = function_body(app, "applyFieldInput")
+        self.assertIn("fieldName)", seed)
+        doc = (self.root / "doc.mjs").read_text(encoding="utf-8")
+        self.assertIn("emptyFieldValue(field.type)", doc)
+
+
 if __name__ == "__main__":
     unittest.main()
