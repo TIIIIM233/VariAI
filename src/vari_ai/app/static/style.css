@@ -102,6 +102,12 @@ body {
   background: var(--border);
 }
 
+.busy {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
 button,
 select {
   padding: 4px 10px;

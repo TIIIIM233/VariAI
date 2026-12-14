@@ -66,6 +66,12 @@ const state = {
   fieldSaving: false,
   fieldQueued: false,
   fieldPending: false,
+  // R9: while any PUT is in flight or a field debounce is pending, all other
+  // document mutations are refused; `putKind` names the in-flight mutation.
+  putInFlight: 0,
+  putKind: null,
+  varSaving: false,
+  fieldTarget: null,
   editBase: null,
   putChain: Promise.resolve(),
 };
@@ -74,6 +80,7 @@ const els = {
   canvas: document.getElementById("canvas"),
   errors: document.getElementById("errors"),
   breadcrumb: document.getElementById("breadcrumb"),
+  busy: document.getElementById("busy"),
   opPicker: document.getElementById("op-picker"),
   addNode: document.getElementById("add-node"),
   removeNode: document.getElementById("remove-node"),
@@ -265,11 +272,64 @@ function render() {
   renderBreadcrumb();
   renderInspector();
   redrawGraph();
+  renderBusy();
 }
 
 /** Repaint only the graph; field edits and PUT replies use this on success. */
 function redrawGraph() {
   drawGraph(state.doc ? layoutScope(state.doc, state.path) : null);
+}
+
+/** Whether a document mutation is pending or in flight (R9). */
+function documentBusy() {
+  return state.putInFlight > 0
+    || state.fieldTimer !== null
+    || state.editBase !== null
+    || state.varSaving;
+}
+
+function busyMessage() {
+  if (state.varSaving) {
+    return "正在应用变量…";
+  }
+  if (state.putKind === "delete") {
+    return "正在删除节点…";
+  }
+  if (state.putKind === "field" || state.editBase !== null) {
+    return "正在保存模块参数…";
+  }
+  return "正在同步修改…";
+}
+
+/**
+ * Paint the busy hint and disable every control that would start a second
+ * document mutation while one is pending (R9). Same-path field edits stay
+ * enabled: the field retry/revert state machine owns that path.
+ */
+function renderBusy() {
+  const busy = documentBusy();
+  els.busy.hidden = !busy;
+  if (busy) {
+    els.busy.textContent = busyMessage();
+  }
+  const selected = selectedModule();
+  const target = state.fieldTarget;
+  const sameTarget = Boolean(
+    target && selected
+    && samePath(target.path, state.path) && target.name === selected.name,
+  );
+  const blockFields = state.varSaving
+    || (state.putKind !== null && state.putKind !== "field")
+    || (state.editBase !== null && !sameTarget);
+  for (const input of els.fieldList.querySelectorAll("[data-field]")) {
+    input.disabled = blockFields;
+  }
+  renderModuleControls();
+  renderVariableControls();
+}
+
+function renderVariableControls() {
+  els.varApply.disabled = state.varSaving || documentBusy() || !selectedVariable();
 }
 
 function renderBreadcrumb() {
@@ -395,12 +455,13 @@ function renderModuleControls() {
   const hasDoc = Boolean(state.doc);
   const selected = selectedModule();
   const noOps = state.ops.length === 0;
+  const busy = documentBusy();
   els.opPicker.disabled = noOps;
   els.nodeOp.disabled = noOps;
-  els.addNode.disabled = !hasDoc;
-  els.nodeCreate.disabled = !hasDoc;
-  els.removeNode.disabled = !selected;
-  els.nodeDelete.disabled = !selected;
+  els.addNode.disabled = !hasDoc || busy;
+  els.nodeCreate.disabled = !hasDoc || busy;
+  els.removeNode.disabled = !selected || busy;
+  els.nodeDelete.disabled = !selected || busy;
 }
 
 function fieldHint(text) {
@@ -673,15 +734,28 @@ function accepted(payload) {
 
 /**
  * Send one whole-document PUT. Requests run one after another so two replies
- * can never cross, and each caller adopts its reply only when the document
- * version still matches the edit it sent.
+ * can never cross (R9), and the body is built inside the chain from the state
+ * current at send time, never from a body snapshot taken earlier.
  */
-function putModel(draft) {
-  const run = state.putChain.then(() => fetchJson("/api/model", {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(draft),
-  }));
+function putModel(makeBody, kind) {
+  const run = state.putChain.then(async () => {
+    state.putInFlight += 1;
+    state.putKind = kind;
+    renderBusy();
+    try {
+      return await fetchJson("/api/model", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(makeBody()),
+      });
+    } finally {
+      state.putInFlight -= 1;
+      if (state.putInFlight === 0) {
+        state.putKind = null;
+      }
+      renderBusy();
+    }
+  });
   state.putChain = run.then(() => undefined, () => undefined);
   return run;
 }
@@ -809,6 +883,7 @@ async function flushFieldEdits() {
       state.fieldSaving = false;
       state.fieldPromise = null;
       state.fieldQueued = false;
+      renderBusy();
     }
     return ok;
   })();
@@ -822,21 +897,24 @@ async function pushFieldEdit() {
     doc: cloneDoc(state.editBase.doc),
     drafts: new Set(state.editBase.drafts),
   };
-  const wire = withoutDrafts(state.doc);
   state.fieldPending = false;
   let payload;
   try {
-    payload = await putModel(wire);
+    payload = await putModel(() => withoutDrafts(state.doc), "field");
   } catch (error) {
     return failFieldEdit(version, base, [issue("", `无法更新模型: ${messageOf(error)}`)]);
   }
   if (!accepted(payload)) {
     // R8: factory defaults arrive as null; if the server rejects one, retry
     // once with a type-appropriate empty value before reporting the error.
-    const fallback = cloneDoc(wire);
-    if (fillFactoryNulls(fallback)) {
+    const needsFallback = fillFactoryNulls(withoutDrafts(state.doc));
+    if (needsFallback) {
       try {
-        const retry = await putModel(fallback);
+        const retry = await putModel(() => {
+          const fallback = withoutDrafts(state.doc);
+          fillFactoryNulls(fallback);
+          return fallback;
+        }, "field");
         if (accepted(retry)) {
           return adoptFieldPayload(retry, version);
         }
@@ -864,9 +942,11 @@ function adoptFieldPayload(payload, version) {
     state.doc = withDrafts(payload.doc, state.doc);
     state.docVersion += 1;
     state.editBase = null;
+    state.fieldTarget = null;
     refreshFieldInputs();
     renderErrors([]);
     redrawGraph();
+    renderBusy();
     return "adopted";
   }
   // A newer edit is pending. Keep the newer local document and make the
@@ -875,6 +955,7 @@ function adoptFieldPayload(payload, version) {
   state.editBase = acceptedBase(payload);
   renderErrors([]);
   redrawGraph();
+  renderBusy();
   return "stale";
 }
 
@@ -884,12 +965,15 @@ function failFieldEdit(version, base, errors) {
     state.doc = restoreLocal(base, state.doc);
     state.docVersion += 1;
     state.editBase = null;
+    state.fieldTarget = null;
     redrawGraph();
+    renderBusy();
     return "reverted";
   }
   // A newer edit landed while this PUT was in flight: keep the pre-burst base
   // and retry the newer local document; a persistently bad document fails
   // that retry with state.docVersion === version and reverts to base then.
+  renderBusy();
   return "retry";
 }
 
@@ -928,6 +1012,10 @@ function applyFieldInput(event) {
   if (!selected || !state.doc) {
     return;
   }
+  if (fieldMutationBlocked(selected)) {
+    renderBusy();
+    return;
+  }
   const fieldName = input.dataset.field;
   const type = input.dataset.type || "text";
   let value;
@@ -955,12 +1043,34 @@ function applyFieldInput(event) {
   }
   if (state.editBase === null) {
     state.editBase = snapshotLocal();
+    state.fieldTarget = { path: [...state.path], name: selected.name };
   }
   state.doc = draft;
   state.docVersion += 1;
   state.fieldPending = true;
   renderErrors([]);
   scheduleFieldFlush();
+  renderBusy();
+}
+
+/**
+ * R9: a field edit may continue only on the module that owns the pending
+ * field edit; every other document mutation waits for it to finish.
+ */
+function fieldMutationBlocked(selected) {
+  if (state.varSaving) {
+    return true;
+  }
+  if (state.putKind !== null && state.putKind !== "field") {
+    return true;
+  }
+  if (state.editBase !== null) {
+    const target = state.fieldTarget;
+    return !target
+      || !samePath(target.path, state.path)
+      || target.name !== selected.name;
+  }
+  return false;
 }
 
 /**
@@ -969,7 +1079,7 @@ function applyFieldInput(event) {
  * local draft (R6/R7): it stays out of PUT payloads and appears immediately.
  */
 async function createNode() {
-  if (!state.doc) {
+  if (!state.doc || documentBusy()) {
     return;
   }
   const flushed = await flushFieldEdits();
@@ -1002,7 +1112,7 @@ async function createNode() {
  */
 async function deleteSelectedModule() {
   const initial = selectedModule();
-  if (!initial || !state.doc) {
+  if (!initial || !state.doc || documentBusy()) {
     return;
   }
   const flushed = await flushFieldEdits();
@@ -1037,7 +1147,7 @@ async function deleteSelectedModule() {
   render();
   const deleteVersion = state.docVersion;
   try {
-    const payload = await putModel(withoutDrafts(draft));
+    const payload = await putModel(() => withoutDrafts(state.doc), "delete");
     if (!accepted(payload)) {
       restoreAfterFailedDelete(previous, selected, deleteVersion);
       renderErrors(payloadErrors(payload, "无法删除节点"));
@@ -1073,64 +1183,52 @@ function restoreAfterFailedDelete(previous, selected, deleteVersion) {
 }
 
 /**
- * Apply the variable form: flush pending field edits, mutate a copy without
- * drafts, send the whole document to the server, and adopt its reply only
- * when the document version still matches (R7).
+ * Apply the variable form. R9: a variable edit starts only when no other
+ * document mutation is pending, and while its PUT is in flight
+ * `state.varSaving` keeps every cross-path control and field input blocked.
  */
 async function applyVariableEdit(event) {
   event.preventDefault();
-  const initial = selectedVariable();
-  if (!initial || els.varApply.disabled) {
+  if (documentBusy()) {
+    return;
+  }
+  const selected = selectedVariable();
+  if (!selected) {
     return;
   }
   const patch = {
     dtype: els.varDtype.value.trim(),
     shape: parseShapeInput(els.varShape.value),
   };
-  els.varApply.disabled = true;
   try {
-    const flushed = await flushFieldEdits();
-    if (!flushed) {
-      return;
-    }
-    const selected = selectedVariable();
-    if (!selected || selected.name !== initial.name) {
-      return;
-    }
-    let draft;
-    try {
-      draft = withoutDrafts(state.doc);
-      setVariable(draft, state.path, selected.name, patch);
-    } catch (error) {
-      renderErrors([issue("", messageOf(error))]);
-      return;
-    }
-    const version = state.docVersion;
-    renderErrors([]);
-    const payload = await putModel(draft);
+    const check = withoutDrafts(state.doc);
+    setVariable(check, state.path, selected.name, patch);
+  } catch (error) {
+    renderErrors([issue("", messageOf(error))]);
+    return;
+  }
+  state.varSaving = true;
+  renderErrors([]);
+  renderBusy();
+  try {
+    const payload = await putModel(() => {
+      const body = withoutDrafts(state.doc);
+      setVariable(body, state.path, selected.name, patch);
+      return body;
+    }, "variable");
     if (!accepted(payload)) {
       renderErrors(payloadErrors(payload, "无法更新模型"));
       return;
     }
     state.shapes = shapeTable(payload.shapes);
-    if (state.docVersion === version) {
-      state.doc = withDrafts(payload.doc, state.doc);
-      state.docVersion += 1;
-    } else {
-      // A newer local edit landed while the PUT was in flight: rebase the
-      // accepted variable patch onto it instead of clobbering it.
-      try {
-        setVariable(state.doc, state.path, selected.name, patch);
-        state.docVersion += 1;
-      } catch {
-        // The variable no longer exists in the newer local state.
-      }
-    }
+    state.doc = withDrafts(payload.doc, state.doc);
+    state.docVersion += 1;
     render();
   } catch (error) {
     renderErrors([issue("", `无法更新模型: ${messageOf(error)}`)]);
   } finally {
-    els.varApply.disabled = false;
+    state.varSaving = false;
+    renderBusy();
   }
 }
 

@@ -49,5 +49,14 @@ class ModuleEditContractTests(StaticTestCase):
             self.assertIn(symbol, app)
 
 
+class SerializedMutationContractTests(StaticTestCase):
+    def test_busy_hint_and_serialized_puts_are_wired(self):
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="busy"', html)
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        for symbol in ("documentBusy", "renderBusy", "putInFlight", "putKind"):
+            self.assertIn(symbol, app)
+
+
 if __name__ == "__main__":
     unittest.main()
