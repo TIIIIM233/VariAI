@@ -34,5 +34,12 @@ class VariablePanelContractTests(StaticTestCase):
         self.assertIn("parseShapeInput", app)
 
 
+class NodePanelContractTests(StaticTestCase):
+    def test_node_controls_exist(self):
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        for control in ("node-name", "node-op", "node-create", "node-delete", "field-list"):
+            self.assertIn('id="' + control + '"', html)
+
+
 if __name__ == "__main__":
     unittest.main()

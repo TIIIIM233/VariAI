@@ -46,9 +46,24 @@
           </div>
         </fieldset>
       </form>
-      <form id="module-form" class="panel" hidden>
-        <fieldset disabled>
+      <form id="module-form" class="panel">
+        <fieldset>
           <legend>模块</legend>
+          <div class="form-fields">
+            <label class="field">
+              <span class="field-label">名称</span>
+              <input id="node-name" type="text" placeholder="新节点名称" autocomplete="off" spellcheck="false">
+            </label>
+            <label class="field">
+              <span class="field-label">算子</span>
+              <select id="node-op" aria-label="节点算子"></select>
+            </label>
+          </div>
+          <div class="form-actions">
+            <button id="node-create" type="button">添加节点</button>
+            <button id="node-delete" type="button">删除节点</button>
+          </div>
+          <div id="field-list" class="form-fields field-list"></div>
         </fieldset>
       </form>
     </aside>

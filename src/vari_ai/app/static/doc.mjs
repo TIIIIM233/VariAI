@@ -168,6 +168,30 @@ export function addSubgraph(doc, path, name) {
 }
 
 /**
+ * Replace one configuration field on an existing module. The field must
+ * already exist on the node (created from the op catalog): a form typo is an
+ * error, not a new unknown key the server would silently reject later.
+ */
+export function setModuleField(doc, path, name, field, value) {
+  const scope = getScope(doc, path);
+  if (!Object.hasOwn(scope.modules, name)) {
+    fail(path, `模块 "${name}" 不存在`);
+  }
+  const node = scope.modules[name];
+  if (isSubgraph(node)) {
+    fail(path, `节点 "${name}" 不是模块`);
+  }
+  if (typeof field !== "string" || RESERVED_MODULE_KEYS.includes(field)) {
+    fail(path, `模块 "${name}" 不支持字段 "${field}"`);
+  }
+  if (!Object.hasOwn(node, field)) {
+    fail(path, `模块 "${name}" 没有字段 "${field}"`);
+  }
+  node[field] = value;
+  return doc;
+}
+
+/**
  * Delete a module or a whole subgraph. A module whose output is still read by
  * another module in the same scope stays, because dropping it would orphan
  * that input; a subgraph is one node and always goes as a whole.

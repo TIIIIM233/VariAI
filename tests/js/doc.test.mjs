@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   emptyDoc, getScope, visibleVariables, addVariable, setVariable, removeVariable,
-  addModule, addSubgraph, removeModule, isSubgraph, scopeLabel, parseShapeInput, formatShape,
+  addModule, addSubgraph, removeModule, setModuleField, isSubgraph, scopeLabel,
+  parseShapeInput, formatShape,
 } from "../../src/vari_ai/app/static/doc.mjs";
 
 test("variables live in a scope and round-trip shape text", () => {
@@ -53,4 +54,12 @@ test("a rejected patch leaves the variable untouched", () => {
   addVariable(doc, [], "x", { dtype: "float32", shape: ["B"] });
   assert.throws(() => setVariable(doc, [], "x", { dtype: "int32", shape: [1.5] }));
   assert.deepEqual(getScope(doc, []).variables.x, { dtype: "float32", shape: ["B"] });
+});
+
+test("module fields update through doc.mjs", () => {
+  const doc = emptyDoc();
+  addModule(doc, [], "conv", "CatalogProbe", [], [], { kernel: 3, tags: [] });
+  setModuleField(doc, [], "conv", "kernel", 5);
+  assert.equal(getScope(doc, []).modules.conv.kernel, 5);
+  assert.throws(() => setModuleField(doc, [], "conv", "missing", 1));
 });

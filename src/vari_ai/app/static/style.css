@@ -226,7 +226,8 @@ select:disabled {
   font-weight: 600;
 }
 
-.field input {
+.field input,
+.field select {
   width: 100%;
   padding: 4px 8px;
   font: inherit;
@@ -240,13 +241,15 @@ select:disabled {
   opacity: 0.75;
 }
 
-.field input:focus-visible {
+.field input:focus-visible,
+.field select:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
 
 .form-actions {
   display: flex;
+  gap: 8px;
   justify-content: flex-end;
   margin-top: 10px;
 }
@@ -255,6 +258,30 @@ select:disabled {
   color: var(--bg);
   background: var(--accent);
   border-color: var(--accent);
+}
+
+/* Boolean fields read better as a single row: box then label. */
+.field-bool {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+}
+
+.field-bool input {
+  width: auto;
+}
+
+.field-list {
+  margin-top: 10px;
+}
+
+.field-list:empty {
+  display: none;
+}
+
+.field-hint {
+  color: var(--muted);
+  font-size: 12px;
 }
 
 /* Graph marks. */
