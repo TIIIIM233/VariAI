@@ -79,6 +79,19 @@ class BroadcastTests(unittest.TestCase):
             with self.subTest(a=a, b=b), self.assertRaises(ShapeError):
                 broadcast_shape(a, b)
 
+    def test_rejects_axes_the_dimension_contract_rejects(self):
+        with self.assertRaises(ShapeError):
+            broadcast_shape((-1,), (1,))
+        with self.assertRaises(TypeError):
+            broadcast_shape((True,), ())
+
+    def test_canonicalises_axes_before_merging(self):
+        self.assertEqual(broadcast_shape(("N + N",), ("M",)),
+                         ("broadcast(2 * N, M)",))
+        self.assertEqual(broadcast_shape(("1",), ("2",)), (2,))
+        with self.assertRaises(ShapeError):
+            broadcast_shape(("2",), ("3",))
+
     def test_symbolic_constraints_fold_once_known(self):
         self.assertEqual(resolve_dim("broadcast(B, M)"), "broadcast(B, M)")
         self.assertEqual(resolve_dim("broadcast(B, M)", {"B": 2, "M": 1}), 2)

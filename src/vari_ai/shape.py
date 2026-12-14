@@ -432,7 +432,11 @@ def broadcast_shape(*shapes: Shape) -> Shape:
     """Broadcast shapes together, aligning axes from the trailing side."""
     merged: list[Dim] = []
     for axis in zip_longest(*(reversed(shape) for shape in shapes), fillvalue=1):
-        merged.append(_to_dim(_broadcast_dim(*(_to_value(dim) for dim in axis))))
+        # Every axis goes through the public dimension contract first, so
+        # invalid values are rejected and expressions are canonicalised before
+        # they can leak into the broadcast constraint.
+        merged.append(_to_dim(_broadcast_dim(
+            *(_to_value(resolve_dim(dim)) for dim in axis))))
     merged.reverse()
     return tuple(merged)
 
