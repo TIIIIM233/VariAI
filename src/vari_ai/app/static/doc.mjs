@@ -1,0 +1,382 @@
+/**
+ * Pure document operations for the VariAI web editor.
+ *
+ * The document is the v2 JSON object the server accepts: a root scope with
+ * `version`, `variables`, and `modules`, where a subgraph is a bare scope
+ * object stored under `modules`. Every operation mutates the document in
+ * place, returns it, and never touches the DOM, so the whole module runs
+ * under `node --test`. Illegal operations throw an `Error` whose message
+ * names the scope path and the offending variable or module.
+ */
+
+const DOC_VERSION = 2;
+const PORT_KEYS = ["inputs", "outputs"];
+const VARIABLE_KEYS = ["dtype", "shape"];
+const RESERVED_MODULE_KEYS = ["op", ...PORT_KEYS];
+const SCOPE_SEPARATOR = " › ";
+
+/** A fresh, empty v2 document. */
+export function emptyDoc() {
+  return { version: DOC_VERSION, variables: {}, modules: {} };
+}
+
+// --- scopes ---------------------------------------------------------------
+
+/**
+ * Return the scope at `path`, walking `modules[name]` one segment at a time.
+ * A missing path or a node that is not a scope throws.
+ */
+export function getScope(doc, path) {
+  const chain = scopeChain(doc, path);
+  return chain[chain.length - 1];
+}
+
+/**
+ * Merge every variable visible from `path`: the root scope first, then each
+ * nested scope, so a nearer declaration shadows a farther one.
+ */
+export function visibleVariables(doc, path) {
+  const visible = {};
+  for (const scope of scopeChain(doc, path)) {
+    for (const [name, body] of Object.entries(scope.variables)) {
+      visible[name] = copyVariableBody(body);
+    }
+  }
+  return visible;
+}
+
+/** A scope node is a plain object carrying `variables` and `modules`. */
+export function isSubgraph(node) {
+  return isScope(node) && !Object.hasOwn(node, "op");
+}
+
+/** Render a scope path as `top`, `top › block`, and so on. */
+export function scopeLabel(doc, path) {
+  scopeChain(doc, path);
+  return label(path);
+}
+
+// --- variables ------------------------------------------------------------
+
+/** Declare a variable in the scope at `path`. */
+export function addVariable(doc, path, name, spec) {
+  const scope = getScope(doc, path);
+  requireName(name, path, "变量");
+  if (Object.hasOwn(scope.variables, name)) {
+    fail(path, `变量 "${name}" 已存在`);
+  }
+  scope.variables[name] = normalizeVariableSpec(spec, path, name);
+  return doc;
+}
+
+/**
+ * Patch a declared variable: `dtype` replaces the dtype, `shape` replaces the
+ * pinned shape, and `shape: null` drops the declaration (shape unknown).
+ */
+export function setVariable(doc, path, name, patch) {
+  const scope = getScope(doc, path);
+  const body = localVariable(scope, path, name);
+  if (!isPlainObject(patch)) {
+    fail(path, `变量 "${name}" 的修改必须是对象`);
+  }
+  const unknown = Object.keys(patch).filter((key) => !VARIABLE_KEYS.includes(key));
+  if (unknown.length > 0) {
+    fail(path, `变量 "${name}" 不支持字段: ${unknown.join(", ")}`);
+  }
+  if (Object.hasOwn(patch, "dtype")) {
+    body.dtype = requireDtype(patch.dtype, path, name);
+  }
+  if (Object.hasOwn(patch, "shape")) {
+    if (patch.shape === null || patch.shape === undefined) {
+      delete body.shape;
+    } else {
+      body.shape = normalizeShape(patch.shape, path, name);
+    }
+  }
+  return doc;
+}
+
+/**
+ * Delete a declaration. A variable still wired anywhere keeps the document
+ * valid only if nothing reads or writes it, so every reference is checked:
+ * first in this scope, then in descendant scopes, stopping where a same-name
+ * private declaration shadows this one.
+ */
+export function removeVariable(doc, path, name) {
+  const scope = getScope(doc, path);
+  localVariable(scope, path, name);
+  const reference = findVariableReference(scope, name);
+  if (reference !== null) {
+    fail(path, `变量 "${name}" 仍被${reference}引用`);
+  }
+  delete scope.variables[name];
+  return doc;
+}
+
+// --- modules --------------------------------------------------------------
+
+/**
+ * Add a module node to the scope at `path`. Ports must name variables visible
+ * in that scope, and `fields` become the op configuration the server checks.
+ */
+export function addModule(doc, path, name, op, inputs, outputs, fields = {}) {
+  const scope = getScope(doc, path);
+  requireModuleName(scope, path, name);
+  if (typeof op !== "string" || op.trim() === "") {
+    fail(path, `模块 "${name}" 的 op 必须是非空字符串`);
+  }
+  const inputNames = normalizePorts(inputs, "inputs", path, name);
+  const outputNames = normalizePorts(outputs, "outputs", path, name);
+  rejectDuplicateOutputs(outputNames, path, name);
+  for (const port of outputNames) {
+    if (inputNames.includes(port)) {
+      fail(path, `模块 "${name}" 的输出 "${port}" 同时是输入`);
+    }
+  }
+  const visible = visibleVariables(doc, path);
+  for (const port of [...inputNames, ...outputNames]) {
+    if (!Object.hasOwn(visible, port)) {
+      fail(path, `模块 "${name}" 引用了不可见变量 "${port}"`);
+    }
+  }
+  if (!isPlainObject(fields)) {
+    fail(path, `模块 "${name}" 的字段必须是对象`);
+  }
+  const reserved = Object.keys(fields).filter((key) => RESERVED_MODULE_KEYS.includes(key));
+  if (reserved.length > 0) {
+    fail(path, `模块 "${name}" 的字段不能使用保留名: ${reserved.join(", ")}`);
+  }
+  scope.modules[name] = { op, inputs: inputNames, outputs: outputNames, ...fields };
+  return doc;
+}
+
+/** Add an empty subgraph scope under the scope at `path`. */
+export function addSubgraph(doc, path, name) {
+  const scope = getScope(doc, path);
+  requireModuleName(scope, path, name);
+  scope.modules[name] = { variables: {}, modules: {} };
+  return doc;
+}
+
+/**
+ * Delete a module or a whole subgraph. A module whose output is still read by
+ * another module in the same scope stays, because dropping it would orphan
+ * that input; a subgraph is one node and always goes as a whole.
+ */
+export function removeModule(doc, path, name) {
+  const scope = getScope(doc, path);
+  if (!Object.hasOwn(scope.modules, name)) {
+    fail(path, `模块 "${name}" 不存在`);
+  }
+  const node = scope.modules[name];
+  if (!isSubgraph(node)) {
+    const outputs = Array.isArray(node.outputs) ? node.outputs : [];
+    for (const [otherName, other] of Object.entries(scope.modules)) {
+      if (otherName === name || isSubgraph(other)) {
+        continue;
+      }
+      const inputs = Array.isArray(other.inputs) ? other.inputs : [];
+      for (const output of outputs) {
+        if (inputs.includes(output)) {
+          fail(path, `模块 "${name}" 的输出 "${output}" 仍被模块 "${otherName}" 读取`);
+        }
+      }
+    }
+  }
+  delete scope.modules[name];
+  return doc;
+}
+
+// --- shape text -----------------------------------------------------------
+
+/**
+ * Parse one shape input: split on commas, trim, drop empties, and turn each
+ * purely numeric token into a number. Nothing left means "shape unknown".
+ */
+export function parseShapeInput(text) {
+  if (text === null || text === undefined) {
+    return null;
+  }
+  const tokens = String(text)
+    .split(",")
+    .map((token) => token.trim())
+    .filter((token) => token.length > 0);
+  if (tokens.length === 0) {
+    return null;
+  }
+  return tokens.map((token) => (/^\d+$/.test(token) ? Number(token) : token));
+}
+
+/** Render a shape as the comma-separated text its editor input shows. */
+export function formatShape(shape) {
+  if (!Array.isArray(shape)) {
+    return "";
+  }
+  return shape.map((dim) => String(dim)).join(", ");
+}
+
+// --- helpers --------------------------------------------------------------
+
+function isPlainObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isScope(node) {
+  return isPlainObject(node) && isPlainObject(node.variables) && isPlainObject(node.modules);
+}
+
+/** Throw one located error; every message names its scope path. */
+function fail(path, message) {
+  throw new Error(`${label(path)}: ${message}`);
+}
+
+function label(path) {
+  return ["top", ...path].join(SCOPE_SEPARATOR);
+}
+
+function assertPath(path) {
+  if (!Array.isArray(path)) {
+    throw new Error("作用域路径必须是数组");
+  }
+  for (const segment of path) {
+    if (typeof segment !== "string" || segment.length === 0) {
+      throw new Error("作用域路径的每一段必须是非空字符串");
+    }
+  }
+}
+
+function scopeChain(doc, path) {
+  assertPath(path);
+  if (!isScope(doc)) {
+    throw new Error("文档根不是作用域");
+  }
+  const scopes = [doc];
+  const walked = [];
+  for (const segment of path) {
+    const parent = scopes[scopes.length - 1];
+    if (!Object.hasOwn(parent.modules, segment)) {
+      fail(walked, `作用域 "${segment}" 不存在`);
+    }
+    const node = parent.modules[segment];
+    if (!isScope(node)) {
+      fail(walked, `节点 "${segment}" 不是作用域`);
+    }
+    scopes.push(node);
+    walked.push(segment);
+  }
+  return scopes;
+}
+
+function copyVariableBody(body) {
+  const copy = { ...body };
+  if (Array.isArray(body.shape)) {
+    copy.shape = [...body.shape];
+  }
+  return copy;
+}
+
+function requireName(name, path, kind) {
+  if (typeof name !== "string" || name.trim() === "") {
+    fail(path, `${kind}名必须是非空字符串`);
+  }
+}
+
+function requireDtype(dtype, path, name) {
+  if (typeof dtype !== "string" || dtype.trim() === "") {
+    fail(path, `变量 "${name}" 的 dtype 必须是非空字符串`);
+  }
+  return dtype;
+}
+
+function normalizeVariableSpec(spec, path, name) {
+  if (!isPlainObject(spec)) {
+    fail(path, `变量 "${name}" 的定义必须是对象`);
+  }
+  const unknown = Object.keys(spec).filter((key) => !VARIABLE_KEYS.includes(key));
+  if (unknown.length > 0) {
+    fail(path, `变量 "${name}" 不支持字段: ${unknown.join(", ")}`);
+  }
+  const body = { dtype: requireDtype(spec.dtype, path, name) };
+  if (spec.shape !== null && spec.shape !== undefined) {
+    body.shape = normalizeShape(spec.shape, path, name);
+  }
+  return body;
+}
+
+function normalizeShape(shape, path, name) {
+  if (!Array.isArray(shape)) {
+    fail(path, `变量 "${name}" 的 shape 必须是数组或 null`);
+  }
+  return shape.map((dim, index) => {
+    if (typeof dim === "number") {
+      if (!Number.isInteger(dim) || dim < 0) {
+        fail(path, `变量 "${name}" 的 shape[${index}] 必须是非负整数或表达式`);
+      }
+      return dim;
+    }
+    if (typeof dim === "string" && dim.trim() !== "") {
+      return dim.trim();
+    }
+    fail(path, `变量 "${name}" 的 shape[${index}] 必须是非负整数或表达式`);
+  });
+}
+
+function localVariable(scope, path, name) {
+  if (!Object.hasOwn(scope.variables, name)) {
+    fail(path, `变量 "${name}" 不存在`);
+  }
+  return scope.variables[name];
+}
+
+function requireModuleName(scope, path, name) {
+  requireName(name, path, "模块");
+  if (Object.hasOwn(scope.modules, name)) {
+    fail(path, `模块 "${name}" 已存在`);
+  }
+}
+
+function normalizePorts(ports, kind, path, name) {
+  if (!Array.isArray(ports)) {
+    fail(path, `模块 "${name}" 的 ${kind} 必须是变量名数组`);
+  }
+  return ports.map((port, index) => {
+    if (typeof port !== "string" || port.trim() === "") {
+      fail(path, `模块 "${name}" 的 ${kind}[${index}] 必须是变量名`);
+    }
+    return port;
+  });
+}
+
+function rejectDuplicateOutputs(outputs, path, name) {
+  const seen = new Set();
+  for (const output of outputs) {
+    if (seen.has(output)) {
+      fail(path, `模块 "${name}" 的输出重复: "${output}"`);
+    }
+    seen.add(output);
+  }
+}
+
+function findVariableReference(scope, name) {
+  for (const [moduleName, node] of Object.entries(scope.modules)) {
+    if (isSubgraph(node)) {
+      continue;
+    }
+    for (const kind of PORT_KEYS) {
+      const ports = Array.isArray(node[kind]) ? node[kind] : [];
+      if (ports.includes(name)) {
+        return `模块 "${moduleName}" 的 ${kind} 端口`;
+      }
+    }
+  }
+  for (const [moduleName, node] of Object.entries(scope.modules)) {
+    if (!isSubgraph(node) || Object.hasOwn(node.variables, name)) {
+      continue;
+    }
+    const reference = findVariableReference(node, name);
+    if (reference !== null) {
+      return reference;
+    }
+  }
+  return null;
+}
