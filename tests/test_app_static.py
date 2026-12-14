@@ -461,6 +461,9 @@ class GraphPolishContractTests(StaticTestCase):
         # Port hotspot keeps the same data hooks whether it is painted or hit.
         self.assertIn('"data-port-append": "false"', app)
         self.assertIn('"data-port-append": "true"', app)
+        # Edge paths carry the route identity so browser checks can address them.
+        for fragment in ('"data-edge-module"', '"data-edge-port"', '"data-edge-from"', "edgeEl(route)"):
+            self.assertIn(fragment, app)
 
     def test_graph_marks_are_quiet_and_keep_affordances(self):
         s = self._sources()
@@ -519,6 +522,51 @@ class GraphPolishContractTests(StaticTestCase):
         # Chips are rendered at layout's own width; long text stays reachable.
         self.assertIn("variable.w", function_body(app, "variableNode"))
 
+
+    def test_port_heights_whitespace_contract_and_accessible_long_chips(self):
+        s = self._sources()
+        app, css, layout, routing = s["app"], s["css"], s["layout"], s["routing"]
+        # Dynamic height: base look for <=2 ports, 20px pitch minimum above that.
+        for symbol in (
+            "PORT_INSET = 16",
+            "PORT_MIN_PITCH = 20",
+            "PORT_HEIGHT_THRESHOLD = 2",
+            "function portDrivenHeight",
+            "module.inputs.length",
+            "module.outputs.length",
+        ):
+            self.assertIn(symbol, layout)
+        # Long chips: width cap + ellipsis, but the shape keeps reserved room.
+        for symbol in ("CHIP_NAME_MIN = 34", "CHIP_MAX_WIDTH = 180", "shapeRoom", "nameRoom", "fittedShape"):
+            self.assertIn(symbol, layout)
+        labels = function_body(layout, "chipLabels")
+        self.assertNotIn('shape: ""', labels)
+        self.assertIn("chipShapeWidth(shape)", labels)
+        # New whitespace contract: 24px only at the arrow; short natural tangents
+        # at the variable and non-arrow output ends; wide S arcs; no blind shortest fallback.
+        for symbol in (
+            "VARIABLE_LEAD = 8",
+            "MODULE_OUTPUT_LEAD = 10",
+            "MIN_CURVE_SPAN = 12",
+            "smoothRoute(start, end, startLead, endLead)",
+            "routePenalty",
+            "fallbackPenalty",
+        ):
+            self.assertIn(symbol, routing)
+        self.assertIn("startLead + endLead + MIN_CURVE_SPAN", routing)
+        self.assertNotRegex(routing, r"sort\(\(left, right\) => routeLength\(left\) - routeLength\(right\)\)\[0\]")
+        self.assertIn("startLead = fromVariable ? VARIABLE_LEAD : MODULE_OUTPUT_LEAD", routing)
+        self.assertIn("endLead = fromVariable ? PORT_APPROACH : VARIABLE_LEAD", routing)
+        # Labels stay centred in taller boxes; variable keeps full title + aria-label.
+        module = function_body(app, "moduleNode")
+        for fragment in ("midY - 5", "midY + 3", "midY + 14.6", "midY - 9", "midY + 10"):
+            self.assertIn(fragment, module)
+        variable = function_body(app, "variableNode")
+        self.assertIn('role: "img"', variable)
+        self.assertIn('"aria-label": accessibleLabel', variable)
+        self.assertIn("accessibleLabel", variable)
+        self.assertRegex(variable, r"accessibleLabel\s*=")
+        self.assertIn("title.textContent = accessibleLabel", variable)
 
 class PythonOpRegistrationContractTests(StaticTestCase):
     """The web registration panel: entry, accessible dialog, preview, wiring."""

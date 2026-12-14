@@ -2,15 +2,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  emptyDoc, getScope, addVariable, addModule, groupModulesIntoSubgraph,
+  emptyDoc, getScope, addVariable, addModule, addSubgraph, groupModulesIntoSubgraph,
 } from "../../src/vari_ai/app/static/doc.mjs";
 import { layoutScope } from "../../src/vari_ai/app/static/layout.mjs";
 import {
   ARROW_GAP,
   ARROW_HALF,
   ARROW_SPAN,
+  MODULE_OUTPUT_LEAD,
   PORT_APPROACH,
   PORT_RADIUS,
+  VARIABLE_LEAD,
   arrowForRoute,
   graphSignature,
   orderedPorts,
@@ -44,10 +46,11 @@ function shapeTextFor(variable) {
 function textBoxesFor(layout) {
   const boxes = [];
   for (const module of layout.modules) {
+    const mid = module.y + module.h / 2;
     if (module.kind === "subgraph") {
       boxes.push({
         x: module.x + module.w / 2 - 11,
-        y: module.y + 15,
+        y: mid - 19,
         w: 22,
         h: 12,
         cls: "node-eyebrow",
@@ -56,7 +59,7 @@ function textBoxesFor(layout) {
       const width = Math.max(20, module.name.length * 8);
       boxes.push({
         x: module.x + module.w / 2 - width / 2,
-        y: module.y + 31,
+        y: mid - 3,
         w: width,
         h: 16,
         cls: "node-name",
@@ -67,7 +70,7 @@ function textBoxesFor(layout) {
     const nameWidth = Math.max(20, module.name.length * 8);
     boxes.push({
       x: module.x + module.w / 2 - nameWidth / 2,
-      y: module.y + 14,
+      y: mid - 18,
       w: nameWidth,
       h: 16,
       cls: "node-name",
@@ -76,7 +79,7 @@ function textBoxesFor(layout) {
     const opWidth = Math.max(16, (module.op || "?").length * 6.3);
     boxes.push({
       x: module.x + module.w / 2 - opWidth / 2,
-      y: module.y + 35,
+      y: mid + 3,
       w: opWidth,
       h: 17,
       cls: "node-op",
@@ -192,8 +195,68 @@ function groupedDoc() {
   return groupModulesIntoSubgraph(EXAMPLE, [], ["scale", "join"], "subgraph");
 }
 
-function planFor(doc) {
-  const layout = layoutScope(doc, []);
+const DENSE_SHAPES = {
+  a: ["8", "16"], b: ["8", "16"], c: ["8", "16"],
+  t1: ["8", "16"], t2: ["8", "16"], t3: ["8", "16"], t4: ["8", "16"], out: ["16", "16"],
+};
+
+/** Mirror of the dense-1280 model whose 8,16 shapes made the old S arcs 4px wide. */
+function denseDoc() {
+  const doc = emptyDoc();
+  for (const name of ["a", "b", "c"]) addVariable(doc, [], name, { dtype: "float32", shape: [8, 16] });
+  for (const name of ["t1", "t2", "t3", "t4", "out"]) addVariable(doc, [], name, { dtype: "float32" });
+  addModule(doc, [], "m1", "add", ["a", "b"], ["t1"], {});
+  addModule(doc, [], "m2", "add", ["b", "c"], ["t2"], {});
+  addModule(doc, [], "m3", "add", ["t1", "t2"], ["t3"], {});
+  addModule(doc, [], "m4", "mul", ["t3", "c"], ["t4"], {});
+  addModule(doc, [], "m5", "concat", ["t4", "t3"], ["out"], { axis: 0 });
+  return doc;
+}
+
+function mergeDoc(inputs) {
+  const doc = emptyDoc();
+  for (const name of [...new Set(inputs), "out"]) {
+    addVariable(doc, [], name, { dtype: "float32", shape: [4, 8] });
+  }
+  addModule(doc, [], "merge", "concat", inputs, ["out"], { axis: 0 });
+  return doc;
+}
+
+function split8Doc() {
+  const doc = emptyDoc();
+  addVariable(doc, [], "a", { dtype: "float32", shape: [8, 16] });
+  const outputs = Array.from({ length: 8 }, (_, index) => `o${index + 1}`);
+  for (const name of outputs) addVariable(doc, [], name, { dtype: "float32" });
+  addModule(doc, [], "split", "split", ["a"], outputs, { axis: 0 });
+  return doc;
+}
+
+function subgraphPortsDoc(count) {
+  const doc = emptyDoc();
+  const sources = ["a", "b", "c", "d", "e", "f", "g", "h"].slice(0, count);
+  for (const name of [...sources, "out"]) addVariable(doc, [], name, { dtype: "float32", shape: [4, 8] });
+  addSubgraph(doc, [], "block");
+  addModule(doc, ["block"], "inner", "concat", sources, ["out"], { axis: 0 });
+  return doc;
+}
+
+function portGraze(route, layout, boxName, count, side, anchorX) {
+  const problems = [];
+  const box = layout.modules.find((module) => module.name === boxName);
+  for (const point of sampleRoute(route.segments, 1)) {
+    for (let index = 0; index < count; index += 1) {
+      if (route.module.name === boxName && route.side === side && route.index === index) continue;
+      const distance = Math.hypot(point.x - anchorX(box), point.y - portY(box, index, count));
+      if (distance < PORT_RADIUS - 0.01) {
+        problems.push(`port ${index} at ${distance.toFixed(2)}`);
+      }
+    }
+  }
+  return [...new Set(problems)];
+}
+
+function planFor(doc, shapes = {}) {
+  const layout = layoutScope(doc, [], shapes);
   const nodes = getScope(doc, []).modules;
   const textBoxes = textBoxesFor(layout);
   return { layout, nodes, textBoxes, routes: planEdgeRoutes(layout, nodes, textBoxes) };
@@ -214,12 +277,20 @@ function assertLeads(route) {
   const first = segments[0];
   const last = segments[segments.length - 1];
   const label = `${variable.name}->${route.module.name}`;
+  // New whitelist contract: the arrow end always keeps a full 24px horizontal
+  // lead; the variable end and a non-arrow module output only need a natural
+  // horizontal tangent, so their short leads leave room for a wider S arc.
+  const startLead = fromVariable ? VARIABLE_LEAD : MODULE_OUTPUT_LEAD;
+  const endLead = fromVariable ? PORT_APPROACH : VARIABLE_LEAD;
   assert.equal(first.type, "line", `${label} first segment must be horizontal line`);
   assert.equal(last.type, "line", `${label} last segment must be horizontal line`);
   assert.ok(Math.abs(first.p1.y - first.p0.y) < 1e-6, `${label} first lead must be horizontal`);
   assert.ok(Math.abs(last.p1.y - last.p0.y) < 1e-6, `${label} last lead must be horizontal`);
-  assert.ok(segmentLength(first) >= PORT_APPROACH - 1e-6, `${label} first lead ${segmentLength(first)} < ${PORT_APPROACH}`);
-  assert.ok(segmentLength(last) >= PORT_APPROACH - 1e-6, `${label} last lead ${segmentLength(last)} < ${PORT_APPROACH}`);
+  assert.ok(segmentLength(first) >= startLead - 1e-6, `${label} first lead ${segmentLength(first)} < ${startLead}`);
+  assert.ok(segmentLength(last) >= endLead - 1e-6, `${label} last lead ${segmentLength(last)} < ${endLead}`);
+  if (fromVariable) {
+    assert.ok(segmentLength(last) >= PORT_APPROACH - 1e-6, `${label} arrow lead ${segmentLength(last)} < ${PORT_APPROACH}`);
+  }
   const anchor = chipAnchor(variable, port);
   if (fromVariable) {
     assert.ok(near(first.p0, anchor), `${label} must start at the chip edge facing the port`);
@@ -312,7 +383,7 @@ test("example routes avoid labels and boxes and land on declared ports", () => {
   assert.equal(xToJoin.index, 0);
 });
 
-test("every route keeps horizontal 24px leads at both ends", () => {
+test("every route keeps a horizontal 24px arrow lead and natural variable/output tangents", () => {
   for (const doc of [EXAMPLE, joinDoc(["x", "scaled", "scaled"]), joinDoc(["x", "x", "scaled"]), chainWithHub(), groupedDoc()]) {
     const { routes } = planFor(doc);
     assert.ok(routes.length > 0);
@@ -632,6 +703,157 @@ test("subgraph boundary edges bind derived ports and carry input arrows", () => 
           assert.ok(distance >= PORT_RADIUS - 0.01, `wire ${route.variable.name} grazes derived ${kind}:${name}`);
         });
       }
+    }
+  }
+});
+
+test("short S arcs stay wide on the real example and dense layouts", () => {
+  const exampleShapes = { x: ["B", "N"], scaled: ["B", "N"], y: ["B", "2 * N"] };
+  const cases = [
+    ["example", EXAMPLE, exampleShapes, 2],
+    ["dense", denseDoc(), DENSE_SHAPES, 2],
+  ];
+  for (const [label, doc, shapes, minArcs] of cases) {
+    const { layout, routes, textBoxes } = planFor(doc, shapes);
+    if (label === "example") {
+      assert.ok(layout.width <= 940, `example layout ${layout.width} over 940`);
+    }
+    let arcs = 0;
+    for (const route of routes) {
+      const name = `${label}:${route.variable.name}->${route.module.name}`;
+      assertLeads(route);
+      assert.deepEqual(routeViolations(route, layout, textBoxes), [], name);
+      const cubics = route.segments.filter((segment) => segment.type === "cubic");
+      if (cubics.length > 0) arcs += 1;
+      for (const cubic of cubics) {
+        const span = cubic.p3.x - cubic.p0.x;
+        assert.ok(span >= 36, `${name} S arc only ${span.toFixed(1)}px wide (needs room to breathe)`);
+        assert.ok(span >= 0.5 * (cubic.p1.x - cubic.p0.x + cubic.p3.x - cubic.p2.x), `${name} arc narrower than half its room`);
+      }
+      if (route.fromVariable) {
+        const last = route.segments[route.segments.length - 1];
+        assert.equal(last.type, "line");
+        assert.ok(segmentLength(last) >= PORT_APPROACH - 1e-6, `${name} arrow lead ${segmentLength(last)}`);
+        const arrow = arrowForRoute(route);
+        for (const point of arrow.points) {
+          assert.ok(point.x >= route.port.x - PORT_APPROACH - 1e-6 && point.x <= route.port.x + 1e-6, `${name} arrow outside lead`);
+        }
+      }
+    }
+    assert.ok(arcs >= minArcs, `${label} should still bend via S arcs`);
+  }
+
+  // The exact short-gap arcs the review called out: they used to be 4–22px wide.
+  const dense = planFor(denseDoc(), DENSE_SHAPES);
+  for (const [variable, module] of [["t2", "m3"], ["t3", "m4"]]) {
+    const route = dense.routes.find((candidate) => candidate.variable.name === variable
+      && candidate.module.name === module && candidate.fromVariable === true);
+    assert.ok(route, `${variable}->${module} route missing`);
+    const cubic = route.segments.find((segment) => segment.type === "cubic");
+    assert.ok(cubic, `${variable}->${module} should be an S arc, not a straight/kinked line`);
+    const span = cubic.p3.x - cubic.p0.x;
+    assert.ok(span >= 39.5, `${variable}->${module} arc ${span.toFixed(1)}px < 40px`);
+    assert.ok(route.segments[route.segments.length - 1].type === "line");
+    assert.ok(segmentLength(route.segments[route.segments.length - 1]) >= PORT_APPROACH - 1e-6);
+  }
+  const example = planFor(EXAMPLE, exampleShapes);
+  const scaledArc = example.routes.find((candidate) => candidate.variable.name === "scaled"
+    && candidate.module.name === "scale" && candidate.fromVariable === false);
+  const scaledCubic = scaledArc.segments.find((segment) => segment.type === "cubic");
+  assert.ok(scaledCubic, "scale->scaled should be an S arc");
+  assert.ok(scaledCubic.p3.x - scaledCubic.p0.x >= 44, `scale->scaled arc ${(scaledCubic.p3.x - scaledCubic.p0.x).toFixed(1)}px < 44px`);
+  const xArc = example.routes.find((candidate) => candidate.variable.name === "x" && candidate.module.name === "scale");
+  const xCubic = xArc.segments.find((segment) => segment.type === "cubic");
+  assert.ok(xCubic.p3.x - xCubic.p0.x >= 39.5, `x->scale arc ${(xCubic.p3.x - xCubic.p0.x).toFixed(1)}px < 40px`);
+  for (const route of example.routes) {
+    assert.deepEqual(routeViolations(route, example.layout, example.textBoxes), [], `${route.variable.name}->${route.module.name}`);
+  }
+});
+
+test("five, six and eight-port merge modules keep every circle, lead and route clean", () => {
+  const cases = [
+    { label: "5-unique", inputs: ["a", "b", "c", "d", "e"], declared: 5, height: 112, routes: 6 },
+    { label: "6-unique", inputs: ["a", "b", "c", "d", "e", "f"], declared: 6, height: 132, routes: 7 },
+    { label: "8-unique", inputs: ["a", "b", "c", "d", "e", "f", "g", "h"], declared: 8, height: 172, routes: 9 },
+    { label: "6-dup", inputs: ["a", "b", "c", "a", "b", "c"], declared: 6, height: 132, routes: 4 },
+  ];
+  for (const item of cases) {
+    const { layout, nodes, textBoxes, routes } = planFor(mergeDoc(item.inputs));
+    const merge = layout.modules.find((module) => module.name === "merge");
+    assert.equal(merge.h, item.height, `${item.label} height`);
+    const total = nodes.merge.inputs.length;
+    assert.equal(total, item.declared, `${item.label} declared ports`);
+    for (let index = 0; index < total; index += 1) {
+      const y = portY(merge, index, total);
+      assert.ok(Math.abs(y - (merge.y + 16 + index * 20)) < 0.01, `${item.label} port ${index} y`);
+      if (index > 0) {
+        assert.ok(y - portY(merge, index - 1, total) >= 20 - 1e-6, `${item.label} pitch`);
+      }
+    }
+    assert.equal(routes.length, item.routes, `${item.label} route count`);
+    for (const route of routes) {
+      const label = `${item.label}:${route.variable.name}->${route.module.name}`;
+      assertEndpoints(route, nodes);
+      assertLeads(route);
+      assert.deepEqual(routeViolations(route, layout, textBoxes), [], label);
+      assert.deepEqual(portGraze(route, layout, "merge", total, "inputs", (box) => box.x), [], `${label} grazes a neighbour port`);
+      if (route.fromVariable) {
+        const arrow = arrowForRoute(route);
+        assert.ok(arrow, `${label} arrow missing`);
+        assert.ok(Math.abs(arrow.tip.x - (route.port.x - 9)) < 0.01, `${label} tip off the lead`);
+        assert.ok(Math.abs(arrow.tip.y - route.port.y) < 0.01, `${label} tip not on port row`);
+      }
+    }
+  }
+});
+
+test("subgraph boundary ports grow the box and keep their routes clean", () => {
+  for (const [count, expected] of [[6, 132], [8, 172]]) {
+    const { layout, routes, textBoxes, nodes } = planFor(subgraphPortsDoc(count));
+    const block = layout.modules.find((module) => module.name === "block");
+    assert.equal(block.kind, "subgraph");
+    assert.equal(block.inputs.length, count);
+    assert.equal(block.outputs.length, 1);
+    assert.equal(block.h, expected, `${count}-input subgraph height`);
+    for (let index = 1; index < count; index += 1) {
+      assert.ok(portY(block, index, count) - portY(block, index - 1, count) >= 20 - 1e-6, "subgraph port pitch");
+    }
+    assert.equal(routes.length, count + 1, `${count}-input subgraph routes`);
+    for (const route of routes) {
+      const label = `${count}-sub:${route.variable.name}->${route.module.name}`;
+      assertLeads(route);
+      assert.deepEqual(routeViolations(route, layout, textBoxes), [], label);
+      assert.deepEqual(portGraze(route, layout, "block", count, "inputs", (box) => box.x), [], `${label} grazes a boundary port`);
+      if (route.fromVariable) {
+        const arrow = arrowForRoute(route);
+        assert.ok(arrow, `${label} needs an input arrow`);
+        assert.ok(Math.abs(arrow.tip.x - (route.port.x - 9)) < 0.01, `${label} arrow tip off lead`);
+        assert.ok(route.segments[route.segments.length - 1].type === "line");
+        assert.ok(segmentLength(route.segments[route.segments.length - 1]) >= PORT_APPROACH - 1e-6);
+      }
+    }
+    void nodes;
+  }
+});
+
+test("eight-output modules grow downward and fan out cleanly", () => {
+  const doc = split8Doc();
+  const { layout, nodes, textBoxes, routes } = planFor(doc);
+  const split = layout.modules.find((module) => module.name === "split");
+  assert.equal(split.h, 172, "eight output ports need a taller box");
+  const outputs = nodes.split.outputs;
+  assert.equal(outputs.length, 8);
+  for (let index = 0; index < outputs.length; index += 1) {
+    assert.ok(Math.abs(portY(split, index, outputs.length) - (split.y + 16 + index * 20)) < 0.01);
+  }
+  assert.equal(routes.length, 9, "one input + eight output edges");
+  for (const route of routes) {
+    const label = `split8:${route.variable.name}@${route.module.name}`;
+    assertLeads(route);
+    assert.deepEqual(routeViolations(route, layout, textBoxes), [], label);
+    assert.deepEqual(portGraze(route, layout, "split", outputs.length, "outputs", (box) => box.x + box.w), [], `${label} grazes a neighbour output`);
+    if (!route.fromVariable) {
+      assert.equal(arrowForRoute(route), null);
     }
   }
 });

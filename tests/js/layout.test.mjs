@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { emptyDoc, getScope, addVariable, addModule, addSubgraph } from "../../src/vari_ai/app/static/doc.mjs";
 import { groupModulesIntoSubgraph } from "../../src/vari_ai/app/static/doc.mjs";
 import {
+  chipLabels,
   layoutScope,
   modulesInRect,
   subgraphBoundary,
@@ -304,6 +305,126 @@ test("嵌套与环状布局也保持盒间空隙", () => {
   addModule(cyclic, [], "m1", "op", ["q"], ["p"], {});
   addModule(cyclic, [], "m2", "op", ["p"], ["q"], {});
   assertClearance(layoutScope(cyclic, []), MIN_CLEARANCE);
+});
+
+test("port count drives module and subgraph height while one/two ports keep their look", () => {
+  const doc = emptyDoc();
+  const outputs = ["o1", "o2", "o3", "o4", "o5", "o6", "o7", "o8", "p1", "p2", "p3", "p4", "p5", "q1", "q2", "q3", "q4", "q5", "q6", "q7", "q8"];
+  for (const name of ["a", "b", "c", "d", "e", "f", "g", "h", ...outputs]) {
+    addVariable(doc, [], name, { dtype: "float32" });
+  }
+  addModule(doc, [], "one_in", "op", ["a"], ["o1"], {});
+  addModule(doc, [], "two_in", "op", ["a", "b"], ["o2"], {});
+  addModule(doc, [], "three_in", "op", ["a", "b", "c"], ["o3"], {});
+  addModule(doc, [], "five_in", "op", ["a", "b", "c", "d", "e"], ["o4"], {});
+  addModule(doc, [], "six_in", "op", ["a", "b", "c", "d", "e", "f"], ["o5"], {});
+  addModule(doc, [], "eight_in", "op", ["a", "b", "c", "d", "e", "f", "g", "h"], ["o6"], {});
+  addModule(doc, [], "five_out", "op", ["a"], ["p1", "p2", "p3", "p4", "p5"], {});
+  addModule(doc, [], "eight_out", "op", ["o7"], ["q1", "q2", "q3", "q4", "q5", "q6", "q7", "q8"], {});
+  addModule(doc, [], "dup_six", "op", ["a", "a", "b", "b", "c", "c"], ["o8"], {});
+  addModule(doc, [], "draft", "op", [], [], {});
+  const layout = layoutScope(doc, []);
+  const byName = new Map(layout.modules.map((module) => [module.name, module]));
+  const height = (name) => byName.get(name).h;
+
+  // One and two visible ports keep the original 64px box and 16/48 centres.
+  assert.equal(height("one_in"), 64);
+  assert.equal(height("two_in"), 64);
+  assert.equal(portY(byName.get("two_in"), 0, 2) - byName.get("two_in").y, 16);
+  assert.equal(portY(byName.get("two_in"), 1, 2) - byName.get("two_in").y, 48);
+  assert.equal(height("draft"), 64);
+
+  // Three or more visible ports grow the box: 16px inset + 20px pitch minimum.
+  const expected = { three_in: 72, five_in: 112, six_in: 132, eight_in: 172 };
+  for (const [name, h] of Object.entries(expected)) {
+    assert.equal(height(name), h, `${name} height`);
+    const module = byName.get(name);
+    const total = { three_in: 3, five_in: 5, six_in: 6, eight_in: 8 }[name];
+    const first = portY(module, 0, total);
+    const last = portY(module, total - 1, total);
+    assert.ok(Math.abs(first - (module.y + 16)) < 1e-6, `${name} first port inset`);
+    assert.ok(Math.abs(last - (module.y + module.h - 16)) < 1e-6, `${name} last port inset`);
+    const pitch = portY(module, 1, total) - first;
+    assert.ok(pitch >= 20 - 1e-6, `${name} port pitch ${pitch} < 20`);
+  }
+  // Outputs count too, and duplicate inputs count as their visible circles.
+  assert.equal(height("five_out"), 112);
+  assert.equal(height("eight_out"), 172);
+  assert.equal(height("dup_six"), 132, "six declared circles, not three deduplicated inputs");
+  assertClearance(layout, MIN_CLEARANCE);
+});
+
+test("subgraph height follows derived boundary ports on both sides", () => {
+  const doc = emptyDoc();
+  for (const name of ["a", "b", "c", "d", "e", "f", "g", "h", "out"]) {
+    addVariable(doc, [], name, { dtype: "float32" });
+  }
+  addSubgraph(doc, [], "block");
+  addModule(doc, ["block"], "inner6", "op", ["a", "b", "c", "d", "e", "f"], ["out"], {});
+  const six = layoutScope(doc, []).modules.find((module) => module.name === "block");
+  assert.equal(six.kind, "subgraph");
+  assert.equal(six.inputs.length, 6);
+  assert.equal(six.h, 132, "six boundary inputs need more than the 68px base");
+  assert.ok(portY(six, 1, 6) - portY(six, 0, 6) >= 20 - 1e-6, "subgraph boundary pitch");
+
+  const docEight = emptyDoc();
+  for (const name of ["a", "b", "c", "d", "e", "f", "g", "h", "out"]) {
+    addVariable(docEight, [], name, { dtype: "float32" });
+  }
+  addSubgraph(docEight, [], "block");
+  addModule(docEight, ["block"], "inner8", "op", ["a", "b", "c", "d", "e", "f", "g", "h"], ["out"], {});
+  const eight = layoutScope(docEight, []).modules.find((module) => module.name === "block");
+  assert.equal(eight.h, 172);
+  assert.ok(portY(eight, 1, 8) - portY(eight, 0, 8) >= 20 - 1e-6);
+
+  // The two-port example subgraph keeps its 68px look (16/52 centres).
+  const two = layoutScope(EXAMPLE, []).modules.find((module) => module.name === "join");
+  assert.equal(two.h, 64);
+  const grouped = groupModulesIntoSubgraph(EXAMPLE, [], ["scale", "join"], "subgraph");
+  const boundary = layoutScope(grouped, []).modules.find((module) => module.name === "subgraph");
+  assert.equal(boundary.h, 68);
+  assert.equal(portY(boundary, 0, 2) - boundary.y, 16);
+  assert.equal(portY(boundary, 1, 2) - boundary.y, 52);
+});
+
+test("a wider subgraph column still leaves the full chip gap after it", () => {
+  const doc = emptyDoc();
+  for (const name of ["x", "y", "z", "out"]) addVariable(doc, [], name, { dtype: "float32" });
+  addSubgraph(doc, [], "block");
+  addModule(doc, ["block"], "inner", "op", ["x", "y"], ["z"], {});
+  addModule(doc, [], "reader", "op", ["z"], ["out"], {});
+  const layout = layoutScope(doc, []);
+  const block = layout.modules.find((module) => module.name === "block");
+  const z = find(layout, "z");
+  const reader = layout.modules.find((module) => module.name === "reader");
+  assert.equal(block.w, 172);
+  assert.ok(z.x - (block.x + block.w) >= 64 - 1e-6, `chip after subgraph gap ${(z.x - (block.x + block.w)).toFixed(1)} < 64`);
+  assert.ok(reader.x - (z.x + z.w) >= 72 - 1e-6, `reader after chip gap ${(reader.x - (z.x + z.w)).toFixed(1)} < 72`);
+  // The terminal chip after the wider subgraph keeps the same 64px gap too.
+  const grouped = groupModulesIntoSubgraph(EXAMPLE, [], ["scale", "join"], "subgraph");
+  const parent = layoutScope(grouped, []);
+  const sub = parent.modules.find((module) => module.name === "subgraph");
+  const y = find(parent, "y");
+  assert.ok(y.x - (sub.x + sub.w) >= 64 - 1e-6, `terminal after subgraph gap ${(y.x - (sub.x + sub.w)).toFixed(1)} < 64`);
+});
+
+test("long chips truncate the name first but always keep room for the shape", () => {
+  const shape = "B, 2 * N, C";
+  const labels = chipLabels("very_long_variable_name_abcdefghij", shape, 180);
+  assert.ok(labels.name.endsWith("\u2026"), `name should be ellipsized: ${labels.name}`);
+  assert.equal(labels.shape, shape, "the complete shape stays visible");
+  assert.ok(labels.nameWidth + 7 + labels.shapeWidth <= 180 - 34 + 0.01, "both texts fit inside the chip");
+  assert.ok(labels.nameWidth > 20, "the name keeps a readable prefix");
+
+  const huge = "B, 2 * N, C, D, E, F, G, H, I, J, K, L, M";
+  const clipped = chipLabels("x", huge, 180);
+  assert.equal(clipped.name, "x");
+  assert.ok(clipped.shape.endsWith("\u2026") && clipped.shape.length > 2, "an overlong shape is ellipsized, never hidden");
+  assert.ok(clipped.nameWidth + 7 + clipped.shapeWidth <= 180 - 34 + 0.01);
+
+  const normal = chipLabels("scaled", "B, N", 109);
+  assert.equal(normal.name, "scaled");
+  assert.equal(normal.shape, "B, N");
 });
 
 test("marquee selects leaf modules fully contained in the rectangle", () => {

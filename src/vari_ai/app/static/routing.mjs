@@ -15,7 +15,14 @@
 
 export const PORT_RADIUS = 5;
 export const PORT_ADD_RADIUS = 7;
+// The arrow end of every input edge keeps a full 24px horizontal lead. The
+// variable end (no arrow) and a module's output end only need a natural
+// horizontal tangent, so they use short leads that leave the S arc room to
+// breathe instead of collapsing it into a stiff little step.
 export const PORT_APPROACH = 24;
+export const VARIABLE_LEAD = 8;
+export const MODULE_OUTPUT_LEAD = 10;
+export const MIN_CURVE_SPAN = 12;
 export const ARROW_GAP = 4;
 export const ARROW_SPAN = 6;
 export const ARROW_HALF = 3.4;
@@ -359,12 +366,18 @@ function routeForEdge(spec, obstacles, channels) {
     && !routeBlocked(segments, blockers);
 
   // 1. Horizontal straight line, or one gentle S with horizontal tangents.
+  //    Only the arrow (input port) end is pinned to 24px; the variable end and
+  //    the non-arrow module output end use short natural leads, so the cubic
+  //    gets the rest of the gap as arc width.
+  const startLead = fromVariable ? VARIABLE_LEAD : MODULE_OUTPUT_LEAD;
+  const endLead = fromVariable ? PORT_APPROACH : VARIABLE_LEAD;
+  const straightMin = fromVariable ? PORT_APPROACH : Math.max(startLead, endLead);
   const dx = end.x - start.x;
   const smooth = [];
-  if (Math.abs(end.y - start.y) < 0.6 && dx >= PORT_APPROACH - 1e-6) {
+  if (Math.abs(end.y - start.y) < 0.6 && dx >= straightMin - 1e-6) {
     smooth.push([lineSeg(start, end)]);
-  } else if (dx >= 2 * PORT_APPROACH) {
-    smooth.push(smoothRoute(start, end));
+  } else if (dx >= startLead + endLead + MIN_CURVE_SPAN) {
+    smooth.push(smoothRoute(start, end, startLead, endLead));
   }
   for (const segments of smooth) {
     if (cleanCurve(segments)) {
@@ -393,13 +406,29 @@ function routeForEdge(spec, obstacles, channels) {
       return segments;
     }
   }
-  // 4. Last resort: the shortest channel route, or a direct segment.
-  if (candidates.length > 0) {
-    return candidates
-      .slice()
-      .sort((left, right) => routeLength(left) - routeLength(right))[0];
+  // 4. No clean candidate: never fall back to "shortest" blindly (that could
+  //    cut straight through a node or chip). Widen the channel search, score
+  //    every candidate by how many obstacle samples it hits, and keep the
+  //    least-colliding route; length only breaks ties.
+  const widened = busCandidates(spec, start, end, fromVariable, channels, 8);
+  let fallback = null;
+  let fallbackPenalty = Infinity;
+  let fallbackLength = Infinity;
+  for (const candidate of [...candidates, ...widened]) {
+    const penalty = routePenalty(candidate, blockers);
+    const length = routeLength(candidate);
+    if (penalty < fallbackPenalty - 1e-9
+      || (Math.abs(penalty - fallbackPenalty) <= 1e-9 && length < fallbackLength)) {
+      fallback = candidate;
+      fallbackPenalty = penalty;
+      fallbackLength = length;
+    }
   }
-  return [lineSeg(start, end)];
+  if (fallback !== null) {
+    return fallback;
+  }
+  const direct = [lineSeg(start, end)];
+  return routeBlocked(direct, blockers) ? [] : direct;
 }
 
 /**
@@ -407,7 +436,7 @@ function routeForEdge(spec, obstacles, channels) {
  * channel moves hidden behind a rounded corner; `LEAD` keeps the visible
  * horizontal tail at least PORT_APPROACH long.
  */
-function busCandidates(spec, start, end, fromVariable, channels) {
+function busCandidates(spec, start, end, fromVariable, channels, channelLimit = 3) {
   if (channels.bands.length === 0) {
     return [];
   }
@@ -416,8 +445,8 @@ function busCandidates(spec, start, end, fromVariable, channels) {
   // to the right; chip leads leave/arrive on the chip side facing the port.
   const startLead = fromVariable ? (forward ? 1 : -1) : 1;
   const endLead = fromVariable ? 1 : (forward ? 1 : -1);
-  const sourceXs = pickChannelXs(channels.bands, start.x, startLead, 3);
-  const targetXs = pickChannelXs(channels.bands, end.x, -endLead, 3);
+  const sourceXs = pickChannelXs(channels.bands, start.x, startLead, channelLimit);
+  const targetXs = pickChannelXs(channels.bands, end.x, -endLead, channelLimit);
   const candidates = [];
   const seen = new Set();
   const add = (segments) => {
@@ -509,10 +538,10 @@ function pickChannelXs(bands, origin, direction, limit) {
   return unique.slice(0, limit);
 }
 
-/** One gentle S between two anchors, both with horizontal 24px leads. */
-function smoothRoute(start, end) {
-  const x1 = start.x + PORT_APPROACH;
-  const x2 = end.x - PORT_APPROACH;
+/** One gentle S between two anchors, with horizontal leads sized per endpoint. */
+function smoothRoute(start, end, startLead, endLead) {
+  const x1 = start.x + startLead;
+  const x2 = end.x - endLead;
   const mid = (x1 + x2) / 2;
   return [
     lineSeg(start, { x: x1, y: start.y }),
@@ -695,6 +724,21 @@ export function sampleRoute(segments, step = 2) {
 }
 
 // --- collision checks -----------------------------------------------------
+
+/** How many sampled route points land inside an obstacle; used only to rank fallbacks. */
+function routePenalty(segments, blockers) {
+  const near = narrowBlockers(segments, blockers);
+  if (isEmptyNear(near)) {
+    return 0;
+  }
+  let penalty = 0;
+  for (const point of sampleRoute(segments, ROUTE_STEP)) {
+    if (pointBlocked(point.x, point.y, near)) {
+      penalty += 1;
+    }
+  }
+  return penalty;
+}
 
 /** Approximate length of a route from its control polygons (an upper bound). */
 function routeLength(segments) {

@@ -33,10 +33,10 @@ import { portY } from "./routing.mjs";
 const ORIGIN = 20;
 // Each column gap has a floor and a content-driven minimum: a chip column
 // needs room for its widest chip plus its own leads on both sides.
-const SOURCE_GAP = 96;
+const SOURCE_GAP = 72;
 const MODULE_PITCH = 372;
-const CHIP_GAP_AFTER_MODULE = 70;
-const CHIP_GAP_BEFORE_MODULE = 52;
+const CHIP_GAP_AFTER_MODULE = 64;
+const CHIP_GAP_BEFORE_MODULE = 72;
 const TERMINAL_GAP = 64;
 const MODULE_W = 160;
 const MODULE_H = 64;
@@ -45,6 +45,13 @@ const SUBGRAPH_H = 68;
 const CHIP_H = 30;
 const CHIP_SPACING = 70;
 const MODULE_ROW_GAP = 28;
+// Port-driven height: one or two ports keep the base look; every extra
+// visible circle adds 20px of pitch between the 16px insets, so the 10px
+// visual circle and its 20px transparent hit area never overlap. The counts
+// come from the real declared port lists (duplicates included), on both sides.
+const PORT_INSET = 16;
+const PORT_MIN_PITCH = 20;
+const PORT_HEIGHT_THRESHOLD = 2;
 const MIN_WIDTH = 2 * ORIGIN;
 const MIN_HEIGHT = 2 * ORIGIN;
 
@@ -54,6 +61,7 @@ const CHIP_PAD_LEFT = 23;
 const CHIP_PAD_RIGHT = 11;
 const CHIP_GAP = 7;
 const CHIP_MIN_SHAPE_WIDTH = 7;
+const CHIP_NAME_MIN = 34;
 const CHIP_MAX_WIDTH = 180;
 // Establishes the rendered width: proportional name text, monospaced shape
 // text. Wide glyphs (CJK, W/M, capitals) are budgeted generously so a name
@@ -107,6 +115,19 @@ export function chipShapeWidth(text) {
   return width;
 }
 
+/**
+ * Smallest box height that keeps every visible ordered port circle and its
+ * 20px hit target apart. One/two ports keep the base (64 module / 68 subgraph)
+ * so the accepted look is unchanged; three or more grow by 20px per circle.
+ */
+function portDrivenHeight(base, inputCount, outputCount) {
+  const most = Math.max(inputCount, outputCount);
+  if (most <= PORT_HEIGHT_THRESHOLD) {
+    return base;
+  }
+  return Math.max(base, 2 * PORT_INSET + (most - 1) * PORT_MIN_PITCH);
+}
+
 /** Width of the horizontal chip the renderer draws for `name` and `shapeText`. */
 export function chipWidth(name, shapeText) {
   const nameWidth = Math.max(6, chipNameWidth(name));
@@ -136,14 +157,18 @@ export function chipLabels(name, shapeText, width) {
   const fullNameWidth = chipNameWidth(name);
   const fullShapeWidth = Math.max(CHIP_MIN_SHAPE_WIDTH, chipShapeWidth(shapeText));
   if (fullNameWidth + CHIP_GAP + fullShapeWidth <= available + 1e-6) {
-    return { name, shape: shapeText, nameWidth: fullNameWidth };
+    return { name, shape: shapeText, nameWidth: fullNameWidth, shapeWidth: fullShapeWidth };
   }
-  const fit = (text, room, glyphWidth, kind) => {
-    const ellipsis = kind === "name" ? chipNameWidth("\u2026") : shapeGlyphWidth("\u2026");
+  const fit = (text, room, kind) => {
+    const glyph = kind === "name" ? nameGlyphWidth : shapeGlyphWidth;
+    if ((kind === "name" ? chipNameWidth(text) : chipShapeWidth(text)) <= room + 1e-6) {
+      return text;
+    }
+    const ellipsis = glyph("\u2026");
     let used = 0;
     let out = "";
     for (const char of text) {
-      const advance = glyphWidth === "name" ? nameGlyphWidth(char) : shapeGlyphWidth(char);
+      const advance = glyph(char);
       if (used + advance + ellipsis > room + 1e-6) {
         break;
       }
@@ -151,21 +176,38 @@ export function chipLabels(name, shapeText, width) {
       out += char;
     }
     if (out === "") {
-      return "";
+      return room + 1e-6 >= ellipsis ? "\u2026" : "";
     }
     return out + "\u2026";
   };
+  // A name that fits on its own keeps its full text and gives the remaining
+  // room to the shape (an overlong shape is ellipsized, never hidden).
   if (fullNameWidth + CHIP_GAP + CHIP_MIN_SHAPE_WIDTH <= available + 1e-6) {
-    const shape = fit(
-      shapeText,
-      available - fullNameWidth - CHIP_GAP,
-      "shape",
-      "shape",
-    );
-    return { name, shape, nameWidth: fullNameWidth };
+    const shape = fit(shapeText, available - CHIP_GAP - fullNameWidth, "shape");
+    return {
+      name,
+      shape,
+      nameWidth: fullNameWidth,
+      shapeWidth: chipShapeWidth(shape),
+    };
   }
-  const fitted = fit(name, available, "name", "name");
-  return { name: fitted, shape: "", nameWidth: chipNameWidth(fitted) };
+  // Both are long: reserve room for the shape first (when it fits beside a
+  // readable name), then ellipsize the name into the rest. The shape is never
+  // silently dropped; the full name and shape stay in the native title and
+  // accessible label.
+  const shapeRoom = Math.min(
+    fullShapeWidth,
+    Math.max(CHIP_MIN_SHAPE_WIDTH, available - CHIP_GAP - CHIP_NAME_MIN),
+  );
+  const nameRoom = available - CHIP_GAP - shapeRoom;
+  const fittedName = fit(name, nameRoom, "name");
+  const fittedShape = fit(shapeText, shapeRoom, "shape");
+  return {
+    name: fittedName,
+    shape: fittedShape,
+    nameWidth: chipNameWidth(fittedName),
+    shapeWidth: chipShapeWidth(fittedShape),
+  };
 }
 
 /**
@@ -235,7 +277,11 @@ export function layoutScope(doc, path, shapes = {}) {
       x: 0,
       y: 0,
       w: module.subgraph ? SUBGRAPH_W : MODULE_W,
-      h: module.subgraph ? SUBGRAPH_H : MODULE_H,
+      h: portDrivenHeight(
+        module.subgraph ? SUBGRAPH_H : MODULE_H,
+        module.inputs.length,
+        module.outputs.length,
+      ),
     };
     if (module.subgraph) {
       entry.inputs = [...module.inputs];
@@ -343,6 +389,16 @@ export function layoutScope(doc, path, shapes = {}) {
   for (const name of source) {
     variableEntries.get(name).x = sourceRight - variableEntries.get(name).w;
   }
+  // The reservoir after a module column starts past its widest box: a
+  // subgraph column is 172px wide, not 160, so its following chip column must
+  // still keep the full CHIP_GAP_AFTER_MODULE gap (and its S arc room).
+  const columnWidth = (depth) => {
+    let width = 0;
+    for (const name of moduleColumns.get(depth) ?? []) {
+      width = Math.max(width, moduleEntries.get(name).w);
+    }
+    return width || MODULE_W;
+  };
   const moduleX = new Map();
   let previousModuleX = null;
   for (let depth = 0; depth <= maxDepth; depth += 1) {
@@ -352,7 +408,7 @@ export function layoutScope(doc, path, shapes = {}) {
     } else {
       const midKey = String(depth - 0.5);
       const midNames = chipColumns.get(midKey) ?? [];
-      const midX = previousModuleX + MODULE_W + CHIP_GAP_AFTER_MODULE;
+      const midX = previousModuleX + columnWidth(depth - 1) + CHIP_GAP_AFTER_MODULE;
       for (const name of midNames) {
         variableEntries.get(name).x = midX;
       }
@@ -369,7 +425,7 @@ export function layoutScope(doc, path, shapes = {}) {
   if (maxDepth >= 0) {
     const terminalKey = String(maxDepth + 0.5);
     const terminalNames = chipColumns.get(terminalKey) ?? [];
-    const terminalX = moduleX.get(maxDepth) + MODULE_W + TERMINAL_GAP;
+    const terminalX = moduleX.get(maxDepth) + columnWidth(maxDepth) + TERMINAL_GAP;
     for (const name of terminalNames) {
       variableEntries.get(name).x = terminalX;
     }

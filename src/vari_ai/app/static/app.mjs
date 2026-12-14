@@ -1724,7 +1724,7 @@ function drawGraph(layout) {
       };
     });
   for (const route of planEdgeRoutes(layout, nodes, textBoxes)) {
-    svg.insertBefore(edgeEl(route.segments), anchor);
+    svg.insertBefore(edgeEl(route), anchor);
     const arrow = arrowForRoute(route);
     if (arrow) {
       svg.insertBefore(arrowEl(route, arrow), anchor);
@@ -1824,6 +1824,9 @@ function moduleNode(module, node) {
   }
   const radius = isSubgraph ? 14 : 11;
   const centerX = round(module.x + module.w / 2);
+  // Port-driven boxes can be taller than 64/68; keep the two-line name block
+  // centred so one/two-port nodes land on exactly the accepted pixels.
+  const midY = module.y + module.h / 2;
   group.append(title);
   // Selection halo paints first, only when the node is selected or marquee-
   // highlighted (CSS toggles it), so it never changes the resting frame.
@@ -1850,13 +1853,13 @@ function moduleNode(module, node) {
       svgText("子图", {
         class: "node-eyebrow",
         x: centerX,
-        y: round(module.y + 25),
+        y: round(midY - 9),
         "text-anchor": "middle",
       }),
       svgText(module.name, {
         class: "node-name",
         x: centerX,
-        y: round(module.y + 44),
+        y: round(midY + 10),
         "text-anchor": "middle",
       }),
     );
@@ -1871,13 +1874,13 @@ function moduleNode(module, node) {
     svgText(module.name, {
       class: "node-name",
       x: centerX,
-      y: round(module.y + 27),
+      y: round(midY - 5),
       "text-anchor": "middle",
     }),
     svgEl("rect", {
       class: "node-op-chip",
       x: round(centerX - opWidth / 2),
-      y: module.y + 35,
+      y: round(midY + 3),
       width: round(opWidth),
       height: 17,
       rx: 5,
@@ -1886,7 +1889,7 @@ function moduleNode(module, node) {
     svgText(op, {
       class: "node-op",
       x: centerX,
-      y: round(module.y + 46.6),
+      y: round(midY + 14.6),
       "text-anchor": "middle",
     }),
   );
@@ -1910,8 +1913,16 @@ function variableNode(variable, body) {
   if (pinned) {
     classes.push("pinned");
   }
+  // Full name and shape stay available even when the visible chip has to
+  // ellipsize: the native <title> is the tooltip and aria-label is the
+  // accessible name of the whole clickable chip.
+  const accessibleLabel = pinned
+    ? `${variable.name} · ${shape}（固定）`
+    : `${variable.name} · ${shape}`;
   const group = svgEl("g", {
     class: classes.join(" "),
+    role: "img",
+    "aria-label": accessibleLabel,
     "data-kind": "variable",
     "data-name": variable.name,
     "data-pinned": pinned ? "true" : null,
@@ -1924,9 +1935,7 @@ function variableNode(variable, body) {
     startWireDrag(variable.name, center, event);
   });
   const title = svgEl("title");
-  title.textContent = pinned
-    ? `${variable.name} · ${shape}（固定）`
-    : `${variable.name} · ${shape}`;
+  title.textContent = accessibleLabel;
   // The whole pill is the hit area: click selects, drag starts a wire.
   group.append(
     title,
@@ -3546,8 +3555,16 @@ function adoptShapes(payload) {
 }
 
 /** One drawable edge path from a list of line/cubic segments. */
-function edgeEl(segments) {
-  return svgEl("path", { class: "edge", d: edgePathData(segments) });
+function edgeEl(route) {
+  return svgEl("path", {
+    class: "edge",
+    d: edgePathData(route.segments),
+    "data-edge-module": route.module.name,
+    "data-edge-kind": route.side,
+    "data-edge-index": route.index,
+    "data-edge-port": route.variable.name,
+    "data-edge-from": route.fromVariable ? "variable" : "module",
+  });
 }
 
 /** One open chevron on the port lead; routed edges keep their own path untouched. */
