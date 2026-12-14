@@ -15,8 +15,8 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import ClassVar
 
-from .errors import UnknownField, UnknownOp, WireError
-from .shape import Shape, broadcast_shape
+from .errors import ShapeError, TypeMismatch, UnknownField, UnknownOp, WireError
+from .shape import Dim, Shape, broadcast_shape, resolve_dim
 from .variable import Variable
 
 _PORTS = ("inputs", "outputs")
@@ -276,4 +276,117 @@ class Div(_Elementwise, Module):
         )
 
 
-__all__ = ["Add", "Div", "Module", "Mul", "Sub", "registered"]
+def _validate_axis(axis: int | None) -> None:
+    """Reject an axis that is neither an integer nor ``None``."""
+    if axis is not None and (isinstance(axis, bool) or not isinstance(axis, int)):
+        raise TypeMismatch(f"axis 必须是整数或 None，收到 {type(axis).__name__}")
+
+
+@dataclasses.dataclass
+class Concat(Module):
+    """Concatenate inputs along one axis, adding that axis' lengths."""
+
+    name = "concat"
+
+    axis: int | None = None
+
+    def __init__(
+        self,
+        inputs: tuple[Variable, ...],
+        output: Variable,
+        axis: int | None = None,
+    ) -> None:
+        # The base has no ``axis`` parameter: set the field first so the
+        # ``__post_init__`` that the base initialiser dispatches sees it.
+        self.axis = axis
+        super().__init__(inputs, (output,))
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        _validate_axis(self.axis)
+        if len(self.outputs) != 1:
+            raise WireError(
+                f"Concat 必须是 N 进 1 出，收到 {len(self.outputs)} 出"
+            )
+        if len(self.inputs) < 2:
+            raise ShapeError(
+                f"Concat 至少需要两个输入，收到 {len(self.inputs)} 个"
+            )
+
+    def infer(self) -> None:
+        first, *others = (port.resolve_shape() for port in self.inputs)
+        axis = self.inputs[0].normalize_axis(self.axis)
+        total = first[axis]
+        for shape in others:
+            self._check_compatible(first, shape, axis)
+            total = resolve_dim(f"({total}) + ({shape[axis]})")
+        self.set_output(0, (*first[:axis], total, *first[axis + 1:]))
+
+    @staticmethod
+    def _check_compatible(first: Shape, other: Shape, axis: int) -> None:
+        """Every axis but ``axis`` must match the first input exactly."""
+        if (
+            len(other) != len(first)
+            or other[:axis] != first[:axis]
+            or other[axis + 1:] != first[axis + 1:]
+        ):
+            raise ShapeError(f"axis {axis} 两侧形状不兼容: {first} 与 {other}")
+
+
+@dataclasses.dataclass
+class Split(Module):
+    """Split one axis into equal parts, one per output."""
+
+    name = "split"
+
+    axis: int | None = None
+
+    def __init__(
+        self,
+        source: Variable,
+        outputs: tuple[Variable, ...],
+        axis: int | None = None,
+    ) -> None:
+        # Same staging as ``Concat``: the field exists before ``__post_init__``.
+        self.axis = axis
+        super().__init__((source,), outputs)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        _validate_axis(self.axis)
+        if len(self.inputs) != 1:
+            raise WireError(
+                f"Split 必须是 1 进 N 出，收到 {len(self.inputs)} 进"
+            )
+        if not self.outputs:
+            raise ShapeError("Split 至少需要一个输出")
+
+    def infer(self) -> None:
+        shape = self.inputs[0].resolve_shape()
+        axis = self.inputs[0].normalize_axis(self.axis)
+        width = self._width(shape[axis], len(self.outputs))
+        piece = (*shape[:axis], width, *shape[axis + 1:])
+        for index in range(len(self.outputs)):
+            self.set_output(index, piece)
+
+    @staticmethod
+    def _width(size: Dim, count: int) -> Dim:
+        """Even share of one concrete size, or its symbolic division."""
+        if not isinstance(size, int):
+            return resolve_dim(f"({size}) // {count}")
+        width, remainder = divmod(size, count)
+        if remainder:
+            raise ShapeError(f"维度 {size} 无法被 {count} 等分")
+        return width
+
+
+__all__ = [
+    "Add",
+    "Concat",
+    "Div",
+    "Module",
+    "Mul",
+    "Split",
+    "Sub",
+    "registered",
+]

@@ -4,8 +4,8 @@ import unittest
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from vari_ai.errors import UnknownField, UnknownOp, WireError
-from vari_ai.module import Add, Div, Module, Mul, Sub, registered
+from vari_ai.errors import ShapeError, TypeMismatch, UnknownField, UnknownOp, WireError
+from vari_ai.module import Add, Concat, Div, Module, Mul, Split, Sub, registered
 from vari_ai.variable import Variable
 
 
@@ -275,6 +275,39 @@ class ArithmeticTests(unittest.TestCase):
                 {"op": "add", "inputs": ["x"], "outputs": ["out"]},
                 {"x": x, "out": out},
             )
+
+
+class AxisModuleTests(unittest.TestCase):
+    def test_concat_adds_lengths_and_keeps_json(self):
+        x = Variable("x", "float32", ("B", "N"))
+        y = Variable("y", "float32", ("B", "M"))
+        z = Variable("z", "float32")
+        node = Concat((x, y), z, axis=1)
+        node.infer()
+        self.assertEqual(z.shape, ("B", "N + M"))
+        self.assertEqual(node.to_dict()["axis"], 1)
+        self.assertEqual(node.to_dict()["op"], "concat")
+
+    def test_split_divides_evenly(self):
+        s = Variable("s", "float32", (2, 6))
+        a, b, c = (Variable(n, "float32") for n in "abc")
+        node = Split(s, (a, b, c), axis=1)
+        node.infer()
+        self.assertEqual([v.shape for v in (a, b, c)], [(2, 2)] * 3)
+
+    def test_split_rejects_odd_and_mismatched_axis(self):
+        s = Variable("s", "float32", (2, 7))
+        a, b = (Variable(n, "float32") for n in "ab")
+        with self.assertRaises(ShapeError):
+            Split(s, (a, b), axis=1).infer()
+        with self.assertRaises(ShapeError):
+            Concat((Variable("p", "float32", (2, 3)),), Variable("q", "float32"), axis=1).infer()
+
+    def test_axis_must_be_an_integer(self):
+        s = Variable("s", "float32", (2, 6))
+        a, b = (Variable(n, "float32") for n in "ab")
+        with self.assertRaises(TypeMismatch):
+            Split(s, (a, b), axis="x")
 
 
 if __name__ == "__main__":
