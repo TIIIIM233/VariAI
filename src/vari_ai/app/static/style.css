@@ -24,6 +24,8 @@
   --error-text: #8c1d18;
   --control-bg: #f3f4f6;
   --control-fg: #1f2328;
+  --ok: #1a7f37;
+  --warning: #9a6700;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -47,6 +49,8 @@
     --error-text: #ffd7d5;
     --control-bg: #2a3038;
     --control-fg: #e6e8eb;
+    --ok: #4ade80;
+    --warning: #e3b341;
   }
 }
 
@@ -138,6 +142,36 @@ body {
   white-space: nowrap;
 }
 
+/* Save state: dot + text in the toolbar, right before #save. */
+.dirty {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.dirty::before {
+  width: 8px;
+  height: 8px;
+  content: "";
+  background: currentcolor;
+  border-radius: 50%;
+}
+
+.dirty[data-state="unsaved"] {
+  color: var(--warning);
+}
+
+.dirty[data-state="saved"] {
+  color: var(--ok);
+}
+
+.dirty[data-state="saving"] {
+  color: var(--muted);
+}
+
 button,
 select {
   padding: 4px 10px;
@@ -198,6 +232,12 @@ select:disabled {
   list-style: none;
 }
 
+/* The wrapper exists for the error-list contract and delegation; it must not
+   add a flex item around the real list. */
+#error-list {
+  display: contents;
+}
+
 .errors:empty {
   display: none;
 }
@@ -222,6 +262,35 @@ select:disabled {
 
 .error-message {
   font-size: 13px;
+}
+
+/* A located issue is one click target: the whole entry jumps to its node. */
+.error-locatable {
+  padding: 0;
+}
+
+.error-jump {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 10px;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  border-radius: inherit;
+}
+
+.error-jump:hover .error-path {
+  text-decoration: underline;
+}
+
+.error-jump:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .panel {

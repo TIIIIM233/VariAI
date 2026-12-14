@@ -11,8 +11,10 @@
  * every edit is validated by the server and redrawn from its reply. A module
  * created locally (a draft) is promoted to the server as soon as wiring makes
  * it valid. Double-clicking a subgraph box enters its scope; the breadcrumb,
- * Escape, and #add-subgraph navigate the scope tree. Saving arrives in a
- * later task.
+ * Escape, and #add-subgraph navigate the scope tree. The header tracks whether
+ * the in-memory document differs from the saved file; #save writes it out and
+ * located errors jump to the node they belong to. Ctrl/Cmd+S saves and Delete
+ * removes the selected item.
  */
 
 import {
@@ -29,6 +31,7 @@ import {
   parseShapeInput,
   renameVariable,
   removeModule,
+  removeVariable,
   seedModuleFields,
   setModuleField,
   setPort,
@@ -84,6 +87,14 @@ const state = {
   // document mutations are refused; `putKind` names the in-flight mutation.
   putInFlight: 0,
   putKind: null,
+  // Save state: `dirty` means an accepted PUT changed the in-memory document
+  // since the last successful file save. `serverVersion` counts accepted PUTs
+  // so a save can detect a mutation that raced its POST; `savedAt` is the time
+  // of the last clean save and `saving` guards re-entrant saves.
+  dirty: false,
+  savedAt: null,
+  saving: false,
+  serverVersion: 0,
   varSaving: false,
   fieldTarget: null,
   editBase: null,
@@ -96,8 +107,11 @@ const state = {
 const els = {
   canvas: document.getElementById("canvas"),
   errors: document.getElementById("errors"),
+  errorList: document.getElementById("error-list"),
   breadcrumb: document.getElementById("breadcrumb"),
   busy: document.getElementById("busy"),
+  dirty: document.getElementById("dirty"),
+  save: document.getElementById("save"),
   opPicker: document.getElementById("op-picker"),
   addNode: document.getElementById("add-node"),
   removeNode: document.getElementById("remove-node"),
@@ -270,25 +284,245 @@ function catalogDefaults(op) {
 
 // --- errors ---------------------------------------------------------------
 
-/** Replace the error list with the located issues from the last request. */
+/**
+ * Replace the error list with the located issues from the last request. An
+ * issue whose JSON path maps onto a scope and node becomes one full-width
+ * button carrying `data-path`; every other issue stays plain text (a file
+ * path, `version`, or an unknown top-level field has nowhere to jump to).
+ */
 function renderErrors(errors) {
   const items = errors.map((error) => {
     const item = document.createElement("li");
     item.className = "error";
+    const parts = [];
     if (error.path) {
-      item.dataset.path = error.path;
       const location = document.createElement("span");
       location.className = "error-path";
       location.textContent = error.path;
-      item.append(location);
+      parts.push(location);
     }
     const message = document.createElement("span");
     message.className = "error-message";
     message.textContent = error.message;
-    item.append(message);
+    parts.push(message);
+    if (resolveErrorPath(error.path) !== null) {
+      item.classList.add("error-locatable");
+      const jump = document.createElement("button");
+      jump.type = "button";
+      jump.className = "error-jump";
+      jump.dataset.path = error.path;
+      jump.title = `定位到 ${error.path}`;
+      jump.append(...parts);
+      item.append(jump);
+    } else {
+      item.append(...parts);
+    }
     return item;
   });
   els.errors.replaceChildren(...items);
+}
+
+/**
+ * Resolve one server JSON path into the scope that owns it plus a selectable
+ * node. Documents report paths like `modules.<name>`, `modules.<name>.modules...`
+ * (nested scopes), `modules.<name>.variables.<name>`, `modules.<name>.inputs[0]`,
+ * and `variables.<name>.shape[1]`. A path the shell does not understand (a
+ * file path, `version`, an unknown top-level field) returns null, which keeps
+ * that issue text-only.
+ */
+function resolveErrorPath(path) {
+  if (typeof path !== "string" || path === "") {
+    return null;
+  }
+  const tokens = path.split(".").map((token) => token.split("[")[0]);
+  if (tokens.some((token) => token === "")) {
+    return null;
+  }
+  let scope = [];
+  let index = 0;
+  while (index < tokens.length) {
+    const kind = tokens[index];
+    const name = tokens[index + 1];
+    if (name === undefined) {
+      return null;
+    }
+    if (kind === "variables") {
+      return { kind: "variable", scope, name };
+    }
+    if (kind !== "modules") {
+      return null;
+    }
+    const next = tokens[index + 2];
+    if (next === undefined) {
+      return { kind: "module", scope, name };
+    }
+    if (next === "modules") {
+      scope = [...scope, name];
+      index += 2;
+      continue;
+    }
+    if (next === "variables") {
+      const variable = tokens[index + 3];
+      if (variable === undefined) {
+        return null;
+      }
+      return { kind: "variable", scope: [...scope, name], name: variable };
+    }
+    // A field, port, or list index belongs to the module that owns it.
+    return { kind: "module", scope, name };
+  }
+  return null;
+}
+
+/**
+ * Click on a located issue: move to the owning scope and select the variable
+ * or module it names. An issue inside a subgraph enters that subgraph's scope.
+ * A jump is refused while a document mutation is pending so a typed field edit
+ * is never thrown away by a repaint; a jump that already matches the current
+ * selection does not repaint either.
+ */
+function jumpToError(path) {
+  const target = resolveErrorPath(path);
+  if (target === null || !state.doc || documentBusy()) {
+    return false;
+  }
+  return applyErrorJump(target);
+}
+
+/** Move to the scope and selection one resolved error path names. */
+function applyErrorJump(target) {
+  if (!state.doc) {
+    return false;
+  }
+  if (target.kind === "variable") {
+    let visible;
+    try {
+      visible = visibleVariables(state.doc, target.scope);
+    } catch {
+      return false;
+    }
+    if (!Object.hasOwn(visible, target.name)) {
+      return false;
+    }
+    if (selectionIs("variable", target.scope, target.name)) {
+      return true;
+    }
+    state.path = [...target.scope];
+    state.selected = { kind: "variable", path: [...target.scope], name: target.name };
+  } else {
+    let scope;
+    try {
+      scope = getScope(state.doc, target.scope);
+    } catch {
+      return false;
+    }
+    if (!Object.hasOwn(scope.modules, target.name)) {
+      return false;
+    }
+    if (isSubgraph(scope.modules[target.name])) {
+      // An issue about a subgraph scope itself: show the scope it describes.
+      const path = [...target.scope, target.name];
+      if (state.selected === null && samePath(state.path, path)) {
+        return true;
+      }
+      state.path = path;
+      state.selected = null;
+    } else {
+      if (selectionIs("module", target.scope, target.name)) {
+        return true;
+      }
+      state.path = [...target.scope];
+      state.selected = { kind: "module", path: [...target.scope], name: target.name };
+      setPendingOp(typeof scope.modules[target.name].op === "string" ? scope.modules[target.name].op : "");
+    }
+  }
+  render();
+  return true;
+}
+
+/** Whether the current selection is exactly this node at this scope. */
+function selectionIs(kind, path, name) {
+  return state.selected !== null
+    && state.selected.kind === kind
+    && state.selected.name === name
+    && samePath(state.selected.path, path)
+    && samePath(state.path, path);
+}
+
+// --- saving ---------------------------------------------------------------
+
+/**
+ * An accepted PUT changed the in-memory document. The file on disk is now
+ * behind it, so the header turns unsaved until #save writes it out.
+ */
+function markServerChanged() {
+  state.serverVersion += 1;
+  state.dirty = true;
+  state.savedAt = null;
+  renderHeader();
+}
+
+/**
+ * Save the server document to its file. Pending field edits are local-only
+ * until their debounce fires, so they are flushed first; a busy mutation is
+ * awaited and, if it is still running, save refuses instead of writing a
+ * document that misses it. Draft nodes never ride in a PUT (R7), so when any
+ * remain the save still runs but the header and error list keep saying that
+ * local work is unsaved until wiring promotes the drafts.
+ */
+async function saveModel() {
+  if (!state.doc || state.saving) {
+    return;
+  }
+  if (documentBusy()) {
+    const flushed = await flushFieldEdits();
+    if (documentBusy()) {
+      try {
+        await state.putChain;
+      } catch {
+        // The mutation reports its own error; the busy check below decides.
+      }
+    }
+    if (documentBusy()) {
+      renderErrors([issue("", "正在同步其他修改，请稍后再保存")]);
+      return;
+    }
+    if (!flushed) {
+      // The typed field edit was rejected; its located error is already shown.
+      return;
+    }
+  }
+  const version = state.serverVersion;
+  state.saving = true;
+  renderHeader();
+  try {
+    const payload = await fetchJson("/api/model/save", { method: "POST" });
+    if (!payload || payload.ok !== true) {
+      renderErrors(payloadErrors(payload, "无法保存模型"));
+      return;
+    }
+    state.shapes = shapeTable(payload.shapes);
+    state.doc = withDrafts(payload.doc, state.doc);
+    const warnings = [];
+    if (state.serverVersion === version) {
+      state.dirty = false;
+      state.savedAt = new Date();
+    } else {
+      // A PUT landed while the POST was running; the file may miss it.
+      warnings.push(issue("", "保存期间又有新的修改，请再次保存"));
+    }
+    if (state.drafts.size > 0) {
+      const count = state.drafts.size;
+      warnings.push(issue("", `${count} 个草稿节点尚未保存：连线提升后才能写入文件`));
+    }
+    renderErrors(warnings);
+    render();
+  } catch (error) {
+    renderErrors([issue("", `无法保存模型: ${messageOf(error)}`)]);
+  } finally {
+    state.saving = false;
+    renderHeader();
+  }
 }
 
 // --- rendering ------------------------------------------------------------
@@ -304,6 +538,58 @@ function render() {
 /** Repaint only the graph; field edits and PUT replies use this on success. */
 function redrawGraph() {
   drawGraph(state.doc ? layoutScope(state.doc, state.path) : null);
+}
+
+/**
+ * Whether the shell holds work the saved file does not: an accepted PUT since
+ * the last save, a local-only draft node (R6/R7), a typed field edit that has
+ * not reached the server yet, or a PUT still in flight (R9).
+ */
+function isDirty() {
+  return state.dirty
+    || state.drafts.size > 0
+    || state.editBase !== null
+    || state.putInFlight > 0
+    || state.varSaving;
+}
+
+function formatSavedAt(date) {
+  const hours = String(date.getHours()).padStart(2, "0");
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  return `${hours}:${minutes}`;
+}
+
+/** Paint the unsaved/saved marker and enable #save from the current state. */
+function renderHeader() {
+  els.save.disabled = !state.doc || state.saving;
+  if (state.saving) {
+    els.dirty.hidden = false;
+    els.dirty.dataset.state = "saving";
+    els.dirty.textContent = "正在保存…";
+    els.dirty.title = "正在写入模型文件";
+    return;
+  }
+  if (isDirty()) {
+    const drafts = state.drafts.size;
+    els.dirty.hidden = false;
+    els.dirty.dataset.state = "unsaved";
+    els.dirty.textContent = drafts > 0 ? `未保存 · ${drafts} 个草稿` : "未保存";
+    els.dirty.title = drafts > 0
+      ? "草稿节点只存在于本地，连线提升后才能写入文件"
+      : "有修改尚未写入模型文件";
+    return;
+  }
+  if (state.savedAt !== null) {
+    els.dirty.hidden = false;
+    els.dirty.dataset.state = "saved";
+    els.dirty.textContent = `Saved at ${formatSavedAt(state.savedAt)}`;
+    els.dirty.title = "模型已写入文件";
+    return;
+  }
+  els.dirty.hidden = true;
+  els.dirty.dataset.state = "";
+  els.dirty.textContent = "";
+  els.dirty.title = "";
 }
 
 /** Whether a document mutation is pending or in flight (R9). */
@@ -358,6 +644,7 @@ function renderBusy() {
   }
   renderModuleControls();
   renderVariableControls();
+  renderHeader();
 }
 
 function renderVariableControls() {
@@ -461,21 +748,72 @@ function goToDepth(depth) {
   render();
 }
 
+/** Whether a key event started inside a text-entry or form control. */
+function isFormControl(target) {
+  if (!(target instanceof Element)) {
+    return false;
+  }
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT"
+    || target.isContentEditable;
+}
+
 /**
- * Escape steps out one scope regardless of which control has focus (R11).
- * A control that needs Escape for itself calls preventDefault first, which
- * makes this handler stand down; an in-progress wire drag owns the key
- * while it is active.
+ * Global shortcuts. Escape steps out one scope regardless of which control
+ * has focus (R11) or cancels the selection at the root. Ctrl/Cmd+S saves even
+ * while typing. Delete removes the selected item only when focus is not in a
+ * form control, so typing Delete into a field never deletes a node. A control
+ * that needs a key for itself calls preventDefault first, which makes this
+ * handler stand down; an in-progress wire drag owns the key while it is active.
  */
 function onGlobalKeydown(event) {
-  if (event.key !== "Escape" || event.defaultPrevented || state.wireDrag) {
+  if (event.defaultPrevented || state.wireDrag) {
     return;
   }
-  if (state.path.length === 0) {
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey
+      && event.key.toLowerCase() === "s") {
+    event.preventDefault();
+    if (!event.repeat) {
+      saveModel();
+    }
+    return;
+  }
+  if (event.key === "Escape") {
+    if (state.path.length > 0) {
+      event.preventDefault();
+      exitScope();
+      return;
+    }
+    if (state.selected !== null) {
+      event.preventDefault();
+      state.selected = null;
+      render();
+    }
+    return;
+  }
+  if (event.key !== "Delete" || event.repeat || isFormControl(event.target)) {
     return;
   }
   event.preventDefault();
-  exitScope();
+  deleteSelected();
+}
+
+/**
+ * Delete the selected item through the document's own delete rules. A module
+ * that another module still reads and a variable that any port still wires
+ * both surface a located error instead of a bad PUT.
+ */
+function deleteSelected() {
+  if (state.wireDrag || documentBusy()) {
+    return;
+  }
+  if (selectedModule() !== null) {
+    deleteSelectedModule();
+    return;
+  }
+  if (selectedVariable() !== null) {
+    deleteSelectedVariable();
+  }
 }
 
 // --- selection and inspector ---------------------------------------------
@@ -1097,11 +1435,15 @@ function putModel(makeBody, kind) {
     state.putKind = kind;
     renderBusy();
     try {
-      return await fetchJson("/api/model", {
+      const payload = await fetchJson("/api/model", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(makeBody()),
       });
+      if (accepted(payload)) {
+        markServerChanged();
+      }
+      return payload;
     } finally {
       state.putInFlight -= 1;
       if (state.putInFlight === 0) {
@@ -1605,6 +1947,77 @@ function restoreAfterFailedDelete(previous, selected, deleteVersion) {
 }
 
 /**
+ * Delete the selected variable. The doc helper refuses a variable that any
+ * port still wires, so the rule violation is shown as an error instead of a
+ * bad PUT; an accepted delete follows the same optimistic PUT/rollback flow
+ * as a module delete.
+ */
+async function deleteSelectedVariable() {
+  const initial = selectedVariable();
+  if (!initial || !state.doc || documentBusy()) {
+    return;
+  }
+  if (!isLocalVariable(initial.name)) {
+    renderErrors([issue("", "外层变量只能在外层作用域修改")]);
+    return;
+  }
+  const flushed = await flushFieldEdits();
+  if (!flushed || !state.doc) {
+    return;
+  }
+  const selected = selectedVariable();
+  if (!selected || selected.name !== initial.name) {
+    return;
+  }
+  const previous = snapshotLocal();
+  const previousVersion = state.docVersion;
+  let draft;
+  try {
+    draft = cloneDoc(previous.doc);
+    removeVariable(draft, state.path, selected.name);
+  } catch (error) {
+    renderErrors([issue("", messageOf(error))]);
+    return;
+  }
+  state.editBase = null;
+  state.selected = null;
+  state.doc = draft;
+  state.docVersion = previousVersion + 1;
+  renderErrors([]);
+  render();
+  const deleteVersion = state.docVersion;
+  try {
+    const payload = await putModel(() => withoutDrafts(state.doc), "delete");
+    if (!accepted(payload)) {
+      restoreAfterFailedVariableDelete(previous, selected, deleteVersion);
+      renderErrors(payloadErrors(payload, "无法删除变量"));
+      return;
+    }
+    state.shapes = shapeTable(payload.shapes);
+    if (state.docVersion === deleteVersion) {
+      state.doc = withDrafts(payload.doc, state.doc);
+      state.docVersion += 1;
+    }
+    render();
+  } catch (error) {
+    restoreAfterFailedVariableDelete(previous, selected, deleteVersion);
+    renderErrors([issue("", `无法删除变量: ${messageOf(error)}`)]);
+  }
+}
+
+function restoreAfterFailedVariableDelete(previous, selected, deleteVersion) {
+  if (state.docVersion !== deleteVersion) {
+    return;
+  }
+  state.doc = restoreLocal(previous, state.doc);
+  state.docVersion += 1;
+  if (state.selected === null) {
+    state.selected = { kind: "variable", path: [...state.path], name: selected.name };
+  }
+  render();
+}
+
+/**
  * Apply the variable form. R9: a variable edit starts only when no other
  * document mutation is pending, and while its PUT is in flight
  * `state.varSaving` keeps every cross-path control and field input blocked.
@@ -1988,9 +2401,20 @@ els.removeNode.addEventListener("click", deleteSelectedModule);
 els.opPicker.addEventListener("change", () => setPendingOp(els.opPicker.value));
 els.nodeOp.addEventListener("change", () => setPendingOp(els.nodeOp.value));
 els.fieldList.addEventListener("input", applyFieldInput);
+els.save.addEventListener("click", saveModel);
+els.errorList.addEventListener("click", (event) => {
+  const jump = event.target instanceof Element
+    ? event.target.closest("[data-path]")
+    : null;
+  if (!jump || !els.errorList.contains(jump)) {
+    return;
+  }
+  jumpToError(jump.dataset.path);
+});
 window.addEventListener("keydown", onGlobalKeydown);
 
 renderOpPicker();
+renderHeader();
 
 load().catch((error) => {
   renderErrors([issue("", `页面初始化失败: ${messageOf(error)}`)]);

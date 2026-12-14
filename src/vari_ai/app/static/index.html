@@ -12,19 +12,22 @@
     <nav id="breadcrumb" aria-label="作用域">top</nav>
     <div class="toolbar-controls">
       <span id="busy" class="busy" aria-live="polite" hidden></span>
+      <span id="dirty" class="dirty" aria-live="polite" hidden></span>
       <select id="op-picker" aria-label="算子" disabled>
         <option value="">选择算子…</option>
       </select>
       <button id="add-node" type="button" disabled>添加节点</button>
       <button id="remove-node" type="button" disabled>删除节点</button>
       <span class="toolbar-divider" aria-hidden="true"></span>
-      <button id="save" type="button" disabled>保存</button>
+      <button id="save" type="button" title="保存到模型文件 (Ctrl+S)" disabled>保存</button>
     </div>
   </header>
   <main id="shell">
     <div id="canvas" role="img" aria-label="模型图"></div>
     <aside id="inspector" aria-label="属性面板">
-      <ul id="errors" class="errors" aria-live="polite"></ul>
+      <div id="error-list" class="error-list">
+        <ul id="errors" class="errors" aria-live="polite"></ul>
+      </div>
       <form id="variable-create" class="panel">
         <fieldset>
           <legend>新建变量</legend>

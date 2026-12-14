@@ -97,5 +97,38 @@ class ScopeContractTests(StaticTestCase):
         self.assertIn("export function declaresVariable", doc)
 
 
+class UXContractTests(StaticTestCase):
+    def test_save_and_error_controls_exist(self):
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        for control in ("save", "dirty", "errors", "error-list"):
+            self.assertIn('id="' + control + '"', html)
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        self.assertIn("/api/model/save", app)
+        self.assertIn("keydown", app)
+
+    def test_dirty_state_covers_local_and_pending_work(self):
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        # A local draft, a typed field edit, and an in-flight PUT are all
+        # work the saved file does not contain yet (R6/R7/R9).
+        for fragment in ("state.dirty", "state.drafts", "state.editBase",
+                         "state.putInFlight", "state.serverVersion", "renderHeader"):
+            self.assertIn(fragment, app)
+
+    def test_errors_are_clickable_and_keyboard_shortcuts_are_wired(self):
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        # Located errors become buttons carrying the server JSON path; the
+        # resolver maps modules.<name>... and variables.<name>... onto a scope
+        # plus a selected node.
+        for fragment in ("data-path", "error-jump", "resolveErrorPath", "jumpToError"):
+            self.assertIn(fragment, app)
+        # Keyboard: Escape (R11) plus Delete and Ctrl/Cmd+S for this task.
+        self.assertIn('"Escape"', app)
+        self.assertIn('"Delete"', app)
+        self.assertIn("metaKey", app)
+        self.assertIn("ctrlKey", app)
+        self.assertIn("saveModel", app)
+        self.assertIn("isFormControl", app)
+
+
 if __name__ == "__main__":
     unittest.main()
