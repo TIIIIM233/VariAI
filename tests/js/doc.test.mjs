@@ -52,6 +52,14 @@ test("shadowed names and module removal are guarded", () => {
   assert.deepEqual(Object.keys(getScope(doc, []).modules), []);
 });
 
+test("subgraph creation gives an editable empty scope", () => {
+  const doc = emptyDoc();
+  addSubgraph(doc, [], "block");
+  assert.deepEqual(getScope(doc, ["block"]), { variables: {}, modules: {} });
+  addVariable(doc, ["block"], "inner", { dtype: "float32" });
+  assert.deepEqual(Object.keys(visibleVariables(doc, ["block"])), ["inner"]);
+});
+
 test("a rejected patch leaves the variable untouched", () => {
   const doc = emptyDoc();
   addVariable(doc, [], "x", { dtype: "float32", shape: ["B"] });

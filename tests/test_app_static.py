@@ -68,5 +68,15 @@ class WiringContractTests(StaticTestCase):
             self.assertIn(symbol, app)
 
 
+class ScopeContractTests(StaticTestCase):
+    def test_scope_controls_exist(self):
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        for control in ("breadcrumb", "add-subgraph"):
+            self.assertIn('id="' + control + '"', html)
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        for symbol in ("addSubgraph", "visibleVariables"):
+            self.assertIn(symbol, app)
+
+
 if __name__ == "__main__":
     unittest.main()

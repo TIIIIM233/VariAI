@@ -9,7 +9,7 @@
 </head>
 <body>
   <header id="toolbar">
-    <span id="breadcrumb">top</span>
+    <nav id="breadcrumb" aria-label="作用域">top</nav>
     <div class="toolbar-controls">
       <span id="busy" class="busy" aria-live="polite" hidden></span>
       <select id="op-picker" aria-label="算子" disabled>
@@ -60,6 +60,7 @@
               <input id="var-new-name" type="text" placeholder="新名称" autocomplete="off" spellcheck="false">
             </label>
           </div>
+          <p id="var-hint" class="field-hint" hidden></p>
           <div class="form-actions">
             <button id="var-rename" type="button">改名</button>
             <button id="var-apply" type="submit">应用</button>
@@ -84,6 +85,20 @@
             <button id="node-delete" type="button">删除节点</button>
           </div>
           <div id="field-list" class="form-fields field-list"></div>
+        </fieldset>
+      </form>
+      <form id="subgraph-form" class="panel">
+        <fieldset>
+          <legend>子图</legend>
+          <div class="form-fields">
+            <label class="field">
+              <span class="field-label">名称</span>
+              <input id="subgraph-name" type="text" placeholder="留空自动命名" autocomplete="off" spellcheck="false" disabled>
+            </label>
+          </div>
+          <div class="form-actions">
+            <button id="add-subgraph" type="button" disabled>新建子图</button>
+          </div>
         </fieldset>
       </form>
     </aside>

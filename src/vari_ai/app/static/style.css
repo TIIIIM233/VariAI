@@ -82,11 +82,41 @@ body {
 }
 
 #breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 2px;
   min-width: 0;
   overflow: hidden;
   font-weight: 600;
+  white-space: nowrap;
+}
+
+/* Breadcrumb steps are buttons: every ancestor is one click away. */
+.breadcrumb-step {
+  padding: 2px 6px;
+  overflow: hidden;
+  font-weight: inherit;
+  color: inherit;
   text-overflow: ellipsis;
   white-space: nowrap;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+}
+
+.breadcrumb-step:hover {
+  background: var(--control-bg);
+  border-color: var(--border);
+}
+
+.breadcrumb-step[aria-current="page"] {
+  background: var(--control-bg);
+  border-color: var(--border);
+}
+
+.breadcrumb-sep {
+  flex: none;
+  color: var(--muted);
 }
 
 .toolbar-controls {
@@ -247,6 +277,12 @@ select:disabled {
   opacity: 0.75;
 }
 
+/* A disabled field is read-only content (for example an inherited variable). */
+.field input:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
 .field input:focus-visible,
 .field select:focus-visible {
   outline: 2px solid var(--accent);
@@ -307,6 +343,11 @@ select:disabled {
   fill: var(--subgraph-fill);
   stroke: var(--subgraph-stroke);
   stroke-dasharray: 6 4;
+}
+
+/* A subgraph box is a door: double-clicking it enters its scope. */
+.graph .node.subgraph {
+  cursor: pointer;
 }
 
 .graph .node-label {

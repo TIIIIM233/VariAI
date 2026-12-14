@@ -10,11 +10,14 @@
  * a port), modules can be created from catalog defaults and deleted, and
  * every edit is validated by the server and redrawn from its reply. A module
  * created locally (a draft) is promoted to the server as soon as wiring makes
- * it valid. Saving arrives in a later task.
+ * it valid. Double-clicking a subgraph box enters its scope; the breadcrumb,
+ * Escape, and #add-subgraph navigate the scope tree. Saving arrives in a
+ * later task.
  */
 
 import {
   addModule,
+  addSubgraph,
   addVariable,
   catalogFieldDefault,
   emptyFieldValue,
@@ -25,7 +28,6 @@ import {
   parseShapeInput,
   renameVariable,
   removeModule,
-  scopeLabel,
   seedModuleFields,
   setModuleField,
   setPort,
@@ -104,6 +106,7 @@ const els = {
   varDtype: document.getElementById("var-dtype"),
   varShape: document.getElementById("var-shape"),
   varNewName: document.getElementById("var-new-name"),
+  varHint: document.getElementById("var-hint"),
   varRename: document.getElementById("var-rename"),
   newVarName: document.getElementById("new-var-name"),
   addVar: document.getElementById("add-var"),
@@ -114,6 +117,9 @@ const els = {
   nodeCreate: document.getElementById("node-create"),
   nodeDelete: document.getElementById("node-delete"),
   fieldList: document.getElementById("field-list"),
+  subgraphForm: document.getElementById("subgraph-form"),
+  subgraphName: document.getElementById("subgraph-name"),
+  addSubgraph: document.getElementById("add-subgraph"),
 };
 
 const svg = document.createElementNS(SVG_NS, "svg");
@@ -317,6 +323,9 @@ function busyMessage() {
   if (state.putKind === "delete") {
     return "正在删除节点…";
   }
+  if (state.putKind === "subgraph") {
+    return "正在新建子图…";
+  }
   if (state.putKind === "field" || state.editBase !== null) {
     return "正在保存模块参数…";
   }
@@ -351,18 +360,118 @@ function renderBusy() {
 }
 
 function renderVariableControls() {
-  els.varApply.disabled = state.varSaving || documentBusy() || !selectedVariable();
-  els.addVar.disabled = !state.doc || documentBusy();
-  els.newVarName.disabled = !state.doc || documentBusy();
   const selected = selectedVariable();
-  els.varRename.disabled = !selected || documentBusy();
-  els.varNewName.disabled = !selected || documentBusy();
+  const editable = selected !== null && isLocalVariable(selected.name);
+  const busy = documentBusy();
+  els.varApply.disabled = state.varSaving || busy || !editable;
+  els.addVar.disabled = !state.doc || busy;
+  els.newVarName.disabled = !state.doc || busy;
+  els.varDtype.disabled = !editable;
+  els.varShape.disabled = !editable;
+  els.varRename.disabled = !editable || busy;
+  els.varNewName.disabled = !editable || busy;
 }
 
+/**
+ * Repaint the scope breadcrumb as one button per ancestor. The scope path is
+ * UI-only state: the document itself never stores where the user is looking.
+ */
 function renderBreadcrumb() {
-  els.breadcrumb.textContent = state.doc
-    ? scopeLabel(state.doc, state.path)
-    : "top";
+  const parts = ["top", ...state.path];
+  const children = [];
+  for (const [depth, part] of parts.entries()) {
+    if (depth > 0) {
+      const separator = document.createElement("span");
+      separator.className = "breadcrumb-sep";
+      separator.textContent = "\u203a";
+      separator.setAttribute("aria-hidden", "true");
+      children.push(separator);
+    }
+    const step = document.createElement("button");
+    step.type = "button";
+    step.className = "breadcrumb-step";
+    step.textContent = part;
+    if (depth === parts.length - 1) {
+      step.setAttribute("aria-current", "page");
+    }
+    step.addEventListener("click", () => goToDepth(depth));
+    children.push(step);
+  }
+  els.breadcrumb.replaceChildren(...children);
+}
+
+// --- scope navigation -----------------------------------------------------
+
+/** The scope named by the current path, or null when the path is stale. */
+function currentScope() {
+  if (!state.doc) {
+    return null;
+  }
+  try {
+    return getScope(state.doc, state.path);
+  } catch {
+    return null;
+  }
+}
+
+/** Whether a visible variable is declared here rather than inherited. */
+function isLocalVariable(name) {
+  const scope = currentScope();
+  return scope !== null && Object.hasOwn(scope.variables, name);
+}
+
+/** Enter the subgraph node named by a box in the current scope. */
+function enterSubgraph(name) {
+  const scope = currentScope();
+  if (scope === null || !Object.hasOwn(scope.modules, name)) {
+    return;
+  }
+  if (!isSubgraph(scope.modules[name])) {
+    return;
+  }
+  state.path = [...state.path, name];
+  state.selected = null;
+  render();
+}
+
+/** Leave the current scope for its parent; the root scope stays put. */
+function exitScope() {
+  if (state.path.length === 0) {
+    return;
+  }
+  state.path = state.path.slice(0, -1);
+  state.selected = null;
+  render();
+}
+
+/** Jump to a breadcrumb depth (0 is the root scope). */
+function goToDepth(depth) {
+  if (!Number.isInteger(depth) || depth < 0 || depth >= state.path.length) {
+    return;
+  }
+  state.path = state.path.slice(0, depth);
+  state.selected = null;
+  render();
+}
+
+/**
+ * Escape steps out one scope. Text inputs keep their own Escape behavior, and
+ * an in-progress wire drag owns the key while it is active.
+ */
+function onGlobalKeydown(event) {
+  if (event.key !== "Escape" || event.defaultPrevented || state.wireDrag) {
+    return;
+  }
+  const target = event.target;
+  if (target instanceof Element
+    && target.closest("input, textarea, select, [contenteditable='true']")) {
+    return;
+  }
+  if (state.path.length === 0) {
+    return;
+  }
+  event.preventDefault();
+  exitScope();
 }
 
 // --- selection and inspector ---------------------------------------------
@@ -447,10 +556,15 @@ function renderInspector() {
   const variable = selectedVariable();
   if (!variable) {
     els.variableForm.hidden = true;
+    els.varHint.hidden = true;
+    els.varHint.textContent = "";
   } else {
     els.varName.value = variable.name;
     els.varDtype.value = typeof variable.body.dtype === "string" ? variable.body.dtype : "";
     els.varShape.value = formatShape(variable.body.shape);
+    const local = isLocalVariable(variable.name);
+    els.varHint.hidden = local;
+    els.varHint.textContent = local ? "" : "这是外层作用域的变量，只能在外层修改";
     els.variableForm.hidden = false;
   }
   renderModuleForm();
@@ -461,7 +575,9 @@ function renderModuleForm() {
   const selected = selectedModule();
   els.nodeName.value = selected ? selected.name : "";
   if (!selected) {
-    els.fieldList.replaceChildren(fieldHint("点击模块框编辑参数"));
+    els.fieldList.replaceChildren(
+      fieldHint("点击模块框编辑参数，双击子图框进入"),
+    );
   } else {
     const fields = catalogFields(selected.node.op);
     if (fields.length === 0) {
@@ -490,6 +606,8 @@ function renderModuleControls() {
   els.nodeCreate.disabled = !hasDoc || busy;
   els.removeNode.disabled = !selected || busy;
   els.nodeDelete.disabled = !selected || busy;
+  els.addSubgraph.disabled = !hasDoc || busy;
+  els.subgraphName.disabled = !hasDoc || busy;
 }
 
 function fieldHint(text) {
@@ -663,9 +781,11 @@ function moduleNode(module) {
     "data-name": module.name,
   });
   const title = svgEl("title");
-  title.textContent = isSubgraph ? `${module.name}（子图）` : label;
+  title.textContent = isSubgraph ? `${module.name}（子图，双击进入）` : label;
   if (!isSubgraph) {
     group.addEventListener("click", () => selectModule(module.name));
+  } else {
+    group.addEventListener("dblclick", () => enterSubgraph(module.name));
   }
   group.append(
     title,
@@ -1335,6 +1455,73 @@ async function createNode() {
   render();
 }
 
+/** A subgraph name unused in the current scope: subgraph, subgraph2, ... */
+function nextSubgraphName() {
+  const scope = currentScope();
+  if (scope === null) {
+    return "subgraph";
+  }
+  let index = 1;
+  let name = "subgraph";
+  while (Object.hasOwn(scope.modules, name)) {
+    index += 1;
+    name = "subgraph" + index;
+  }
+  return name;
+}
+
+/**
+ * Create an empty subgraph and enter it. An empty subgraph is a valid
+ * document, so unlike a draft node it goes through the normal whole-document
+ * PUT and only enters the new scope after the server accepted it.
+ */
+async function addSubgraphFromForm(event) {
+  if (event) {
+    event.preventDefault();
+  }
+  if (!state.doc || documentBusy()) {
+    return;
+  }
+  const path = [...state.path];
+  const name = els.subgraphName.value.trim() || nextSubgraphName();
+  try {
+    addSubgraph(cloneDoc(state.doc), path, name);
+  } catch (error) {
+    renderErrors([issue("", messageOf(error))]);
+    return;
+  }
+  const version = state.docVersion;
+  try {
+    const payload = await putModel(() => {
+      const body = withoutDrafts(state.doc);
+      addSubgraph(body, path, name);
+      return body;
+    }, "subgraph");
+    if (!accepted(payload)) {
+      renderErrors(payloadErrors(payload, "无法新建子图"));
+      return;
+    }
+    state.shapes = shapeTable(payload.shapes);
+    if (state.docVersion === version) {
+      state.doc = withDrafts(payload.doc, state.doc);
+      state.docVersion += 1;
+    }
+    els.subgraphName.value = "";
+    renderErrors([]);
+    // Enter the new scope unless the user navigated away while saving.
+    if (samePath(state.path, path)) {
+      const scope = currentScope();
+      if (scope !== null && isSubgraph(scope.modules[name])) {
+        state.path = [...path, name];
+        state.selected = null;
+      }
+    }
+    render();
+  } catch (error) {
+    renderErrors([issue("", "无法新建子图: " + messageOf(error))]);
+  }
+}
+
 /**
  * Delete the selected module. Draft nodes are removed locally only (R7); a
  * real module is deleted optimistically, with the PUT body stripped of drafts.
@@ -1424,6 +1611,10 @@ async function applyVariableEdit(event) {
   }
   const selected = selectedVariable();
   if (!selected) {
+    return;
+  }
+  if (!isLocalVariable(selected.name)) {
+    renderErrors([issue("", "外层变量只能在外层作用域修改")]);
     return;
   }
   const patch = {
@@ -1605,6 +1796,10 @@ async function renameSelectedVariable(event) {
   if (!selected) {
     return;
   }
+  if (!isLocalVariable(selected.name)) {
+    renderErrors([issue("", "外层变量只能在外层作用域修改")]);
+    return;
+  }
   const newName = els.varNewName.value.trim();
   let draft;
   try {
@@ -1774,6 +1969,13 @@ els.varNewName.addEventListener("keydown", (event) => {
     renameSelectedVariable(event);
   }
 });
+els.subgraphForm.addEventListener("submit", (event) => event.preventDefault());
+els.addSubgraph.addEventListener("click", addSubgraphFromForm);
+els.subgraphName.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    addSubgraphFromForm(event);
+  }
+});
 els.nodeCreate.addEventListener("click", createNode);
 els.addNode.addEventListener("click", createNode);
 els.nodeDelete.addEventListener("click", deleteSelectedModule);
@@ -1781,6 +1983,7 @@ els.removeNode.addEventListener("click", deleteSelectedModule);
 els.opPicker.addEventListener("change", () => setPendingOp(els.opPicker.value));
 els.nodeOp.addEventListener("change", () => setPendingOp(els.nodeOp.value));
 els.fieldList.addEventListener("input", applyFieldInput);
+window.addEventListener("keydown", onGlobalKeydown);
 
 renderOpPicker();
 
