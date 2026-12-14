@@ -370,6 +370,28 @@ class ModelMutationTests(ServerTestCase):
         self.assertFalse(payload["ok"])
         self.assertTrue(payload["errors"])
 
+    def test_real_save_failure_keeps_file_and_removes_temp(self) -> None:
+        """Exercise the real atomic-save path, not a wholesale save mock.
+
+        Failing the final rename proves the temp file was written, that it
+        is cleaned up, and that the original document survives a 500.
+        """
+        original = self.path.read_bytes()
+        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
+        with mock.patch(
+            "pathlib.Path.replace", side_effect=OSError("boom")
+        ):
+            self.conn.request("POST", "/api/model/save")
+            response = self.conn.getresponse()
+            status = response.status
+            payload = json.loads(response.read())
+        self.assertEqual(status, 500)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["errors"][0]["path"], str(self.path))
+        self.assertEqual(payload["errors"][0]["code"], "io")
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertFalse(temporary.exists())
+
 
 class SaveMissingModelTests(unittest.TestCase):
     """A missing file starts empty, and an explicit save creates it.
