@@ -1,0 +1,524 @@
+/* The web shell: a fixed viewport with a graph canvas and an inspector beside it. */
+
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans SC", sans-serif;
+  font-size: 14px;
+
+  --bg: #ffffff;
+  --canvas-bg: #f6f7f9;
+  --panel-bg: #ffffff;
+  --border: #d5d9df;
+  --text: #1f2328;
+  --muted: #6b7280;
+  --accent: #2563eb;
+  --node-fill: #ffffff;
+  --node-stroke: #98a2b3;
+  --subgraph-fill: #eef2ff;
+  --subgraph-stroke: #8b93c9;
+  --variable-fill: #ffffff;
+  --variable-stroke: #4b5563;
+  --edge: #8b93a3;
+  --error-bg: #fdecec;
+  --error-border: #d93025;
+  --error-text: #8c1d18;
+  --control-bg: #f3f4f6;
+  --control-fg: #1f2328;
+  --ok: #1a7f37;
+  --warning: #9a6700;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15171a;
+    --canvas-bg: #1b1e22;
+    --panel-bg: #1f2328;
+    --border: #343a42;
+    --text: #e6e8eb;
+    --muted: #9aa3af;
+    --accent: #60a5fa;
+    --node-fill: #252a31;
+    --node-stroke: #566070;
+    --subgraph-fill: #232a3d;
+    --subgraph-stroke: #7c86bd;
+    --variable-fill: #252a31;
+    --variable-stroke: #aab2bf;
+    --edge: #6f7a88;
+    --error-bg: #3a1d1d;
+    --error-border: #f28b82;
+    --error-text: #ffd7d5;
+    --control-bg: #2a3038;
+    --control-fg: #e6e8eb;
+    --ok: #4ade80;
+    --warning: #e3b341;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
+}
+
+#toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  background: var(--panel-bg);
+  border-bottom: 1px solid var(--border);
+}
+
+#breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* Breadcrumb steps are buttons: every ancestor is one click away. */
+.breadcrumb-step {
+  padding: 2px 6px;
+  overflow: hidden;
+  font-weight: inherit;
+  color: inherit;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+}
+
+.breadcrumb-step:hover {
+  background: var(--control-bg);
+  border-color: var(--border);
+}
+
+.breadcrumb-step[aria-current="page"] {
+  background: var(--control-bg);
+  border-color: var(--border);
+}
+
+.breadcrumb-sep {
+  flex: none;
+  color: var(--muted);
+}
+
+.toolbar-controls {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+
+.toolbar-divider {
+  width: 1px;
+  height: 20px;
+  background: var(--border);
+}
+
+/* The solve switch edits the document's `solve` field, so it lives in the
+   toolbar next to save rather than in the inspector. */
+.toolbar-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.busy {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* Save state: dot + text in the toolbar, right before #save. */
+.dirty {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.dirty::before {
+  width: 8px;
+  height: 8px;
+  content: "";
+  background: currentcolor;
+  border-radius: 50%;
+}
+
+.dirty[data-state="unsaved"] {
+  color: var(--warning);
+}
+
+.dirty[data-state="saved"] {
+  color: var(--ok);
+}
+
+.dirty[data-state="saving"] {
+  color: var(--muted);
+}
+
+button,
+select {
+  padding: 4px 10px;
+  font: inherit;
+  color: var(--control-fg);
+  background: var(--control-bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+button:not(:disabled),
+select:not(:disabled) {
+  cursor: pointer;
+}
+
+button:disabled,
+select:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+#shell {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+#canvas {
+  flex: 1;
+  min-width: 0;
+  padding: 8px;
+  overflow: auto;
+  background: var(--canvas-bg);
+}
+
+#canvas .graph {
+  display: block;
+}
+
+#inspector {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 12px;
+  width: 320px;
+  padding: 12px;
+  overflow: auto;
+  background: var(--panel-bg);
+  border-left: 1px solid var(--border);
+}
+
+.errors {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* The wrapper exists for the error-list contract and delegation; it must not
+   add a flex item around the real list. */
+#error-list {
+  display: contents;
+}
+
+.errors:empty {
+  display: none;
+}
+
+.error {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  overflow-wrap: anywhere;
+  color: var(--error-text);
+  background: var(--error-bg);
+  border-left: 3px solid var(--error-border);
+  border-radius: 4px;
+}
+
+.error-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.error-message {
+  font-size: 13px;
+}
+
+/* A located issue is one click target: the whole entry jumps to its node. */
+.error-locatable {
+  padding: 0;
+}
+
+.error-jump {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 10px;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  border-radius: inherit;
+}
+
+.error-jump:hover .error-path {
+  text-decoration: underline;
+}
+
+.error-jump:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* A busy mutation chain queues the jump instead of running it now: show a
+   wait cursor and do not promise the underline until it can happen. */
+#error-list[data-busy="true"] .error-jump {
+  cursor: progress;
+}
+
+#error-list[data-busy="true"] .error-jump:hover .error-path {
+  text-decoration: none;
+}
+
+.panel {
+  padding: 12px;
+  background: var(--canvas-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.panel fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.panel legend {
+  padding: 0;
+  margin-bottom: 8px;
+  font-weight: 600;
+}
+
+.form-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.field-label {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.field input,
+.field select {
+  width: 100%;
+  padding: 4px 8px;
+  font: inherit;
+  color: var(--control-fg);
+  background: var(--control-bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.field input[readonly] {
+  opacity: 0.75;
+}
+
+/* A disabled field is read-only content (for example an inherited variable). */
+.field input:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.field input:focus-visible,
+.field select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.form-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: 10px;
+}
+
+.form-actions button[type="submit"] {
+  color: var(--bg);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+/* Boolean fields read better as a single row: box then label. */
+.field-bool {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+}
+
+.field-bool input {
+  width: auto;
+}
+
+.field-list {
+  margin-top: 10px;
+}
+
+.field-list:empty {
+  display: none;
+}
+
+.field-hint {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* Graph marks. */
+.graph .edge {
+  stroke: var(--edge);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+
+.graph .node rect {
+  fill: var(--node-fill);
+  stroke: var(--node-stroke);
+  stroke-width: 1.5;
+}
+
+.graph .node.subgraph rect {
+  fill: var(--subgraph-fill);
+  stroke: var(--subgraph-stroke);
+  stroke-dasharray: 6 4;
+}
+
+/* A subgraph box is a door: double-clicking it enters its scope. */
+.graph .node.subgraph {
+  cursor: pointer;
+}
+
+.graph .node-label {
+  fill: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.graph .variable circle {
+  fill: var(--variable-fill);
+  stroke: var(--variable-stroke);
+  stroke-width: 1.5;
+}
+
+/* A variable circle is the drag source for wiring; a port is the target. */
+.graph .variable {
+  cursor: grab;
+}
+
+.graph .port {
+  fill: var(--variable-fill);
+  stroke: var(--variable-stroke);
+  stroke-width: 1;
+  cursor: crosshair;
+  /* The append hotspot is unfilled, so hit-test the whole circle, not just
+     its painted stroke. */
+  pointer-events: all;
+}
+
+.graph .port-add {
+  fill: none;
+  stroke: var(--muted);
+  stroke-dasharray: 3 2;
+}
+
+.graph .port:hover,
+.graph .port:focus-visible {
+  fill: var(--accent);
+  stroke: var(--accent);
+}
+
+.graph .port-plus {
+  fill: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.graph .drag-edge {
+  stroke: var(--accent);
+  stroke-width: 1.5;
+  stroke-dasharray: 4 3;
+  pointer-events: none;
+}
+
+.graph .variable-name {
+  fill: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.graph .variable-shape {
+  fill: var(--muted);
+  font-size: 10px;
+}
+
+/* A pinned shape is a declaration, so its label is called out. */
+.graph .variable.pinned .variable-shape {
+  fill: var(--accent);
+  font-weight: 600;
+}
+
+/* Selection state; the read-only shell applies it once a selection exists. */
+.graph .node.selected rect,
+.graph .variable.selected circle {
+  stroke: var(--accent);
+  stroke-width: 2.5;
+}
+
+.graph .selected .node-label,
+.graph .selected .variable-name {
+  fill: var(--accent);
+}

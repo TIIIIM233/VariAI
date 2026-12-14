@@ -1,0 +1,438 @@
+"""Loopback HTTP server: the model API and the static web shell.
+
+The server is the only authority for validation and shape inference; the
+frontend holds nothing but the document the server last accepted.  It binds
+loopback only, has no authentication, and serves the frontend straight from
+`static/` so there is no build step.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import ipaddress
+import json
+import socket
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlsplit
+
+from ..document import Document
+from ..errors import DocumentError
+from ..graph import BaseGraph
+from .catalog import catalog
+
+_STATIC_ROOT = Path(__file__).resolve().parent / "static"
+
+_EMPTY_DOCUMENT: dict[str, Any] = {"version": 2, "variables": {}, "modules": {}}
+
+_CONTENT_TYPES = {
+    ".css": "text/css; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+}
+
+_INDEX = "index.html"
+
+
+class LoopbackOnlyError(ValueError):
+    """A bind host outside loopback was requested; the app has no authentication."""
+
+
+def _is_loopback(host: str) -> bool:
+    """Accept only names and addresses that no other machine can reach."""
+    name = host.strip().lower()
+    if name == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_ipv6(host: str) -> bool:
+    """Decide which socket family a loopback host needs; ::1 is IPv6."""
+    try:
+        return ipaddress.ip_address(host.strip().lower()).version == 6
+    except ValueError:
+        return False
+
+
+def _shape_table(document: Document) -> dict[str, list[Any]]:
+    """Render every known shape as the JSON array the frontend expects."""
+    return {name: list(shape) for name, shape in document.shapes().items()}
+
+
+def _scope_shapes(document: Document) -> dict[str, dict[str, list[Any]]]:
+    """Render per-scope shape tables keyed by the scope path.
+
+    The root table (key ``""``) stays root-compatible with the flat ``shapes``
+    field.  Every nested subgraph gets its own table holding the shapes visible
+    from that scope: the nearest declaration wins, so a private variable that
+    shadows an outer name reports its own shape instead of the outer one.  A
+    shape counts as known when the variable was declared with one or inference
+    produced a non-empty shape, exactly as :meth:`Document.shapes` decides.
+    """
+    table: dict[str, dict[str, list[Any]]] = {}
+    _walk_scope_shapes(document.graph, "", {}, table)
+    return table
+
+
+def _walk_scope_shapes(
+    graph: BaseGraph,
+    key: str,
+    inherited: dict[str, Any],
+    table: dict[str, dict[str, list[Any]]],
+) -> None:
+    """Record one scope's visible shapes, then recurse into every subgraph."""
+    visible = dict(inherited)
+    variables = [*graph.variables.values(), *getattr(graph, "detached", {}).values()]
+    for variable in variables:
+        visible[variable.name] = variable
+    table[key] = {
+        name: list(variable.shape)
+        for name, variable in visible.items()
+        if variable.declared is not None or variable.shape
+    }
+    for name, node in graph.modules.items():
+        if isinstance(node, BaseGraph):
+            child = f"{key}/{name}" if key else name
+            _walk_scope_shapes(node, child, visible, table)
+
+
+def _unreadable(path: Path, exc: Exception) -> DocumentError:
+    """Locate a model-file read failure by path, so the CLI can report it."""
+    code = "encoding" if isinstance(exc, UnicodeDecodeError) else "io"
+    message = f"无法读取模型文件: {exc}"
+    return DocumentError(
+        message, [{"path": str(path), "code": code, "message": message}]
+    )
+
+
+class AppState:
+    """The model currently in memory: its text, graph, and shape table.
+
+    Construction reads `path`; a missing file starts the empty document, so
+    the app can open a model that does not exist yet.  An existing file must
+    load: a document that cannot be read (permissions, a directory, bytes
+    that are not UTF-8) or fails to parse raises `DocumentError` with a
+    located issue, and the CLI reports it instead of serving a half-valid
+    graph.  `text` is always the canonical dump of the loaded document, so
+    the API and a later save agree.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        try:
+            source = (
+                self.path.read_text(encoding="utf-8")
+                if self.path.exists()
+                else json.dumps(_EMPTY_DOCUMENT)
+            )
+        except (OSError, UnicodeDecodeError) as exc:
+            raise _unreadable(self.path, exc) from exc
+        self.document = Document.load(source)
+        self.text = self.document.dump()
+        self.shapes = _shape_table(self.document)
+        self.scope_shapes = _scope_shapes(self.document)
+
+    def payload(self) -> dict[str, Any]:
+        """The one response envelope shared by GET and a successful PUT."""
+        return {
+            "ok": True,
+            "doc": json.loads(self.text),
+            "shapes": self.shapes,
+            "scope_shapes": self.scope_shapes,
+            "errors": [],
+        }
+
+    def replace(self, payload: object) -> dict[str, Any]:
+        """Validate a whole document and adopt it only when it loads.
+
+        The payload is re-serialised first so validation always sees the
+        same JSON text a reload would; on success both the document and its
+        shape table are replaced, and on failure the old state is untouched.
+        """
+        try:
+            text = json.dumps(payload)
+        except (TypeError, ValueError) as exc:
+            message = f"文档无法序列化为 JSON: {exc}"
+            raise DocumentError(
+                message, [{"path": "", "code": "json", "message": message}]
+            ) from exc
+        document = Document.load(text)
+        self.document = document
+        self.text = document.dump()
+        self.shapes = _shape_table(document)
+        self.scope_shapes = _scope_shapes(document)
+        return self.payload()
+
+    def save(self) -> None:
+        """Write the canonical text atomically: a temp file then a replace.
+
+        Writing beside the target keeps the rename on one filesystem, so a
+        reader never observes a half-written model file; a failed write
+        removes its temp file and propagates the OSError for a 500.
+        """
+        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
+        try:
+            temporary.write_text(self.text, encoding="utf-8")
+            temporary.replace(self.path)
+        except OSError:
+            with contextlib.suppress(OSError):
+                temporary.unlink()
+            raise
+
+
+class _Server(HTTPServer):
+    """An HTTP server that carries the app state through to its handler."""
+
+    daemon_threads = True
+
+    def __init__(self, address: tuple[str, int], state: AppState) -> None:
+        self.state = state
+        # HTTPServer defaults to IPv4; ::1 needs the IPv6 family to bind.
+        if _is_ipv6(address[0]):
+            self.address_family = socket.AF_INET6
+        super().__init__(address, _Handler)
+
+
+class _Handler(BaseHTTPRequestHandler):
+    """Serve `/api/model`, `/api/ops`, and the fixed files under `static/`."""
+
+    server: _Server
+    protocol_version = "HTTP/1.1"
+    server_version = "VariAI"
+    sys_version = ""
+
+    def do_GET(self) -> None:
+        try:
+            target = urlsplit(self.path).path
+        except ValueError:
+            # A malformed URL must not take the request thread down with it.
+            self._respond_missing(self.path)
+            return
+        if target == "/api/model":
+            self._respond_json(HTTPStatus.OK, self.server.state.payload())
+            return
+        if target == "/api/ops":
+            self._respond_ops()
+            return
+        self._respond_static(target)
+
+    def do_PUT(self) -> None:
+        """Replace the whole document in memory; nothing touches the file.
+
+        The body is read before any check so a client that is still sending
+        it finishes cleanly before the response closes the connection; a
+        rejected request is never left half-read.
+        """
+        body = self._read_body()
+        if body is None:
+            return
+        target = self._request_target()
+        if target != "/api/model":
+            self._respond_missing(target)
+            return
+        if not self._is_json_request():
+            self._respond_failure(
+                HTTPStatus.BAD_REQUEST,
+                "",
+                "content-type",
+                "请求必须使用 Content-Type: application/json",
+            )
+            return
+        try:
+            payload = json.loads(body)
+        except ValueError as exc:
+            self._respond_failure(
+                HTTPStatus.BAD_REQUEST, "", "json",
+                f"文档不是合法 JSON: {exc}",
+            )
+            return
+        try:
+            envelope = self.server.state.replace(payload)
+        except DocumentError as exc:
+            self._respond_json(
+                HTTPStatus.BAD_REQUEST, {"ok": False, "errors": exc.issues}
+            )
+            return
+        except Exception as exc:  # any other bug becomes a JSON 500
+            self._respond_failure(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "/api/model",
+                "internal",
+                f"无法更新文档: {exc}",
+            )
+            return
+        self._respond_json(HTTPStatus.OK, envelope)
+
+    def do_POST(self) -> None:
+        """Save the in-memory document; only `/api/model/save` exists."""
+        if self._read_body() is None:
+            return
+        target = self._request_target()
+        if target != "/api/model/save":
+            self._respond_missing(target)
+            return
+        try:
+            self.server.state.save()
+        except OSError as exc:
+            self._respond_failure(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                str(self.server.state.path),
+                "io",
+                f"无法保存模型文件: {exc}",
+            )
+            return
+        except Exception as exc:  # any other bug becomes a JSON 500
+            self._respond_failure(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                str(self.server.state.path),
+                "internal",
+                f"无法保存模型文件: {exc}",
+            )
+            return
+        self._respond_json(HTTPStatus.OK, self.server.state.payload())
+
+    def _respond_ops(self) -> None:
+        """Answer the op catalog; a bug there must not drop the connection."""
+        try:
+            ops = catalog()
+        except Exception as exc:  # any catalog bug becomes a JSON 500
+            self._respond_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {
+                    "ok": False,
+                    "errors": [
+                        {
+                            "path": "/api/ops",
+                            "code": "internal",
+                            "message": f"无法生成算子目录: {exc}",
+                        }
+                    ],
+                },
+            )
+            return
+        self._respond_json(HTTPStatus.OK, {"ops": ops})
+
+    def _respond_static(self, target: str) -> None:
+        """Map one URL onto `static/`, refusing anything outside it."""
+        name = _INDEX if target in ("", "/") else unquote(target).lstrip("/")
+        try:
+            candidate = (_STATIC_ROOT / name).resolve()
+            candidate.relative_to(_STATIC_ROOT)
+        except (OSError, ValueError):
+            self._respond_missing(target)
+            return
+        # Directories are never listed, and only real files are served.
+        if candidate.is_dir() or not candidate.is_file():
+            self._respond_missing(target)
+            return
+        content_type = _CONTENT_TYPES.get(
+            candidate.suffix.lower(), "application/octet-stream"
+        )
+        try:
+            body = candidate.read_bytes()
+        except OSError:
+            self._respond_missing(target)
+            return
+        self._respond(HTTPStatus.OK, body, content_type)
+
+    def _respond_json(self, status: HTTPStatus, payload: Any) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self._respond(status, body, "application/json; charset=utf-8")
+
+    def _respond_missing(self, target: str) -> None:
+        self._respond_json(
+            HTTPStatus.NOT_FOUND,
+            {
+                "ok": False,
+                "errors": [
+                    {"path": "", "code": "not-found",
+                     "message": f"未知路径: {target}"}
+                ],
+            },
+        )
+
+    def _request_target(self) -> str:
+        """The URL path of this request; a malformed URL reads as itself."""
+        try:
+            return urlsplit(self.path).path
+        except ValueError:
+            return self.path
+
+    def _read_body(self) -> bytes | None:
+        """Consume exactly the declared body; a bad length closes the link."""
+        raw = self.headers.get("Content-Length", "0")
+        try:
+            length = int(raw)
+        except ValueError:
+            length = -1
+        if length < 0:
+            self.close_connection = True
+            self._respond_failure(
+                HTTPStatus.BAD_REQUEST, "", "length",
+                "Content-Length 必须是非负整数",
+            )
+            return None
+        try:
+            return self.rfile.read(length)
+        except OSError:
+            self.close_connection = True
+            return None
+
+    def _is_json_request(self) -> bool:
+        """Accept `application/json`, with or without a charset parameter."""
+        content_type = self.headers.get("Content-Type", "")
+        media_type = content_type.split(";", 1)[0].strip().lower()
+        return media_type == "application/json"
+
+    def _respond_failure(
+        self, status: HTTPStatus, path: str, code: str, message: str
+    ) -> None:
+        """The shared invalid-request envelope: one located issue."""
+        self._respond_json(
+            status,
+            {
+                "ok": False,
+                "errors": [
+                    {"path": path, "code": code, "message": message}
+                ],
+            },
+        )
+
+    def _respond(
+        self, status: HTTPStatus, body: bytes, content_type: str
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        # One request per connection: the server is single-threaded, so an idle
+        # keep-alive socket would block a second browser connection forever.
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def create_server(
+    model_path: Path, host: str = "127.0.0.1", port: int = 0
+) -> HTTPServer:
+    """Bind a loopback server that serves `model_path` and the static shell.
+
+    Only loopback hosts are accepted: the app has no authentication, so any
+    other interface would expose the model and its edits to the network.
+    `port=0` picks a free port, which is how tests run without collisions.
+    """
+    if not _is_loopback(host):
+        raise LoopbackOnlyError(
+            f"只允许绑定回环地址（127.0.0.0/8、::1、localhost），收到 {host!r}；"
+            "本应用没有鉴权，不能暴露到网络"
+        )
+    return _Server((host, port), AppState(model_path))

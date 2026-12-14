@@ -1,0 +1,2679 @@
+/**
+ * Browser shell for the VariAI model editor.
+ *
+ * The shell loads the model and the op catalog in parallel, lays the current
+ * scope out with `layoutScope`, and repaints one SVG from scratch. Selecting
+ * a variable opens the inspector, where its dtype and pinned shape can be
+ * edited; selecting a module opens a parameter form generated from the op
+ * catalog. Variables can be created and renamed, ports can be wired by
+ * dragging a variable onto a module port (or by clicking a variable and then
+ * a port), modules can be created from catalog defaults and deleted, and
+ * every edit is validated by the server and redrawn from its reply. A module
+ * created locally (a draft) is promoted to the server as soon as wiring makes
+ * it valid. Double-clicking a subgraph box enters its scope; the breadcrumb,
+ * Escape, and #add-subgraph navigate the scope tree. The header tracks whether
+ * the in-memory document differs from the saved file; #save writes it out and
+ * located errors jump to the node they belong to. Ctrl/Cmd+S saves and Delete
+ * removes the selected item (a subgraph box included: one click selects it).
+ * Right-clicking an existing port circle removes that port. #solve-toggle edits
+ * the document's own `solve` switch, so the checkbox is server state, not UI
+ * state.
+ */
+
+import {
+  addModule,
+  addSubgraph,
+  addVariable,
+  catalogFieldDefault,
+  declaresVariable,
+  emptyFieldValue,
+  formatShape,
+  getScope,
+  isFactoryField,
+  isSubgraph,
+  parseShapeInput,
+  renameVariable,
+  removeModule,
+  removePort,
+  removeVariable,
+  seedModuleFields,
+  setModuleField,
+  setPort,
+  setVariable,
+  visibleVariables,
+  withModules,
+  withoutModules,
+} from "./doc.mjs";
+import { layoutScope } from "./layout.mjs";
+import { resolveErrorPath } from "./paths.mjs";
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+// Field edits coalesce for this long before one whole-document PUT is sent.
+const FIELD_DEBOUNCE_MS = 200;
+
+// Layout draws every variable in a 24px square. The renderer centers a circle
+// in that square and hangs the name and shape labels underneath, so a label
+// never covers a neighbouring box.
+const VARIABLE_RADIUS = 12;
+const VARIABLE_NAME_OFFSET = 38;
+const VARIABLE_SHAPE_OFFSET = 52;
+
+// Port hotspots: existing ports are small circles on the module edge; the
+// dashed "+" circle appends a new port to a freshly created draft node.
+const PORT_RADIUS = 6;
+const PORT_ADD_RADIUS = 7;
+
+// Extra canvas room past the layout bounds for labels under the rightmost
+// and bottom variables.
+const LABEL_PAD_RIGHT = 72;
+const LABEL_PAD_BOTTOM = 32;
+
+const state = {
+  doc: null,
+  shapes: {},
+  // Per-scope shape tables keyed by the scope path ("" is the root), so a
+  // variable inside a subgraph shows its own shape instead of the root one.
+  scopeShapes: {},
+  ops: [],
+  path: [],
+  selected: null,
+  pendingOp: "",
+  // Server-relevant local edits since the last accepted PUT. Draft-only
+  // changes (create/edit/delete of a local draft) do not bump this because
+  // drafts are never part of a PUT payload (R7).
+  docVersion: 0,
+  // Modules created locally (R6/R7) that no PUT has persisted: set of keys
+  // `JSON.stringify([...path, name])`.
+  drafts: new Set(),
+  fieldTimer: null,
+  fieldPromise: null,
+  fieldSaving: false,
+  fieldQueued: false,
+  fieldPending: false,
+  // R9: while any PUT is in flight or a field debounce is pending, all other
+  // document mutations are refused; `putKind` names the in-flight mutation.
+  putInFlight: 0,
+  putKind: null,
+  // Save state: `dirty` means an accepted PUT changed the in-memory document
+  // since the last successful file save. `serverVersion` counts accepted PUTs
+  // so a save can detect a mutation that raced its POST; `savedAt` is the time
+  // of the last clean save and `saving` guards re-entrant saves.
+  dirty: false,
+  savedAt: null,
+  saving: false,
+  serverVersion: 0,
+  // An error jump requested while the mutation chain was busy: replayed once
+  // the chain settles instead of being silently dropped.
+  pendingJump: null,
+  varSaving: false,
+  fieldTarget: null,
+  editBase: null,
+  putChain: Promise.resolve(),
+  // Drag-from-variable wiring state: {name, line} while a pointer is down.
+  wireDrag: null,
+  ignorePortClick: false,
+};
+
+const els = {
+  canvas: document.getElementById("canvas"),
+  errors: document.getElementById("errors"),
+  errorList: document.getElementById("error-list"),
+  breadcrumb: document.getElementById("breadcrumb"),
+  busy: document.getElementById("busy"),
+  dirty: document.getElementById("dirty"),
+  save: document.getElementById("save"),
+  solveToggle: document.getElementById("solve-toggle"),
+  opPicker: document.getElementById("op-picker"),
+  addNode: document.getElementById("add-node"),
+  removeNode: document.getElementById("remove-node"),
+  variableForm: document.getElementById("variable-form"),
+  variableCreate: document.getElementById("variable-create"),
+  varName: document.getElementById("var-name"),
+  varDtype: document.getElementById("var-dtype"),
+  varShape: document.getElementById("var-shape"),
+  varNewName: document.getElementById("var-new-name"),
+  varHint: document.getElementById("var-hint"),
+  varRename: document.getElementById("var-rename"),
+  newVarName: document.getElementById("new-var-name"),
+  addVar: document.getElementById("add-var"),
+  varApply: document.getElementById("var-apply"),
+  moduleForm: document.getElementById("module-form"),
+  nodeName: document.getElementById("node-name"),
+  nodeOp: document.getElementById("node-op"),
+  nodeCreate: document.getElementById("node-create"),
+  nodeDelete: document.getElementById("node-delete"),
+  fieldList: document.getElementById("field-list"),
+  subgraphForm: document.getElementById("subgraph-form"),
+  subgraphName: document.getElementById("subgraph-name"),
+  addSubgraph: document.getElementById("add-subgraph"),
+};
+
+const svg = document.createElementNS(SVG_NS, "svg");
+svg.setAttribute("class", "graph");
+svg.setAttribute("role", "presentation");
+els.canvas.replaceChildren(svg);
+
+// --- loading --------------------------------------------------------------
+
+/**
+ * Fetch the model and the op catalog together. The catalog is optional chrome:
+ * its failure is reported but never stops the graph from rendering.
+ */
+async function load() {
+  const [modelResult, opsResult] = await Promise.allSettled([
+    fetchJson("/api/model"),
+    fetchJson("/api/ops"),
+  ]);
+  const errors = [];
+
+  if (modelResult.status === "fulfilled") {
+    const payload = modelResult.value;
+    errors.push(...payloadErrors(payload, "无法加载模型"));
+    if (payload && payload.ok && payload.doc) {
+      state.doc = payload.doc;
+      adoptShapes(payload);
+    }
+  } else {
+    errors.push(issue("", `无法加载模型: ${messageOf(modelResult.reason)}`));
+  }
+
+  if (opsResult.status === "fulfilled") {
+    const payload = opsResult.value;
+    errors.push(...payloadErrors(payload, "无法加载算子目录"));
+    if (payload && Array.isArray(payload.ops)) {
+      state.ops = payload.ops.filter(
+        (entry) => entry && typeof entry.op === "string",
+      );
+    }
+  } else {
+    errors.push(issue("", `无法加载算子目录: ${messageOf(opsResult.reason)}`));
+  }
+
+  if (!state.ops.some((entry) => entry.op === state.pendingOp)) {
+    state.pendingOp = "";
+  }
+  renderOpPicker();
+  render();
+  renderErrors(errors);
+}
+
+/** One JSON request; a non-JSON body (or a bare non-JSON error) is a failure. */
+async function fetchJson(url, options) {
+  const response = await fetch(url, options);
+  let payload;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new Error(`HTTP ${response.status}`);
+  }
+  if (!response.ok && !(payload && Array.isArray(payload.errors))) {
+    throw new Error(`HTTP ${response.status}`);
+  }
+  return payload;
+}
+
+/**
+ * Collect located issues from a response envelope. A failed response without
+ * an `errors` list still yields one readable error instead of silence.
+ */
+function payloadErrors(payload, fallback) {
+  const raw = payload && Array.isArray(payload.errors) ? payload.errors : [];
+  if (raw.length > 0) {
+    return raw.map((error) => ({
+      path: typeof error?.path === "string" ? error.path : "",
+      message: typeof error?.message === "string" ? error.message : fallback,
+    }));
+  }
+  if (payload && payload.ok === false) {
+    return [issue("", fallback)];
+  }
+  return [];
+}
+
+function issue(path, message) {
+  return { path, message };
+}
+
+function messageOf(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Fill both op selects with the catalog, placeholder first, and sync them. */
+function renderOpPicker() {
+  const placeholderText = state.ops.length === 0 ? "无可用算子" : "选择算子…";
+  const options = state.ops.map((entry) => {
+    const option = document.createElement("option");
+    option.value = entry.op;
+    option.textContent = entry.op;
+    return option;
+  });
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = placeholderText;
+  els.opPicker.replaceChildren(placeholder, ...options);
+  els.nodeOp.replaceChildren(
+    placeholder.cloneNode(true),
+    ...options.map((option) => option.cloneNode(true)),
+  );
+  els.opPicker.value = state.pendingOp;
+  els.nodeOp.value = state.pendingOp;
+  renderModuleControls();
+}
+
+/** Pick the op a new node will be created with; both selects stay in step. */
+function setPendingOp(value) {
+  const known = state.ops.some((entry) => entry.op === value);
+  state.pendingOp = known ? value : "";
+  els.opPicker.value = state.pendingOp;
+  els.nodeOp.value = state.pendingOp;
+}
+
+/** The catalog entry for `op`, or null when the catalog does not know it. */
+function catalogEntry(op) {
+  return state.ops.find((entry) => entry.op === op) || null;
+}
+
+/** Editable field descriptors for `op`, in catalog order. */
+function catalogFields(op) {
+  const entry = catalogEntry(op);
+  if (!entry || !Array.isArray(entry.fields)) {
+    return [];
+  }
+  return entry.fields.filter(
+    (field) => field && typeof field.name === "string",
+  );
+}
+
+/** Default configuration for a new node: every catalog field at its default. */
+function catalogDefaults(op) {
+  const fields = {};
+  for (const field of catalogFields(op)) {
+    // R8: the catalog reports a factory default as null because calling the
+    // factory would run user code. Omit it so the server applies the class's
+    // real default instead of a seeded substitute.
+    if (isFactoryField(field)) {
+      continue;
+    }
+    fields[field.name] = catalogFieldDefault(field);
+  }
+  return fields;
+}
+
+// --- errors ---------------------------------------------------------------
+
+/**
+ * Replace the error list with the located issues from the last request. An
+ * issue whose JSON path maps onto a scope and node becomes one full-width
+ * button carrying `data-path`; every other issue stays plain text (a file
+ * path, `version`, or an unknown top-level field has nowhere to jump to).
+ */
+function renderErrors(errors) {
+  const items = errors.map((error) => {
+    const item = document.createElement("li");
+    item.className = "error";
+    const parts = [];
+    if (error.path) {
+      const location = document.createElement("span");
+      location.className = "error-path";
+      location.textContent = error.path;
+      parts.push(location);
+    }
+    const message = document.createElement("span");
+    message.className = "error-message";
+    message.textContent = error.message;
+    parts.push(message);
+    if (resolveErrorPath(error.path) !== null) {
+      item.classList.add("error-locatable");
+      const jump = document.createElement("button");
+      jump.type = "button";
+      jump.className = "error-jump";
+      jump.dataset.path = error.path;
+      jump.title = `定位到 ${error.path}`;
+      jump.append(...parts);
+      item.append(jump);
+    } else {
+      item.append(...parts);
+    }
+    return item;
+  });
+  els.errors.replaceChildren(...items);
+}
+
+/**
+ * Click on a located issue: move to the owning scope and select the variable
+ * or module it names. An issue inside a subgraph enters that subgraph's scope.
+ * While the mutation chain is busy the jump is queued (and the busy hint says
+ * so) so a typed field edit is never thrown away by a repaint; a jump that
+ * already matches the current selection does not repaint either.
+ */
+function jumpToError(path) {
+  const target = resolveErrorPath(path);
+  if (target === null || !state.doc) {
+    return false;
+  }
+  if (documentBusy()) {
+    state.pendingJump = target;
+    renderBusy();
+    els.busy.hidden = false;
+    els.busy.textContent = "正在同步修改，稍后再定位…";
+    return false;
+  }
+  return applyErrorJump(target);
+}
+
+/** Replay an error jump queued while the mutation chain was busy. */
+function flushPendingJump() {
+  const target = state.pendingJump;
+  if (target === null || documentBusy()) {
+    return;
+  }
+  state.pendingJump = null;
+  applyErrorJump(target);
+}
+
+/** Move to the scope and selection one resolved error path names. */
+function applyErrorJump(target) {
+  if (!state.doc) {
+    return false;
+  }
+  if (target.kind === "variable") {
+    let visible;
+    try {
+      visible = visibleVariables(state.doc, target.scope);
+    } catch {
+      return false;
+    }
+    if (!Object.hasOwn(visible, target.name)) {
+      return false;
+    }
+    if (selectionIs("variable", target.scope, target.name)) {
+      return true;
+    }
+    state.path = [...target.scope];
+    state.selected = { kind: "variable", path: [...target.scope], name: target.name };
+  } else {
+    let scope;
+    try {
+      scope = getScope(state.doc, target.scope);
+    } catch {
+      return false;
+    }
+    if (!Object.hasOwn(scope.modules, target.name)) {
+      return false;
+    }
+    if (isSubgraph(scope.modules[target.name])) {
+      // An issue about a subgraph scope itself: show the scope it describes.
+      const path = [...target.scope, target.name];
+      if (state.selected === null && samePath(state.path, path)) {
+        return true;
+      }
+      state.path = path;
+      state.selected = null;
+    } else {
+      if (selectionIs("module", target.scope, target.name)) {
+        return true;
+      }
+      state.path = [...target.scope];
+      state.selected = { kind: "module", path: [...target.scope], name: target.name };
+      setPendingOp(typeof scope.modules[target.name].op === "string" ? scope.modules[target.name].op : "");
+    }
+  }
+  render();
+  return true;
+}
+
+/** Whether the current selection is exactly this node at this scope. */
+function selectionIs(kind, path, name) {
+  return state.selected !== null
+    && state.selected.kind === kind
+    && state.selected.name === name
+    && samePath(state.selected.path, path)
+    && samePath(state.path, path);
+}
+
+// --- saving ---------------------------------------------------------------
+
+/**
+ * An accepted PUT changed the in-memory document. The file on disk is now
+ * behind it, so the header turns unsaved until #save writes it out.
+ */
+function markServerChanged() {
+  state.serverVersion += 1;
+  state.dirty = true;
+  state.savedAt = null;
+  renderHeader();
+}
+
+/**
+ * Save the server document to its file.
+ *
+ * R12 serializes the save against every document mutation: `state.saving` is
+ * part of `documentBusy()`, so no new PUT can start while the POST is pending;
+ * pending field edits are flushed first; any PUT that was already in flight is
+ * awaited through the shared chain; and the save itself is appended to that
+ * same chain. The reply is adopted only when no accepted PUT landed while the
+ * POST ran (`serverVersion` still matches): a stale reply must never clobber
+ * newer local state. On a mismatch the local document is kept and a visible
+ * "save again" warning is shown instead.
+ *
+ * Draft nodes never ride in a PUT (R7), so when any remain the save still runs
+ * but the header and error list keep saying that local work is unsaved until
+ * wiring promotes the drafts. A repeated save while one is already running is
+ * answered with a visible message instead of being silently swallowed.
+ */
+async function saveModel() {
+  if (!state.doc) {
+    return;
+  }
+  if (state.saving) {
+    renderErrors([issue("", "正在保存模型，请稍候…")]);
+    return;
+  }
+  // Claim the busy state synchronously: every mutation entry point checks
+  // documentBusy(), so nothing can start while the save is pending.
+  state.saving = true;
+  renderBusy();
+  try {
+    // A typed field edit is local-only until its debounce; flush it first.
+    if (state.editBase !== null || state.fieldTimer !== null) {
+      const flushed = await flushFieldEdits();
+      if (!flushed) {
+        // The rejected field edit already rendered its own located error.
+        return;
+      }
+    }
+    // Mutations that started before this save may still be settling; the chain
+    // runs to completion even when one of them failed.
+    await state.putChain;
+    if (state.putInFlight > 0) {
+      renderErrors([issue("", "正在同步其他修改，请稍后再保存")]);
+      return;
+    }
+    const version = state.serverVersion;
+    const saveRun = state.putChain.then(async () => {
+      try {
+        return await fetchJson("/api/model/save", { method: "POST" });
+      } catch (error) {
+        return { ok: false, thrown: messageOf(error) };
+      }
+    });
+    state.putChain = saveRun.then(() => undefined, () => undefined);
+    const payload = await saveRun;
+    if (!payload || payload.ok !== true) {
+      const failure = payload && payload.thrown
+        ? [issue("", `无法保存模型: ${payload.thrown}`)]
+        : payloadErrors(payload, "无法保存模型");
+      renderErrors(failure);
+      return;
+    }
+    if (state.serverVersion !== version) {
+      // An accepted PUT landed while the POST ran: the reply is stale. Keep
+      // the newer local document and ask for a second save.
+      renderErrors([issue("", "保存期间又有新的修改，请再次保存")]);
+      return;
+    }
+    // Only now is the reply known to describe the current document.
+    adoptShapes(payload);
+    state.doc = withDrafts(payload.doc, state.doc);
+    state.docVersion += 1;
+    state.dirty = false;
+    state.savedAt = new Date();
+    const warnings = [];
+    if (state.drafts.size > 0) {
+      const count = state.drafts.size;
+      warnings.push(issue("", `${count} 个草稿节点尚未保存：连线提升后才能写入文件`));
+    }
+    renderErrors(warnings);
+    render();
+  } finally {
+    state.saving = false;
+    renderBusy();
+  }
+}
+
+/**
+ * Toggle the document's own `solve` switch: the checkbox edits the document,
+ * never UI-private state (spec: 顶部一个解方程开关). The local document changes
+ * first, the whole document is PUT without drafts, and a rejected reply
+ * restores the snapshot and repaints the checkbox from the restored document.
+ * R9's busy state blocks the toggle while another mutation is in flight.
+ */
+async function toggleSolve() {
+  if (!state.doc || documentBusy()) {
+    renderSolveToggle();
+    return;
+  }
+  const enabled = els.solveToggle.checked;
+  const previous = snapshotLocal();
+  const draft = cloneDoc(state.doc);
+  if (enabled) {
+    draft.solve = true;
+  } else {
+    delete draft.solve;
+  }
+  state.doc = draft;
+  state.docVersion += 1;
+  const solveVersion = state.docVersion;
+  renderErrors([]);
+  render();
+  try {
+    const payload = await putModel(() => withoutDrafts(state.doc), "solve");
+    if (!accepted(payload)) {
+      failSolveToggle(previous, solveVersion, payloadErrors(payload, "无法切换 solve"));
+      return;
+    }
+    adoptShapes(payload);
+    if (state.docVersion === solveVersion) {
+      state.doc = withDrafts(payload.doc, state.doc);
+      state.docVersion += 1;
+    }
+    renderErrors([]);
+    render();
+  } catch (error) {
+    failSolveToggle(previous, solveVersion, [
+      issue("", `无法切换 solve: ${messageOf(error)}`),
+    ]);
+  }
+}
+
+/**
+ * Undo an optimistic solve toggle only while no newer edit landed; the
+ * repaint reads the checkbox back from whichever document won.
+ */
+function failSolveToggle(previous, solveVersion, errors) {
+  renderErrors(errors);
+  if (state.docVersion === solveVersion) {
+    state.doc = restoreLocal(previous, state.doc);
+    state.docVersion += 1;
+  }
+  render();
+}
+
+// --- rendering ------------------------------------------------------------
+
+/** Repaint the whole shell from the current document and scope path. */
+function render() {
+  renderBreadcrumb();
+  renderInspector();
+  redrawGraph();
+  renderBusy();
+}
+
+/** Repaint only the graph; field edits and PUT replies use this on success. */
+function redrawGraph() {
+  drawGraph(state.doc ? layoutScope(state.doc, state.path) : null);
+}
+
+/**
+ * Whether the shell holds work the saved file does not: an accepted PUT since
+ * the last save, a local-only draft node (R6/R7), a typed field edit that has
+ * not reached the server yet, or a PUT still in flight (R9).
+ */
+function isDirty() {
+  return state.dirty
+    || state.drafts.size > 0
+    || state.editBase !== null
+    || state.putInFlight > 0
+    || state.varSaving;
+}
+
+function formatSavedAt(date) {
+  const hours = String(date.getHours()).padStart(2, "0");
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  return `${hours}:${minutes}`;
+}
+
+/** Paint the unsaved/saved marker and enable #save from the current state. */
+function renderHeader() {
+  els.save.disabled = !state.doc || state.saving;
+  if (state.saving) {
+    els.dirty.hidden = false;
+    els.dirty.dataset.state = "saving";
+    els.dirty.textContent = "正在保存…";
+    els.dirty.title = "正在写入模型文件";
+    return;
+  }
+  if (isDirty()) {
+    const drafts = state.drafts.size;
+    els.dirty.hidden = false;
+    els.dirty.dataset.state = "unsaved";
+    els.dirty.textContent = drafts > 0 ? `未保存 · ${drafts} 个草稿` : "未保存";
+    els.dirty.title = drafts > 0
+      ? "草稿节点只存在于本地，连线提升后才能写入文件"
+      : "有修改尚未写入模型文件";
+    return;
+  }
+  if (state.savedAt !== null) {
+    els.dirty.hidden = false;
+    els.dirty.dataset.state = "saved";
+    els.dirty.textContent = `Saved at ${formatSavedAt(state.savedAt)}`;
+    els.dirty.title = "模型已写入文件";
+    return;
+  }
+  els.dirty.hidden = true;
+  els.dirty.dataset.state = "";
+  els.dirty.textContent = "";
+  els.dirty.title = "";
+}
+
+/** Whether a document mutation is pending or in flight (R9). */
+function documentBusy() {
+  return state.putInFlight > 0
+    || state.fieldTimer !== null
+    || state.editBase !== null
+    || state.varSaving
+    || state.saving;
+}
+
+function busyMessage() {
+  if (state.saving) {
+    return "正在保存模型…";
+  }
+  if (state.varSaving) {
+    return "正在应用变量…";
+  }
+  if (state.putKind === "wire") {
+    return "正在连线…";
+  }
+  if (state.putKind === "delete") {
+    return "正在删除节点…";
+  }
+  if (state.putKind === "subgraph") {
+    return "正在新建子图…";
+  }
+  if (state.putKind === "port") {
+    return "正在移除端口…";
+  }
+  if (state.putKind === "solve") {
+    return "正在切换 solve…";
+  }
+  if (state.putKind === "field" || state.editBase !== null) {
+    return "正在保存模块参数…";
+  }
+  return "正在同步修改…";
+}
+
+/**
+ * Paint the busy hint and disable every control that would start a second
+ * document mutation while one is pending (R9). Same-path field edits stay
+ * enabled: the field retry/revert state machine owns that path.
+ */
+function renderBusy() {
+  const busy = documentBusy();
+  els.busy.hidden = !busy;
+  if (busy) {
+    els.busy.textContent = busyMessage();
+  }
+  // A busy chain cannot honour a jump yet; the pointer says "wait" instead of
+  // pretending the error entry is inert.
+  els.errorList.dataset.busy = busy ? "true" : "false";
+  const selected = selectedModule();
+  const target = state.fieldTarget;
+  const sameTarget = Boolean(
+    target && selected
+    && samePath(target.path, state.path) && target.name === selected.name,
+  );
+  const blockFields = state.saving
+    || state.varSaving
+    || (state.putKind !== null && state.putKind !== "field")
+    || (state.editBase !== null && !sameTarget);
+  for (const input of els.fieldList.querySelectorAll("[data-field]")) {
+    input.disabled = blockFields;
+  }
+  renderModuleControls();
+  renderVariableControls();
+  renderHeader();
+  renderSolveToggle();
+  if (!busy && state.pendingJump !== null) {
+    // No jump from inside a paint: let this render finish, then replay it.
+    window.setTimeout(flushPendingJump, 0);
+  }
+}
+
+/** Bind #solve-toggle to the document's own `solve` switch, never to UI state. */
+function renderSolveToggle() {
+  const hasDoc = Boolean(state.doc);
+  els.solveToggle.checked = hasDoc && state.doc.solve === true;
+  els.solveToggle.disabled = !hasDoc || documentBusy();
+  els.solveToggle.title = hasDoc
+    ? "打开后，声明与推导的差交给 z3 当方程解"
+    : "模型尚未加载";
+}
+
+function renderVariableControls() {
+  const selected = selectedVariable();
+  const editable = selected !== null && isLocalVariable(selected.name);
+  const busy = documentBusy();
+  els.varApply.disabled = state.varSaving || busy || !editable;
+  els.addVar.disabled = !state.doc || busy;
+  els.newVarName.disabled = !state.doc || busy;
+  els.varDtype.disabled = !editable;
+  els.varShape.disabled = !editable;
+  els.varRename.disabled = !editable || busy;
+  els.varNewName.disabled = !editable || busy;
+}
+
+/**
+ * Repaint the scope breadcrumb as one button per ancestor. The scope path is
+ * UI-only state: the document itself never stores where the user is looking.
+ */
+function renderBreadcrumb() {
+  const parts = ["top", ...state.path];
+  const children = [];
+  for (const [depth, part] of parts.entries()) {
+    if (depth > 0) {
+      const separator = document.createElement("span");
+      separator.className = "breadcrumb-sep";
+      separator.textContent = "\u203a";
+      separator.setAttribute("aria-hidden", "true");
+      children.push(separator);
+    }
+    const step = document.createElement("button");
+    step.type = "button";
+    step.className = "breadcrumb-step";
+    step.textContent = part;
+    if (depth === parts.length - 1) {
+      step.setAttribute("aria-current", "page");
+    }
+    step.addEventListener("click", () => goToDepth(depth));
+    children.push(step);
+  }
+  els.breadcrumb.replaceChildren(...children);
+}
+
+// --- scope navigation -----------------------------------------------------
+
+/** The scope named by the current path, or null when the path is stale. */
+function currentScope() {
+  if (!state.doc) {
+    return null;
+  }
+  try {
+    return getScope(state.doc, state.path);
+  } catch {
+    return null;
+  }
+}
+
+/** Whether a visible variable is declared here rather than inherited. */
+function isLocalVariable(name) {
+  if (!state.doc) {
+    return false;
+  }
+  try {
+    return declaresVariable(state.doc, state.path, name);
+  } catch {
+    return false;
+  }
+}
+
+/** Enter the subgraph node named by a box in the current scope. */
+function enterSubgraph(name) {
+  const scope = currentScope();
+  if (scope === null || !Object.hasOwn(scope.modules, name)) {
+    return;
+  }
+  if (!isSubgraph(scope.modules[name])) {
+    return;
+  }
+  state.path = [...state.path, name];
+  state.selected = null;
+  render();
+}
+
+/** Leave the current scope for its parent; the root scope stays put. */
+function exitScope() {
+  if (state.path.length === 0) {
+    return;
+  }
+  state.path = state.path.slice(0, -1);
+  state.selected = null;
+  render();
+}
+
+/** Jump to a breadcrumb depth (0 is the root scope). */
+function goToDepth(depth) {
+  if (!Number.isInteger(depth) || depth < 0 || depth >= state.path.length) {
+    return;
+  }
+  state.path = state.path.slice(0, depth);
+  state.selected = null;
+  render();
+}
+
+/** Whether a key event started inside a text-entry or form control. */
+function isFormControl(target) {
+  if (!(target instanceof Element)) {
+    return false;
+  }
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT"
+    || target.isContentEditable;
+}
+
+/**
+ * Global shortcuts. Escape steps out one scope regardless of which control
+ * has focus (R11) or cancels the selection at the root. Ctrl/Cmd+S saves even
+ * while typing. Delete removes the selected item only when focus is not in a
+ * form control, so typing Delete into a field never deletes a node. A control
+ * that needs a key for itself calls preventDefault first, which makes this
+ * handler stand down; an in-progress wire drag owns the key while it is active.
+ */
+function onGlobalKeydown(event) {
+  if (event.defaultPrevented || state.wireDrag) {
+    return;
+  }
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey
+      && event.key.toLowerCase() === "s") {
+    event.preventDefault();
+    if (!event.repeat) {
+      saveModel();
+    }
+    return;
+  }
+  if (event.key === "Escape") {
+    if (state.path.length > 0) {
+      event.preventDefault();
+      exitScope();
+      return;
+    }
+    if (state.selected === null) {
+      return;
+    }
+    // R13: never drop a selection while its field edit is still pending.
+    if (documentBusy()) {
+      return;
+    }
+    event.preventDefault();
+    state.selected = null;
+    render();
+    return;
+  }
+  if (event.key !== "Delete" || event.repeat || isFormControl(event.target)) {
+    return;
+  }
+  event.preventDefault();
+  deleteSelected();
+}
+
+/**
+ * Delete the selected item through the document's own delete rules. A module
+ * that another module still reads and a variable that any port still wires
+ * both surface a located error instead of a bad PUT.
+ */
+function deleteSelected() {
+  if (state.wireDrag || documentBusy()) {
+    return;
+  }
+  if (selectedNode() !== null) {
+    deleteSelectedModule();
+    return;
+  }
+  if (selectedVariable() !== null) {
+    deleteSelectedVariable();
+  }
+}
+
+// --- selection and inspector ---------------------------------------------
+
+function selectVariable(name) {
+  if (!state.doc) {
+    return;
+  }
+  if (!Object.hasOwn(visibleVariables(state.doc, state.path), name)) {
+    return;
+  }
+  state.selected = { kind: "variable", path: [...state.path], name };
+  els.varNewName.value = "";
+  render();
+}
+
+/** Click a module box: select it and show its catalog fields. */
+function selectModule(name) {
+  if (!state.doc) {
+    return;
+  }
+  let scope;
+  try {
+    scope = getScope(state.doc, state.path);
+  } catch {
+    return;
+  }
+  const node = scope.modules[name];
+  if (!node || isSubgraph(node)) {
+    return;
+  }
+  state.selected = { kind: "module", path: [...state.path], name };
+  setPendingOp(typeof node.op === "string" ? node.op : "");
+  render();
+}
+
+/** Click a subgraph box: select it so Delete / #remove-node can remove it. */
+function selectSubgraph(name) {
+  if (!state.doc) {
+    return;
+  }
+  let scope;
+  try {
+    scope = getScope(state.doc, state.path);
+  } catch {
+    return;
+  }
+  const node = scope.modules[name];
+  if (!node || !isSubgraph(node)) {
+    return;
+  }
+  state.selected = { kind: "subgraph", path: [...state.path], name };
+  render();
+}
+
+function selectedVariable() {
+  const selection = state.selected;
+  if (!selection || selection.kind !== "variable" || !state.doc) {
+    return null;
+  }
+  if (!samePath(selection.path, state.path)) {
+    return null;
+  }
+  const body = visibleVariables(state.doc, state.path)[selection.name];
+  return body === undefined ? null : { name: selection.name, body };
+}
+
+/** The selected leaf module in the current scope, or null. */
+function selectedModule() {
+  const selection = state.selected;
+  if (!selection || selection.kind !== "module" || !state.doc) {
+    return null;
+  }
+  if (!samePath(selection.path, state.path)) {
+    return null;
+  }
+  let scope;
+  try {
+    scope = getScope(state.doc, state.path);
+  } catch {
+    return null;
+  }
+  if (!Object.hasOwn(scope.modules, selection.name)) {
+    return null;
+  }
+  const node = scope.modules[selection.name];
+  if (!node || isSubgraph(node)) {
+    return null;
+  }
+  return { name: selection.name, node };
+}
+
+/** The selected subgraph box in the current scope, or null. */
+function selectedSubgraph() {
+  const selection = state.selected;
+  if (!selection || selection.kind !== "subgraph" || !state.doc) {
+    return null;
+  }
+  if (!samePath(selection.path, state.path)) {
+    return null;
+  }
+  let scope;
+  try {
+    scope = getScope(state.doc, state.path);
+  } catch {
+    return null;
+  }
+  if (!Object.hasOwn(scope.modules, selection.name)) {
+    return null;
+  }
+  const node = scope.modules[selection.name];
+  if (!node || !isSubgraph(node)) {
+    return null;
+  }
+  return { name: selection.name, node };
+}
+
+/** The selected node, leaf module or subgraph box, as one delete target. */
+function selectedNode() {
+  const module = selectedModule();
+  if (module !== null) {
+    return { kind: "module", ...module };
+  }
+  const subgraph = selectedSubgraph();
+  if (subgraph !== null) {
+    return { kind: "subgraph", ...subgraph };
+  }
+  return null;
+}
+
+function samePath(left, right) {
+  return Array.isArray(left) && Array.isArray(right)
+    && left.length === right.length
+    && left.every((segment, index) => segment === right[index]);
+}
+
+/** Show the selected variable and module forms; hide the variable form. */
+function renderInspector() {
+  const variable = selectedVariable();
+  if (!variable) {
+    els.variableForm.hidden = true;
+    els.varHint.hidden = true;
+    els.varHint.textContent = "";
+  } else {
+    els.varName.value = variable.name;
+    els.varDtype.value = typeof variable.body.dtype === "string" ? variable.body.dtype : "";
+    els.varShape.value = formatShape(variable.body.shape);
+    const local = isLocalVariable(variable.name);
+    els.varHint.hidden = local;
+    els.varHint.textContent = local ? "" : "这是外层作用域的变量，只能在外层修改";
+    els.variableForm.hidden = false;
+  }
+  renderModuleForm();
+}
+
+/** Rebuild the module panel: create controls, selected name, and fields. */
+function renderModuleForm() {
+  const selected = selectedModule();
+  els.nodeName.value = selected ? selected.name : "";
+  if (!selected) {
+    els.fieldList.replaceChildren(
+      fieldHint("点击模块框编辑参数，双击子图框进入"),
+    );
+  } else {
+    const fields = catalogFields(selected.node.op);
+    if (fields.length === 0) {
+      const known = catalogEntry(selected.node.op) !== null;
+      els.fieldList.replaceChildren(
+        fieldHint(known ? "该算子没有参数" : "未知算子，没有可编辑字段"),
+      );
+    } else {
+      els.fieldList.replaceChildren(
+        ...fields.map((field) => fieldRow(selected.node, field)),
+      );
+    }
+  }
+  renderModuleControls();
+}
+
+/** Enable create/delete controls from the current document and selection. */
+function renderModuleControls() {
+  const hasDoc = Boolean(state.doc);
+  const selected = selectedNode();
+  const noOps = state.ops.length === 0;
+  const busy = documentBusy();
+  els.opPicker.disabled = noOps;
+  els.nodeOp.disabled = noOps;
+  els.addNode.disabled = !hasDoc || busy;
+  els.nodeCreate.disabled = !hasDoc || busy;
+  els.removeNode.disabled = !selected || busy;
+  els.nodeDelete.disabled = !selected || busy;
+  els.addSubgraph.disabled = !hasDoc || busy;
+  els.subgraphName.disabled = !hasDoc || busy;
+}
+
+function fieldHint(text) {
+  const hint = document.createElement("span");
+  hint.className = "field-hint";
+  hint.textContent = text;
+  return hint;
+}
+
+/** One catalog field as a labelled input carrying `data-field`. */
+function fieldRow(node, field) {
+  const type = fieldType(field);
+  const label = document.createElement("label");
+  label.className = type === "bool" ? "field field-bool" : "field";
+  const caption = document.createElement("span");
+  caption.className = "field-label";
+  caption.textContent = field.required ? `${field.name} *` : field.name;
+  const input = document.createElement("input");
+  input.dataset.field = field.name;
+  input.dataset.type = type;
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  const value = currentFieldValue(node, field);
+  if (type === "bool") {
+    input.type = "checkbox";
+    input.checked = Boolean(value);
+    label.append(input, caption);
+  } else {
+    input.type = type === "int" || type === "float" ? "number" : "text";
+    if (type === "int") {
+      input.step = "1";
+    } else if (type === "float") {
+      input.step = "any";
+    } else if (type === "json") {
+      input.placeholder = "JSON";
+    }
+    input.value = formatFieldValue(value, type);
+    label.append(caption, input);
+  }
+  return label;
+}
+
+function fieldType(field) {
+  return ["int", "float", "bool", "str", "json"].includes(field.type)
+    ? field.type
+    : "json";
+}
+
+function currentFieldValue(node, field) {
+  if (Object.hasOwn(node, field.name)) {
+    return node[field.name];
+  }
+  return catalogFieldDefault(field);
+}
+
+function formatFieldValue(value, type) {
+  if (value === null || value === undefined) {
+    return "";
+  }
+  if (type === "json") {
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return String(value);
+    }
+  }
+  return String(value);
+}
+
+function drawGraph(layout) {
+  svg.replaceChildren();
+  if (!layout) {
+    svg.setAttribute("width", "0");
+    svg.setAttribute("height", "0");
+    return;
+  }
+  const width = layout.width + LABEL_PAD_RIGHT;
+  const height = layout.height + LABEL_PAD_BOTTOM;
+  svg.setAttribute("width", String(width));
+  svg.setAttribute("height", String(height));
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+
+  // Edges go first so boxes and circles paint over their endpoints.
+  for (const line of edgeLines(layout)) {
+    svg.append(line);
+  }
+  let nodes = {};
+  try {
+    nodes = state.doc ? getScope(state.doc, state.path).modules : {};
+  } catch {
+    nodes = {};
+  }
+  for (const module of layout.modules) {
+    svg.append(moduleNode(module));
+  }
+  const visible = state.doc ? visibleVariables(state.doc, state.path) : {};
+  for (const variable of layout.variables) {
+    svg.append(variableNode(variable, visible[variable.name]));
+  }
+  // Port hotspots paint last: a variable's name/shape label is wider than its
+  // circle and must never swallow a drop aimed at a port underneath it.
+  const ports = svgEl("g", { class: "ports" });
+  for (const module of layout.modules) {
+    const node = nodes[module.name];
+    if (module.kind === "subgraph" || !node) {
+      continue;
+    }
+    for (const hotspot of portHotspots(module, node)) {
+      ports.append(hotspot);
+    }
+  }
+  svg.append(ports);
+}
+
+/** Every drawable edge, anchored at module ports and trimmed to circles. */
+function edgeLines(layout) {
+  const modules = new Map(layout.modules.map((module) => [module.name, module]));
+  const variables = new Map(layout.variables.map((variable) => [variable.name, variable]));
+  const inputTotals = new Map();
+  const outputTotals = new Map();
+  for (const edge of layout.edges) {
+    if (edge.to.kind === "module") {
+      inputTotals.set(edge.to.name, (inputTotals.get(edge.to.name) ?? 0) + 1);
+    }
+    if (edge.from.kind === "module") {
+      outputTotals.set(edge.from.name, (outputTotals.get(edge.from.name) ?? 0) + 1);
+    }
+  }
+
+  const inputSeen = new Map();
+  const outputSeen = new Map();
+  const lines = [];
+  for (const edge of layout.edges) {
+    if (edge.from.kind === "variable" && edge.to.kind === "module") {
+      const variable = variables.get(edge.from.name);
+      const module = modules.get(edge.to.name);
+      const index = takePort(inputSeen, edge.to.name);
+      if (!variable || !module) {
+        continue;
+      }
+      const center = variableCenter(variable);
+      const end = {
+        x: module.x,
+        y: portY(module, index, inputTotals.get(module.name) ?? 0),
+      };
+      lines.push(edgeEl(pointOnCircle(center, end, VARIABLE_RADIUS), end));
+    } else if (edge.from.kind === "module" && edge.to.kind === "variable") {
+      const module = modules.get(edge.from.name);
+      const variable = variables.get(edge.to.name);
+      const index = takePort(outputSeen, edge.from.name);
+      if (!module || !variable) {
+        continue;
+      }
+      const center = variableCenter(variable);
+      const start = {
+        x: module.x + module.w,
+        y: portY(module, index, outputTotals.get(module.name) ?? 0),
+      };
+      lines.push(edgeEl(start, pointOnCircle(center, start, VARIABLE_RADIUS)));
+    }
+  }
+  return lines;
+}
+
+function moduleNode(module) {
+  const isSubgraph = module.kind === "subgraph";
+  const label = isSubgraph ? module.name : `${module.name} · ${module.op || "?"}`;
+  const group = svgEl("g", {
+    class: `node ${module.kind}${isSelected(module.kind, module.name) ? " selected" : ""}`,
+    "data-kind": module.kind,
+    "data-name": module.name,
+  });
+  const title = svgEl("title");
+  title.textContent = isSubgraph ? `${module.name}（子图，单击选中，双击进入）` : label;
+  if (!isSubgraph) {
+    group.addEventListener("click", () => selectModule(module.name));
+  } else {
+    group.addEventListener("click", () => selectSubgraph(module.name));
+    group.addEventListener("dblclick", () => enterSubgraph(module.name));
+  }
+  group.append(
+    title,
+    svgEl("rect", {
+      x: module.x,
+      y: module.y,
+      width: module.w,
+      height: module.h,
+      rx: 8,
+      ry: 8,
+    }),
+    svgText(label, {
+      class: "node-label",
+      x: round(module.x + module.w / 2),
+      y: round(module.y + module.h / 2 + 4),
+      "text-anchor": "middle",
+    }),
+  );
+  return group;
+}
+
+function variableNode(variable, body) {
+  const center = variableCenter(variable);
+  const shape = displayedShape(variable, body);
+  const pinned = isPinned(body);
+  const classes = ["variable"];
+  if (isSelected("variable", variable.name)) {
+    classes.push("selected");
+  }
+  if (pinned) {
+    classes.push("pinned");
+  }
+  const group = svgEl("g", {
+    class: classes.join(" "),
+    "data-kind": "variable",
+    "data-name": variable.name,
+    "data-pinned": pinned ? "true" : null,
+  });
+  group.addEventListener("click", () => selectVariable(variable.name));
+  group.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) {
+      return;
+    }
+    startWireDrag(variable.name, center, event);
+  });
+  const title = svgEl("title");
+  title.textContent = pinned
+    ? `${variable.name} · ${shape}（固定）`
+    : `${variable.name} · ${shape}`;
+  group.append(
+    title,
+    svgEl("circle", { cx: round(center.x), cy: round(center.y), r: VARIABLE_RADIUS }),
+    svgText(variable.name, {
+      class: "variable-name",
+      x: round(center.x),
+      y: round(variable.y + VARIABLE_NAME_OFFSET),
+      "text-anchor": "middle",
+    }),
+    svgText(shape, {
+      class: "variable-shape",
+      x: round(center.x),
+      y: round(variable.y + VARIABLE_SHAPE_OFFSET),
+      "text-anchor": "middle",
+    }),
+  );
+  return group;
+}
+
+/**
+ * Port hotspots for one leaf module: one circle per declared port, plus a
+ * dashed "+" circle per side that appends a new port. The append circle is
+ * how a fresh draft (empty ports) starts getting wired.
+ */
+function portHotspots(module, node) {
+  const hotspots = [];
+  const inputs = Array.isArray(node.inputs) ? node.inputs : [];
+  const outputs = Array.isArray(node.outputs) ? node.outputs : [];
+  for (const [index, name] of inputs.entries()) {
+    hotspots.push(portHotspot(module, module.x, portY(module, index, inputs.length), "inputs", index, name));
+  }
+  for (const [index, name] of outputs.entries()) {
+    hotspots.push(portHotspot(module, module.x + module.w, portY(module, index, outputs.length), "outputs", index, name));
+  }
+  hotspots.push(portAppend(module, module.x, appendY(module, inputs.length), "inputs", inputs.length));
+  hotspots.push(portAppend(module, module.x + module.w, appendY(module, outputs.length), "outputs", outputs.length));
+  return hotspots;
+}
+
+/** The "+" hotspot sits at the side center when empty, below the ports otherwise. */
+function appendY(box, portCount) {
+  return portCount === 0 ? box.y + box.h / 2 : portY(box, portCount, portCount);
+}
+
+function portHotspot(module, x, y, kind, index, name) {
+  const circle = svgEl("circle", {
+    class: "port",
+    cx: round(x),
+    cy: round(y),
+    r: PORT_RADIUS,
+    "data-port-module": module.name,
+    "data-port-kind": kind,
+    "data-port-index": index,
+    "data-port-append": "false",
+  });
+  const title = svgEl("title");
+  title.textContent = `${kind === "inputs" ? "输入" : "输出"} ${index + 1}: ${name}（右键移除）`;
+  circle.append(title);
+  circle.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (state.ignorePortClick) {
+      return;
+    }
+    connectSelectedVariable({ module: module.name, kind, index });
+  });
+  circle.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    removePortAt({ module: module.name, kind, index });
+  });
+  return circle;
+}
+
+function portAppend(module, x, y, kind, index) {
+  const circle = svgEl("circle", {
+    class: "port port-add",
+    cx: round(x),
+    cy: round(y),
+    r: PORT_ADD_RADIUS,
+    "data-port-module": module.name,
+    "data-port-kind": kind,
+    "data-port-index": index,
+    "data-port-append": "true",
+  });
+  const title = svgEl("title");
+  title.textContent = `追加${kind === "inputs" ? "输入" : "输出"}端口`;
+  const plus = svgText("+", {
+    class: "port-plus",
+    x: round(x),
+    y: round(y + 3.5),
+    "text-anchor": "middle",
+  });
+  circle.append(title, plus);
+  circle.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (state.ignorePortClick) {
+      return;
+    }
+    connectSelectedVariable({ module: module.name, kind, index });
+  });
+  return circle;
+}
+
+/**
+ * Click-to-connect: the selected variable becomes the source, the clicked
+ * hotspot the target. A click without a selected variable only explains the
+ * gesture instead of guessing a source.
+ */
+function connectSelectedVariable(target) {
+  const source = selectedVariable();
+  if (!source) {
+    renderErrors([issue("", "先点击一个变量，再点击端口完成连线")]);
+    return;
+  }
+  wireVariable(source.name, target);
+}
+
+/** Map a pointer event into SVG user units (the graph may scroll or scale). */
+function svgPoint(event) {
+  const matrix = svg.getScreenCTM();
+  if (!matrix) {
+    return { x: event.clientX, y: event.clientY };
+  }
+  return new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse());
+}
+
+/** Start dragging a wire from one variable circle toward a port. */
+function startWireDrag(name, center, event) {
+  if (!state.doc || documentBusy()) {
+    return;
+  }
+  cancelWireDrag();
+  const point = svgPoint(event);
+  const line = svgEl("line", {
+    class: "drag-edge",
+    x1: round(center.x),
+    y1: round(center.y),
+    x2: round(point.x),
+    y2: round(point.y),
+  });
+  svg.append(line);
+  state.wireDrag = { name, line };
+  window.addEventListener("pointermove", onWireDragMove);
+  window.addEventListener("pointerup", onWireDragEnd);
+  window.addEventListener("keydown", onWireDragKey);
+}
+
+function onWireDragMove(event) {
+  if (!state.wireDrag) {
+    return;
+  }
+  const point = svgPoint(event);
+  state.wireDrag.line.setAttribute("x2", String(round(point.x)));
+  state.wireDrag.line.setAttribute("y2", String(round(point.y)));
+}
+
+/** Drop the wire: a port/append hotspot under the pointer completes it. */
+function onWireDragEnd(event) {
+  const drag = state.wireDrag;
+  if (!drag) {
+    return;
+  }
+  const target = event.target instanceof Element
+    ? event.target.closest("[data-port-kind]")
+    : null;
+  const hotspot = target && target.dataset.portModule
+    ? {
+      module: target.dataset.portModule,
+      kind: target.dataset.portKind,
+      index: Number(target.dataset.portIndex),
+    }
+    : null;
+  cancelWireDrag();
+  if (!hotspot) {
+    return;
+  }
+  // The browser may follow the drop with a click on the hotspot; the drag
+  // already did the wiring, so drop that click.
+  state.ignorePortClick = true;
+  setTimeout(() => {
+    state.ignorePortClick = false;
+  }, 0);
+  wireVariable(drag.name, hotspot);
+}
+
+function onWireDragKey(event) {
+  if (event.key === "Escape") {
+    cancelWireDrag();
+  }
+}
+
+function cancelWireDrag() {
+  if (state.wireDrag) {
+    state.wireDrag.line.remove();
+    state.wireDrag = null;
+  }
+  window.removeEventListener("pointermove", onWireDragMove);
+  window.removeEventListener("pointerup", onWireDragEnd);
+  window.removeEventListener("keydown", onWireDragKey);
+}
+
+// --- editing --------------------------------------------------------------
+
+/** Copy the document so a rejected edit never mutates the displayed state. */
+function cloneDoc(doc) {
+  return JSON.parse(JSON.stringify(doc));
+}
+
+function draftKey(path, name) {
+  return JSON.stringify([...path, name]);
+}
+
+function isDraft(path, name) {
+  return state.drafts.has(draftKey(path, name));
+}
+
+function draftRefsFrom(keys) {
+  return [...keys].map((key) => {
+    const segments = JSON.parse(key);
+    return { path: segments.slice(0, -1), name: segments[segments.length - 1] };
+  });
+}
+
+/** A snapshot of the local document and the draft set at one moment (R7). */
+function snapshotLocal() {
+  return { doc: cloneDoc(state.doc), drafts: new Set(state.drafts) };
+}
+
+/** Put the current draft modules back into a server document (R7 re-merge). */
+function withDrafts(doc, local) {
+  return withModules(doc, local, draftRefsFrom(state.drafts));
+}
+
+/**
+ * Restore non-draft content from a snapshot while keeping the current local
+ * drafts, including drafts created or removed after the snapshot was taken.
+ */
+function restoreLocal(snapshot, local) {
+  const base = withoutModules(snapshot.doc, draftRefsFrom(snapshot.drafts));
+  return withModules(base, local, draftRefsFrom(state.drafts));
+}
+
+/** The PUT body: the local document without draft nodes (R7). */
+function withoutDrafts(doc) {
+  return withoutModules(doc, draftRefsFrom(state.drafts));
+}
+
+/** Whether the server accepted a PUT reply and returned a document. */
+function accepted(payload) {
+  return Boolean(payload && payload.ok === true && payload.doc);
+}
+
+/**
+ * Send one whole-document PUT. Requests run one after another so two replies
+ * can never cross (R9), and the body is built inside the chain from the state
+ * current at send time, never from a body snapshot taken earlier.
+ */
+function putModel(makeBody, kind) {
+  const run = state.putChain.then(async () => {
+    state.putInFlight += 1;
+    state.putKind = kind;
+    renderBusy();
+    try {
+      const payload = await fetchJson("/api/model", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(makeBody()),
+      });
+      if (accepted(payload)) {
+        markServerChanged();
+      }
+      return payload;
+    } finally {
+      state.putInFlight -= 1;
+      if (state.putInFlight === 0) {
+        state.putKind = null;
+      }
+      renderBusy();
+    }
+  });
+  state.putChain = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+/**
+ * Drop any materialised null factory field (R8) so the server applies the
+ * class's real factory default instead of validating a null this editor
+ * invented. Returns true when anything changed so the caller can retry once.
+ */
+function omitFactoryNulls(doc) {
+  let changed = false;
+  const visit = (scope) => {
+    for (const node of Object.values(scope.modules)) {
+      if (isSubgraph(node)) {
+        visit(node);
+        continue;
+      }
+      for (const field of catalogFields(node.op)) {
+        if (!isFactoryField(field)) {
+          continue;
+        }
+        if (!Object.hasOwn(node, field.name) || node[field.name] !== null) {
+          continue;
+        }
+        delete node[field.name];
+        changed = true;
+      }
+    }
+  };
+  visit(doc);
+  return changed;
+}
+
+/** Read one generated field input as the value the document stores. */
+function readFieldValue(input, type) {
+  const field = input.dataset.field;
+  if (type === "bool") {
+    return Boolean(input.checked);
+  }
+  const text = input.value;
+  if (type === "int" || type === "float") {
+    const trimmed = text.trim();
+    if (trimmed === "") {
+      return null;
+    }
+    const number = Number(trimmed);
+    if (!Number.isFinite(number)) {
+      throw new Error(`字段 "${field}" 不是有效数字`);
+    }
+    if (type === "int" && !Number.isInteger(number)) {
+      throw new Error(`字段 "${field}" 必须是整数`);
+    }
+    return number;
+  }
+  if (type === "json") {
+    const trimmed = text.trim();
+    if (trimmed === "") {
+      return null;
+    }
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      throw new Error(`字段 "${field}" 不是合法 JSON`);
+    }
+  }
+  return text;
+}
+
+function cancelFieldTimer() {
+  if (state.fieldTimer !== null) {
+    clearTimeout(state.fieldTimer);
+    state.fieldTimer = null;
+  }
+}
+
+function scheduleFieldFlush() {
+  cancelFieldTimer();
+  state.fieldTimer = setTimeout(() => {
+    state.fieldTimer = null;
+    flushFieldEdits();
+  }, FIELD_DEBOUNCE_MS);
+}
+
+/**
+ * Push accumulated field edits: clone the local document (without drafts),
+ * send it, and adopt the server reply. A rejected edit restores the document
+ * from before the edit burst, while the typed input stays put so it can be
+ * corrected. If a newer edit landed while a PUT was in flight, that edit is
+ * kept and retried; a persistently bad document eventually reverts to base.
+ */
+async function flushFieldEdits() {
+  cancelFieldTimer();
+  if (!state.doc || state.editBase === null) {
+    return true;
+  }
+  if (state.fieldSaving) {
+    state.fieldQueued = true;
+    return state.fieldPromise;
+  }
+  state.fieldSaving = true;
+  state.fieldQueued = false;
+  const task = (async () => {
+    let ok = true;
+    try {
+      while (state.editBase !== null) {
+        cancelFieldTimer();
+        state.fieldQueued = false;
+        const outcome = await pushFieldEdit();
+        if (outcome === "adopted") {
+          ok = true;
+          break;
+        }
+        if (outcome === "reverted") {
+          ok = false;
+          break;
+        }
+        // "stale" or "retry": a newer edit landed while the PUT was in
+        // flight, so send the newer local document next. The newer edit's
+        // value is never dropped by the older reply.
+        ok = outcome === "stale";
+        if (!state.fieldPending) {
+          break;
+        }
+      }
+    } finally {
+      state.fieldSaving = false;
+      state.fieldPromise = null;
+      state.fieldQueued = false;
+      renderBusy();
+    }
+    return ok;
+  })();
+  state.fieldPromise = task;
+  return task;
+}
+
+async function pushFieldEdit() {
+  const version = state.docVersion;
+  const base = {
+    doc: cloneDoc(state.editBase.doc),
+    drafts: new Set(state.editBase.drafts),
+  };
+  state.fieldPending = false;
+  let payload;
+  try {
+    payload = await putModel(() => withoutDrafts(state.doc), "field");
+  } catch (error) {
+    return failFieldEdit(version, base, [issue("", `无法更新模型: ${messageOf(error)}`)]);
+  }
+  if (!accepted(payload)) {
+    // R8: factory defaults arrive as null; if the server rejects one, retry
+    // once after dropping them so the server applies its own default.
+    const needsFallback = omitFactoryNulls(withoutDrafts(state.doc));
+    if (needsFallback) {
+      try {
+        const retry = await putModel(() => {
+          const fallback = withoutDrafts(state.doc);
+          omitFactoryNulls(fallback);
+          return fallback;
+        }, "field");
+        if (accepted(retry)) {
+          return adoptFieldPayload(retry, version);
+        }
+        payload = retry;
+      } catch (error) {
+        return failFieldEdit(version, base, [issue("", `无法更新模型: ${messageOf(error)}`)]);
+      }
+    }
+    return failFieldEdit(version, base, payloadErrors(payload, "无法更新模型"));
+  }
+  return adoptFieldPayload(payload, version);
+}
+
+/** The accepted wire document plus current drafts: rollback base for newer edits. */
+function acceptedBase(payload) {
+  return { doc: withDrafts(payload.doc, state.doc), drafts: new Set(state.drafts) };
+}
+
+function adoptFieldPayload(payload, version) {
+  adoptShapes(payload);
+  if (state.docVersion === version) {
+    // No newer server-relevant edit exists: adopt the canonical non-draft
+    // document and re-merge the current drafts (R7). Draft-only local
+    // changes do not bump docVersion, so they survive this adoption.
+    state.doc = withDrafts(payload.doc, state.doc);
+    state.docVersion += 1;
+    state.editBase = null;
+    state.fieldTarget = null;
+    refreshFieldInputs();
+    renderErrors([]);
+    redrawGraph();
+    renderBusy();
+    return "adopted";
+  }
+  // A newer edit is pending. Keep the newer local document and make the
+  // accepted wire document (plus current drafts) the rollback base for the
+  // retry; a persistently bad document eventually reverts to this base.
+  state.editBase = acceptedBase(payload);
+  renderErrors([]);
+  redrawGraph();
+  renderBusy();
+  return "stale";
+}
+
+function failFieldEdit(version, base, errors) {
+  renderErrors(errors);
+  if (state.docVersion === version) {
+    state.doc = restoreLocal(base, state.doc);
+    state.docVersion += 1;
+    state.editBase = null;
+    state.fieldTarget = null;
+    redrawGraph();
+    renderBusy();
+    return "reverted";
+  }
+  // A newer edit landed while this PUT was in flight: keep the pre-burst base
+  // and retry the newer local document; a persistently bad document fails
+  // that retry with state.docVersion === version and reverts to base then.
+  renderBusy();
+  return "retry";
+}
+
+/** Refresh non-focused field inputs from the adopted document. */
+function refreshFieldInputs() {
+  const selected = selectedModule();
+  if (!selected) {
+    return;
+  }
+  const fields = new Map(catalogFields(selected.node.op).map((field) => [field.name, field]));
+  for (const input of els.fieldList.querySelectorAll("[data-field]")) {
+    if (input === document.activeElement) {
+      continue;
+    }
+    const field = fields.get(input.dataset.field);
+    if (!field) {
+      continue;
+    }
+    const type = fieldType(field);
+    const value = currentFieldValue(selected.node, field);
+    if (type === "bool") {
+      input.checked = Boolean(value);
+    } else {
+      input.value = formatFieldValue(value, type);
+    }
+  }
+}
+
+/** One field input: seed missing catalog fields, apply, and debounce a PUT. */
+function applyFieldInput(event) {
+  const input = event.target;
+  if (!(input instanceof HTMLElement) || !input.dataset || !input.dataset.field) {
+    return;
+  }
+  const selected = selectedModule();
+  if (!selected || !state.doc) {
+    return;
+  }
+  if (fieldMutationBlocked(selected)) {
+    renderBusy();
+    return;
+  }
+  const fieldName = input.dataset.field;
+  const type = input.dataset.type || "text";
+  let value;
+  try {
+    value = readFieldValue(input, type);
+  } catch (error) {
+    renderErrors([issue("", messageOf(error))]);
+    return;
+  }
+  const fields = catalogFields(selected.node.op);
+  let draft;
+  try {
+    draft = cloneDoc(state.doc);
+    seedModuleFields(draft, state.path, selected.name, fields, fieldName);
+    setModuleField(draft, state.path, selected.name, fieldName, value);
+  } catch (error) {
+    renderErrors([issue("", messageOf(error))]);
+    return;
+  }
+  if (isDraft(state.path, selected.name)) {
+    // R7: edits to a local draft stay local until Task 9 promotes it.
+    state.doc = draft;
+    renderErrors([]);
+    return;
+  }
+  if (state.editBase === null) {
+    state.editBase = snapshotLocal();
+    state.fieldTarget = { path: [...state.path], name: selected.name };
+  }
+  state.doc = draft;
+  state.docVersion += 1;
+  state.fieldPending = true;
+  renderErrors([]);
+  scheduleFieldFlush();
+  renderBusy();
+}
+
+/**
+ * R9: a field edit may continue only on the module that owns the pending
+ * field edit; every other document mutation waits for it to finish.
+ */
+function fieldMutationBlocked(selected) {
+  if (state.saving) {
+    return true;
+  }
+  if (state.varSaving) {
+    return true;
+  }
+  if (state.putKind !== null && state.putKind !== "field") {
+    return true;
+  }
+  if (state.editBase !== null) {
+    const target = state.fieldTarget;
+    return !target
+      || !samePath(target.path, state.path)
+      || target.name !== selected.name;
+  }
+  return false;
+}
+
+/**
+ * Add a node from catalog defaults. A fresh node has empty ports, which the
+ * server's built-in arity checks reject until wiring exists, so the node is a
+ * local draft (R6/R7): it stays out of PUT payloads and appears immediately.
+ */
+async function createNode() {
+  if (!state.doc || documentBusy()) {
+    return;
+  }
+  const flushed = await flushFieldEdits();
+  if (!flushed || !state.doc) {
+    return;
+  }
+  const name = els.nodeName.value.trim();
+  const op = els.nodeOp.value || state.pendingOp;
+  let draft;
+  try {
+    draft = cloneDoc(state.doc);
+    addModule(draft, state.path, name, op, [], [], catalogDefaults(op));
+  } catch (error) {
+    renderErrors([issue("", messageOf(error))]);
+    return;
+  }
+  state.editBase = null;
+  state.doc = draft;
+  state.drafts.add(draftKey(state.path, name));
+  state.selected = { kind: "module", path: [...state.path], name };
+  setPendingOp(op);
+  renderErrors([]);
+  render();
+}
+
+/** A subgraph name unused in the current scope: subgraph, subgraph2, ... */
+function nextSubgraphName() {
+  const scope = currentScope();
+  if (scope === null) {
+    return "subgraph";
+  }
+  let index = 1;
+  let name = "subgraph";
+  while (Object.hasOwn(scope.modules, name)) {
+    index += 1;
+    name = "subgraph" + index;
+  }
+  return name;
+}
+
+/**
+ * Create an empty subgraph and enter it. An empty subgraph is a valid
+ * document, so unlike a draft node it goes through the normal whole-document
+ * PUT and only enters the new scope after the server accepted it.
+ */
+async function addSubgraphFromForm(event) {
+  if (event) {
+    event.preventDefault();
+  }
+  if (!state.doc || documentBusy()) {
+    return;
+  }
+  const path = [...state.path];
+  const name = els.subgraphName.value.trim() || nextSubgraphName();
+  try {
+    addSubgraph(cloneDoc(state.doc), path, name);
+  } catch (error) {
+    renderErrors([issue("", messageOf(error))]);
+    return;
+  }
+  const version = state.docVersion;
+  try {
+    const payload = await putModel(() => {
+      const body = withoutDrafts(state.doc);
+      addSubgraph(body, path, name);
+      return body;
+    }, "subgraph");
+    if (!accepted(payload)) {
+      renderErrors(payloadErrors(payload, "无法新建子图"));
+      return;
+    }
+    adoptShapes(payload);
+    if (state.docVersion === version) {
+      state.doc = withDrafts(payload.doc, state.doc);
+      state.docVersion += 1;
+    }
+    els.subgraphName.value = "";
+    els.subgraphName.blur();
+    renderErrors([]);
+    // Enter the new scope unless the user navigated away while saving.
+    if (samePath(state.path, path)) {
+      const scope = currentScope();
+      if (scope !== null && isSubgraph(scope.modules[name])) {
+        state.path = [...path, name];
+        state.selected = null;
+      }
+    }
+    render();
+  } catch (error) {
+    renderErrors([issue("", "无法新建子图: " + messageOf(error))]);
+  }
+}
+
+/**
+ * Delete the selected module or subgraph box. Draft nodes are removed locally
+ * only (R7); a real module or subgraph is deleted optimistically, with the PUT
+ * body stripped of drafts. A rejected PUT restores the old document only when
+ * no newer edit landed.
+ */
+async function deleteSelectedModule() {
+  const initial = selectedNode();
+  if (!initial || !state.doc || documentBusy()) {
+    return;
+  }
+  const flushed = await flushFieldEdits();
+  if (!flushed || !state.doc) {
+    return;
+  }
+  const selected = selectedNode();
+  if (
+    !selected
+    || selected.name !== initial.name
+    || selected.kind !== initial.kind
+  ) {
+    return;
+  }
+  const previous = snapshotLocal();
+  const previousVersion = state.docVersion;
+  let draft;
+  try {
+    draft = cloneDoc(previous.doc);
+    removeModule(draft, state.path, selected.name);
+  } catch (error) {
+    renderErrors([issue("", messageOf(error))]);
+    return;
+  }
+  state.editBase = null;
+  state.selected = null;
+  renderErrors([]);
+  if (isDraft(state.path, selected.name)) {
+    state.drafts.delete(draftKey(state.path, selected.name));
+    state.doc = draft;
+    render();
+    return;
+  }
+  state.doc = draft;
+  state.docVersion = previousVersion + 1;
+  render();
+  const deleteVersion = state.docVersion;
+  try {
+    const payload = await putModel(() => withoutDrafts(state.doc), "delete");
+    if (!accepted(payload)) {
+      restoreAfterFailedDelete(previous, selected, deleteVersion);
+      renderErrors(payloadErrors(payload, "无法删除节点"));
+      return;
+    }
+    adoptShapes(payload);
+    if (state.docVersion === deleteVersion) {
+      state.doc = withDrafts(payload.doc, state.doc);
+      state.docVersion += 1;
+    }
+    render();
+  } catch (error) {
+    restoreAfterFailedDelete(previous, selected, deleteVersion);
+    renderErrors([issue("", `无法删除节点: ${messageOf(error)}`)]);
+  }
+}
+
+/**
+ * Undo an optimistic delete only when no newer server-relevant edit landed
+ * while the PUT was in flight; otherwise keep the newer state and selection.
+ * Drafts created during the flight are preserved either way.
+ */
+function restoreAfterFailedDelete(previous, selected, deleteVersion) {
+  if (state.docVersion !== deleteVersion) {
+    return;
+  }
+  state.doc = restoreLocal(previous, state.doc);
+  state.docVersion += 1;
+  if (state.selected === null) {
+    state.selected = {
+      kind: selected.kind,
+      path: [...state.path],
+      name: selected.name,
+    };
+  }
+  render();
+}
+
+/**
+ * Delete the selected variable. The doc helper refuses a variable that any
+ * port still wires, so the rule violation is shown as an error instead of a
+ * bad PUT; an accepted delete follows the same optimistic PUT/rollback flow
+ * as a module delete.
+ */
+async function deleteSelectedVariable() {
+  const initial = selectedVariable();
+  if (!initial || !state.doc || documentBusy()) {
+    return;
+  }
+  if (!isLocalVariable(initial.name)) {
+    renderErrors([issue("", "外层变量只能在外层作用域修改")]);
+    return;
+  }
+  const flushed = await flushFieldEdits();
+  if (!flushed || !state.doc) {
+    return;
+  }
+  const selected = selectedVariable();
+  if (!selected || selected.name !== initial.name) {
+    return;
+  }
+  const previous = snapshotLocal();
+  const previousVersion = state.docVersion;
+  let draft;
+  try {
+    draft = cloneDoc(previous.doc);
+    removeVariable(draft, state.path, selected.name);
+  } catch (error) {
+    renderErrors([issue("", messageOf(error))]);
+    return;
+  }
+  state.editBase = null;
+  state.selected = null;
+  state.doc = draft;
+  state.docVersion = previousVersion + 1;
+  renderErrors([]);
+  render();
+  const deleteVersion = state.docVersion;
+  try {
+    const payload = await putModel(() => withoutDrafts(state.doc), "delete");
+    if (!accepted(payload)) {
+      restoreAfterFailedVariableDelete(previous, selected, deleteVersion);
+      renderErrors(payloadErrors(payload, "无法删除变量"));
+      return;
+    }
+    adoptShapes(payload);
+    if (state.docVersion === deleteVersion) {
+      state.doc = withDrafts(payload.doc, state.doc);
+      state.docVersion += 1;
+    }
+    render();
+  } catch (error) {
+    restoreAfterFailedVariableDelete(previous, selected, deleteVersion);
+    renderErrors([issue("", `无法删除变量: ${messageOf(error)}`)]);
+  }
+}
+
+function restoreAfterFailedVariableDelete(previous, selected, deleteVersion) {
+  if (state.docVersion !== deleteVersion) {
+    return;
+  }
+  state.doc = restoreLocal(previous, state.doc);
+  state.docVersion += 1;
+  if (state.selected === null) {
+    state.selected = { kind: "variable", path: [...state.path], name: selected.name };
+  }
+  render();
+}
+
+/**
+ * Apply the variable form. R9: a variable edit starts only when no other
+ * document mutation is pending, and while its PUT is in flight
+ * `state.varSaving` keeps every cross-path control and field input blocked.
+ */
+async function applyVariableEdit(event) {
+  event.preventDefault();
+  if (documentBusy()) {
+    return;
+  }
+  const selected = selectedVariable();
+  if (!selected) {
+    return;
+  }
+  if (!isLocalVariable(selected.name)) {
+    renderErrors([issue("", "外层变量只能在外层作用域修改")]);
+    return;
+  }
+  const patch = {
+    dtype: els.varDtype.value.trim(),
+    shape: parseShapeInput(els.varShape.value),
+  };
+  try {
+    const check = withoutDrafts(state.doc);
+    setVariable(check, state.path, selected.name, patch);
+  } catch (error) {
+    renderErrors([issue("", messageOf(error))]);
+    return;
+  }
+  state.varSaving = true;
+  renderErrors([]);
+  renderBusy();
+  try {
+    const payload = await putModel(() => {
+      const body = withoutDrafts(state.doc);
+      setVariable(body, state.path, selected.name, patch);
+      return body;
+    }, "variable");
+    if (!accepted(payload)) {
+      renderErrors(payloadErrors(payload, "无法更新模型"));
+      return;
+    }
+    adoptShapes(payload);
+    state.doc = withDrafts(payload.doc, state.doc);
+    state.docVersion += 1;
+    render();
+  } catch (error) {
+    renderErrors([issue("", `无法更新模型: ${messageOf(error)}`)]);
+  } finally {
+    state.varSaving = false;
+    renderBusy();
+  }
+}
+
+/**
+ * Wire one variable into a module port. A draft target is applied locally and
+ * then promoted (R7); a real module target is PUT with drafts excluded and
+ * reverted when the server rejects it. Every path is guarded by R9's busy
+ * state, and the PUT body is built at send time.
+ */
+async function wireVariable(variableName, target) {
+  if (!state.doc || documentBusy()) {
+    renderBusy();
+    return;
+  }
+  const previous = snapshotLocal();
+  let draft;
+  try {
+    draft = cloneDoc(state.doc);
+    setPort(draft, state.path, target.module, target.kind, target.index, variableName);
+  } catch (error) {
+    renderErrors([issue("", messageOf(error))]);
+    return;
+  }
+  state.doc = draft;
+  renderErrors([]);
+  if (isDraft(state.path, target.module)) {
+    // R7: draft-targeted wiring is local until promotion accepts it.
+    render();
+    await promoteDraft(target.module);
+    return;
+  }
+  state.docVersion += 1;
+  const wireVersion = state.docVersion;
+  render();
+  try {
+    const payload = await putModel(() => withoutDrafts(state.doc), "wire");
+    if (!accepted(payload)) {
+      restoreAfterFailedWire(previous, wireVersion, payloadErrors(payload, "无法连线"));
+      return;
+    }
+    adoptShapes(payload);
+    if (state.docVersion === wireVersion) {
+      state.doc = withDrafts(payload.doc, state.doc);
+      state.docVersion += 1;
+    }
+    render();
+  } catch (error) {
+    restoreAfterFailedWire(previous, wireVersion, [issue("", `无法连线: ${messageOf(error)}`)]);
+  }
+}
+
+function restoreAfterFailedWire(previous, failedVersion, errors) {
+  renderErrors(errors);
+  if (state.docVersion === failedVersion) {
+    state.doc = restoreLocal(previous, state.doc);
+    state.docVersion += 1;
+    render();
+  }
+}
+
+/**
+ * Right-click one existing port circle to remove that port. A local draft
+ * keeps the change local and re-promotes (R7); a real module goes through the
+ * same serialized PUT path as wiring, reverting to the snapshot if the server
+ * rejects the shorter port list (for example an op that requires two inputs).
+ */
+async function removePortAt(target) {
+  if (!state.doc || documentBusy()) {
+    renderBusy();
+    return;
+  }
+  const previous = snapshotLocal();
+  let draft;
+  try {
+    draft = cloneDoc(state.doc);
+    removePort(draft, state.path, target.module, target.kind, target.index);
+  } catch (error) {
+    renderErrors([issue("", messageOf(error))]);
+    return;
+  }
+  state.doc = draft;
+  state.docVersion += 1;
+  renderErrors([]);
+  if (isDraft(state.path, target.module)) {
+    // R7: draft-targeted edits stay local until promotion accepts them.
+    render();
+    await promoteDraft(target.module);
+    return;
+  }
+  const removeVersion = state.docVersion;
+  render();
+  try {
+    const payload = await putModel(() => withoutDrafts(state.doc), "port");
+    if (!accepted(payload)) {
+      restoreAfterFailedWire(previous, removeVersion, payloadErrors(payload, "无法移除端口"));
+      return;
+    }
+    adoptShapes(payload);
+    if (state.docVersion === removeVersion) {
+      state.doc = withDrafts(payload.doc, state.doc);
+      state.docVersion += 1;
+    }
+    render();
+  } catch (error) {
+    restoreAfterFailedWire(previous, removeVersion, [
+      issue("", `无法移除端口: ${messageOf(error)}`),
+    ]);
+  }
+}
+
+/**
+ * Promote a local draft node once wiring has made it valid: send it together
+ * with the server document (other drafts excluded, R8 factory-null fallback
+ * applied), and drop its draft key only after the server accepted it. A
+ * rejected PUT means it is still invalid, so the wiring stays local-only.
+ */
+async function promoteDraft(name) {
+  const path = [...state.path];
+  const key = draftKey(path, name);
+  if (!state.drafts.has(key)) {
+    return;
+  }
+  const body = () => {
+    const wire = withoutOtherDrafts(state.doc, path, name);
+    omitFactoryNulls(wire);
+    return wire;
+  };
+  try {
+    const payload = await putModel(body, "wire");
+    if (!accepted(payload)) {
+      // Still invalid (for example not enough ports yet): keep it local.
+      renderErrors(payloadErrors(payload, "草稿节点尚未通过校验"));
+      renderBusy();
+      return;
+    }
+    adoptShapes(payload);
+    const remaining = new Set(state.drafts);
+    remaining.delete(key);
+    state.doc = withModules(payload.doc, state.doc, draftRefsFrom(remaining));
+    state.drafts.delete(key);
+    state.docVersion += 1;
+    renderErrors([]);
+    render();
+  } catch (error) {
+    renderErrors([issue("", `无法提升草稿节点: ${messageOf(error)}`)]);
+    renderBusy();
+  }
+}
+
+/** A PUT body that includes only the draft being promoted, not its siblings. */
+function withoutOtherDrafts(doc, path, name) {
+  const keep = draftKey(path, name);
+  const keys = new Set([...state.drafts].filter((key) => key !== keep));
+  return withoutModules(doc, draftRefsFrom(keys));
+}
+
+/** Create a variable with the default dtype and PUT it like any other edit. */
+async function addVariableFromForm(event) {
+  if (event) {
+    event.preventDefault();
+  }
+  if (!state.doc || documentBusy()) {
+    return;
+  }
+  const name = els.newVarName.value.trim();
+  let draft;
+  try {
+    draft = cloneDoc(state.doc);
+    addVariable(draft, state.path, name, { dtype: "float32" });
+  } catch (error) {
+    renderErrors([issue("", messageOf(error))]);
+    return;
+  }
+  const previous = snapshotLocal();
+  const previousSelection = copySelection();
+  state.doc = draft;
+  state.docVersion += 1;
+  state.selected = { kind: "variable", path: [...state.path], name };
+  els.newVarName.value = "";
+  renderErrors([]);
+  render();
+  await pushVariableChange(previous, previousSelection, state.docVersion, "无法新建变量");
+}
+
+/** Rename the selected variable (declaration plus visible port references). */
+async function renameSelectedVariable(event) {
+  if (event) {
+    event.preventDefault();
+  }
+  if (!state.doc || documentBusy()) {
+    return;
+  }
+  const selected = selectedVariable();
+  if (!selected) {
+    return;
+  }
+  if (!isLocalVariable(selected.name)) {
+    renderErrors([issue("", "外层变量只能在外层作用域修改")]);
+    return;
+  }
+  const newName = els.varNewName.value.trim();
+  let draft;
+  try {
+    draft = cloneDoc(state.doc);
+    renameVariable(draft, state.path, selected.name, newName);
+  } catch (error) {
+    renderErrors([issue("", messageOf(error))]);
+    return;
+  }
+  const previous = snapshotLocal();
+  const previousSelection = copySelection();
+  state.doc = draft;
+  state.docVersion += 1;
+  state.selected = { kind: "variable", path: [...state.path], name: newName };
+  els.varNewName.value = "";
+  renderErrors([]);
+  render();
+  await pushVariableChange(previous, previousSelection, state.docVersion, "无法重命名变量");
+}
+
+/** Send the local variable declaration change and adopt or revert the reply. */
+async function pushVariableChange(previous, previousSelection, version, fallback) {
+  try {
+    const payload = await putModel(() => withoutDrafts(state.doc), "variable");
+    if (!accepted(payload)) {
+      failVariableChange(previous, previousSelection, version, payloadErrors(payload, fallback));
+      return;
+    }
+    adoptShapes(payload);
+    if (state.docVersion === version) {
+      state.doc = withDrafts(payload.doc, state.doc);
+      state.docVersion += 1;
+    }
+    render();
+  } catch (error) {
+    failVariableChange(previous, previousSelection, version, [
+      issue("", `${fallback}: ${messageOf(error)}`),
+    ]);
+  }
+}
+
+function failVariableChange(previous, previousSelection, version, errors) {
+  renderErrors(errors);
+  if (state.docVersion === version) {
+    state.doc = restoreLocal(previous, state.doc);
+    state.docVersion += 1;
+    state.selected = previousSelection;
+    render();
+  }
+}
+
+function copySelection() {
+  if (!state.selected) {
+    return null;
+  }
+  return {
+    kind: state.selected.kind,
+    path: [...state.selected.path],
+    name: state.selected.name,
+  };
+}
+
+// --- helpers --------------------------------------------------------------
+
+function isSelected(kind, name) {
+  return state.selected !== null
+    && state.selected.kind === kind
+    && state.selected.name === name
+    && samePath(state.selected.path, state.path);
+}
+
+function variableCenter(variable) {
+  return { x: variable.x + VARIABLE_RADIUS, y: variable.y + VARIABLE_RADIUS };
+}
+
+/** Shape text for one variable: the server-derived shape first, then the pin. */
+function displayedShape(variable, body) {
+  // Scope shapes only: a nested variable that shadows a root name must never
+  // borrow the root shape, so the root table is not a fallback below the root.
+  const fromServer = currentScopeShapes()[variable.name];
+  const shape = Array.isArray(fromServer)
+    ? fromServer
+    : (body && Array.isArray(body.shape) ? body.shape : variable.shape);
+  return formatShape(shape) || "?";
+}
+
+/** The server's per-scope shape table for the scope currently shown. */
+function currentScopeShapes() {
+  const key = state.path.join("/");
+  if (Object.hasOwn(state.scopeShapes, key)) {
+    return state.scopeShapes[key];
+  }
+  // A legacy reply without scope tables still serves the root scope.
+  return state.path.length === 0 ? state.shapes : {};
+}
+
+/** A non-empty shape declaration is a pin; unpinned inputs keep an empty []. */
+function isPinned(body) {
+  return Boolean(body && Array.isArray(body.shape) && body.shape.length > 0);
+}
+
+/** Keep only a plain name -> shape table from an API reply. */
+function shapeTable(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+
+/** Keep only plain `scope path -> name -> shape` tables from an API reply. */
+function scopeTable(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return {};
+  }
+  const table = {};
+  for (const [key, shapes] of Object.entries(value)) {
+    if (shapes && typeof shapes === "object" && !Array.isArray(shapes)) {
+      table[key] = shapes;
+    }
+  }
+  return table;
+}
+
+/** Adopt both shape views from an accepted reply: root-only and per-scope. */
+function adoptShapes(payload) {
+  state.shapes = shapeTable(payload.shapes);
+  state.scopeShapes = scopeTable(payload.scope_shapes);
+}
+
+/** Vertical center of port `index` out of `total` on a module edge. */
+function portY(box, index, total) {
+  if (total <= 0) {
+    return box.y + box.h / 2;
+  }
+  return box.y + (box.h * (index + 1)) / (total + 1);
+}
+
+/** The point on the circle rim in the direction of `toward`. */
+function pointOnCircle(center, toward, radius) {
+  const dx = toward.x - center.x;
+  const dy = toward.y - center.y;
+  const length = Math.hypot(dx, dy);
+  if (length === 0) {
+    return { x: center.x, y: center.y };
+  }
+  return {
+    x: center.x + (dx / length) * radius,
+    y: center.y + (dy / length) * radius,
+  };
+}
+
+function takePort(seen, name) {
+  const index = seen.get(name) ?? 0;
+  seen.set(name, index + 1);
+  return index;
+}
+
+function edgeEl(start, end) {
+  return svgEl("line", {
+    class: "edge",
+    x1: round(start.x),
+    y1: round(start.y),
+    x2: round(end.x),
+    y2: round(end.y),
+  });
+}
+
+function svgEl(tag, attrs = {}) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [name, value] of Object.entries(attrs)) {
+    if (value !== null && value !== undefined) {
+      node.setAttribute(name, String(value));
+    }
+  }
+  return node;
+}
+
+function svgText(text, attrs) {
+  const node = svgEl("text", attrs);
+  node.textContent = text;
+  return node;
+}
+
+function round(value) {
+  return Math.round(value * 10) / 10;
+}
+
+// --- startup --------------------------------------------------------------
+
+els.variableForm.addEventListener("submit", applyVariableEdit);
+els.moduleForm.addEventListener("submit", (event) => event.preventDefault());
+els.variableCreate.addEventListener("submit", (event) => event.preventDefault());
+els.addVar.addEventListener("click", addVariableFromForm);
+els.varRename.addEventListener("click", renameSelectedVariable);
+els.newVarName.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    addVariableFromForm(event);
+  }
+});
+els.varNewName.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    renameSelectedVariable(event);
+  }
+});
+els.subgraphForm.addEventListener("submit", (event) => event.preventDefault());
+els.addSubgraph.addEventListener("click", addSubgraphFromForm);
+els.subgraphName.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    addSubgraphFromForm(event);
+  }
+});
+els.nodeCreate.addEventListener("click", createNode);
+els.addNode.addEventListener("click", createNode);
+els.nodeDelete.addEventListener("click", deleteSelectedModule);
+els.removeNode.addEventListener("click", deleteSelectedModule);
+els.opPicker.addEventListener("change", () => setPendingOp(els.opPicker.value));
+els.nodeOp.addEventListener("change", () => setPendingOp(els.nodeOp.value));
+els.fieldList.addEventListener("input", applyFieldInput);
+els.save.addEventListener("click", saveModel);
+els.solveToggle.addEventListener("change", toggleSolve);
+els.errorList.addEventListener("click", (event) => {
+  const jump = event.target instanceof Element
+    ? event.target.closest("[data-path]")
+    : null;
+  if (!jump || !els.errorList.contains(jump)) {
+    return;
+  }
+  jumpToError(jump.dataset.path);
+});
+window.addEventListener("keydown", onGlobalKeydown);
+
+renderOpPicker();
+renderHeader();
+
+load().catch((error) => {
+  renderErrors([issue("", `页面初始化失败: ${messageOf(error)}`)]);
+});

@@ -1,0 +1,260 @@
+"""Static contract of the browser shell: required controls and API wiring."""
+
+from __future__ import annotations
+
+import re
+import unittest
+from pathlib import Path
+
+
+def function_body(source: str, name: str) -> str:
+    """Return the block body of a top-level `function name(...) {...}`."""
+    match = re.search(
+        r"function " + re.escape(name) + r"\([^)]*\) \{(.*?)\n\}",
+        source,
+        re.S,
+    )
+    if match is None:
+        raise AssertionError(f"function {name} not found")
+    return match.group(1)
+
+
+class StaticTestCase(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(__file__).parent.parent / "src" / "vari_ai" / "app" / "static"
+
+
+class StaticContractTests(StaticTestCase):
+    def test_shell_has_required_ids_and_api_calls(self):
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        for element_id in ("canvas", "inspector", "errors", "breadcrumb", "save",
+                           "op-picker", "add-node", "remove-node", "variable-form", "module-form"):
+            self.assertIn('id="' + element_id + '"', html)
+        self.assertIn('type="module"', html)
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        self.assertIn("/api/model", app)
+        self.assertIn("/api/ops", app)
+        self.assertIn("layoutScope", app)
+
+
+class VariablePanelContractTests(StaticTestCase):
+    def test_variable_form_controls_exist(self):
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        for control in ("var-name", "var-dtype", "var-shape", "var-apply"):
+            self.assertIn('id="' + control + '"', html)
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        self.assertIn("setVariable", app)
+        self.assertIn("parseShapeInput", app)
+
+
+class NodePanelContractTests(StaticTestCase):
+    def test_node_controls_exist(self):
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        for control in ("node-name", "node-op", "node-create", "node-delete", "field-list"):
+            self.assertIn('id="' + control + '"', html)
+
+
+class ModuleEditContractTests(StaticTestCase):
+    def test_draft_and_catalog_helpers_are_wired(self):
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        for symbol in ("seedModuleFields", "withoutModules", "withModules",
+                       "emptyFieldValue", "isFactoryField"):
+            self.assertIn(symbol, app)
+
+
+class SerializedMutationContractTests(StaticTestCase):
+    def test_busy_hint_and_serialized_puts_are_wired(self):
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="busy"', html)
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        for symbol in ("documentBusy", "renderBusy", "putInFlight", "putKind"):
+            self.assertIn(symbol, app)
+
+
+class WiringContractTests(StaticTestCase):
+    def test_wiring_and_variable_controls_are_wired(self):
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        for control in ("add-var", "var-rename", "new-var-name", "var-new-name"):
+            self.assertIn('id="' + control + '"', html)
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        for symbol in ("setPort", "renameVariable", "wireVariable", "promoteDraft"):
+            self.assertIn(symbol, app)
+
+
+class ScopeContractTests(StaticTestCase):
+    def test_scope_controls_exist(self):
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        for control in ("breadcrumb", "add-subgraph", "subgraph-name", "var-hint"):
+            self.assertIn('id="' + control + '"', html)
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        for symbol in ("addSubgraph", "visibleVariables", "declaresVariable",
+                       "isLocalVariable"):
+            self.assertIn(symbol, app)
+
+    def test_scope_behavior_is_wired(self):
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        # Every Task 10 behavior leaves a recognizable trace in the shell.
+        for fragment in (
+            'addEventListener("dblclick"',
+            "onGlobalKeydown",
+            '"Escape"',
+            'setAttribute("aria-current"',
+            'state.putKind === "subgraph"',
+            "els.subgraphName.blur()",
+        ):
+            self.assertIn(fragment, app)
+        # R11: Escape must not be suppressed for focused form controls.
+        self.assertNotIn('closest("input', app)
+
+        doc = (self.root / "doc.mjs").read_text(encoding="utf-8")
+        self.assertIn("export function declaresVariable", doc)
+
+
+class UXContractTests(StaticTestCase):
+    def test_save_and_error_controls_exist(self):
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        for control in ("save", "dirty", "errors", "error-list"):
+            self.assertIn('id="' + control + '"', html)
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        self.assertIn("/api/model/save", app)
+        self.assertIn("keydown", app)
+
+    def test_dirty_state_covers_local_and_pending_work(self):
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        # A local draft, a typed field edit, and an in-flight PUT are all
+        # work the saved file does not contain yet (R6/R7/R9/R12).
+        dirty = function_body(app, "isDirty")
+        for fragment in ("state.dirty", "state.drafts.size", "state.editBase",
+                         "state.putInFlight", "state.varSaving"):
+            self.assertIn(fragment, dirty)
+        busy = function_body(app, "documentBusy")
+        # R12: a running save is a mutation, so the controls stay locked.
+        self.assertIn("state.saving", busy)
+        self.assertIn("state.saving", app)
+        self.assertIn("renderHeader", app)
+
+    def test_errors_are_clickable_and_keyboard_shortcuts_are_wired(self):
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        # Located errors become buttons carrying the server JSON path.
+        for fragment in ("data-path", "error-jump", "resolveErrorPath", "jumpToError"):
+            self.assertIn(fragment, app)
+        # Keyboard: Escape (R11) plus Delete and Ctrl/Cmd+S for this task.
+        self.assertIn('"Escape"', app)
+        self.assertIn('"Delete"', app)
+        self.assertIn("metaKey", app)
+        self.assertIn("ctrlKey", app)
+        self.assertIn("saveModel", app)
+        self.assertIn("isFormControl", app)
+
+    def test_error_path_parsing_is_dom_free_and_unit_tested(self):
+        paths = (self.root / "paths.mjs").read_text(encoding="utf-8")
+        self.assertIn("export function resolveErrorPath", paths)
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        self.assertIn('from "./paths.mjs"', app)
+        self.assertNotIn("function resolveErrorPath", app)
+        unit_test = Path(__file__).parent / "js" / "paths.test.mjs"
+        self.assertTrue(unit_test.is_file())
+        self.assertIn("resolveErrorPath", unit_test.read_text(encoding="utf-8"))
+
+    def test_save_flushes_and_serializes_through_the_mutation_chain(self):
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        save = function_body(app, "saveModel")
+        # R12: pending field edits go out before the POST, the save joins the
+        # shared chain, and the reply is adopted only while it is not stale.
+        self.assertLess(save.index("flushFieldEdits"), save.index("/api/model/save"))
+        self.assertIn("state.putChain", save)
+        self.assertIn("state.saving = true", save)
+        self.assertIn("state.serverVersion !== version", save)
+        self.assertIn("state.docVersion += 1", save)
+        # A repeated save while one runs is answered, never silently dropped.
+        self.assertIn("正在保存模型，请稍候", save)
+        # R13: Escape may not clear a selection while an edit is pending.
+        keys = function_body(app, "onGlobalKeydown")
+        self.assertLess(keys.index('"Escape"'), keys.index("documentBusy()"))
+        # A busy error click is queued and replayed, not silently dropped.
+        jump = function_body(app, "jumpToError")
+        self.assertIn("state.pendingJump", jump)
+        self.assertIn("flushPendingJump", app)
+
+
+class SolveSwitchContractTests(StaticTestCase):
+    def test_solve_toggle_edits_the_document_field(self) -> None:
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="solve-toggle"', html)
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        toggle = function_body(app, "toggleSolve")
+        # The switch edits the document, not UI-private state; drafts never
+        # ride in its PUT and R9's busy state gates it.
+        self.assertIn("documentBusy()", toggle)
+        self.assertIn("draft.solve", toggle)
+        self.assertIn("withoutDrafts", toggle)
+        self.assertIn('putModel(', toggle)
+        self.assertIn("failSolveToggle", toggle)
+        self.assertIn("withDrafts(payload.doc", toggle)
+        self.assertIn("renderSolveToggle", app)
+        self.assertIn("scope_shapes", app)
+
+
+class ScopeShapeContractTests(StaticTestCase):
+    def test_shapes_are_looked_up_in_the_current_scope_only(self) -> None:
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        self.assertIn("scopeShapes", app)
+        shape = function_body(app, "displayedShape")
+        self.assertIn("currentScopeShapes()", shape)
+        self.assertNotIn("state.shapes", shape)
+        lookup = function_body(app, "currentScopeShapes")
+        self.assertIn("state.path.join", lookup)
+        server = (
+            Path(__file__).parent.parent / "src" / "vari_ai" / "app" / "server.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn('"scope_shapes": self.scope_shapes', server)
+
+
+class SubgraphNodeContractTests(StaticTestCase):
+    def test_subgraphs_can_be_selected_and_deleted(self) -> None:
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        for fragment in (
+            "function selectSubgraph",
+            "function selectedSubgraph",
+            "selectedSubgraph()",
+            'selectSubgraph(module.name)',
+            'addEventListener("dblclick"',
+        ):
+            self.assertIn(fragment, app)
+        delete = function_body(app, "deleteSelectedModule")
+        self.assertIn("selectedNode()", delete)
+        self.assertIn("removeModule", delete)
+        self.assertIn("adoptShapes(payload)", delete)
+
+
+class PortRemovalContractTests(StaticTestCase):
+    def test_ports_can_be_removed_from_the_context_menu(self) -> None:
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        doc = (self.root / "doc.mjs").read_text(encoding="utf-8")
+        self.assertIn("export function removePort", doc)
+        self.assertIn("removePort,", app)
+        self.assertIn('addEventListener("contextmenu"', app)
+        self.assertIn("右键移除", app)
+        self.assertIn("function removePortAt", app)
+        remove = function_body(app, "removePortAt")
+        self.assertIn("removePort(", remove)
+        self.assertIn("withoutDrafts", remove)
+        self.assertIn("restoreAfterFailedWire", remove)
+
+
+class FactoryDefaultContractTests(StaticTestCase):
+    def test_factory_defaults_are_omitted_not_substituted(self) -> None:
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        defaults = function_body(app, "catalogDefaults")
+        self.assertIn("isFactoryField", defaults)
+        self.assertIn("continue", defaults)
+        self.assertIn("function omitFactoryNulls", app)
+        self.assertNotIn("function fillFactoryNulls", app)
+        seed = function_body(app, "applyFieldInput")
+        self.assertIn("fieldName)", seed)
+        doc = (self.root / "doc.mjs").read_text(encoding="utf-8")
+        self.assertIn("emptyFieldValue(field.type)", doc)
+
+
+if __name__ == "__main__":
+    unittest.main()

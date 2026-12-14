@@ -199,6 +199,46 @@ Document.load(text: str) -> Document
 
 ---
 
+## 第 6 层：app（本地网页）
+
+`vari_ai.app` 在五层之上加一个本地网页门面。它只调用公开接口，不新增模型语义：
+
+```text
+__main__   命令行入口：--host / --port / --import，把启动失败映射成退出码
+server     AppState（内存文档 + 已受理的规范文本 + 形状表）+ http.server 处理器
+catalog    Module 登记表 → 浏览器表单可用的算子字段目录
+static/    index.html + 原生 ES 模块（app/doc/layout/paths）+ style.css，无构建
+```
+
+### 接口
+
+```python
+create_server(model_path: Path, host: str = "127.0.0.1", port: int = 0) -> HTTPServer
+AppState(path: Path)                       # 读取文件；不存在则空文档
+AppState.payload() -> dict                 # GET 与成功 PUT 共用的信封
+AppState.replace(payload: object) -> dict  # 整份校验通过才替换内存状态
+AppState.save() -> None                    # 规范文本原子写入
+import_modules(names: list[str]) -> None   # 加载模型前 import 自定义模块
+```
+
+### HTTP 路由
+
+| 方法 | 路径 | 行为 |
+| --- | --- | --- |
+| GET | `/api/model` | 当前文档与形状表：`{"ok": true, "doc": ..., "shapes": {...}, "scope_shapes": {作用域路径: {...}}, "errors": []}`；`shapes` 保持根作用域视图，`scope_shapes` 按 `""`、`block`、`block/deep` 给出各作用域可见变量的形状 |
+| GET | `/api/ops` | 算子目录：内置算子与已登记自定义算子的字段 schema |
+| PUT | `/api/model` | 校验整份 v2 文档并替换内存；失败 400，每条错误带 `path` / `code` / `message`，文件与旧状态不变 |
+| POST | `/api/model/save` | 把内存里的规范文档写回文件；失败 500，文件不变 |
+| GET | `/`、`/app.mjs`、`/style.css` 等 | `static/` 下的真实文件；目录与路径穿越一律 404 |
+
+### 不变量
+
+- 服务只绑定回环地址，没有鉴权；绑定其它地址在启动时就失败。
+- 浏览器只持有服务端最后一次受理的文档，校验与形状推导永远在服务端。
+- 每个响应都发 `Connection: close` 并主动关闭连接（`close_connection = True`）：服务是单线程的，空闲的 keep-alive 会挡住浏览器并行的模块与接口请求。
+- 前端无构建、无 npm 依赖，`static/` 由 Python 标准库直接提供。
+- `PUT` 不写文件；`POST /api/model/save` 不做校验，只把已受理的规范文本落盘。
+
 ## 接缝的归属
 
 | 接缝 | 谁定义 | 谁使用 | 为什么放这里 |
@@ -219,5 +259,6 @@ Document.load(text: str) -> Document
 | 3 | `module` | 单元测试覆盖六个算子、端口校验、字段 schema、保留字段、形状错误 | 已完成 |
 | 4 | `graph` | 单元测试覆盖排序、边界、子图、作用域序列化、环检测 | 已完成 |
 | 5 | `document` | 单元测试覆盖 v2 往返、嵌套作用域、未接线声明、错误定位、解方程 | 已完成 |
+| 6 | `app` | 单元测试覆盖路由、目录、静态文件与启动失败；e2e 走真实 HTTP 保存并重启重载 | 已完成 |
 
 每层验收标准：本层测试通过，且上层既有测试不回归。
