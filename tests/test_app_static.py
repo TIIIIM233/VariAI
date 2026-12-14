@@ -58,5 +58,15 @@ class SerializedMutationContractTests(StaticTestCase):
             self.assertIn(symbol, app)
 
 
+class WiringContractTests(StaticTestCase):
+    def test_wiring_and_variable_controls_are_wired(self):
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        for control in ("add-var", "var-rename", "new-var-name", "var-new-name"):
+            self.assertIn('id="' + control + '"', html)
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        for symbol in ("setPort", "renameVariable", "wireVariable", "promoteDraft"):
+            self.assertIn(symbol, app)
+
+
 if __name__ == "__main__":
     unittest.main()

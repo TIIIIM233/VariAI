@@ -122,6 +122,37 @@ export function removeVariable(doc, path, name) {
   return doc;
 }
 
+/**
+ * Rename a declaration and every port reference that resolves to it. The
+ * declaration is the nearest one visible from `path`, so a variable
+ * inherited from an ancestor scope can be renamed from a nested scope. A
+ * same-name private declaration in a descendant scope is a different
+ * variable: it and everything under it are left untouched.
+ */
+export function renameVariable(doc, path, oldName, newName) {
+  const chain = scopeChain(doc, path);
+  let declaredAt = -1;
+  for (let index = chain.length - 1; index >= 0; index -= 1) {
+    if (Object.hasOwn(chain[index].variables, oldName)) {
+      declaredAt = index;
+      break;
+    }
+  }
+  if (declaredAt < 0) {
+    fail(path, `变量 "${oldName}" 不存在`);
+  }
+  requireName(newName, path, "变量");
+  if (newName === oldName) {
+    return doc;
+  }
+  const scope = chain[declaredAt];
+  if (Object.hasOwn(scope.variables, newName)) {
+    fail(path, `变量 "${newName}" 已存在`);
+  }
+  renameInScope(scope, oldName, newName);
+  return doc;
+}
+
 // --- modules --------------------------------------------------------------
 
 /**
@@ -164,6 +195,56 @@ export function addSubgraph(doc, path, name) {
   const scope = getScope(doc, path);
   requireModuleName(scope, path, name);
   scope.modules[name] = { variables: {}, modules: {} };
+  return doc;
+}
+
+/**
+ * Point one port of a module at a visible variable. `kind` is "inputs" or
+ * "outputs"; an `index` equal to the current port count appends a port,
+ * which is how a fresh draft node (empty ports) starts getting wired. Any
+ * other out-of-range index is an error.
+ */
+export function setPort(doc, path, moduleName, kind, index, variableName) {
+  const scope = getScope(doc, path);
+  if (!PORT_KEYS.includes(kind)) {
+    fail(path, `模块 "${moduleName}" 的端口类型必须是 inputs 或 outputs`);
+  }
+  if (!Object.hasOwn(scope.modules, moduleName)) {
+    fail(path, `模块 "${moduleName}" 不存在`);
+  }
+  const node = scope.modules[moduleName];
+  if (isSubgraph(node)) {
+    fail(path, `节点 "${moduleName}" 不是模块`);
+  }
+  const ports = Array.isArray(node[kind]) ? node[kind] : [];
+  if (!Number.isInteger(index) || index < 0 || index > ports.length) {
+    fail(path, `模块 "${moduleName}" 的 ${kind} 端口下标 ${index} 越界`);
+  }
+  requireName(variableName, path, "变量");
+  if (!Object.hasOwn(visibleVariables(doc, path), variableName)) {
+    fail(path, `模块 "${moduleName}" 引用了不可见变量 "${variableName}"`);
+  }
+  if (kind === "inputs") {
+    const outputs = Array.isArray(node.outputs) ? node.outputs : [];
+    if (outputs.includes(variableName)) {
+      fail(path, `模块 "${moduleName}" 的输出 "${variableName}" 同时是输入`);
+    }
+  } else {
+    for (const [otherIndex, output] of ports.entries()) {
+      if (otherIndex !== index && output === variableName) {
+        fail(path, `模块 "${moduleName}" 的输出重复: "${variableName}"`);
+      }
+    }
+    const inputs = Array.isArray(node.inputs) ? node.inputs : [];
+    if (inputs.includes(variableName)) {
+      fail(path, `模块 "${moduleName}" 的输出 "${variableName}" 同时是输入`);
+    }
+  }
+  if (index === ports.length) {
+    ports.push(variableName);
+  } else {
+    ports[index] = variableName;
+  }
   return doc;
 }
 
@@ -560,4 +641,32 @@ function findVariableReference(scope, name) {
     }
   }
   return null;
+}
+
+/**
+ * Rename in one scope: the local declaration first, then every port that
+ * still resolves here. A descendant scope that declares the old name itself
+ * is shadowing, so neither it nor its subtree is touched.
+ */
+function renameInScope(scope, oldName, newName) {
+  if (Object.hasOwn(scope.variables, oldName)) {
+    scope.variables[newName] = scope.variables[oldName];
+    delete scope.variables[oldName];
+  }
+  for (const node of Object.values(scope.modules)) {
+    if (isSubgraph(node)) {
+      if (!Object.hasOwn(node.variables, oldName)) {
+        renameInScope(node, oldName, newName);
+      }
+      continue;
+    }
+    for (const kind of PORT_KEYS) {
+      const ports = Array.isArray(node[kind]) ? node[kind] : [];
+      for (let index = 0; index < ports.length; index += 1) {
+        if (ports[index] === oldName) {
+          ports[index] = newName;
+        }
+      }
+    }
+  }
 }

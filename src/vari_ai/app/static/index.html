@@ -25,6 +25,20 @@
     <div id="canvas" role="img" aria-label="模型图"></div>
     <aside id="inspector" aria-label="属性面板">
       <ul id="errors" class="errors" aria-live="polite"></ul>
+      <form id="variable-create" class="panel">
+        <fieldset>
+          <legend>新建变量</legend>
+          <div class="form-fields">
+            <label class="field">
+              <span class="field-label">名称</span>
+              <input id="new-var-name" type="text" placeholder="新变量名称" autocomplete="off" spellcheck="false" disabled>
+            </label>
+          </div>
+          <div class="form-actions">
+            <button id="add-var" type="button" disabled>添加变量</button>
+          </div>
+        </fieldset>
+      </form>
       <form id="variable-form" class="panel" hidden>
         <fieldset>
           <legend>变量</legend>
@@ -41,8 +55,13 @@
               <span class="field-label">固定形状</span>
               <input id="var-shape" type="text" placeholder="留空表示不固定" autocomplete="off" spellcheck="false">
             </label>
+            <label class="field">
+              <span class="field-label">改名</span>
+              <input id="var-new-name" type="text" placeholder="新名称" autocomplete="off" spellcheck="false">
+            </label>
           </div>
           <div class="form-actions">
+            <button id="var-rename" type="button">改名</button>
             <button id="var-apply" type="submit">应用</button>
           </div>
         </fieldset>

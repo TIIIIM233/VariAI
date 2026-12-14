@@ -5,13 +5,17 @@
  * scope out with `layoutScope`, and repaints one SVG from scratch. Selecting
  * a variable opens the inspector, where its dtype and pinned shape can be
  * edited; selecting a module opens a parameter form generated from the op
- * catalog. Modules can be created from catalog defaults and deleted, and
- * every edit is validated by the server and redrawn from its reply. Saving
- * arrives in a later task.
+ * catalog. Variables can be created and renamed, ports can be wired by
+ * dragging a variable onto a module port (or by clicking a variable and then
+ * a port), modules can be created from catalog defaults and deleted, and
+ * every edit is validated by the server and redrawn from its reply. A module
+ * created locally (a draft) is promoted to the server as soon as wiring makes
+ * it valid. Saving arrives in a later task.
  */
 
 import {
   addModule,
+  addVariable,
   catalogFieldDefault,
   emptyFieldValue,
   formatShape,
@@ -19,10 +23,12 @@ import {
   isFactoryField,
   isSubgraph,
   parseShapeInput,
+  renameVariable,
   removeModule,
   scopeLabel,
   seedModuleFields,
   setModuleField,
+  setPort,
   setVariable,
   visibleVariables,
   withModules,
@@ -41,6 +47,11 @@ const FIELD_DEBOUNCE_MS = 200;
 const VARIABLE_RADIUS = 12;
 const VARIABLE_NAME_OFFSET = 38;
 const VARIABLE_SHAPE_OFFSET = 52;
+
+// Port hotspots: existing ports are small circles on the module edge; the
+// dashed "+" circle appends a new port to a freshly created draft node.
+const PORT_RADIUS = 6;
+const PORT_ADD_RADIUS = 7;
 
 // Extra canvas room past the layout bounds for labels under the rightmost
 // and bottom variables.
@@ -74,6 +85,9 @@ const state = {
   fieldTarget: null,
   editBase: null,
   putChain: Promise.resolve(),
+  // Drag-from-variable wiring state: {name, line} while a pointer is down.
+  wireDrag: null,
+  ignorePortClick: false,
 };
 
 const els = {
@@ -85,9 +99,14 @@ const els = {
   addNode: document.getElementById("add-node"),
   removeNode: document.getElementById("remove-node"),
   variableForm: document.getElementById("variable-form"),
+  variableCreate: document.getElementById("variable-create"),
   varName: document.getElementById("var-name"),
   varDtype: document.getElementById("var-dtype"),
   varShape: document.getElementById("var-shape"),
+  varNewName: document.getElementById("var-new-name"),
+  varRename: document.getElementById("var-rename"),
+  newVarName: document.getElementById("new-var-name"),
+  addVar: document.getElementById("add-var"),
   varApply: document.getElementById("var-apply"),
   moduleForm: document.getElementById("module-form"),
   nodeName: document.getElementById("node-name"),
@@ -292,6 +311,9 @@ function busyMessage() {
   if (state.varSaving) {
     return "正在应用变量…";
   }
+  if (state.putKind === "wire") {
+    return "正在连线…";
+  }
   if (state.putKind === "delete") {
     return "正在删除节点…";
   }
@@ -330,6 +352,11 @@ function renderBusy() {
 
 function renderVariableControls() {
   els.varApply.disabled = state.varSaving || documentBusy() || !selectedVariable();
+  els.addVar.disabled = !state.doc || documentBusy();
+  els.newVarName.disabled = !state.doc || documentBusy();
+  const selected = selectedVariable();
+  els.varRename.disabled = !selected || documentBusy();
+  els.varNewName.disabled = !selected || documentBusy();
 }
 
 function renderBreadcrumb() {
@@ -348,6 +375,7 @@ function selectVariable(name) {
     return;
   }
   state.selected = { kind: "variable", path: [...state.path], name };
+  els.varNewName.value = "";
   render();
 }
 
@@ -548,6 +576,12 @@ function drawGraph(layout) {
   for (const line of edgeLines(layout)) {
     svg.append(line);
   }
+  let nodes = {};
+  try {
+    nodes = state.doc ? getScope(state.doc, state.path).modules : {};
+  } catch {
+    nodes = {};
+  }
   for (const module of layout.modules) {
     svg.append(moduleNode(module));
   }
@@ -555,6 +589,19 @@ function drawGraph(layout) {
   for (const variable of layout.variables) {
     svg.append(variableNode(variable, visible[variable.name]));
   }
+  // Port hotspots paint last: a variable's name/shape label is wider than its
+  // circle and must never swallow a drop aimed at a port underneath it.
+  const ports = svgEl("g", { class: "ports" });
+  for (const module of layout.modules) {
+    const node = nodes[module.name];
+    if (module.kind === "subgraph" || !node) {
+      continue;
+    }
+    for (const hotspot of portHotspots(module, node)) {
+      ports.append(hotspot);
+    }
+  }
+  svg.append(ports);
 }
 
 /** Every drawable edge, anchored at module ports and trimmed to circles. */
@@ -658,6 +705,12 @@ function variableNode(variable, body) {
     "data-pinned": pinned ? "true" : null,
   });
   group.addEventListener("click", () => selectVariable(variable.name));
+  group.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) {
+      return;
+    }
+    startWireDrag(variable.name, center, event);
+  });
   const title = svgEl("title");
   title.textContent = pinned
     ? `${variable.name} · ${shape}（固定）`
@@ -679,6 +732,183 @@ function variableNode(variable, body) {
     }),
   );
   return group;
+}
+
+/**
+ * Port hotspots for one leaf module: one circle per declared port, plus a
+ * dashed "+" circle per side that appends a new port. The append circle is
+ * how a fresh draft (empty ports) starts getting wired.
+ */
+function portHotspots(module, node) {
+  const hotspots = [];
+  const inputs = Array.isArray(node.inputs) ? node.inputs : [];
+  const outputs = Array.isArray(node.outputs) ? node.outputs : [];
+  for (const [index, name] of inputs.entries()) {
+    hotspots.push(portHotspot(module, module.x, portY(module, index, inputs.length), "inputs", index, name));
+  }
+  for (const [index, name] of outputs.entries()) {
+    hotspots.push(portHotspot(module, module.x + module.w, portY(module, index, outputs.length), "outputs", index, name));
+  }
+  hotspots.push(portAppend(module, module.x, appendY(module, inputs.length), "inputs", inputs.length));
+  hotspots.push(portAppend(module, module.x + module.w, appendY(module, outputs.length), "outputs", outputs.length));
+  return hotspots;
+}
+
+/** The "+" hotspot sits at the side center when empty, below the ports otherwise. */
+function appendY(box, portCount) {
+  return portCount === 0 ? box.y + box.h / 2 : portY(box, portCount, portCount);
+}
+
+function portHotspot(module, x, y, kind, index, name) {
+  const circle = svgEl("circle", {
+    class: "port",
+    cx: round(x),
+    cy: round(y),
+    r: PORT_RADIUS,
+    "data-port-module": module.name,
+    "data-port-kind": kind,
+    "data-port-index": index,
+    "data-port-append": "false",
+  });
+  const title = svgEl("title");
+  title.textContent = `${kind === "inputs" ? "输入" : "输出"} ${index + 1}: ${name}`;
+  circle.append(title);
+  circle.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (state.ignorePortClick) {
+      return;
+    }
+    connectSelectedVariable({ module: module.name, kind, index });
+  });
+  return circle;
+}
+
+function portAppend(module, x, y, kind, index) {
+  const circle = svgEl("circle", {
+    class: "port port-add",
+    cx: round(x),
+    cy: round(y),
+    r: PORT_ADD_RADIUS,
+    "data-port-module": module.name,
+    "data-port-kind": kind,
+    "data-port-index": index,
+    "data-port-append": "true",
+  });
+  const title = svgEl("title");
+  title.textContent = `追加${kind === "inputs" ? "输入" : "输出"}端口`;
+  const plus = svgText("+", {
+    class: "port-plus",
+    x: round(x),
+    y: round(y + 3.5),
+    "text-anchor": "middle",
+  });
+  circle.append(title, plus);
+  circle.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (state.ignorePortClick) {
+      return;
+    }
+    connectSelectedVariable({ module: module.name, kind, index });
+  });
+  return circle;
+}
+
+/**
+ * Click-to-connect: the selected variable becomes the source, the clicked
+ * hotspot the target. A click without a selected variable only explains the
+ * gesture instead of guessing a source.
+ */
+function connectSelectedVariable(target) {
+  const source = selectedVariable();
+  if (!source) {
+    renderErrors([issue("", "先点击一个变量，再点击端口完成连线")]);
+    return;
+  }
+  wireVariable(source.name, target);
+}
+
+/** Map a pointer event into SVG user units (the graph may scroll or scale). */
+function svgPoint(event) {
+  const matrix = svg.getScreenCTM();
+  if (!matrix) {
+    return { x: event.clientX, y: event.clientY };
+  }
+  return new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse());
+}
+
+/** Start dragging a wire from one variable circle toward a port. */
+function startWireDrag(name, center, event) {
+  if (!state.doc || documentBusy()) {
+    return;
+  }
+  cancelWireDrag();
+  const point = svgPoint(event);
+  const line = svgEl("line", {
+    class: "drag-edge",
+    x1: round(center.x),
+    y1: round(center.y),
+    x2: round(point.x),
+    y2: round(point.y),
+  });
+  svg.append(line);
+  state.wireDrag = { name, line };
+  window.addEventListener("pointermove", onWireDragMove);
+  window.addEventListener("pointerup", onWireDragEnd);
+  window.addEventListener("keydown", onWireDragKey);
+}
+
+function onWireDragMove(event) {
+  if (!state.wireDrag) {
+    return;
+  }
+  const point = svgPoint(event);
+  state.wireDrag.line.setAttribute("x2", String(round(point.x)));
+  state.wireDrag.line.setAttribute("y2", String(round(point.y)));
+}
+
+/** Drop the wire: a port/append hotspot under the pointer completes it. */
+function onWireDragEnd(event) {
+  const drag = state.wireDrag;
+  if (!drag) {
+    return;
+  }
+  const target = event.target instanceof Element
+    ? event.target.closest("[data-port-kind]")
+    : null;
+  const hotspot = target && target.dataset.portModule
+    ? {
+      module: target.dataset.portModule,
+      kind: target.dataset.portKind,
+      index: Number(target.dataset.portIndex),
+    }
+    : null;
+  cancelWireDrag();
+  if (!hotspot) {
+    return;
+  }
+  // The browser may follow the drop with a click on the hotspot; the drag
+  // already did the wiring, so drop that click.
+  state.ignorePortClick = true;
+  setTimeout(() => {
+    state.ignorePortClick = false;
+  }, 0);
+  wireVariable(drag.name, hotspot);
+}
+
+function onWireDragKey(event) {
+  if (event.key === "Escape") {
+    cancelWireDrag();
+  }
+}
+
+function cancelWireDrag() {
+  if (state.wireDrag) {
+    state.wireDrag.line.remove();
+    state.wireDrag = null;
+  }
+  window.removeEventListener("pointermove", onWireDragMove);
+  window.removeEventListener("pointerup", onWireDragEnd);
+  window.removeEventListener("keydown", onWireDragKey);
 }
 
 // --- editing --------------------------------------------------------------
@@ -1232,6 +1462,211 @@ async function applyVariableEdit(event) {
   }
 }
 
+/**
+ * Wire one variable into a module port. A draft target is applied locally and
+ * then promoted (R7); a real module target is PUT with drafts excluded and
+ * reverted when the server rejects it. Every path is guarded by R9's busy
+ * state, and the PUT body is built at send time.
+ */
+async function wireVariable(variableName, target) {
+  if (!state.doc || documentBusy()) {
+    renderBusy();
+    return;
+  }
+  const previous = snapshotLocal();
+  let draft;
+  try {
+    draft = cloneDoc(state.doc);
+    setPort(draft, state.path, target.module, target.kind, target.index, variableName);
+  } catch (error) {
+    renderErrors([issue("", messageOf(error))]);
+    return;
+  }
+  state.doc = draft;
+  renderErrors([]);
+  if (isDraft(state.path, target.module)) {
+    // R7: draft-targeted wiring is local until promotion accepts it.
+    render();
+    await promoteDraft(target.module);
+    return;
+  }
+  state.docVersion += 1;
+  const wireVersion = state.docVersion;
+  render();
+  try {
+    const payload = await putModel(() => withoutDrafts(state.doc), "wire");
+    if (!accepted(payload)) {
+      restoreAfterFailedWire(previous, wireVersion, payloadErrors(payload, "无法连线"));
+      return;
+    }
+    state.shapes = shapeTable(payload.shapes);
+    if (state.docVersion === wireVersion) {
+      state.doc = withDrafts(payload.doc, state.doc);
+      state.docVersion += 1;
+    }
+    render();
+  } catch (error) {
+    restoreAfterFailedWire(previous, wireVersion, [issue("", `无法连线: ${messageOf(error)}`)]);
+  }
+}
+
+function restoreAfterFailedWire(previous, failedVersion, errors) {
+  renderErrors(errors);
+  if (state.docVersion === failedVersion) {
+    state.doc = restoreLocal(previous, state.doc);
+    state.docVersion += 1;
+    render();
+  }
+}
+
+/**
+ * Promote a local draft node once wiring has made it valid: send it together
+ * with the server document (other drafts excluded, R8 factory-null fallback
+ * applied), and drop its draft key only after the server accepted it. A
+ * rejected PUT means it is still invalid, so the wiring stays local-only.
+ */
+async function promoteDraft(name) {
+  const path = [...state.path];
+  const key = draftKey(path, name);
+  if (!state.drafts.has(key)) {
+    return;
+  }
+  const body = () => {
+    const wire = withoutOtherDrafts(state.doc, path, name);
+    fillFactoryNulls(wire);
+    return wire;
+  };
+  try {
+    const payload = await putModel(body, "wire");
+    if (!accepted(payload)) {
+      // Still invalid (for example not enough ports yet): keep it local.
+      renderErrors(payloadErrors(payload, "草稿节点尚未通过校验"));
+      renderBusy();
+      return;
+    }
+    state.shapes = shapeTable(payload.shapes);
+    const remaining = new Set(state.drafts);
+    remaining.delete(key);
+    state.doc = withModules(payload.doc, state.doc, draftRefsFrom(remaining));
+    state.drafts.delete(key);
+    state.docVersion += 1;
+    renderErrors([]);
+    render();
+  } catch (error) {
+    renderErrors([issue("", `无法提升草稿节点: ${messageOf(error)}`)]);
+    renderBusy();
+  }
+}
+
+/** A PUT body that includes only the draft being promoted, not its siblings. */
+function withoutOtherDrafts(doc, path, name) {
+  const keep = draftKey(path, name);
+  const keys = new Set([...state.drafts].filter((key) => key !== keep));
+  return withoutModules(doc, draftRefsFrom(keys));
+}
+
+/** Create a variable with the default dtype and PUT it like any other edit. */
+async function addVariableFromForm(event) {
+  if (event) {
+    event.preventDefault();
+  }
+  if (!state.doc || documentBusy()) {
+    return;
+  }
+  const name = els.newVarName.value.trim();
+  let draft;
+  try {
+    draft = cloneDoc(state.doc);
+    addVariable(draft, state.path, name, { dtype: "float32" });
+  } catch (error) {
+    renderErrors([issue("", messageOf(error))]);
+    return;
+  }
+  const previous = snapshotLocal();
+  const previousSelection = copySelection();
+  state.doc = draft;
+  state.docVersion += 1;
+  state.selected = { kind: "variable", path: [...state.path], name };
+  els.newVarName.value = "";
+  renderErrors([]);
+  render();
+  await pushVariableChange(previous, previousSelection, state.docVersion, "无法新建变量");
+}
+
+/** Rename the selected variable (declaration plus visible port references). */
+async function renameSelectedVariable(event) {
+  if (event) {
+    event.preventDefault();
+  }
+  if (!state.doc || documentBusy()) {
+    return;
+  }
+  const selected = selectedVariable();
+  if (!selected) {
+    return;
+  }
+  const newName = els.varNewName.value.trim();
+  let draft;
+  try {
+    draft = cloneDoc(state.doc);
+    renameVariable(draft, state.path, selected.name, newName);
+  } catch (error) {
+    renderErrors([issue("", messageOf(error))]);
+    return;
+  }
+  const previous = snapshotLocal();
+  const previousSelection = copySelection();
+  state.doc = draft;
+  state.docVersion += 1;
+  state.selected = { kind: "variable", path: [...state.path], name: newName };
+  els.varNewName.value = "";
+  renderErrors([]);
+  render();
+  await pushVariableChange(previous, previousSelection, state.docVersion, "无法重命名变量");
+}
+
+/** Send the local variable declaration change and adopt or revert the reply. */
+async function pushVariableChange(previous, previousSelection, version, fallback) {
+  try {
+    const payload = await putModel(() => withoutDrafts(state.doc), "variable");
+    if (!accepted(payload)) {
+      failVariableChange(previous, previousSelection, version, payloadErrors(payload, fallback));
+      return;
+    }
+    state.shapes = shapeTable(payload.shapes);
+    if (state.docVersion === version) {
+      state.doc = withDrafts(payload.doc, state.doc);
+      state.docVersion += 1;
+    }
+    render();
+  } catch (error) {
+    failVariableChange(previous, previousSelection, version, [
+      issue("", `${fallback}: ${messageOf(error)}`),
+    ]);
+  }
+}
+
+function failVariableChange(previous, previousSelection, version, errors) {
+  renderErrors(errors);
+  if (state.docVersion === version) {
+    state.doc = restoreLocal(previous, state.doc);
+    state.docVersion += 1;
+    state.selected = previousSelection;
+    render();
+  }
+}
+
+function copySelection() {
+  if (!state.selected) {
+    return null;
+  }
+  return {
+    kind: state.selected.kind,
+    path: [...state.selected.path],
+    name: state.selected.name,
+  };
+}
+
 // --- helpers --------------------------------------------------------------
 
 function isSelected(kind, name) {
@@ -1326,6 +1761,19 @@ function round(value) {
 
 els.variableForm.addEventListener("submit", applyVariableEdit);
 els.moduleForm.addEventListener("submit", (event) => event.preventDefault());
+els.variableCreate.addEventListener("submit", (event) => event.preventDefault());
+els.addVar.addEventListener("click", addVariableFromForm);
+els.varRename.addEventListener("click", renameSelectedVariable);
+els.newVarName.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    addVariableFromForm(event);
+  }
+});
+els.varNewName.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    renameSelectedVariable(event);
+  }
+});
 els.nodeCreate.addEventListener("click", createNode);
 els.addNode.addEventListener("click", createNode);
 els.nodeDelete.addEventListener("click", deleteSelectedModule);

@@ -6,6 +6,7 @@ import {
   parseShapeInput, formatShape,
   catalogFieldDefault, isFactoryField, emptyFieldValue, seedModuleFields,
   withoutModules, withModules,
+  setPort, renameVariable,
 } from "../../src/vari_ai/app/static/doc.mjs";
 
 test("variables live in a scope and round-trip shape text", () => {
@@ -129,4 +130,27 @@ test("draft helpers strip and re-merge modules at scoped paths", () => {
     Object.keys(getScope(withModules(server, doc, [{ path: ["nope"], name: "inner" }]), []).modules),
     ["keep", "block"],
   );
+});
+
+test("ports and renames update visible references", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addVariable(doc, [], "a", { dtype: "float32" });
+  addVariable(doc, [], "y", { dtype: "float32" });
+  addModule(doc, [], "copy", "add", ["x", "x"], ["y"], {});
+  setPort(doc, [], "copy", "inputs", 1, "a");
+  assert.deepEqual(getScope(doc, []).modules.copy.inputs, ["x", "a"]);
+  renameVariable(doc, [], "x", "z");
+  assert.deepEqual(getScope(doc, []).modules.copy.inputs, ["z", "a"]);
+  assert.throws(() => setPort(doc, [], "copy", "inputs", 0, "missing"));
+});
+
+test("rename stops at a shadowing private declaration", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addSubgraph(doc, [], "block");
+  addVariable(doc, ["block"], "x", { dtype: "int32" });
+  addModule(doc, ["block"], "inner", "add", ["x", "x"], [], {});
+  renameVariable(doc, [], "x", "z");
+  assert.deepEqual(getScope(doc, ["block"]).modules.inner.inputs, ["x", "x"]);
 });

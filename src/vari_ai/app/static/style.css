@@ -322,6 +322,47 @@ select:disabled {
   stroke-width: 1.5;
 }
 
+/* A variable circle is the drag source for wiring; a port is the target. */
+.graph .variable {
+  cursor: grab;
+}
+
+.graph .port {
+  fill: var(--variable-fill);
+  stroke: var(--variable-stroke);
+  stroke-width: 1;
+  cursor: crosshair;
+  /* The append hotspot is unfilled, so hit-test the whole circle, not just
+     its painted stroke. */
+  pointer-events: all;
+}
+
+.graph .port-add {
+  fill: none;
+  stroke: var(--muted);
+  stroke-dasharray: 3 2;
+}
+
+.graph .port:hover,
+.graph .port:focus-visible {
+  fill: var(--accent);
+  stroke: var(--accent);
+}
+
+.graph .port-plus {
+  fill: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.graph .drag-edge {
+  stroke: var(--accent);
+  stroke-width: 1.5;
+  stroke-dasharray: 4 3;
+  pointer-events: none;
+}
+
 .graph .variable-name {
   fill: var(--text);
   font-size: 12px;
