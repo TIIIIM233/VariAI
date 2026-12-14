@@ -83,14 +83,23 @@ export function setVariable(doc, path, name, patch) {
   if (unknown.length > 0) {
     fail(path, `变量 "${name}" 不支持字段: ${unknown.join(", ")}`);
   }
-  if (Object.hasOwn(patch, "dtype")) {
-    body.dtype = requireDtype(patch.dtype, path, name);
+  // Validate the whole patch before touching the body: a rejected shape must
+  // not leave an already-applied dtype behind.
+  const hasDtype = Object.hasOwn(patch, "dtype");
+  const hasShape = Object.hasOwn(patch, "shape");
+  const clearsShape = hasShape && (patch.shape === null || patch.shape === undefined);
+  const nextDtype = hasDtype ? requireDtype(patch.dtype, path, name) : null;
+  const nextShape = hasShape && !clearsShape
+    ? normalizeShape(patch.shape, path, name)
+    : null;
+  if (hasDtype) {
+    body.dtype = nextDtype;
   }
-  if (Object.hasOwn(patch, "shape")) {
-    if (patch.shape === null || patch.shape === undefined) {
+  if (hasShape) {
+    if (clearsShape) {
       delete body.shape;
     } else {
-      body.shape = normalizeShape(patch.shape, path, name);
+      body.shape = nextShape;
     }
   }
   return doc;

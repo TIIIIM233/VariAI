@@ -47,3 +47,10 @@ test("shadowed names and module removal are guarded", () => {
   removeModule(doc, [], "block");
   assert.deepEqual(Object.keys(getScope(doc, []).modules), []);
 });
+
+test("a rejected patch leaves the variable untouched", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32", shape: ["B"] });
+  assert.throws(() => setVariable(doc, [], "x", { dtype: "int32", shape: [1.5] }));
+  assert.deepEqual(getScope(doc, []).variables.x, { dtype: "float32", shape: ["B"] });
+});
