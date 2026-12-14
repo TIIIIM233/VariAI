@@ -146,12 +146,20 @@
       <div class="op-dialog-body">
         <p id="op-dialog-lead" class="op-dialog-lead">用一段<strong>受限 Python 形状函数</strong>声明新算子。它<strong>不是通用 Python</strong>：只会解析形状数据、推导输出形状，<strong>不会执行任意代码</strong>，也不会把 Python 写进模型文件。</p>
         <ol class="op-steps">
-          <li>函数名就是算子名，形参按顺序接收输入 shape 元组（1–8 个），返回一个输出 shape 元组。例如 <code>def RowSum(x): return x[:-1]</code>。</li>
-          <li>只支持：参数、正整数、下标 <code>x[0]</code> / <code>x[-1]</code>、切片 <code>x[:-1]</code>、元组 <code>(x[1], x[0])</code>、<code>+</code> 拼接（如 <code>x + (1,)</code>、<code>x + y</code>）。不支持 import、类、循环、if、函数调用、属性、字符串、赋值。</li>
-          <li>选一个示例或直接写源码，填好用例输入形状后点<strong>预览形状</strong>查看输出；出错会标出行号，点错误可跳到对应行。</li>
-          <li>点<strong>注册</strong>后算子立即出现在两个<strong>算子下拉</strong>里，并保存到模型旁的 <code>&lt;model&gt;.ops.json</code>（不改模型文件）。</li>
-          <li>需要带配置字段的完整 Python <code>Module</code> 时，仍用启动前 <code>--import</code>，见 README。</li>
+          <li>选一个示例或直接写源码（支持局部变量、<code>if/for</code> 等受限控制流；未知符号条件会报“无法证明”），填好用例输入形状（留空 = 标量）后点<strong>预览形状</strong>看输出；出错会标行号，点错误可跳到对应行。</li>
+          <li>点<strong>注册</strong>后算子立即进入两个<strong>算子下拉</strong>，并存到模型旁的 <code>&lt;model&gt;.ops.json</code>（不改模型文件）。</li>
         </ol>
+        <details class="op-reference">
+          <summary>支持的语法与限制</summary>
+          <div class="op-reference-body">
+            <ol class="op-steps">
+              <li>函数名即算子名，按顺序接收 1–8 个 shape 元组，返回一个 shape 元组。例：<code>def RowSum(x): return x[:-1]</code>。</li>
+              <li>可用：局部变量 <code>=</code>/<code>+=</code>/<code>*=</code>，<code>if/elif/else</code> 与提前 <code>return</code>，<code>for</code>（迭代 shape、<code>x[1:]</code>、<code>range(...)</code>），<code>len</code>/<code>min</code>/<code>max</code>，比较、<code>and/or/not</code>，维度 <code>+ - * // %</code>。例 <code>Flatten</code>：<code>B, N, M</code> → <code>B, M * N</code>。</li>
+              <li><strong>条件须可证明</strong>：具体整数，或 <code>==</code>/<code>!=</code> 两侧规范化维度相等；未知符号报“无法证明”，不按字符串比较、不随便选分支。全部分支与循环体静态检查；预算 10,000 步、64 次循环、16 个局部变量。仍不支持 import、while、class、属性、字符串、break/continue、链式比较、任意调用。</li>
+              <li>预览形状、行号跳转与注册行为同上；完整 Python <code>Module</code>（带配置字段）仍用启动前 <code>--import</code>，见 README。</li>
+            </ol>
+          </div>
+        </details>
         <div class="op-examples-wrap">
           <span id="op-examples-label" class="field-label">一键示例（填入源码与输入形状）</span>
           <div id="op-examples" class="op-examples" role="group" aria-labelledby="op-examples-label">
@@ -160,6 +168,7 @@
             <button type="button" class="op-example" data-example="keep">Keep · 保形</button>
             <button type="button" class="op-example" data-example="adddim">AddDim · 扩维</button>
             <button type="button" class="op-example" data-example="joindims">JoinDims · 拼接多输入</button>
+            <button type="button" class="op-example" data-example="flatten">Flatten · 展平尾维</button>
           </div>
         </div>
         <form id="op-form" class="op-form" novalidate>

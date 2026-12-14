@@ -960,6 +960,49 @@ class OpsHttpTests(OpsServerBase):
         self.assertEqual(status, 400)
         self.assertEqual(payload["errors"][0]["code"], "op-exists")
 
+    def test_preview_flatten_control_flow_and_unproven_condition(self) -> None:
+        flatten = (
+            "def Flatten(x):\n"
+            "    if len(x) <= 2:\n"
+            "        return x\n"
+            "    size = 1\n"
+            "    for dim in x[1:]:\n"
+            "        size *= dim\n"
+            "    return (x[0], size)\n"
+        )
+        for inputs, output in (
+            (["B, N, M"], ["B", "M * N"]),
+            (["2, 3, 4"], [2, 12]),
+            (["B, N"], ["B", "N"]),
+        ):
+            with self.subTest(inputs=inputs):
+                status, payload = self._preview(flatten, inputs)
+                self.assertEqual(status, 200, payload)
+                self.assertEqual(payload["output"], output)
+        self.assertFalse(self.ops_file.exists())
+        self.assertNotIn("Flatten", registered())
+
+        pick = (
+            "def Pick(x, y):\n"
+            "    if x[0] == y[0]:\n"
+            "        return x\n"
+            "    return y\n"
+        )
+        status, payload = self._preview(pick, ["B", "N"])
+        self.assertEqual(status, 400)
+        self.assertFalse(payload["ok"])
+        issue = payload["errors"][0]
+        self.assertEqual(issue["code"], "condition")
+        self.assertEqual(issue["path"], "第 2 行第 8 列")
+        self.assertEqual((issue["line"], issue["column"]), (2, 8))
+        self.assertIn("无法证明", issue["message"])
+        self.assertFalse(self.ops_file.exists())
+        self.assertNotIn("Pick", registered())
+
+        status, payload = self._preview(pick, ["B", "B"])
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["output"], ["B"])
+
     def test_register_updates_catalog_and_writes_ops_file_only(self) -> None:
         model_before = self.path.read_bytes()
         source = _shape_source("ShapeHttpReg")

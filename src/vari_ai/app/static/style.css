@@ -897,6 +897,40 @@ select:disabled {
   color: var(--text);
 }
 
+/* Collapsed native reference inside the shape-op dialog (keyboard accessible). */
+.op-reference {
+  margin: 0;
+  color: var(--muted);
+  background: var(--canvas-bg);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.op-reference summary {
+  padding: 6px 9px;
+  color: var(--text);
+  font-weight: 600;
+  cursor: pointer;
+  list-style-position: inside;
+  border-radius: 7px;
+}
+
+.op-reference summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.op-reference-body {
+  padding: 7px 10px 9px;
+  border-top: 1px solid var(--border);
+}
+
+.op-reference-body .op-steps {
+  gap: 5px;
+}
+
 .op-examples-wrap,
 .op-cases-wrap {
   display: flex;

@@ -14,6 +14,9 @@ from pathlib import Path
 from vari_ai.errors import ShapeError, WireError
 from vari_ai.module import Module, registered
 from vari_ai.shape_ops import (
+    MAX_EVAL_STEPS,
+    MAX_LOCALS,
+    MAX_LOOP_LENGTH,
     ShapeOp,
     ShapeOpError,
     evaluate_shape_op,
@@ -97,24 +100,24 @@ class ParseRejectTests(ShapeOpTestCase):
         cases = [
             ("import os\ndef Bad(x):\n    return x\n", "unsupported", 1, 1),
             ("class C:\n    pass\n", "unsupported", 1, 1),
-            ("def Bad(x):\n    for i in x:\n        pass\n    return x\n", "unsupported", 2, 5),
-            ("def Bad(x):\n    if x:\n        return x\n    return x\n", "unsupported", 2, 5),
-            ("def Bad(x):\n    return len(x)\n", "unsupported", 2, 12),
+            ("def Bad(x):\n    import os\n    return x\n", "unsupported", 2, 5),
+            ("def Bad(x):\n    while len(x):\n        return x\n    return x\n", "unsupported", 2, 5),
+            ("def Bad(x):\n    for i in x:\n        pass\n    return x\n", "unsupported", 3, 9),
+            ("def Bad(x):\n    if x:\n        return x\n    return x\n", "shape", 2, 8),
+            ("def Bad(x):\n    return len(x)\n", "shape", 2, 12),
             ("def Bad(x):\n    return x.shape\n", "unsupported", 2, 12),
             ("def Bad(x):\n    return lambda: x\n", "unsupported", 2, 12),
             ("def Bad(x):\n    return 'x'\n", "unsupported", 2, 12),
-            ("def Bad(x):\n    y = x\n    return y\n", "unsupported", 2, 5),
             ("def Bad(x):\n    pass\n", "unsupported", 2, 5),
             ("def Bad(x):\n    x\n", "unsupported", 2, 5),
             ("def Bad(x):\n    return [x]\n", "unsupported", 2, 12),
             ("def Bad(x):\n    return x[::2]\n", "unsupported", 2, 16),
             ("def Bad(x):\n    return x[+1]\n", "unsupported", 2, 14),
-            ("def Bad(x):\n    return x[1 - 0]\n", "unsupported", 2, None),
             ("def Bad(x):\n    return x if x else x\n", "unsupported", 2, 12),
             ("def Bad(x):\n    return (x,)\n", "shape", 2, 13),
             ("def Bad(x):\n    return {x: 1}\n", "unsupported", 2, 12),
-            ("def Bad(x):\n    return x and y\n", "unsupported", 2, 12),
-            ("def Bad(x):\n    return y\n", "unsupported", 2, 12),
+            ("def Bad(x):\n    return x and y\n", "shape", 2, 12),
+            ("def Bad(x):\n    return y\n", "name", 2, 12),
         ]
         for source, code, line, column in cases:
             with self.subTest(source=source):
@@ -122,9 +125,10 @@ class ParseRejectTests(ShapeOpTestCase):
 
     def test_static_shape_type_errors_are_rejected_before_registration(self) -> None:
         cases = [
-            ("def Bad(x, y):\n    return x[1] + y[1]\n", "shape", 2, 12),
-            ("def Bad(x):\n    return x[0] + 1\n", "shape", 2, 12),
             ("def Bad(x):\n    return x + 1\n", "shape", 2, 12),
+            ("def Bad(x):\n    return 1 + x\n", "shape", 2, 12),
+            ("def Bad(x):\n    return x * 2\n", "shape", 2, 12),
+            ("def Bad(x):\n    return x[0] + (1,)\n", "shape", 2, 12),
             ("def Bad(x):\n    return 1\n", "shape", 2, 12),
             ("def Bad(x):\n    return ((1,),)\n", "shape", 2, 13),
             ("def Bad(x):\n    return (-1,)\n", "shape", 2, 13),
@@ -133,6 +137,7 @@ class ParseRejectTests(ShapeOpTestCase):
             ("def Bad(x):\n    return (x + (1,),)\n", "shape", 2, 13),
             ("def Bad(x):\n    return (x,)\n", "shape", 2, 13),
             ("def Bad(x):\n    return x[0][0]\n", "index", 2, 12),
+            ("def Bad(x):\n    return (True,)\n", "unsupported", 2, 13),
         ]
         for source, code, line, column in cases:
             with self.subTest(source=source):
@@ -283,6 +288,513 @@ class EvaluateTests(ShapeOpTestCase):
         with self.assertRaises(ShapeOpError) as raised:
             evaluate_shape_op(ShapeOp("Other", ("x",), KEEP), (("B",),))
         self.assertEqual(raised.exception.code, "shape")
+
+
+FLATTEN = (
+    "def Flatten(x):\n"
+    "    if len(x) <= 2:\n"
+    "        return x\n"
+    "    size = 1\n"
+    "    for dim in x[1:]:\n"
+    "        size *= dim\n"
+    "    return (x[0], size)\n"
+)
+ADD_ONE = (
+    "def AddOne(x):\n"
+    "    first = x[0]\n"
+    "    first += 1\n"
+    "    return (first, x[1])\n"
+)
+GROW = (
+    "def Grow(x):\n"
+    "    y = x\n"
+    "    y += (1,)\n"
+    "    return y\n"
+)
+ARITH = (
+    "def Arith(x):\n"
+    "    return (x[0] * 2, x[0] // 2, x[0] % 4, x[0] - 1)\n"
+)
+RANK = (
+    "def Rank(x):\n"
+    "    if len(x) == 0:\n"
+    "        return ()\n"
+    "    elif len(x) == 1:\n"
+    "        return (x[0], 1)\n"
+    "    elif len(x) == 2:\n"
+    "        return x\n"
+    "    else:\n"
+    "        return (x[0],)\n"
+)
+TOTAL = (
+    "def Total(x):\n"
+    "    size = 1\n"
+    "    for i in range(len(x)):\n"
+    "        size *= x[i]\n"
+    "    return (size,)\n"
+)
+BUCKET = (
+    "def Bucket(x):\n"
+    "    bucket = max(1, min(len(x), 3))\n"
+    "    if bucket == 1:\n"
+    "        return (1,)\n"
+    "    return (bucket,)\n"
+)
+PICK = (
+    "def Pick(x, y):\n"
+    "    if x[0] == y[0]:\n"
+    "        return x\n"
+    "    return y\n"
+)
+
+
+class ControlFlowEvaluateTests(ShapeOpTestCase):
+    def eval(self, source: str, *inputs: tuple) -> tuple:
+        return evaluate_shape_op(parse_shape_op(source, check_registry=False), inputs)
+
+    def assertCondition(
+        self, source: str, inputs: tuple, *, line: int, column: int
+    ) -> ShapeOpError:
+        op = parse_shape_op(source)
+        with self.assertRaises(ShapeOpError) as raised:
+            evaluate_shape_op(op, inputs)
+        error = raised.exception
+        self.assertEqual(error.code, "condition", error.message)
+        self.assertEqual((error.line, error.column), (line, column), error.message)
+        self.assertIn("无法证明", error.message)
+        return error
+
+    def test_flatten_multiline_example_parses_and_evaluates(self) -> None:
+        op = parse_shape_op(FLATTEN, check_registry=False)
+        self.assertEqual(op.name, "Flatten")
+        self.assertEqual(op.params, ("x",))
+        self.assertEqual(self.eval(FLATTEN, ("B", "N", "M")), ("B", "M * N"))
+        self.assertEqual(self.eval(FLATTEN, (2, 3, 4)), (2, 12))
+        self.assertEqual(self.eval(FLATTEN, ("B", "N")), ("B", "N"))
+        self.assertEqual(self.eval(FLATTEN, ("B",)), ("B",))
+
+    def test_flatten_install_infers_symbolic_output(self) -> None:
+        op = parse_shape_op(FLATTEN, check_registry=False)
+        cls = install_shape_op(op)
+        x, out = v("x", ("B", "N", "M")), v("out")
+        node = cls((x,), (out,))
+        node.infer()
+        self.assertEqual(out.shape, ("B", "M * N"))
+        self.assertEqual(
+            node.to_dict(), {"op": "Flatten", "inputs": ["x"], "outputs": ["out"]}
+        )
+        self.assertEqual(installed_shape_ops()["Flatten"], op)
+
+    def test_locals_assignment_augassign_and_dimension_arithmetic(self) -> None:
+        self.assertEqual(self.eval(ADD_ONE, ("B", "N")), ("B + 1", "N"))
+        self.assertEqual(self.eval(ADD_ONE, (2, 3)), (3, 3))
+        self.assertEqual(self.eval(GROW, ("B", "N")), ("B", "N", 1))
+        self.assertEqual(self.eval(GROW, (2, 3)), (2, 3, 1))
+        self.assertEqual(
+            self.eval(ARITH, ("B",)), ("2 * B", "B // 2", "B % 4", "B - 1")
+        )
+        self.assertEqual(self.eval(ARITH, (5,)), (10, 2, 1, 4))
+
+    def test_if_elif_else_and_early_return_cover_rank_branches(self) -> None:
+        self.assertEqual(self.eval(RANK, ()), ())
+        self.assertEqual(self.eval(RANK, ("B",)), ("B", 1))
+        self.assertEqual(self.eval(RANK, ("B", "N")), ("B", "N"))
+        self.assertEqual(self.eval(RANK, ("B", "N", "M")), ("B",))
+
+    def test_for_over_range_len_and_sliced_shape_are_bounded(self) -> None:
+        self.assertEqual(self.eval(TOTAL, ("N", "M")), ("M * N",))
+        self.assertEqual(self.eval(TOTAL, (2, 3)), (6,))
+        self.assertEqual(self.eval(TOTAL, ("B",)), ("B",))
+        self.assertEqual(self.eval(TOTAL, ()), (1,))
+
+    def test_len_range_min_max_and_boolean_conditions(self) -> None:
+        self.assertEqual(self.eval(BUCKET, ()), (1,))
+        self.assertEqual(self.eval(BUCKET, ("B",)), (1,))
+        self.assertEqual(self.eval(BUCKET, ("B", "N")), (2,))
+        self.assertEqual(self.eval(BUCKET, ("B", "N", "M")), (3,))
+        self.assertEqual(self.eval(BUCKET, ("B", "N", "M", "K")), (3,))
+        guarded = (
+            "def Guarded(x):\n"
+            "    if len(x) >= 1 and len(x) <= 2:\n"
+            "        return (1,)\n"
+            "    if len(x) == 0 or len(x) == 3:\n"
+            "        return (2,)\n"
+            "    return (3,)\n"
+        )
+        self.assertEqual(self.eval(guarded, ()), (2,))
+        self.assertEqual(self.eval(guarded, ("B",)), (1,))
+        self.assertEqual(self.eval(guarded, ("B", "N")), (1,))
+        self.assertEqual(self.eval(guarded, ("B", "N", "M")), (2,))
+        self.assertEqual(self.eval(guarded, ("B", "N", "M", "K")), (3,))
+        negated = (
+            "def Flag(x):\n"
+            "    if not (len(x) >= 2):\n"
+            "        return (1,)\n"
+            "    return (2,)\n"
+        )
+        self.assertEqual(self.eval(negated, ("B",)), (1,))
+        self.assertEqual(self.eval(negated, ("B", "N")), (2,))
+
+    def test_symbolic_conditions_require_proof_and_never_compare_strings(self) -> None:
+        self.assertEqual(self.eval(PICK, ("B",), ("B",)), ("B",))
+        self.assertEqual(self.eval(PICK, ("B", "N"), ("B", "M")), ("B", "N"))
+        self.assertEqual(self.eval(PICK, (2,), (3,)), (3,))
+        self.assertEqual(self.eval(PICK, (2, 3), (2, 4)), (2, 3))
+        self.assertCondition(PICK, (("B",), ("N",)), line=2, column=8)
+        self.assertCondition(PICK, (("B",), (2,)), line=2, column=8)
+        small = (
+            "def Small(x):\n"
+            "    if x[0] < 3:\n"
+            "        return (1,)\n"
+            "    return (2,)\n"
+        )
+        self.assertEqual(self.eval(small, (2,)), (1,))
+        self.assertEqual(self.eval(small, (3,)), (2,))
+        self.assertEqual(self.eval(small, (4,)), (2,))
+        self.assertCondition(small, (("B",),), line=2, column=8)
+        eq_expr = (
+            "def EqExpr(x):\n"
+            "    if x[0] * 2 == x[1]:\n"
+            "        return (1,)\n"
+            "    return (2,)\n"
+        )
+        self.assertEqual(self.eval(eq_expr, ("N", "2 * N")), (1,))
+        self.assertEqual(self.eval(eq_expr, (2, 4)), (1,))
+        self.assertEqual(self.eval(eq_expr, (2, 5)), (2,))
+        self.assertCondition(eq_expr, (("N", "M"),), line=2, column=8)
+        diff = (
+            "def Diff(x, y):\n"
+            "    if x[0] != y[0]:\n"
+            "        return (1,)\n"
+            "    return (2,)\n"
+        )
+        self.assertEqual(self.eval(diff, (2,), (3,)), (1,))
+        self.assertEqual(self.eval(diff, (2,), (2,)), (2,))
+        self.assertEqual(self.eval(diff, ("N",), ("N",)), (2,))
+        self.assertCondition(diff, (("B",), ("N",)), line=2, column=8)
+        min_pick = (
+            "def MinPick(x, y):\n"
+            "    return (min(x[0], y[0]),)\n"
+        )
+        self.assertEqual(self.eval(min_pick, (3,), (5,)), (3,))
+        self.assertEqual(self.eval(min_pick, (5,), (3,)), (3,))
+        self.assertCondition(min_pick, (("B",), ("N",)), line=2, column=13)
+        self.assertCondition(min_pick, (("B",), (2,)), line=2, column=13)
+        max_pick = (
+            "def MaxPick(x, y):\n"
+            "    return (max(x[0], y[0]),)\n"
+        )
+        self.assertEqual(self.eval(max_pick, (3,), (5,)), (5,))
+        self.assertEqual(self.eval(max_pick, (5,), (3,)), (5,))
+        self.assertCondition(max_pick, (("B",), ("N",)), line=2, column=13)
+
+    def test_short_circuit_only_skips_on_a_proven_left_operand(self) -> None:
+        short = (
+            "def PickShort(x):\n"
+            "    if len(x) >= 1 and x[0] == 4:\n"
+            "        return (1,)\n"
+            "    if len(x) > 3 or not (len(x) == 5):\n"
+            "        return (2,)\n"
+            "    return (x[0],)\n"
+        )
+        self.assertEqual(self.eval(short, (4,)), (1,))
+        self.assertEqual(self.eval(short, (5,)), (2,))
+        self.assertEqual(self.eval(short, (2, 3, 4, 5)), (2,))
+        self.assertEqual(self.eval(short, ()), (2,))
+        self.assertEqual(self.eval(short, (7,)), (2,))
+        self.assertCondition(short, (("B",),), line=2, column=24)
+        guard = (
+            "def GuardAnd(x, y):\n"
+            "    if x[0] == y[0] and len(x) == 2:\n"
+            "        return (1,)\n"
+            "    return (2,)\n"
+        )
+        self.assertEqual(self.eval(guard, (2, 3), (2, 4)), (1,))
+        self.assertEqual(self.eval(guard, (2,), (2,)), (2,))
+        self.assertEqual(self.eval(guard, ("B",), ("B",)), (2,))
+        self.assertCondition(guard, (("B",), ("N",)), line=2, column=8)
+
+    def test_for_over_shape_and_three_argument_range(self) -> None:
+        every = (
+            "def EveryOther(x):\n"
+            "    size = 1\n"
+            "    for i in range(1, len(x), 2):\n"
+            "        size *= x[i]\n"
+            "    return (size,)\n"
+        )
+        self.assertEqual(self.eval(every, (2, 3, 4, 5)), (15,))
+        self.assertEqual(self.eval(every, (2, 3, 4)), (3,))
+        self.assertEqual(self.eval(every, (2,)), (1,))
+        product = (
+            "def Product(x):\n"
+            "    size = 1\n"
+            "    for dim in x:\n"
+            "        size *= dim\n"
+            "    return (size,)\n"
+        )
+        self.assertEqual(self.eval(product, (2, 3, 4)), (24,))
+        self.assertEqual(self.eval(product, ("N", "M")), ("M * N",))
+        self.assertEqual(self.eval(product, ()), (1,))
+
+    def test_both_branch_locals_merge_and_loop_assignments_persist(self) -> None:
+        capped = (
+            "def MaybeCap(x):\n"
+            "    if len(x) > 2:\n"
+            "        last = x[2]\n"
+            "    else:\n"
+            "        last = 1\n"
+            "    return (last,)\n"
+        )
+        self.assertEqual(self.eval(capped, (2, 3, 4)), (4,))
+        self.assertEqual(self.eval(capped, (2, 3)), (1,))
+        self.assertEqual(self.eval(capped, ("B", "N", "M")), ("M",))
+        counted = (
+            "def CountNonOne(x):\n"
+            "    count = 0\n"
+            "    for dim in x:\n"
+            "        if dim > 1:\n"
+            "            count += 1\n"
+            "    return (count,)\n"
+        )
+        self.assertEqual(self.eval(counted, (1, 3, 1, 5)), (2,))
+        self.assertEqual(self.eval(counted, (1, 1)), (0,))
+        self.assertEqual(self.eval(counted, ()), (0,))
+
+
+class ControlFlowStaticTests(ShapeOpTestCase):
+    def test_all_branches_and_loop_paths_are_statically_validated(self) -> None:
+        cases = [
+            (
+                "def Bad(x):\n    if True:\n        return x\n    else:\n        return foo(x)\n",
+                "unsupported", 5, 16,
+            ),
+            (
+                "def Bad(x):\n    if len(x) > 1:\n        return x\n",
+                "shape", 2, 5,
+            ),
+            (
+                "def Bad(x):\n    if len(x) > 1:\n        return x\n    else:\n        size = 1\n",
+                "shape", 2, 5,
+            ),
+            (
+                "def Bad(x):\n    for d in x:\n        size = d\n    return (d,)\n",
+                "name", 4, 13,
+            ),
+            (
+                "def Bad(x):\n    for d in x:\n        size = d\n    return (size,)\n",
+                "name", 4, 13,
+            ),
+            (
+                "def Bad(x):\n    if len(x) > 1:\n        y = x\n    return y\n",
+                "name", 4, 12,
+            ),
+            (
+                "def Bad(x):\n    y = y + 1\n    return x\n",
+                "name", 2, 9,
+            ),
+            (
+                "def Bad(x):\n    return (x[x[0]],)\n",
+                "index", 2, 15,
+            ),
+            (
+                "def Bad(x):\n    return x[:x[0]]\n",
+                "index", 2, 15,
+            ),
+            (
+                "def Bad(x):\n    for i in range(x[0]):\n        size = i\n    return (1,)\n",
+                "index", 2, 20,
+            ),
+            (
+                "def Bad(x):\n    x = x\n    return x\n",
+                "unsupported", 2, 5,
+            ),
+            (
+                "def Bad(x, y):\n    x += y\n    return x\n",
+                "unsupported", 2, 5,
+            ),
+            (
+                "def Bad(x, y):\n    x -= y\n    return x\n",
+                "unsupported", 2, 5,
+            ),
+            (
+                "def Bad(x):\n    y, z = x[0], x[0]\n    return x\n",
+                "unsupported", 2, 5,
+            ),
+            (
+                "def Bad(x):\n    x[0] = 1\n    return x\n",
+                "unsupported", 2, 5,
+            ),
+            (
+                "def Bad(x):\n    y = range(3)\n    return x\n",
+                "unsupported", 2, 9,
+            ),
+            (
+                "def Bad(x):\n    return foo(x)\n",
+                "unsupported", 2, 12,
+            ),
+            (
+                "def Bad(x):\n    for a, b in x:\n        return x\n    return x\n",
+                "unsupported", 2, 9,
+            ),
+            (
+                "def Bad(x):\n    for d in x:\n        break\n    return x\n",
+                "unsupported", 3, 9,
+            ),
+            (
+                "def Bad(x):\n    for d in x:\n        continue\n    return x\n",
+                "unsupported", 3, 9,
+            ),
+            (
+                "def Bad(x):\n    for d in x:\n        return x\n    else:\n        return x\n",
+                "unsupported", 2, 5,
+            ),
+            (
+                "def Bad(x):\n    if 1 < len(x) < 3:\n        return x\n    return x\n",
+                "unsupported", 2, 8,
+            ),
+            (
+                "def Bad(x):\n    if len(x):\n        return x\n    return x\n",
+                "shape", 2, 8,
+            ),
+            (
+                "def Bad(x):\n    for i in range(1, 5, 0):\n        size = i\n    return (1,)\n",
+                "shape", 2, 26,
+            ),
+            (
+                "def Bad(x):\n    for i in range(1, 2, 3, 4):\n        size = i\n    return (1,)\n",
+                "arity", 2, 14,
+            ),
+            (
+                "def Bad(x):\n    if True:\n        return x\n    else:\n        return x\n    return x\n",
+                "unsupported", 6, 5,
+            ),
+        ]
+        for source, code, line, column in cases:
+            with self.subTest(source=source):
+                self.assertOpError(source, code, line=line, column=column)
+
+    def test_evaluation_and_size_limits_are_located(self) -> None:
+        self.assertEqual(MAX_EVAL_STEPS, 10_000)
+        self.assertEqual(MAX_LOOP_LENGTH, 64)
+        self.assertEqual(MAX_LOCALS, 16)
+        eval = lambda source, *inputs: evaluate_shape_op(
+            parse_shape_op(source, check_registry=False), inputs
+        )
+        range_65 = (
+            "def Bad(x):\n"
+            "    total = 0\n"
+            "    for i in range(65):\n"
+            "        total += 1\n"
+            "    return (total,)\n"
+        )
+        with self.assertRaises(ShapeOpError) as raised:
+            eval(range_65, ("B",))
+        error = raised.exception
+        self.assertEqual(error.code, "limit", error.message)
+        self.assertEqual((error.line, error.column), (3, 5), error.message)
+        self.assertIn("64", error.message)
+        range_len = (
+            "def Bad(x):\n"
+            "    total = 0\n"
+            "    for i in range(len(x) * 100):\n"
+            "        total += 1\n"
+            "    return (total,)\n"
+        )
+        with self.assertRaises(ShapeOpError) as raised:
+            eval(range_len, ("B", "N", "M"))
+        error = raised.exception
+        self.assertEqual(error.code, "limit", error.message)
+        self.assertEqual((error.line, error.column), (3, 5), error.message)
+        nested = (
+            "def Bad(x):\n"
+            "    total = 0\n"
+            "    for i in range(64):\n"
+            "        for j in range(64):\n"
+            "            total += 1\n"
+            "    return (total,)\n"
+        )
+        with self.assertRaises(ShapeOpError) as raised:
+            eval(nested, ("B",))
+        error = raised.exception
+        self.assertEqual(error.code, "limit", error.message)
+        self.assertIsNotNone(error.line, error.message)
+        self.assertIsNotNone(error.column, error.message)
+        self.assertIn("步数", error.message)
+        big = (
+            "def Bad(x):\n"
+            "    size = 1000000\n"
+            "    size *= 1000000\n"
+            "    return (x[0], size)\n"
+        )
+        with self.assertRaises(ShapeOpError) as raised:
+            eval(big, ("B",))
+        error = raised.exception
+        self.assertEqual(error.code, "limit", error.message)
+        self.assertEqual((error.line, error.column), (3, 5), error.message)
+        overflow = (
+            "def Bad(x):\n"
+            "    size = 1000000\n"
+            "    size += 1\n"
+            "    return (size,)\n"
+        )
+        with self.assertRaises(ShapeOpError) as raised:
+            eval(overflow, ("B",))
+        error = raised.exception
+        self.assertEqual(error.code, "limit", error.message)
+        self.assertEqual((error.line, error.column), (3, 5), error.message)
+        growing = (
+            "def Bad(x):\n"
+            "    size = x[0]\n"
+            "    for d in x[1:]:\n"
+            "        size *= size\n"
+            "    return (size,)\n"
+        )
+        with self.assertRaises(ShapeOpError) as raised:
+            eval(growing, tuple(f"B{i}" for i in range(12)))
+        error = raised.exception
+        self.assertEqual(error.code, "limit", error.message)
+        self.assertEqual((error.line, error.column), (4, 9), error.message)
+        lines = ["def ManyLocals(x):"] + [
+            f"    v{i} = 1" for i in range(1, 18)
+        ] + ["    return x"]
+        error = self.assertOpError("\n".join(lines) + "\n", "limit", line=18, column=5)
+        self.assertIn(str(MAX_LOCALS), error.message)
+        allowed = ["def ManyLocals(x):"] + [
+            f"    v{i} = 1" for i in range(1, 17)
+        ] + ["    return x"]
+        parse_shape_op("\n".join(allowed) + "\n")
+        out_of_range = (
+            "def Bad(x):\n"
+            "    for i in range(1, 5):\n"
+            "        return (x[i],)\n"
+            "    return x\n"
+        )
+        with self.assertRaises(ShapeOpError) as raised:
+            eval(out_of_range, ("B",))
+        error = raised.exception
+        self.assertEqual(error.code, "index", error.message)
+        self.assertEqual((error.line, error.column), (3, 17), error.message)
+        self.assertIn("越界", error.message)
+        div_zero = (
+            "def Bad(x):\n"
+            "    return (x[0] // 0,)\n"
+        )
+        with self.assertRaises(ShapeOpError) as raised:
+            eval(div_zero, ("B",))
+        error = raised.exception
+        self.assertEqual(error.code, "shape", error.message)
+        self.assertEqual((error.line, error.column), (2, 13), error.message)
+        self.assertIn("零", error.message)
+        mod_zero = (
+            "def Bad(x):\n"
+            "    return (x[0] % 0,)\n"
+        )
+        with self.assertRaises(ShapeOpError) as raised:
+            eval(mod_zero, ("B",))
+        error = raised.exception
+        self.assertEqual(error.code, "shape", error.message)
+        self.assertEqual((error.line, error.column), (2, 13), error.message)
+        self.assertIn("零", error.message)
 
 
 class ShapeInputTests(ShapeOpTestCase):

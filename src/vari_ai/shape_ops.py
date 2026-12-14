@@ -6,17 +6,22 @@ The web editor lets a user declare a new operator with one tiny function::
         return x[:-1]
 
 That is a shape declaration, not general Python.  This module parses the text
-with ast.parse only, checks a strict whitelist of expression forms and their
-static types, and then interprets the small AST as data: parameter names stand
-for input shape tuples, integers for dimensions, subscripts and slices for
-selecting dimensions, tuples for literal shapes, and + for concatenating two
-shape tuples.  Source text is never run, compiled, imported or passed to any
-interpreter, and no third-party dependency is involved.
+with ast.parse only, checks a strict whitelist of statements and expressions
+and their static types, and then interprets the small AST as data: parameter
+names and locals stand for input shape tuples, dimension expressions or
+booleans, subscripts and slices select dimensions, tuples build shapes, + and
++= concatenate shape tuples, and bounded if/for/early-return control flow
+chooses between checked branches.  Source text is never run, compiled,
+imported or passed to any interpreter, and no third-party dependency is
+involved.
 
-Limits are deliberately small (source size, lines, AST nodes, parameter count,
-tuple size, literal size and rank) so a shape declaration stays a declaration.
-Every rejection carries a stable code and, when the source itself is at fault,
-a 1-based line and column.
+Conditions are only decided when they can be proven: both sides are concrete
+integers, or two canonical dimension expressions are structurally equal (for
+== / !=).  An unknown symbolic comparison raises a located "condition" error
+instead of comparing strings or picking a branch.  Loops, steps, locals,
+integers and symbolic expression growth are bounded so a declaration stays a
+declaration.  Every rejection carries a stable code and, when the source
+itself is at fault, a 1-based line and column.
 """
 
 from __future__ import annotations
@@ -39,6 +44,9 @@ MAX_OP_NAME = 32
 MAX_TUPLE_ITEMS = 64
 MAX_DIM_LITERAL = 1_000_000
 MAX_RANK = 64
+MAX_EVAL_STEPS = 10_000
+MAX_LOOP_LENGTH = 64
+MAX_LOCALS = 16
 
 _DEF_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
 _DEF_LABELS = {
@@ -91,8 +99,10 @@ class ShapeOpError(Exception):
     """One rejected shape op, with a stable code and optional location.
 
     code is one of syntax, unsupported, limit, name, arity, index, shape,
-    input or op-exists.  line and column are 1-based when the source is at
-    fault.  path names a non-source location such as 输入 1.
+    condition, input or op-exists.  line and column are 1-based when the
+    source is at fault.  condition marks a comparison or min/max over
+    symbolic dimensions that cannot be proven.  path names a non-source
+    location such as 输入 1.
     """
 
     def __init__(
@@ -320,73 +330,544 @@ def _parse_function(node: ast.FunctionDef, source: str) -> ShapeOp:
         )
 
     body = node.body
-    if len(body) != 1 or not isinstance(body[0], ast.Return):
-        for statement in body:
-            if not isinstance(statement, ast.Return):
-                raise _node_error(
-                    "unsupported",
-                    f"函数体只允许一条 return，收到 {_label(statement)}",
-                    statement,
-                )
-        raise _node_error(
-            "unsupported", "函数体只允许一条 return", body[1]
-        )
-    ret = body[0]
-    if ret.value is None:
-        raise _node_error("shape", "函数必须返回一个形状元组", ret)
     checker = _StaticChecker(params)
-    result_type = checker.check(ret.value)
-    if result_type != "shape":
-        raise _node_error(
-            "shape",
-            "return 必须返回一个形状元组（不能返回单个维度或字面量）",
-            ret.value,
-        )
+    checker.check_function(body)
     return ShapeOp(name=name, params=tuple(params), source=source)
 
 
-class _StaticChecker:
-    """Type-check the whitelisted expression grammar without evaluating it.
+_NUMERIC_TYPES = ("dim", "int")
+_BUILTIN_NAMES = frozenset({"len", "range", "min", "max"})
 
-    Every expression has type shape (a tuple of dimensions) or dim (a single
-    dimension).  Subscripts check their base and bounds; + requires two shape
-    tuples; a return value must be a shape tuple.  Constants are only positive
-    integers and only appear as shape items or as slice/index bounds, which
-    the dedicated helpers validate.
+
+class _StaticChecker:
+    """Type-check the whitelisted control-flow grammar without evaluating it.
+
+    Every expression has a static type: shape (a tuple of dimensions), dim (a
+    dimension, possibly symbolic), int (a dimension proven to be a concrete
+    integer: literals, len, loop indices and arithmetic over them) or bool
+    (conditions).  All branches and loop bodies are checked, every path must
+    return a shape, and every local must be definitely assigned before it is
+    read.  Each expression node is annotated with its static type so the
+    evaluator can enforce integer/dimension bounds after arithmetic.
     """
 
     def __init__(self, params: Sequence[str]) -> None:
-        self._params = frozenset(params)
+        self._params = tuple(params)
+        self._param_set = frozenset(params)
+        self._locals: set[str] = set()
+        self._maybe: set[str] = set()
+        self._retired: set[str] = set()
 
-    def check(self, node: ast.AST) -> str:
-        if isinstance(node, ast.Name):
-            if node.id not in self._params:
+    # -- statements and control flow ------------------------------------
+
+    def check_function(self, body: Sequence[ast.stmt]) -> None:
+        env = {name: "shape" for name in self._params}
+        terminated, _ = self._check_block(body, env)
+        if not terminated:
+            raise _node_error(
+                "shape",
+                "所有分支都必须返回一个形状元组（存在未返回的路径）",
+                body[-1],
+            )
+
+    def _check_block(
+        self, statements: Sequence[ast.stmt], env: dict[str, str]
+    ) -> tuple[bool, dict[str, str]]:
+        for index, statement in enumerate(statements):
+            terminated, env = self._check_statement(statement, env)
+            if terminated:
+                if index + 1 < len(statements):
+                    raise _node_error(
+                        "unsupported",
+                        "return 后的语句不可达",
+                        statements[index + 1],
+                    )
+                return True, env
+        return False, env
+
+    def _check_statement(
+        self, node: ast.stmt, env: dict[str, str]
+    ) -> tuple[bool, dict[str, str]]:
+        if isinstance(node, ast.Assign):
+            if len(node.targets) != 1:
+                raise _node_error(
+                    "unsupported", "一次只能给一个局部变量赋值", node.targets[1]
+                )
+            target = node.targets[0]
+            if not isinstance(target, ast.Name):
                 raise _node_error(
                     "unsupported",
-                    f"只允许引用形参，未知名称: {node.id}",
-                    node,
+                    "只允许给普通局部变量赋值（不支持元组解包、下标或属性赋值）",
+                    target,
                 )
-            return "shape"
+            value_type = self._check_expr(node.value, env)
+            new_env = dict(env)
+            self._bind_local(target, value_type, new_env)
+            return False, new_env
+        if isinstance(node, ast.AugAssign):
+            return False, self._check_augassign(node, env)
+        if isinstance(node, ast.Return):
+            if node.value is None:
+                raise _node_error("shape", "函数必须返回一个形状元组", node)
+            value_type = self._check_expr(node.value, env)
+            if value_type != "shape":
+                raise _node_error(
+                    "shape",
+                    "return 必须返回一个形状元组（不能返回单个维度或字面量）",
+                    node.value,
+                )
+            node._vari_type = "shape"
+            return True, env
+        if isinstance(node, ast.If):
+            return self._check_if(node, env)
+        if isinstance(node, ast.For):
+            return self._check_for(node, env)
+        raise _node_error(
+            "unsupported", f"不支持的语句: {_label(node)}", node
+        )
+
+    def _bind_local(
+        self, target: ast.Name, typ: str, env: dict[str, str]
+    ) -> None:
+        name = target.id
+        if name in self._param_set:
+            raise _node_error("unsupported", f"不能给形参赋值: {name}", target)
+        if name in _BUILTIN_NAMES:
+            raise _node_error("unsupported", f"不能给内建名赋值: {name}", target)
+        if name not in env and name not in self._locals:
+            if len(self._locals) >= MAX_LOCALS:
+                raise _node_error(
+                    "limit", f"局部变量过多（上限 {MAX_LOCALS} 个）", target
+                )
+            self._locals.add(name)
+        env[name] = typ
+        self._retired.discard(name)
+        self._maybe.discard(name)
+
+    def _check_augassign(
+        self, node: ast.AugAssign, env: dict[str, str]
+    ) -> dict[str, str]:
+        target = node.target
+        if not isinstance(target, ast.Name):
+            raise _node_error(
+                "unsupported",
+                "增量赋值只允许普通局部变量（不支持下标或属性赋值）",
+                target,
+            )
+        name = target.id
+        if name in self._param_set:
+            raise _node_error("unsupported", f"不能给形参赋值: {name}", target)
+        if name in _BUILTIN_NAMES:
+            raise _node_error("unsupported", f"不能给内建名赋值: {name}", target)
+        if not isinstance(node.op, (ast.Add, ast.Mult)):
+            raise _node_error(
+                "unsupported",
+                f"只支持 += 和 *=，收到 {type(node.op).__name__}",
+                node,
+            )
+        current = self._lookup(target, env)
+        value_type = self._check_expr(node.value, env)
+        result = self._binary_result(node.op, current, value_type, node)
+        node._vari_type = result
+        new_env = dict(env)
+        new_env[name] = result
+        return new_env
+
+    def _check_if(
+        self, node: ast.If, env: dict[str, str]
+    ) -> tuple[bool, dict[str, str]]:
+        test_type = self._check_expr(node.test, env)
+        if test_type != "bool":
+            raise _node_error(
+                "shape",
+                "if 条件必须是 bool（不支持把整数或形状当真值）",
+                node.test,
+            )
+        then_term, then_env = self._check_block(node.body, dict(env))
+        if node.orelse:
+            else_term, else_env = self._check_block(node.orelse, dict(env))
+        else:
+            else_term, else_env = False, dict(env)
+        if then_term and else_term:
+            return True, dict(env)
+        if then_term:
+            reachable = dict(else_env)
+        elif else_term:
+            reachable = dict(then_env)
+        else:
+            reachable = {}
+            for name in sorted(set(then_env) | set(else_env)):
+                if name in then_env and name in else_env:
+                    reachable[name] = self._merge_types(
+                        then_env[name], else_env[name], node, name
+                    )
+        for name in set(then_env) | set(else_env):
+            if name not in reachable:
+                self._maybe.add(name)
+        return False, reachable
+
+    def _check_for(
+        self, node: ast.For, env: dict[str, str]
+    ) -> tuple[bool, dict[str, str]]:
+        if node.orelse:
+            raise _node_error("unsupported", "不支持 for-else", node)
+        target = node.target
+        if not isinstance(target, ast.Name):
+            raise _node_error(
+                "unsupported",
+                "for 循环变量只允许单个名称（不支持元组解包）",
+                target,
+            )
+        if (
+            isinstance(node.iter, ast.Call)
+            and isinstance(node.iter.func, ast.Name)
+            and node.iter.func.id == "range"
+        ):
+            self._check_range_call(node.iter, env)
+            loop_type = "int"
+        else:
+            iter_type = self._check_expr(node.iter, env)
+            if iter_type != "shape":
+                raise _node_error(
+                    "shape", "for 只能迭代形状元组或 range(...)", node.iter
+                )
+            loop_type = "dim"
+        name = target.id
+        if name in self._param_set:
+            raise _node_error("unsupported", f"不能给形参赋值: {name}", target)
+        if name in _BUILTIN_NAMES:
+            raise _node_error("unsupported", f"不能给内建名赋值: {name}", target)
+        if name not in env and name not in self._locals:
+            if len(self._locals) >= MAX_LOCALS:
+                raise _node_error(
+                    "limit", f"局部变量过多（上限 {MAX_LOCALS} 个）", target
+                )
+            self._locals.add(name)
+        body_env = dict(env)
+        body_env[name] = loop_type
+        self._maybe.discard(name)
+        self._retired.discard(name)
+        _, end_env = self._check_block(node.body, body_env)
+        reachable = dict(env)
+        for key, typ in env.items():
+            if key != name and key in end_env and end_env[key] != typ:
+                reachable[key] = self._merge_types(typ, end_env[key], node, key)
+        for key in end_env:
+            if key not in env and key != name:
+                self._maybe.add(key)
+        reachable.pop(name, None)
+        self._retired.add(name)
+        self._maybe.discard(name)
+        return False, reachable
+
+    def _merge_types(
+        self, left: str, right: str, node: ast.AST, name: str
+    ) -> str:
+        if left == right:
+            return left
+        if left in _NUMERIC_TYPES and right in _NUMERIC_TYPES:
+            return "int" if left == "int" and right == "int" else "dim"
+        raise _node_error(
+            "shape",
+            f"控制流汇合处局部变量 {name} 的类型不一致（{left} / {right}）",
+            node,
+        )
+
+    def _lookup(self, node: ast.Name, env: Mapping[str, str]) -> str:
+        name = node.id
+        if name in env:
+            return env[name]
+        if name in self._retired:
+            raise _node_error("name", f"循环变量只能在循环内使用: {name}", node)
+        if name in self._maybe:
+            raise _node_error(
+                "name", f"局部变量必须在所有路径上先赋值: {name}", node
+            )
+        raise _node_error("name", f"未知名称（或尚未赋值）: {name}", node)
+
+    # -- expressions -----------------------------------------------------
+
+    def _check_expr(self, node: ast.AST, env: Mapping[str, str]) -> str:
+        if isinstance(node, ast.Name):
+            typ = self._lookup(node, env)
+            node._vari_type = typ
+            return typ
         if isinstance(node, ast.Constant):
-            self._check_dim_value(node)
-            return "dim"
+            value = node.value
+            if isinstance(value, bool):
+                node._vari_type = "bool"
+                return "bool"
+            if isinstance(value, int):
+                if abs(value) > MAX_DIM_LITERAL:
+                    raise _node_error(
+                        "limit", f"整数字面量不能超过 {MAX_DIM_LITERAL}", node
+                    )
+                node._vari_type = "int"
+                return "int"
+            raise _node_error("unsupported", "只支持整数或布尔字面量", node)
         if isinstance(node, ast.Tuple):
             if len(node.elts) > MAX_TUPLE_ITEMS:
                 raise _node_error(
-                    "limit",
-                    f"形状元组最多 {MAX_TUPLE_ITEMS} 项",
-                    node,
+                    "limit", f"形状元组最多 {MAX_TUPLE_ITEMS} 项", node
                 )
             for element in node.elts:
-                self._check_dim_element(element)
+                self._check_dim_element(element, env)
+            node._vari_type = "shape"
             return "shape"
         if isinstance(node, ast.Subscript):
-            return self._check_subscript(node)
+            typ = self._check_subscript(node, env)
+            node._vari_type = typ
+            return typ
         if isinstance(node, ast.BinOp):
-            return self._check_binop(node)
+            return self._check_binop(node, env)
+        if isinstance(node, ast.UnaryOp):
+            if isinstance(node.op, ast.Not):
+                operand = self._check_expr(node.operand, env)
+                if operand != "bool":
+                    raise _node_error(
+                        "shape", "not 的操作数必须是 bool", node.operand
+                    )
+                node._vari_type = "bool"
+                return "bool"
+            raise _node_error(
+                "unsupported", "一元负号只能用于下标、切片或 range 边界", node
+            )
+        if isinstance(node, ast.BoolOp):
+            if not isinstance(node.op, (ast.And, ast.Or)):
+                raise _node_error(
+                    "unsupported",
+                    f"不支持的逻辑运算符: {type(node.op).__name__}",
+                    node,
+                )
+            for value in node.values:
+                typ = self._check_expr(value, env)
+                if typ != "bool":
+                    raise _node_error(
+                        "shape", "and/or 的操作数必须是 bool", value
+                    )
+            node._vari_type = "bool"
+            return "bool"
+        if isinstance(node, ast.Compare):
+            return self._check_compare(node, env)
+        if isinstance(node, ast.Call):
+            typ = self._check_call(node, env)
+            node._vari_type = typ
+            return typ
         raise _node_error(
             "unsupported", f"不支持的语法: {_label(node)}", node
         )
+
+    def _check_binop(self, node: ast.BinOp, env: Mapping[str, str]) -> str:
+        left = self._check_expr(node.left, env)
+        right = self._check_expr(node.right, env)
+        result = self._binary_result(node.op, left, right, node)
+        node._vari_type = result
+        return result
+
+    def _binary_result(
+        self, op: ast.operator, left: str, right: str, node: ast.AST
+    ) -> str:
+        numeric = left in _NUMERIC_TYPES and right in _NUMERIC_TYPES
+        if isinstance(op, ast.Add):
+            if left == "shape" and right == "shape":
+                return "shape"
+            if numeric:
+                return "int" if left == "int" and right == "int" else "dim"
+            raise _node_error(
+                "shape", "+ 只能拼接两个形状元组，或对两个维度/整数相加", node
+            )
+        if isinstance(op, ast.Mult):
+            if numeric:
+                return "int" if left == "int" and right == "int" else "dim"
+            raise _node_error(
+                "shape", "* 只能用于维度/整数（shape 不支持乘法）", node
+            )
+        if isinstance(op, (ast.Sub, ast.FloorDiv, ast.Mod)):
+            if numeric:
+                return "int" if left == "int" and right == "int" else "dim"
+            raise _node_error(
+                "shape",
+                f"运算符 {type(op).__name__} 只能用于维度/整数（shape 不支持）",
+                node,
+            )
+        raise _node_error(
+            "unsupported", f"不支持的运算符: {type(op).__name__}", node
+        )
+
+    def _check_compare(self, node: ast.Compare, env: Mapping[str, str]) -> str:
+        if len(node.ops) != 1 or len(node.comparators) != 1:
+            raise _node_error(
+                "unsupported", "不支持链式比较，一次只比较两个值", node
+            )
+        if not isinstance(
+            node.ops[0],
+            (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE),
+        ):
+            raise _node_error(
+                "unsupported",
+                f"不支持比较运算符: {type(node.ops[0]).__name__}",
+                node,
+            )
+        left = self._check_expr(node.left, env)
+        right = self._check_expr(node.comparators[0], env)
+        if left not in _NUMERIC_TYPES or right not in _NUMERIC_TYPES:
+            raise _node_error(
+                "shape", "比较只支持维度或整数（bool 与 shape 不能比较）", node
+            )
+        node._vari_type = "bool"
+        return "bool"
+
+    def _check_call(self, node: ast.Call, env: Mapping[str, str]) -> str:
+        func = node.func
+        if not isinstance(func, ast.Name):
+            raise _node_error("unsupported", "不支持方法或属性调用", node)
+        if node.keywords or any(isinstance(arg, ast.Starred) for arg in node.args):
+            raise _node_error(
+                "unsupported", "函数调用不支持关键字或 * 展开参数", node
+            )
+        name = func.id
+        if name == "range":
+            raise _node_error(
+                "unsupported", "range 只能直接作为 for 的迭代对象", node
+            )
+        if name == "len":
+            if len(node.args) != 1:
+                raise _node_error("arity", "len 需要 1 个形状参数", node)
+            arg = self._check_expr(node.args[0], env)
+            if arg != "shape":
+                raise _node_error("shape", "len 只接受形状元组", node.args[0])
+            return "int"
+        if name in ("min", "max"):
+            if not 2 <= len(node.args) <= 8:
+                raise _node_error("arity", f"{name} 需要 2–8 个维度参数", node)
+            types = []
+            for arg in node.args:
+                typ = self._check_expr(arg, env)
+                if typ not in _NUMERIC_TYPES:
+                    raise _node_error(
+                        "shape", f"{name} 的参数必须是维度或整数", arg
+                    )
+                types.append(typ)
+            return "int" if all(typ == "int" for typ in types) else "dim"
+        raise _node_error("unsupported", f"不支持的函数调用: {name}", node)
+
+    def _check_subscript(
+        self, node: ast.Subscript, env: Mapping[str, str]
+    ) -> str:
+        base = self._check_expr(node.value, env)
+        if base != "shape":
+            raise _node_error(
+                "index", "只有形状元组可以下标；维度不能再次下标", node.value
+            )
+        part = node.slice
+        if isinstance(part, ast.Slice):
+            if part.step is not None:
+                raise _node_error("unsupported", "切片不支持步长", part.step)
+            if part.lower is not None:
+                self._check_index_expr(part.lower, env, "切片边界")
+            if part.upper is not None:
+                self._check_index_expr(part.upper, env, "切片边界")
+            return "shape"
+        self._check_index_expr(part, env, "下标")
+        return "dim"
+
+    def _check_index_expr(
+        self, node: ast.AST, env: Mapping[str, str], what: str
+    ) -> None:
+        if isinstance(node, ast.Constant):
+            if type(node.value) is not int:
+                raise _node_error("unsupported", f"{what}只允许整数", node)
+            if abs(node.value) > MAX_DIM_LITERAL:
+                raise _node_error(
+                    "limit", f"{what}绝对值不能超过 {MAX_DIM_LITERAL}", node
+                )
+            node._vari_type = "int"
+            return
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            operand = node.operand
+            if isinstance(operand, ast.Constant) and type(operand.value) is int:
+                if abs(operand.value) > MAX_DIM_LITERAL:
+                    raise _node_error(
+                        "limit",
+                        f"{what}绝对值不能超过 {MAX_DIM_LITERAL}",
+                        node,
+                    )
+                operand._vari_type = "int"
+                node._vari_type = "int"
+                return
+            raise _node_error("unsupported", f"负{what}只允许 -整数", node)
+        typ = self._check_expr(node, env)
+        if typ != "int":
+            raise _node_error(
+                "index",
+                f"{what}必须是整数（来自 len、循环索引或整数字面量），不能是符号维度",
+                node,
+            )
+
+    def _check_range_call(self, call: ast.Call, env: Mapping[str, str]) -> None:
+        if call.keywords or any(isinstance(arg, ast.Starred) for arg in call.args):
+            raise _node_error("unsupported", "range 只接受 1–3 个位置参数", call)
+        if not 1 <= len(call.args) <= 3:
+            raise _node_error("arity", "range 需要 1–3 个整数参数", call)
+        for arg in call.args:
+            self._check_range_arg(arg, env)
+        if len(call.args) == 3:
+            step = call.args[2]
+            if (
+                isinstance(step, ast.Constant)
+                and type(step.value) is int
+                and step.value == 0
+            ):
+                raise _node_error("shape", "range 的步长不能为 0", step)
+        call._vari_type = "range"
+
+    def _check_range_arg(self, node: ast.AST, env: Mapping[str, str]) -> None:
+        if isinstance(node, ast.Constant):
+            if type(node.value) is not int:
+                raise _node_error("unsupported", "range 的参数只允许整数", node)
+            if abs(node.value) > MAX_DIM_LITERAL:
+                raise _node_error(
+                    "limit", f"range 参数绝对值不能超过 {MAX_DIM_LITERAL}", node
+                )
+            node._vari_type = "int"
+            return
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            operand = node.operand
+            if isinstance(operand, ast.Constant) and type(operand.value) is int:
+                if abs(operand.value) > MAX_DIM_LITERAL:
+                    raise _node_error(
+                        "limit",
+                        f"range 参数绝对值不能超过 {MAX_DIM_LITERAL}",
+                        node,
+                    )
+                operand._vari_type = "int"
+                node._vari_type = "int"
+                return
+            raise _node_error("unsupported", "range 的负参数只允许 -整数", node)
+        typ = self._check_expr(node, env)
+        if typ != "int":
+            raise _node_error(
+                "index",
+                "range 的参数必须是整数（来自 len、循环索引或整数字面量），不能是符号维度",
+                node,
+            )
+
+    def _check_dim_element(self, node: ast.AST, env: Mapping[str, str]) -> None:
+        if isinstance(node, ast.Constant):
+            self._check_dim_value(node)
+            node._vari_type = "int"
+            return
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            raise _node_error(
+                "shape", "负整数只能用作下标、切片或 range 边界", node
+            )
+        if isinstance(node, ast.Tuple):
+            raise _node_error("shape", "不支持嵌套元组", node)
+        typ = self._check_expr(node, env)
+        if typ not in _NUMERIC_TYPES:
+            raise _node_error(
+                "shape", "元组元素必须是单个维度（shape 不能嵌套）", node
+            )
 
     def _check_dim_value(self, node: ast.Constant) -> int:
         value = node.value
@@ -407,128 +888,6 @@ class _StaticChecker:
                 node,
             )
         return value
-
-    def _check_dim_element(self, node: ast.AST) -> None:
-        if isinstance(node, ast.Constant):
-            self._check_dim_value(node)
-            return
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-            raise _node_error(
-                "shape", "负整数只能用作下标或切片边界", node
-            )
-        if isinstance(node, ast.Subscript):
-            result = self._check_subscript(node)
-            if result != "dim":
-                raise _node_error(
-                    "shape", "元组元素不能是切片（会产生嵌套形状）", node
-                )
-            return
-        if isinstance(node, ast.Tuple):
-            raise _node_error("shape", "不支持嵌套元组", node)
-        if isinstance(node, ast.BinOp):
-            raise _node_error(
-                "shape", "元组元素必须是单个维度，不能拼接形状", node
-            )
-        if isinstance(node, ast.Name):
-            raise _node_error(
-                "shape", "元组元素必须是单个维度，不能直接放入形状元组", node
-            )
-        raise _node_error(
-            "unsupported", f"不支持的元组元素: {_label(node)}", node
-        )
-
-    def _check_subscript(self, node: ast.Subscript) -> str:
-        base = self.check(node.value)
-        if base != "shape":
-            raise _node_error(
-                "index", "只有形状元组可以下标；维度不能再次下标", node.value
-            )
-        part = node.slice
-        if isinstance(part, ast.Slice):
-            if part.step is not None:
-                raise _node_error("unsupported", "切片不支持步长", part.step)
-            if part.lower is not None:
-                self._check_bound(part.lower)
-            if part.upper is not None:
-                self._check_bound(part.upper)
-            return "shape"
-        self._check_index(part)
-        return "dim"
-
-    def _check_index(self, node: ast.AST) -> None:
-        if isinstance(node, ast.Constant):
-            value = node.value
-            if isinstance(value, bool) or not isinstance(value, int):
-                raise _node_error("unsupported", "下标只允许整数", node)
-            if abs(value) > MAX_DIM_LITERAL:
-                raise _node_error(
-                    "limit", f"下标绝对值不能超过 {MAX_DIM_LITERAL}", node
-                )
-            return
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-            operand = node.operand
-            if (
-                isinstance(operand, ast.Constant)
-                and not isinstance(operand.value, bool)
-                and isinstance(operand.value, int)
-            ):
-                if abs(operand.value) > MAX_DIM_LITERAL:
-                    raise _node_error(
-                        "limit",
-                        f"下标绝对值不能超过 {MAX_DIM_LITERAL}",
-                        node,
-                    )
-                return
-            raise _node_error(
-                "unsupported", "负下标只允许 -整数", node
-            )
-        raise _node_error(
-            "unsupported", f"下标只允许整数，收到 {_label(node)}", node
-        )
-
-    def _check_bound(self, node: ast.AST) -> None:
-        if isinstance(node, ast.Constant):
-            value = node.value
-            if isinstance(value, bool) or not isinstance(value, int):
-                raise _node_error("unsupported", "切片边界只允许整数", node)
-            if abs(value) > MAX_DIM_LITERAL:
-                raise _node_error(
-                    "limit", f"切片边界绝对值不能超过 {MAX_DIM_LITERAL}", node
-                )
-            return
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-            operand = node.operand
-            if (
-                isinstance(operand, ast.Constant)
-                and not isinstance(operand.value, bool)
-                and isinstance(operand.value, int)
-            ):
-                if abs(operand.value) > MAX_DIM_LITERAL:
-                    raise _node_error(
-                        "limit",
-                        f"切片边界绝对值不能超过 {MAX_DIM_LITERAL}",
-                        node,
-                    )
-                return
-            raise _node_error("unsupported", "切片负边界只允许 -整数", node)
-        raise _node_error(
-            "unsupported", f"切片边界只允许整数，收到 {_label(node)}", node
-        )
-
-    def _check_binop(self, node: ast.BinOp) -> str:
-        if not isinstance(node.op, ast.Add):
-            raise _node_error(
-                "unsupported",
-                f"只支持 + 拼接形状元组，收到运算符 {type(node.op).__name__}",
-                node,
-            )
-        left = self.check(node.left)
-        right = self.check(node.right)
-        if left != "shape" or right != "shape":
-            raise _node_error(
-                "shape", "+ 只能拼接两个形状元组；整数相加不支持", node
-            )
-        return "shape"
 
 
 # --- input shape parsing ----------------------------------------------------
@@ -592,41 +951,78 @@ def parse_shape_input(text: str) -> Shape:
 # --- data evaluation --------------------------------------------------------
 
 
-def _literal_index(node: ast.AST) -> int:
-    if (
-        isinstance(node, ast.Constant)
-        and isinstance(node.value, int)
-        and not isinstance(node.value, bool)
-    ):
-        return node.value
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-        operand = node.operand
-        if (
-            isinstance(operand, ast.Constant)
-            and isinstance(operand.value, int)
-            and not isinstance(operand.value, bool)
-        ):
-            return -operand.value
-    raise ShapeOpError("unsupported", "下标或切片边界只允许整数字面量")
+_MAX_SYMBOL_CHARS = 512
+_MAX_SYMBOL_OPERANDS = 256
+
+
+class _ReturnSignal(Exception):
+    """Internal control signal: a return statement was reached."""
+
+    def __init__(self, value: object, node: ast.Return) -> None:
+        super().__init__()
+        self.value = value
+        self.node = node
+
+
+def _symbol_operands(text: str) -> int:
+    """Count identifier/number tokens in a canonical dimension expression."""
+    count = 0
+    inside = False
+    for char in text:
+        if char.isalnum() or char == "_":
+            if not inside:
+                count += 1
+                inside = True
+        else:
+            inside = False
+    return count
 
 
 class _Evaluator:
-    """Interpret one already-validated shape function over shape tuples."""
+    """Interpret one already-validated shape function over shape tuples.
+
+    Only the checked AST is walked: no Python is executed and no name is
+    looked up dynamically.  Loops are bounded before entering, every step is
+    counted, and intermediate integers and symbolic dimensions are capped.
+    A comparison that cannot be proven raises a located condition error.
+    """
+
+    _COMPARE_SYMBOLS = {
+        ast.Eq: "==",
+        ast.NotEq: "!=",
+        ast.Lt: "<",
+        ast.LtE: "<=",
+        ast.Gt: ">",
+        ast.GtE: ">=",
+    }
+    _BINOP_SYMBOLS = {
+        ast.Add: "+",
+        ast.Sub: "-",
+        ast.Mult: "*",
+        ast.FloorDiv: "//",
+        ast.Mod: "%",
+    }
 
     def __init__(self, tree: ast.Module, op: ShapeOp, shapes: Sequence[Shape]):
         self._tree = tree
         self._op = op
-        self._env = dict(zip(op.params, shapes))
+        self._env: dict[str, object] = dict(zip(op.params, shapes))
+        self._steps = 0
 
     def run(self) -> Shape:
         function = self._tree.body[0]
-        ret = function.body[0]
-        value = self._interpret(ret.value)
+        try:
+            self._exec_block(function.body)
+        except _ReturnSignal as signal:
+            value = signal.value
+            ret = signal.node
+        else:
+            raise _node_error("shape", "函数没有返回形状元组", function)
         if not isinstance(value, tuple):
-            raise _node_error("shape", "函数必须返回一个形状元组", ret.value)
+            raise _node_error("shape", "函数必须返回一个形状元组", ret)
         if len(value) > MAX_TUPLE_ITEMS:
             raise _node_error(
-                "limit", f"输出形状最多 {MAX_TUPLE_ITEMS} 项", ret.value
+                "limit", f"输出形状最多 {MAX_TUPLE_ITEMS} 项", ret.value or ret
             )
         resolved: list[int | str] = []
         for dim in value:
@@ -634,68 +1030,288 @@ class _Evaluator:
                 resolved.append(resolve_dim(dim))
             except ShapeError as exc:
                 raise _node_error(
-                    "shape", f"输出维度非法: {exc.message}", ret.value
+                    "shape", f"输出维度非法: {exc.message}", ret.value or ret
                 ) from None
             except TypeError as exc:
                 raise _node_error(
-                    "shape", f"输出维度非法: {exc}", ret.value
+                    "shape", f"输出维度非法: {exc}", ret.value or ret
                 ) from None
         return tuple(resolved)
 
+    # -- budget ----------------------------------------------------------
+
+    def _tick(self, node: ast.AST) -> None:
+        self._steps += 1
+        if self._steps > MAX_EVAL_STEPS:
+            raise _node_error(
+                "limit",
+                f"执行步数超过上限 {MAX_EVAL_STEPS}（已停止，防止循环或符号运算失控）",
+                node,
+            )
+
+    # -- statements ------------------------------------------------------
+
+    def _exec_block(self, statements: Sequence[ast.stmt]) -> None:
+        for statement in statements:
+            self._exec_statement(statement)
+
+    def _exec_statement(self, node: ast.stmt) -> None:
+        self._tick(node)
+        if isinstance(node, ast.Assign):
+            target = node.targets[0]
+            self._env[target.id] = self._interpret(node.value)
+            return
+        if isinstance(node, ast.AugAssign):
+            target = node.target
+            current = self._env[target.id]
+            value = self._interpret(node.value)
+            self._env[target.id] = self._apply_binop(
+                node.op, current, value, node
+            )
+            return
+        if isinstance(node, ast.Return):
+            if node.value is None:
+                raise _node_error("shape", "函数必须返回一个形状元组", node)
+            value = self._interpret(node.value)
+            raise _ReturnSignal(value, node)
+        if isinstance(node, ast.If):
+            test = self._interpret(node.test)
+            if not isinstance(test, bool):
+                raise _node_error("shape", "if 条件必须是 bool", node.test)
+            if test:
+                self._exec_block(node.body)
+            else:
+                self._exec_block(node.orelse)
+            return
+        if isinstance(node, ast.For):
+            self._run_for(node)
+            return
+        raise _node_error("unsupported", f"不支持的语句: {_label(node)}", node)
+
+    def _run_for(self, node: ast.For) -> None:
+        target = node.target.id
+        if (
+            isinstance(node.iter, ast.Call)
+            and isinstance(node.iter.func, ast.Name)
+            and node.iter.func.id == "range"
+        ):
+            bounds = [self._interpret_range_arg(arg) for arg in node.iter.args]
+            if len(bounds) == 1:
+                start, stop, step = 0, bounds[0], 1
+            elif len(bounds) == 2:
+                start, stop, step = bounds[0], bounds[1], 1
+            else:
+                start, stop, step = bounds
+            if step == 0:
+                raise _node_error("shape", "range 的步长不能为 0", node.iter)
+            span = range(start, stop, step)
+            length = len(span)
+            if length > MAX_LOOP_LENGTH:
+                raise _node_error(
+                    "limit",
+                    f"for 循环次数 {length} 超过上限 {MAX_LOOP_LENGTH}",
+                    node,
+                )
+            values: tuple = tuple(span)
+        else:
+            sequence = self._interpret(node.iter)
+            if not isinstance(sequence, tuple):
+                raise _node_error(
+                    "shape", "for 只能迭代形状元组或 range(...)", node.iter
+                )
+            length = len(sequence)
+            if length > MAX_LOOP_LENGTH:
+                raise _node_error(
+                    "limit",
+                    f"for 循环次数 {length} 超过上限 {MAX_LOOP_LENGTH}",
+                    node,
+                )
+            values = sequence
+        for value in values:
+            self._tick(node)
+            self._env[target] = value
+            self._exec_block(node.body)
+        self._env.pop(target, None)
+
+    def _interpret_range_arg(self, node: ast.AST) -> int:
+        if isinstance(node, ast.Constant) and type(node.value) is int:
+            return node.value
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            operand = node.operand
+            if isinstance(operand, ast.Constant) and type(operand.value) is int:
+                return -operand.value
+        value = self._interpret(node)
+        if type(value) is not int:
+            raise _node_error("index", "range 的参数必须是整数", node)
+        return value
+
+    # -- expressions -----------------------------------------------------
+
     def _interpret(self, node: ast.AST) -> object:
+        self._tick(node)
         if isinstance(node, ast.Name):
             return self._env[node.id]
         if isinstance(node, ast.Constant):
-            return node.value
+            value = node.value
+            if isinstance(value, bool) or isinstance(value, int):
+                return value
+            raise _node_error("unsupported", "只支持整数或布尔字面量", node)
         if isinstance(node, ast.Tuple):
-            return tuple(self._interpret_dim(element) for element in node.elts)
-        if isinstance(node, ast.Subscript):
-            base = self._interpret(node.value)
-            if not isinstance(base, tuple):
+            values = tuple(self._interpret_dim(element) for element in node.elts)
+            if len(values) > MAX_TUPLE_ITEMS:
                 raise _node_error(
-                    "index", "只有形状元组可以下标", node.value
+                    "limit", f"形状元组最多 {MAX_TUPLE_ITEMS} 项", node
                 )
-            if isinstance(node.slice, ast.Slice):
-                return self._slice(base, node.slice)
-            index = _literal_index(node.slice)
-            original = index
-            if index < 0:
-                index += len(base)
-            if index < 0 or index >= len(base):
-                raise _node_error(
-                    "index",
-                    f"下标 {original} 越界：形状有 {len(base)} 维",
-                    node,
-                )
-            return base[index]
+            return values
+        if isinstance(node, ast.UnaryOp):
+            if isinstance(node.op, ast.Not):
+                operand = self._interpret(node.operand)
+                if not isinstance(operand, bool):
+                    raise _node_error(
+                        "shape", "not 的操作数必须是 bool", node.operand
+                    )
+                return not operand
+            if isinstance(node.op, ast.USub):
+                operand = node.operand
+                if isinstance(operand, ast.Constant) and type(operand.value) is int:
+                    return -operand.value
+            raise _node_error("unsupported", "不支持的一元运算", node)
+        if isinstance(node, ast.BoolOp):
+            return self._interpret_boolop(node)
+        if isinstance(node, ast.Compare):
+            left = self._interpret(node.left)
+            right = self._interpret(node.comparators[0])
+            return self._prove_compare(node, left, right)
         if isinstance(node, ast.BinOp):
             left = self._interpret(node.left)
             right = self._interpret(node.right)
-            if not isinstance(left, tuple) or not isinstance(right, tuple):
-                raise _node_error(
-                    "shape", "只有形状元组可以拼接", node
-                )
-            merged = left + right
-            if len(merged) > MAX_TUPLE_ITEMS:
-                raise _node_error(
-                    "limit", f"形状最多 {MAX_TUPLE_ITEMS} 项", node
-                )
-            return merged
+            return self._apply_binop(node.op, left, right, node)
+        if isinstance(node, ast.Call):
+            return self._interpret_call(node)
+        if isinstance(node, ast.Subscript):
+            return self._interpret_subscript(node)
         raise _node_error(
             "unsupported", f"不支持的语法: {_label(node)}", node
         )
 
-    def _interpret_dim(self, node: ast.AST) -> int | str:
+    def _interpret_boolop(self, node: ast.BoolOp) -> bool:
+        if isinstance(node.op, ast.And):
+            for value_node in node.values:
+                value = self._interpret(value_node)
+                if not isinstance(value, bool):
+                    raise _node_error(
+                        "shape", "and 的操作数必须是 bool", value_node
+                    )
+                if not value:
+                    return False
+            return True
+        for value_node in node.values:
+            value = self._interpret(value_node)
+            if not isinstance(value, bool):
+                raise _node_error(
+                    "shape", "or 的操作数必须是 bool", value_node
+                )
+            if value:
+                return True
+        return False
+
+    def _prove_compare(
+        self, node: ast.Compare, left: object, right: object
+    ) -> bool:
+        op = node.ops[0]
+        if isinstance(left, str):
+            left = self._normalise_symbol(left, node)
+        if isinstance(right, str):
+            right = self._normalise_symbol(right, node)
+        left_int = type(left) is int
+        right_int = type(right) is int
+        if left_int and right_int:
+            if isinstance(op, ast.Eq):
+                return left == right
+            if isinstance(op, ast.NotEq):
+                return left != right
+            if isinstance(op, ast.Lt):
+                return left < right
+            if isinstance(op, ast.LtE):
+                return left <= right
+            if isinstance(op, ast.Gt):
+                return left > right
+            if isinstance(op, ast.GtE):
+                return left >= right
+        if (
+            isinstance(op, (ast.Eq, ast.NotEq))
+            and isinstance(left, str)
+            and isinstance(right, str)
+            and left == right
+        ):
+            # Only structural equality is a proof; unequal symbols stay unknown.
+            return isinstance(op, ast.Eq)
+        symbol = self._COMPARE_SYMBOLS.get(type(op), "?")
+        raise _node_error(
+            "condition",
+            f"无法证明条件：{left} {symbol} {right}（符号维度不按字符串比较，也不任选分支）",
+            node,
+        )
+
+    def _interpret_call(self, node: ast.Call) -> object:
+        name = node.func.id
+        if name == "len":
+            value = self._interpret(node.args[0])
+            if not isinstance(value, tuple):
+                raise _node_error("index", "len 只接受形状元组", node.args[0])
+            return len(value)
+        if name in ("min", "max"):
+            values = [self._interpret(arg) for arg in node.args]
+            for value in values:
+                if isinstance(value, bool) or not isinstance(value, (int, str)):
+                    raise _node_error(
+                        "shape", f"{name} 的参数必须是维度或整数", node
+                    )
+            if not all(type(value) is int for value in values):
+                raise _node_error(
+                    "condition",
+                    f"无法证明 {name} 的大小关系：参数含未知符号维度（不按字符串比较）",
+                    node,
+                )
+            return min(values) if name == "min" else max(values)
+        raise _node_error("unsupported", f"不支持的函数调用: {name}", node)
+
+    def _interpret_subscript(self, node: ast.Subscript) -> object:
+        base = self._interpret(node.value)
+        if not isinstance(base, tuple):
+            raise _node_error("index", "只有形状元组可以下标", node.value)
+        part = node.slice
+        if isinstance(part, ast.Slice):
+            lower = None if part.lower is None else self._interpret_bound(part.lower)
+            upper = None if part.upper is None else self._interpret_bound(part.upper)
+            return self._slice(base, lower, upper)
+        index = self._interpret_bound(part)
+        original = index
+        if index < 0:
+            index += len(base)
+        if index < 0 or index >= len(base):
+            raise _node_error(
+                "index", f"下标 {original} 越界：形状有 {len(base)} 维", node
+            )
+        return base[index]
+
+    def _interpret_bound(self, node: ast.AST) -> int:
+        if isinstance(node, ast.Constant) and type(node.value) is int:
+            return node.value
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            operand = node.operand
+            if isinstance(operand, ast.Constant) and type(operand.value) is int:
+                return -operand.value
         value = self._interpret(node)
-        if isinstance(value, bool) or not isinstance(value, (int, str)):
-            raise _node_error("shape", "元组元素必须是单个维度", node)
+        if type(value) is not int:
+            raise _node_error("index", "下标和切片边界必须是整数", node)
         return value
 
     @staticmethod
-    def _slice(base: tuple, part: ast.Slice) -> tuple:
+    def _slice(
+        base: tuple, lower: int | None, upper: int | None
+    ) -> tuple:
         length = len(base)
-        lower = None if part.lower is None else _literal_index(part.lower)
-        upper = None if part.upper is None else _literal_index(part.upper)
         if lower is None:
             start = 0
         elif lower < 0:
@@ -711,6 +1327,155 @@ class _Evaluator:
         if stop < start:
             stop = start
         return base[start:stop]
+
+    def _interpret_dim(self, node: ast.AST) -> int | str:
+        value = self._interpret(node)
+        if isinstance(value, bool):
+            raise _node_error("shape", "元组元素必须是单个维度", node)
+        if isinstance(value, int):
+            if value < 0 or value > MAX_DIM_LITERAL:
+                raise _node_error(
+                    "limit",
+                    f"维度计算结果 {value} 超出 0..{MAX_DIM_LITERAL}",
+                    node,
+                )
+            return value
+        if isinstance(value, str):
+            return self._normalise_symbol(value, node)
+        raise _node_error("shape", "元组元素必须是单个维度", node)
+
+    def _normalise_symbol(self, text: str, node: ast.AST) -> int | str:
+        if len(text) > _MAX_SYMBOL_CHARS:
+            raise _node_error(
+                "limit",
+                f"符号维度表达式过长（上限 {_MAX_SYMBOL_CHARS} 字符）",
+                node,
+            )
+        try:
+            value = resolve_dim(text)
+        except ShapeError as exc:
+            raise self._expression_error(exc, node) from None
+        except (TypeError, RecursionError) as exc:
+            raise _node_error("shape", f"维度表达式非法: {exc}", node) from None
+        if isinstance(value, str):
+            if (
+                len(value) > _MAX_SYMBOL_CHARS
+                or _symbol_operands(value) > _MAX_SYMBOL_OPERANDS
+            ):
+                raise _node_error(
+                    "limit",
+                    f"符号维度表达式过长或运算数过多（上限 {_MAX_SYMBOL_CHARS} 字符）",
+                    node,
+                )
+        return value
+
+    def _expression_error(self, exc: ShapeError, node: ast.AST) -> ShapeOpError:
+        message = exc.message
+        if "除以零" in message or "取模" in message:
+            return _node_error("shape", message, node)
+        if "负数" in message or "过长" in message or "嵌套" in message:
+            return _node_error("limit", message, node)
+        return _node_error("shape", message, node)
+
+    def _apply_binop(
+        self, op: ast.operator, left: object, right: object, node: ast.AST
+    ) -> object:
+        variant = getattr(node, "_vari_type", None)
+        if (
+            isinstance(op, ast.Add)
+            and isinstance(left, tuple)
+            and isinstance(right, tuple)
+        ):
+            merged = left + right
+            if len(merged) > MAX_TUPLE_ITEMS:
+                raise _node_error(
+                    "limit", f"形状最多 {MAX_TUPLE_ITEMS} 项", node
+                )
+            return merged
+        if (
+            isinstance(left, bool)
+            or isinstance(right, bool)
+            or not isinstance(left, (int, str))
+            or not isinstance(right, (int, str))
+        ):
+            raise _node_error(
+                "shape", "只有形状元组可以拼接；维度算术不接受 shape", node
+            )
+        if isinstance(op, (ast.FloorDiv, ast.Mod)) and type(right) is int and right == 0:
+            message = (
+                "维度表达式除以零"
+                if isinstance(op, ast.FloorDiv)
+                else "维度表达式对零取模"
+            )
+            raise _node_error("shape", message, node)
+        symbol = self._BINOP_SYMBOLS.get(type(op))
+        if symbol is None:
+            raise _node_error(
+                "unsupported", f"不支持的运算符: {type(op).__name__}", node
+            )
+        if type(left) is int and type(right) is int:
+            value: object = self._int_binop(op, left, right)
+        else:
+            value = self._symbol_binop(symbol, left, right, node)
+        if type(value) is int:
+            if variant == "dim":
+                if value < 0 or value > MAX_DIM_LITERAL:
+                    raise _node_error(
+                        "limit",
+                        f"维度计算结果 {value} 超出 0..{MAX_DIM_LITERAL}"
+                        "（计算所得维度须在范围内）",
+                        node,
+                    )
+            elif abs(value) > MAX_DIM_LITERAL:
+                raise _node_error(
+                    "limit",
+                    f"整数结果 {value} 超过绝对值上限 {MAX_DIM_LITERAL}",
+                    node,
+                )
+            return value
+        if not isinstance(value, str):
+            raise _node_error("shape", "维度算术结果非法", node)
+        if (
+            len(value) > _MAX_SYMBOL_CHARS
+            or _symbol_operands(value) > _MAX_SYMBOL_OPERANDS
+        ):
+            raise _node_error(
+                "limit",
+                f"符号维度表达式过长或运算数过多（上限 {_MAX_SYMBOL_CHARS} 字符）",
+                node,
+            )
+        return value
+
+    @staticmethod
+    def _int_binop(op: ast.operator, left: int, right: int) -> int:
+        if isinstance(op, ast.Add):
+            return left + right
+        if isinstance(op, ast.Sub):
+            return left - right
+        if isinstance(op, ast.Mult):
+            return left * right
+        if isinstance(op, ast.FloorDiv):
+            return left // right
+        if isinstance(op, ast.Mod):
+            return left % right
+        raise ShapeOpError("unsupported", "不支持的维度运算符")
+
+    def _symbol_binop(
+        self, symbol: str, left: object, right: object, node: ast.AST
+    ) -> int | str:
+        def operand(value: object) -> str:
+            if isinstance(value, int):
+                return str(value)
+            return "(" + str(value) + ")"
+
+        text = f"{operand(left)} {symbol} {operand(right)}"
+        try:
+            value = resolve_dim(text)
+        except ShapeError as exc:
+            raise self._expression_error(exc, node) from None
+        except (TypeError, RecursionError) as exc:
+            raise _node_error("shape", f"维度算术失败: {exc}", node) from None
+        return value
 
 
 def _coerce_input(index: int, shape: object) -> Shape:
@@ -870,7 +1635,10 @@ def parse_shape_op(source: str, *, check_registry: bool = True) -> ShapeOp:
 __all__ = [
     "MAX_AST_NODES",
     "MAX_DIM_LITERAL",
+    "MAX_EVAL_STEPS",
     "MAX_LINES",
+    "MAX_LOCALS",
+    "MAX_LOOP_LENGTH",
     "MAX_OP_NAME",
     "MAX_PARAMS",
     "MAX_RANK",

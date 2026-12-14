@@ -395,6 +395,10 @@ const OP_EXAMPLES = {
     source: "def JoinDims(x, y):\n    return x + y",
     inputs: ["B, N", "M"],
   },
+  flatten: {
+    source: "def Flatten(x):\n    if len(x) <= 2:\n        return x\n    size = 1\n    for dim in x[1:]:\n        size *= dim\n    return (x[0], size)",
+    inputs: ["B, N, M"],
+  },
 };
 
 // Local state of the registration dialog only: never part of the document.

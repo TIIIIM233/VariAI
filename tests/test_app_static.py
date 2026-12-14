@@ -616,23 +616,48 @@ class PythonOpRegistrationContractTests(StaticTestCase):
         self.assertGreater(html.index('id="op-dialog"'), html.index('id="inspector"'))
         self.assertLess(html.index('id="op-dialog"'), html.index('src="/app.mjs"'))
 
-    def test_tutorial_and_five_one_click_examples_cover_the_subset(self):
+    def test_tutorial_and_six_one_click_examples_cover_the_subset(self):
         html = self._html()
         app = self._app()
         tutorial = html[html.index('id="op-dialog-lead"'):html.index('id="op-source"')]
+        # The dialog opens short: lead + two steps, then a collapsed native
+        # reference so the examples, editor and preview stay in view.
+        self.assertIn("<details", tutorial)
+        self.assertNotRegex(tutorial, r"<details[^>]*\bopen\b")
+        self.assertIn("<summary>支持的语法与限制</summary>", tutorial)
+        visible, _, reference = tutorial.partition("<details")
         for fragment in (
             "受限 Python 形状函数",
             "不是通用 Python",
             "不会执行任意代码",
-            "1–8",
             "行号",
             "预览形状",
             ".ops.json",
-            "--import",
             "算子下拉",
+            "局部变量",
+            "if/for",
+            "无法证明",
         ):
-            self.assertIn(fragment, tutorial)
-        for name in ("RowSum", "Transpose", "Keep", "AddDim", "JoinDims"):
+            self.assertIn(fragment, visible)
+        self.assertLess(len(visible), 700, "dialog must open with only a short hint")
+        for fragment in (
+            "1–8",
+            "if/elif/else",
+            "for",
+            "len",
+            "min",
+            "max",
+            "and/or/not",
+            "Flatten",
+            "B, M * N",
+            "10,000 步",
+            "64 次循环",
+            "16 个局部变量",
+            "任意调用",
+            "--import",
+        ):
+            self.assertIn(fragment, reference)
+        for name in ("RowSum", "Transpose", "Keep", "AddDim", "JoinDims", "Flatten"):
             self.assertIn(name, html)
             self.assertIn("def " + name + "(", app)
         for fragment in (
@@ -641,11 +666,17 @@ class PythonOpRegistrationContractTests(StaticTestCase):
             "return x + (1,)",
             "return x + y",
             "return x",
+            "if len(x) <= 2:",
+            "for dim in x[1:]:",
+            "size *= dim",
+            "return (x[0], size)",
         ):
             self.assertIn(fragment, app)
         self.assertIn('data-example="rowsum"', html)
-        self.assertEqual(html.count('data-example="'), 5)
+        self.assertIn('data-example="flatten"', html)
+        self.assertEqual(html.count('data-example="'), 6)
         self.assertIn("OP_EXAMPLES", app)
+        self.assertIn('inputs: ["B, N, M"]', app)
         apply_example = function_body(app, "applyOpExample")
         self.assertIn("els.opSource.value", apply_example)
         self.assertIn("setOpCases", apply_example)
@@ -737,6 +768,14 @@ class PythonOpRegistrationContractTests(StaticTestCase):
         self.assertRegex(css, r"\.op-case-input\s*\{")
         self.assertRegex(css, r"\.op-preview-result\s*\{")
         self.assertRegex(css, r"\.op-errors\s*\{")
+        reference = css_rule(css, r"\.op-reference")
+        self.assertIn("var(--canvas-bg)", reference)
+        self.assertIn("var(--border)", reference)
+        summary = css_rule(css, r"\.op-reference summary")
+        self.assertIn("var(--text)", summary)
+        self.assertIn("cursor: pointer", summary)
+        self.assertRegex(css, r"\.op-reference summary:focus-visible\s*\{")
+        self.assertIn("outline: 2px solid var(--accent)", css_rule(css, r"\.op-reference summary:focus-visible"))
         self.assertGreaterEqual(css.count("--accent-soft:"), 2)
         self.assertGreaterEqual(css.count("--accent-soft-border:"), 2)
         self.assertRegex(css, r"#op-register-open:focus-visible|#op-register-open\s*\{")
@@ -762,6 +801,18 @@ class PythonOpRegistrationContractTests(StaticTestCase):
             "Keep",
             "AddDim",
             "JoinDims",
+            "Flatten",
+            "def Flatten(x):",
+            "B, M * N",
+            "if",
+            "for",
+            "len",
+            "min",
+            "max",
+            "无法证明",
+            "10,000",
+            "64",
+            "16",
             "X-VariAI-Request",
             "16 KiB",
             "第 N 行",
