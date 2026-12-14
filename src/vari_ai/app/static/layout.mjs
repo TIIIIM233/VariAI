@@ -15,6 +15,7 @@ import { getScope, isSubgraph, visibleVariables } from "./doc.mjs";
 const ORIGIN = 24;
 const COLUMN_GAP = 220;
 const ROW_GAP = 120;
+const VARIABLE_INSET = 8;
 const MODULE_W = 160;
 const MODULE_H = 64;
 const SUBGRAPH_W = 180;
@@ -44,7 +45,11 @@ export function layoutScope(doc, path) {
   const variables = scopeVariables(scope, modules);
 
   // One lane per numeric column; modules live on integer columns and
-  // variables on half columns so a lane never mixes the two kinds.
+  // variables on half columns so a lane never mixes the two kinds. A lane at
+  // `d + 0.5` is the inter-column gap after depth `d`: it starts
+  // VARIABLE_INSET past the widest node box (SUBGRAPH_W) and the 24px
+  // variable box clears the next column by the same inset, so a written
+  // variable never overlaps its writer or the next layer.
   const lanes = new Map();
   const moduleEntries = new Map();
   const variableEntries = new Map();
@@ -85,7 +90,7 @@ export function layoutScope(doc, path) {
     // Stable order inside a lane keeps the layout reproducible for equal names.
     members.sort(compareMembers);
     members.forEach((member, row) => {
-      member.box.x = ORIGIN + column * COLUMN_GAP;
+      member.box.x = laneX(column);
       member.box.y = ORIGIN + row * ROW_GAP;
     });
   }
@@ -226,6 +231,20 @@ function layoutEdges(modules, variables) {
 }
 
 // --- helpers --------------------------------------------------------------
+
+/**
+ * Left edge of a column lane: integer columns start at `ORIGIN + d * GAP`.
+ * Half columns are the gap after depth `d`; they start `VARIABLE_INSET` past
+ * the widest node box (a subgraph), leaving the same inset before the next
+ * column (`COLUMN_GAP - SUBGRAPH_W - 24 = 2 * VARIABLE_INSET`), so a written
+ * variable overlaps neither its writer nor any node in the next layer.
+ */
+function laneX(column) {
+  const depth = Math.floor(column);
+  const gapLane = column - depth >= 0.5;
+  const base = ORIGIN + depth * COLUMN_GAP;
+  return gapLane ? base + SUBGRAPH_W + VARIABLE_INSET : base;
+}
 
 function addToLane(lanes, column, member) {
   const key = String(column);
