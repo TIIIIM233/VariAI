@@ -309,6 +309,51 @@ class AxisModuleTests(unittest.TestCase):
         with self.assertRaises(TypeMismatch):
             Split(s, (a, b), axis="x")
 
+    def test_expression_renders_the_axis_when_set(self):
+        x = Variable("x", "float32", ("B", "N"))
+        scaled = Variable("scaled", "float32", ("B", "N"))
+        y = Variable("y", "float32")
+        self.assertEqual(
+            Concat((x, scaled), y, axis=1).expression,
+            "y = concat(x, scaled, axis=1)",
+        )
+        self.assertEqual(
+            Concat((x, scaled), y).expression,
+            "y = concat(x, scaled)",
+        )
+        s = Variable("s", "float32", ("B", 4))
+        a, b = Variable("a", "float32"), Variable("b", "float32")
+        self.assertEqual(
+            Split(s, (a, b), axis=-1).expression,
+            "a, b = split(s, axis=-1)",
+        )
+        self.assertEqual(
+            Split(s, (a, b)).expression,
+            "a, b = split(s)",
+        )
+
+    def test_axis_round_trips_through_json(self):
+        x = Variable("x", "float32", ("B", "N"))
+        y = Variable("y", "float32", ("B", "M"))
+        z = Variable("z", "float32")
+        node = Concat((x, y), z, axis=-1)
+        body = node.to_dict()
+        self.assertEqual(body["axis"], -1)
+        rebuilt = Concat.from_dict(body, {"x": x, "y": y, "z": z})
+        self.assertIs(rebuilt.outputs[0], z)
+        self.assertEqual(rebuilt.axis, -1)
+        rebuilt.infer()
+        self.assertEqual(z.shape, ("B", "N + M"))
+
+        s = Variable("s", "float32", (2, 6))
+        a, b = Variable("a", "float32"), Variable("b", "float32")
+        split = Split(s, (a, b), axis=-1)
+        restored = Split.from_dict(split.to_dict(), {"s": s, "a": a, "b": b})
+        self.assertIs(restored.inputs[0], s)
+        self.assertEqual(restored.axis, -1)
+        restored.infer()
+        self.assertEqual((a.shape, b.shape), ((2, 3), (2, 3)))
+
 
 if __name__ == "__main__":
     unittest.main()

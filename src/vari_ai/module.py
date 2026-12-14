@@ -282,6 +282,16 @@ def _validate_axis(axis: int | None) -> None:
         raise TypeMismatch(f"axis 必须是整数或 None，收到 {type(axis).__name__}")
 
 
+def _axis_expression(node: Module) -> str:
+    """Render ports by name, appending the ``axis`` field when it is set."""
+    outputs = ", ".join(port.name for port in node.outputs)
+    arguments = [port.name for port in node.inputs]
+    if node.axis is not None:
+        arguments.append(f"axis={node.axis}")
+    op = node.name or type(node).__name__
+    return f"{outputs} = {op}({', '.join(arguments)})"
+
+
 @dataclasses.dataclass
 class Concat(Module):
     """Concatenate inputs along one axis, adding that axis' lengths."""
@@ -312,6 +322,11 @@ class Concat(Module):
             raise ShapeError(
                 f"Concat 至少需要两个输入，收到 {len(self.inputs)} 个"
             )
+
+    @property
+    def expression(self) -> str:
+        """Render the concatenation, including the axis when set."""
+        return _axis_expression(self)
 
     def infer(self) -> None:
         first, *others = (port.resolve_shape() for port in self.inputs)
@@ -360,6 +375,11 @@ class Split(Module):
             )
         if not self.outputs:
             raise ShapeError("Split 至少需要一个输出")
+
+    @property
+    def expression(self) -> str:
+        """Render the split, including the axis when set."""
+        return _axis_expression(self)
 
     def infer(self) -> None:
         shape = self.inputs[0].resolve_shape()
