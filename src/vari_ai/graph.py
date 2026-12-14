@@ -22,89 +22,36 @@ class BaseGraph(ABC):
 
     def __init__(self, *args, defer_inference: bool = False, **kwargs):
         nodes = as_mapping(self.build(*args, **kwargs), "modules")
-        variables, writers = self._collect(nodes)
-        ordered = self._sort(nodes, writers)
+        variables, writers, ports = _wire(nodes)
+        ordered = TopologicalSorter(_dependencies(ports, writers)).static_order()
         self.modules = MappingProxyType({name: nodes[name] for name in ordered})
         self.variables = MappingProxyType(variables)
         self.inputs = MappingProxyType({name: v for name, v in variables.items() if name not in writers})
         self.outputs = MappingProxyType({
-            name: v for name, v in variables.items() if name not in self._consumed(nodes)
+            name: v for name, v in variables.items() if name not in _read_names(ports)
         })
-        self.steps = tuple(step for node in self.modules.values() for step in self._leaves(node))
-        self._check_private()
+        self.steps = tuple(step for node in self.modules.values() for step in _leaves(node))
+        _check_private(self.steps, self.inputs)
         if not defer_inference:
             self.infer()
-
-    @staticmethod
-    def _inputs_of(node: Module | BaseGraph):
-        return node.inputs.values() if isinstance(node, BaseGraph) else node.inputs
-
-    @staticmethod
-    def _outputs_of(node: Module | BaseGraph):
-        return node.outputs.values() if isinstance(node, BaseGraph) else node.outputs
-
-    @staticmethod
-    def _leaves(node: Module | BaseGraph) -> tuple[Module, ...]:
-        return node.steps if isinstance(node, BaseGraph) else (node,)
-
-    @classmethod
-    def _consumed(cls, nodes: Mapping[str, Module | BaseGraph]) -> set[str]:
-        """Every variable some node reads is not a graph output."""
-        return {v.name for node in nodes.values() for v in cls._inputs_of(node)}
-
-    @classmethod
-    def _collect(cls, nodes: Mapping[str, Module | BaseGraph]):
-        """Check the wiring and record the single writer of every variable."""
-        variables: dict[str, Variable] = {}
-        writers: dict[str, str] = {}
-        for name, node in nodes.items():
-            check_identifier(name, "module name")
-            if not isinstance(node, (Module, BaseGraph)):
-                raise TypeError(f"{name} must be a Module or BaseGraph")
-            for variable in (*cls._inputs_of(node), *cls._outputs_of(node)):
-                if variables.setdefault(variable.name, variable) is not variable:
-                    raise ValueError(f"different variables named {variable.name!r}")
-            for variable in cls._outputs_of(node):
-                if variable.name in writers:
-                    raise ValueError(f"multiple writers for {variable.name!r}")
-                writers[variable.name] = name
-        return variables, writers
-
-    @classmethod
-    def _sort(cls, nodes: Mapping[str, Module | BaseGraph], writers: Mapping[str, str]):
-        """Order nodes so every reader runs after whoever writes its input."""
-        dependencies = {
-            name: {writers[v.name] for v in cls._inputs_of(node) if v.name in writers}
-            for name, node in nodes.items()
-        }
-        return TopologicalSorter(dependencies).static_order()
-
-    def _check_private(self) -> None:
-        """A variable is written once, and never twice across a subgraph boundary."""
-        seen = {id(v) for v in self.inputs.values()}
-        for step in self.steps:
-            for variable in step.outputs:
-                if id(variable) in seen:
-                    raise ValueError(f"shared private variable: {variable.name!r}")
-                seen.add(id(variable))
 
     def infer(self) -> None:
         for module in self.steps:
             module.infer()
+
+    def to_dict(self) -> dict[str, object]:
+        """Store each variable once, at the outermost scope where it is visible."""
+        return {"version": 1, **self._scope(nested=False)}
 
     def _private(self, nested: bool) -> Mapping[str, Variable]:
         if not nested:
             return self.variables
         return {k: v for k, v in self.variables.items() if k not in self.inputs and k not in self.outputs}
 
-    def to_dict(self) -> dict[str, object]:
-        """Store each variable once, at the outermost scope where it is visible."""
-        return {"version": 1, **self._scope(nested=False)}
-
     def _scope(self, *, nested: bool) -> dict[str, object]:
         variables = {}
-        for name, var in self._private(nested).items():
-            spec = var.to_dict()
+        for name, variable in self._private(nested).items():
+            spec = variable.to_dict()
             if spec.pop("name") != name:
                 raise ValueError(f"rebuild graph after renaming {name!r}")
             variables[name] = spec
@@ -123,6 +70,62 @@ class BaseGraph(ABC):
         if type(data["version"]) is not int or data["version"] != 1:
             raise ValueError("unsupported graph version")
         return _restore(data, None, custom_modules)
+
+
+def _ports_of(node: Module | BaseGraph) -> tuple[tuple[Variable, ...], tuple[Variable, ...]]:
+    if isinstance(node, BaseGraph):
+        return tuple(node.inputs.values()), tuple(node.outputs.values())
+    return node.inputs, node.outputs
+
+
+def _leaves(node: Module | BaseGraph) -> tuple[Module, ...]:
+    return node.steps if isinstance(node, BaseGraph) else (node,)
+
+
+def _wire(nodes: Mapping[str, Module | BaseGraph]):
+    """Check names and identity, then record the single writer of each variable."""
+    variables: dict[str, Variable] = {}
+    writers: dict[str, str] = {}
+    ports: dict[str, tuple[tuple[Variable, ...], tuple[Variable, ...]]] = {}
+    for name, node in nodes.items():
+        check_identifier(name, "module name")
+        if not isinstance(node, (Module, BaseGraph)):
+            raise TypeError(f"{name} must be a Module or BaseGraph")
+        inputs, outputs = _ports_of(node)
+        ports[name] = (inputs, outputs)
+        for variable in (*inputs, *outputs):
+            if variables.setdefault(variable.name, variable) is not variable:
+                raise ValueError(f"different variables named {variable.name!r}")
+        for variable in outputs:
+            if variable.name in writers:
+                raise ValueError(f"multiple writers for {variable.name!r}")
+            writers[variable.name] = name
+    return variables, writers, ports
+
+
+def _dependencies(
+    ports: Mapping[str, tuple[tuple[Variable, ...], tuple[Variable, ...]]],
+    writers: Mapping[str, str],
+) -> dict[str, set[str]]:
+    """Every reader waits for whoever writes the variable it reads."""
+    return {
+        name: {writers[v.name] for v in inputs if v.name in writers}
+        for name, (inputs, _) in ports.items()
+    }
+
+
+def _read_names(ports: Mapping[str, tuple[tuple[Variable, ...], tuple[Variable, ...]]]) -> set[str]:
+    """A variable somebody reads is consumed, so it cannot be a graph output."""
+    return {v.name for inputs, _ in ports.values() for v in inputs}
+
+
+def _check_private(steps: tuple[Module, ...], inputs: Mapping[str, Variable]) -> None:
+    seen = {id(v) for v in inputs.values()}
+    for step in steps:
+        for variable in step.outputs:
+            if id(variable) in seen:
+                raise ValueError(f"shared private variable: {variable.name!r}")
+            seen.add(id(variable))
 
 
 def _restore(
