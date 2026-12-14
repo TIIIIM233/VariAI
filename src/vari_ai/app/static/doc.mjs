@@ -56,6 +56,15 @@ export function scopeLabel(doc, path) {
   return label(path);
 }
 
+/**
+ * Whether a name is declared in the scope at a path itself rather than
+ * inherited from an ancestor. Editing forms use this to keep inherited
+ * variables read-only while still showing them.
+ */
+export function declaresVariable(doc, path, name) {
+  return Object.hasOwn(getScope(doc, path).variables, name);
+}
+
 // --- variables ------------------------------------------------------------
 
 /** Declare a variable in the scope at `path`. */

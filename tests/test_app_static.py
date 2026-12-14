@@ -71,11 +71,30 @@ class WiringContractTests(StaticTestCase):
 class ScopeContractTests(StaticTestCase):
     def test_scope_controls_exist(self):
         html = (self.root / "index.html").read_text(encoding="utf-8")
-        for control in ("breadcrumb", "add-subgraph"):
+        for control in ("breadcrumb", "add-subgraph", "subgraph-name", "var-hint"):
             self.assertIn('id="' + control + '"', html)
         app = (self.root / "app.mjs").read_text(encoding="utf-8")
-        for symbol in ("addSubgraph", "visibleVariables"):
+        for symbol in ("addSubgraph", "visibleVariables", "declaresVariable",
+                       "isLocalVariable"):
             self.assertIn(symbol, app)
+
+    def test_scope_behavior_is_wired(self):
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        # Every Task 10 behavior leaves a recognizable trace in the shell.
+        for fragment in (
+            'addEventListener("dblclick"',
+            "onGlobalKeydown",
+            '"Escape"',
+            'setAttribute("aria-current"',
+            'state.putKind === "subgraph"',
+            "els.subgraphName.blur()",
+        ):
+            self.assertIn(fragment, app)
+        # R11: Escape must not be suppressed for focused form controls.
+        self.assertNotIn('closest("input', app)
+
+        doc = (self.root / "doc.mjs").read_text(encoding="utf-8")
+        self.assertIn("export function declaresVariable", doc)
 
 
 if __name__ == "__main__":

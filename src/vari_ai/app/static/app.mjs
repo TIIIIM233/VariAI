@@ -20,6 +20,7 @@ import {
   addSubgraph,
   addVariable,
   catalogFieldDefault,
+  declaresVariable,
   emptyFieldValue,
   formatShape,
   getScope,
@@ -416,8 +417,14 @@ function currentScope() {
 
 /** Whether a visible variable is declared here rather than inherited. */
 function isLocalVariable(name) {
-  const scope = currentScope();
-  return scope !== null && Object.hasOwn(scope.variables, name);
+  if (!state.doc) {
+    return false;
+  }
+  try {
+    return declaresVariable(state.doc, state.path, name);
+  } catch {
+    return false;
+  }
 }
 
 /** Enter the subgraph node named by a box in the current scope. */
@@ -455,16 +462,13 @@ function goToDepth(depth) {
 }
 
 /**
- * Escape steps out one scope. Text inputs keep their own Escape behavior, and
- * an in-progress wire drag owns the key while it is active.
+ * Escape steps out one scope regardless of which control has focus (R11).
+ * A control that needs Escape for itself calls preventDefault first, which
+ * makes this handler stand down; an in-progress wire drag owns the key
+ * while it is active.
  */
 function onGlobalKeydown(event) {
   if (event.key !== "Escape" || event.defaultPrevented || state.wireDrag) {
-    return;
-  }
-  const target = event.target;
-  if (target instanceof Element
-    && target.closest("input, textarea, select, [contenteditable='true']")) {
     return;
   }
   if (state.path.length === 0) {
@@ -1507,6 +1511,7 @@ async function addSubgraphFromForm(event) {
       state.docVersion += 1;
     }
     els.subgraphName.value = "";
+    els.subgraphName.blur();
     renderErrors([]);
     // Enter the new scope unless the user navigated away while saving.
     if (samePath(state.path, path)) {

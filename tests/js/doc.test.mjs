@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   emptyDoc, getScope, visibleVariables, addVariable, setVariable, removeVariable,
   addModule, addSubgraph, removeModule, setModuleField, isSubgraph, scopeLabel,
+  declaresVariable,
   parseShapeInput, formatShape,
   catalogFieldDefault, isFactoryField, emptyFieldValue, seedModuleFields,
   withoutModules, withModules,
@@ -58,6 +59,18 @@ test("subgraph creation gives an editable empty scope", () => {
   assert.deepEqual(getScope(doc, ["block"]), { variables: {}, modules: {} });
   addVariable(doc, ["block"], "inner", { dtype: "float32" });
   assert.deepEqual(Object.keys(visibleVariables(doc, ["block"])), ["inner"]);
+});
+
+test("a nested scope distinguishes local declarations from inherited ones", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addSubgraph(doc, [], "block");
+  addVariable(doc, ["block"], "inner", { dtype: "float32" });
+  assert.equal(declaresVariable(doc, ["block"], "inner"), true);
+  assert.equal(declaresVariable(doc, ["block"], "x"), false);
+  assert.equal(declaresVariable(doc, [], "x"), true);
+  assert.equal(declaresVariable(doc, [], "inner"), false);
+  assert.throws(() => declaresVariable(doc, ["missing"], "x"));
 });
 
 test("a rejected patch leaves the variable untouched", () => {
