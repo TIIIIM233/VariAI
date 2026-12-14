@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
+import io
 import json
 import sys
 import tempfile
@@ -10,9 +12,11 @@ import threading
 import unittest
 from http.client import HTTPConnection
 from pathlib import Path
+from unittest import mock
 
-from vari_ai.app.__main__ import import_modules
-from vari_ai.app.server import create_server
+from vari_ai.app.__main__ import import_modules, main
+from vari_ai.app.server import AppState, LoopbackOnlyError, create_server
+from vari_ai.errors import DocumentError
 from vari_ai.module import registered
 
 
@@ -93,3 +97,119 @@ class ImportTests(unittest.TestCase):
                 self.assertIn("WebProbe", registered())
             finally:
                 sys.path.remove(tmp)
+
+
+class LoopbackTests(unittest.TestCase):
+    """R2: the app has no authentication, so it must never leave loopback."""
+
+    def test_rejects_non_loopback_hosts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model.json"
+            for host in ("0.0.0.0", "::", "192.168.1.10", "example.com", ""):
+                with self.subTest(host=host):
+                    with self.assertRaises(LoopbackOnlyError):
+                        create_server(path, host=host)
+
+    def test_accepts_loopback_hosts_without_touching_the_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model.json"
+            # Binding an unused 127/8 address makes http.server resolve a
+            # reverse DNS name; stub it so the test measures acceptance.
+            with mock.patch("socket.getfqdn", return_value="localhost"):
+                for host in ("127.0.0.1", "127.5.4.3", "localhost", "::1"):
+                    with self.subTest(host=host):
+                        server = create_server(path, host=host, port=0)
+                        try:
+                            if host == "localhost":
+                                bound = server.server_address[0]
+                                self.assertIn(bound, ("127.0.0.1", "::1"))
+                            else:
+                                self.assertEqual(
+                                    server.server_address[0], host
+                                )
+                        finally:
+                            server.server_close()
+            self.assertFalse(path.exists())
+
+
+class MissingModelTests(unittest.TestCase):
+    def test_missing_model_starts_empty_and_creates_no_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "new.json"
+            server = create_server(path, port=0)
+            thread = threading.Thread(
+                target=server.serve_forever, daemon=True
+            )
+            thread.start()
+            conn = HTTPConnection(
+                "127.0.0.1", server.server_address[1], timeout=5
+            )
+            try:
+                conn.request("GET", "/api/model")
+                response = conn.getresponse()
+                status = response.status
+                payload = json.loads(response.read())
+            finally:
+                conn.close()
+                server.shutdown()
+                server.server_close()
+            self.assertEqual(status, 200)
+            self.assertEqual(
+                payload["doc"],
+                {"version": 2, "variables": {}, "modules": {}},
+            )
+            self.assertEqual(payload["shapes"], {})
+            self.assertFalse(path.exists())
+
+
+class UnreadableModelTests(unittest.TestCase):
+    """A read failure is a located document error, never a traceback."""
+
+    def test_non_utf8_model_is_a_document_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model.json"
+            path.write_bytes(b'{"version": 2, "variables": {}, "modules": {}}\xff')
+            with self.assertRaises(DocumentError) as raised:
+                AppState(path)
+            issue = raised.exception.issues[0]
+            self.assertEqual(issue["path"], str(path))
+            self.assertEqual(issue["code"], "encoding")
+
+    def test_directory_model_is_a_located_document_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(DocumentError) as raised:
+                AppState(Path(tmp))
+            issue = raised.exception.issues[0]
+            self.assertEqual(issue["path"], tmp)
+            self.assertEqual(issue["code"], "io")
+
+
+class MainTests(unittest.TestCase):
+    """The CLI maps every startup failure to an exit code and a message."""
+
+    def test_main_exits_two_on_non_loopback_host(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model.json"
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(main([str(path), "--host", "0.0.0.0"]), 2)
+            self.assertIn("回环", stderr.getvalue())
+            self.assertFalse(path.exists())
+
+    def test_main_exits_two_on_non_utf8_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model.json"
+            path.write_bytes(b"\xff")
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(main([str(path), "--port", "0"]), 2)
+            self.assertIn(str(path), stderr.getvalue())
+
+    def test_main_exits_two_on_broken_document(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model.json"
+            path.write_text("{", encoding="utf-8")
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(main([str(path), "--port", "0"]), 2)
+            self.assertIn("<document>", stderr.getvalue())

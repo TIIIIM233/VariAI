@@ -8,7 +8,9 @@ loopback only, has no authentication, and serves the frontend straight from
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import socket
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -16,6 +18,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from ..document import Document
+from ..errors import DocumentError
 
 _STATIC_ROOT = Path(__file__).resolve().parent / "static"
 
@@ -33,9 +36,41 @@ _CONTENT_TYPES = {
 _INDEX = "index.html"
 
 
+class LoopbackOnlyError(ValueError):
+    """A bind host outside loopback was requested; the app has no authentication."""
+
+
+def _is_loopback(host: str) -> bool:
+    """Accept only names and addresses that no other machine can reach."""
+    name = host.strip().lower()
+    if name == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_ipv6(host: str) -> bool:
+    """Decide which socket family a loopback host needs; ::1 is IPv6."""
+    try:
+        return ipaddress.ip_address(host.strip().lower()).version == 6
+    except ValueError:
+        return False
+
+
 def _shape_table(document: Document) -> dict[str, list[Any]]:
     """Render every known shape as the JSON array the frontend expects."""
     return {name: list(shape) for name, shape in document.shapes().items()}
+
+
+def _unreadable(path: Path, exc: Exception) -> DocumentError:
+    """Locate a model-file read failure by path, so the CLI can report it."""
+    code = "encoding" if isinstance(exc, UnicodeDecodeError) else "io"
+    message = f"无法读取模型文件: {exc}"
+    return DocumentError(
+        message, [{"path": str(path), "code": code, "message": message}]
+    )
 
 
 class AppState:
@@ -43,18 +78,23 @@ class AppState:
 
     Construction reads `path`; a missing file starts the empty document, so
     the app can open a model that does not exist yet.  An existing file must
-    load: a broken document raises `DocumentError` and the CLI reports it
-    instead of serving a half-valid graph.  `text` is always the canonical
-    dump of the loaded document, so the API and a later save agree.
+    load: a document that cannot be read (permissions, a directory, bytes
+    that are not UTF-8) or fails to parse raises `DocumentError` with a
+    located issue, and the CLI reports it instead of serving a half-valid
+    graph.  `text` is always the canonical dump of the loaded document, so
+    the API and a later save agree.
     """
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
-        source = (
-            self.path.read_text(encoding="utf-8")
-            if self.path.exists()
-            else json.dumps(_EMPTY_DOCUMENT)
-        )
+        try:
+            source = (
+                self.path.read_text(encoding="utf-8")
+                if self.path.exists()
+                else json.dumps(_EMPTY_DOCUMENT)
+            )
+        except (OSError, UnicodeDecodeError) as exc:
+            raise _unreadable(self.path, exc) from exc
         self.document = Document.load(source)
         self.text = self.document.dump()
         self.shapes = _shape_table(self.document)
@@ -76,6 +116,9 @@ class _Server(HTTPServer):
 
     def __init__(self, address: tuple[str, int], state: AppState) -> None:
         self.state = state
+        # HTTPServer defaults to IPv4; ::1 needs the IPv6 family to bind.
+        if _is_ipv6(address[0]):
+            self.address_family = socket.AF_INET6
         super().__init__(address, _Handler)
 
 
@@ -154,6 +197,13 @@ def create_server(
 ) -> HTTPServer:
     """Bind a loopback server that serves `model_path` and the static shell.
 
+    Only loopback hosts are accepted: the app has no authentication, so any
+    other interface would expose the model and its edits to the network.
     `port=0` picks a free port, which is how tests run without collisions.
     """
+    if not _is_loopback(host):
+        raise LoopbackOnlyError(
+            f"只允许绑定回环地址（127.0.0.0/8、::1、localhost），收到 {host!r}；"
+            "本应用没有鉴权，不能暴露到网络"
+        )
     return _Server((host, port), AppState(model_path))
