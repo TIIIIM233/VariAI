@@ -256,5 +256,27 @@ class FactoryDefaultContractTests(StaticTestCase):
         self.assertIn("emptyFieldValue(field.type)", doc)
 
 
+class AccessibleNameContractTests(StaticTestCase):
+    def test_forms_are_named_by_legends_even_when_visually_hidden(self):
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        # Every create/edit form names its fieldset through a legend; the
+        # compact layout hides three of them without dropping the a11y name.
+        for form_id, legend in (
+            ("variable-create", "新建变量"),
+            ("variable-form", "选中变量"),
+            ("module-form", "模块"),
+            ("subgraph-form", "子图"),
+        ):
+            form = re.search(r'<form id="' + form_id + r'".*?</form>', html, re.S)
+            self.assertIsNotNone(form, form_id)
+            self.assertRegex(form.group(0), r"<legend[^>]*>" + legend + r"</legend>", form_id)
+        self.assertGreaterEqual(html.count('<legend class="sr-only">'), 3)
+        css = (self.root / "style.css").read_text(encoding="utf-8")
+        rule = re.search(r"\.sr-only\s*\{([^}]*)\}", css)
+        self.assertIsNotNone(rule, ".sr-only rule missing")
+        for fragment in ("position: absolute", "width: 1px", "height: 1px", "overflow: hidden"):
+            self.assertIn(fragment, rule.group(1))
+
+
 if __name__ == "__main__":
     unittest.main()

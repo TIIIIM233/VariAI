@@ -452,6 +452,8 @@ select:disabled {
 .error-jump {
   display: flex;
   flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
   gap: 2px;
   width: 100%;
   padding: 8px 10px;
@@ -514,12 +516,26 @@ select:disabled {
 }
 
 .panel fieldset {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 8px;
   min-width: 0;
   margin: 0;
   padding: 0;
+  border: 0;
+}
+
+/* A legend hidden visually but still the fieldset's accessible name. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
   border: 0;
 }
 
