@@ -5,6 +5,11 @@ keep their own shape rules.  Variables are identities: a name may appear on
 many ports, but it must always be the same object, and exactly one node may
 write it.  A subgraph is a node whose boundary is its ``inputs``/``outputs``;
 its private variables stay inside it.
+
+Identity is enforced per scope.  Only a graph's boundary variables are visible
+to its parent, so a child graph may privately reuse an outer variable's name
+for a different object (lexical shadowing); the outer object is untouched and
+the two scopes stay separate in ``to_dict``.
 """
 
 from __future__ import annotations
@@ -81,6 +86,8 @@ class BaseGraph(ABC):
         return self._scope(nested=False)
 
     def _scope(self, *, nested: bool) -> dict[str, object]:
+        # Lexical shadowing is preserved: the child keeps its own private
+        # variable entries, while the parent keeps the outer ones.
         variables: dict[str, object] = {}
         for name, variable in self.variables.items():
             # A nested graph leaves its boundary variables to the outer scope.
@@ -120,7 +127,11 @@ class Graph(BaseGraph):
 def _wire(
     nodes: Mapping[str, Module | BaseGraph],
 ) -> tuple[dict[str, Variable], dict[str, str], dict[str, _Ports]]:
-    """Check names and identity, then record the single writer of each variable."""
+    """Check names and identity, then record the single writer of each variable.
+
+    Only this layer's boundary variables are checked: a nested graph's private
+    variables are invisible here, so their names may shadow outer names.
+    """
     variables: dict[str, Variable] = {}
     writers: dict[str, str] = {}
     ports: dict[str, _Ports] = {}
@@ -134,6 +145,13 @@ def _wire(
             )
         inputs, outputs = _ports_of(node)
         ports[name] = (inputs, outputs)
+        input_names = {variable.name for variable in inputs}
+        for variable in outputs:
+            if variable.name in input_names:
+                raise WireError(
+                    f"节点 {name!r} 同时读写变量 {variable.name!r}: "
+                    "一个节点不能既读又写同一个变量"
+                )
         for variable in (*inputs, *outputs):
             if variables.setdefault(variable.name, variable) is not variable:
                 raise WireError(

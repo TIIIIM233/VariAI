@@ -5,9 +5,23 @@ from __future__ import annotations
 import unittest
 
 from vari_ai.errors import CycleError, WireError
-from vari_ai.graph import Graph
+from vari_ai.graph import BaseGraph, Graph
 from vari_ai.module import Add, Mul
 from vari_ai.variable import Variable
+
+
+class _Bridge(BaseGraph):
+    """A hand-wired node exposing one variable as both boundary ports."""
+
+    def __init__(self, variable: Variable) -> None:
+        self.inputs = {"bridge": variable}
+        self.outputs = {"bridge": variable}
+        self.variables = {"bridge": variable}
+        self.modules = {}
+        self.steps = ()
+
+    def build(self):
+        raise AssertionError("_Bridge is hand-wired")
 
 
 class GraphTests(unittest.TestCase):
@@ -56,6 +70,67 @@ class GraphTests(unittest.TestCase):
         self.assertEqual(body["variables"]["y"], {"dtype": "float32", "shape": [2]})
         self.assertEqual(body["modules"]["sum"]["op"], "add")
         self.assertEqual(body["modules"]["product"]["op"], "mul")
+
+
+class ScopeTests(unittest.TestCase):
+    def test_flattens_child_steps_and_keeps_private_variables(self) -> None:
+        source = Variable("source", "float32", ("B", "N"))
+        inner = Variable("inner", "float32")
+        out = Variable("out", "float32")
+        child = Graph(
+            {"double": Add(source, source, inner), "square": Mul(inner, inner, out)}
+        )
+        parent = Graph({"child": child})
+        self.assertEqual(
+            [module.expression for module in parent.steps],
+            ["inner = source + source", "out = inner * inner"],
+        )
+        self.assertIs(parent.modules["child"], child)
+        self.assertIs(child.variables["inner"], inner)
+        self.assertEqual(tuple(parent.variables), ("source", "out"))
+        self.assertNotIn("inner", parent.variables)
+        body = parent.to_dict()
+        self.assertEqual(set(body["variables"]), {"source", "out"})
+        self.assertEqual(set(body["modules"]["child"]["variables"]), {"inner"})
+
+    def test_defer_inference_leaves_shapes_untouched(self) -> None:
+        x = Variable("x", "float32", ("B", "N"))
+        y = Variable("y", "float32")
+        graph = Graph({"sum": Add(x, x, y)}, defer_inference=True)
+        self.assertEqual(y.shape, ())
+        graph.infer()
+        self.assertEqual(y.shape, ("B", "N"))
+
+    def test_private_variable_may_shadow_an_outer_name(self) -> None:
+        outer_x = Variable("x", "float32", (2, 3))
+        source = Variable("source", "float32", ("B", "N"))
+        shadow = Variable("x", "float32")
+        child_out = Variable("out", "float32")
+        child = Graph(
+            {
+                "double": Add(source, source, shadow),
+                "square": Mul(shadow, shadow, child_out),
+            }
+        )
+        sink = Variable("sink", "float32")
+        parent = Graph({"keep": Mul(outer_x, outer_x, sink), "child": child})
+        self.assertIs(parent.variables["x"], outer_x)
+        self.assertIs(child.variables["x"], shadow)
+        self.assertIsNot(child.variables["x"], parent.variables["x"])
+        self.assertEqual(shadow.shape, ("B", "N"))
+        self.assertEqual(outer_x.shape, (2, 3))
+        body = parent.to_dict()
+        self.assertEqual(
+            body["variables"]["x"], {"dtype": "float32", "shape": [2, 3]}
+        )
+        self.assertEqual(
+            body["modules"]["child"]["variables"]["x"], {"dtype": "float32"}
+        )
+
+    def test_node_cannot_read_and_write_the_same_variable(self) -> None:
+        x = Variable("x", "float32", (2,))
+        with self.assertRaisesRegex(WireError, "同时读写"):
+            Graph({"bridge": _Bridge(x)})
 
 
 if __name__ == "__main__":
