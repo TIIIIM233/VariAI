@@ -257,6 +257,11 @@ class ArithmeticTests(unittest.TestCase):
         Add(x, a, out).infer()
         self.assertEqual(out.shape, ("broadcast(B, M)",))
 
+    def test_registry_has_no_private_helper_ops(self):
+        self.assertNotIn("_Elementwise", registered())
+        private_keys = [key for key in registered() if key.startswith("_")]
+        self.assertEqual(private_keys, [])
+
     def test_from_dict_restores_and_revalidates(self):
         x, y, out = (v(name) for name in ("x", "y", "out"))
         rebuilt = Module.from_dict(
