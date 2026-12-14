@@ -293,6 +293,16 @@ select:disabled {
   outline-offset: 1px;
 }
 
+/* A busy mutation chain queues the jump instead of running it now: show a
+   wait cursor and do not promise the underline until it can happen. */
+#error-list[data-busy="true"] .error-jump {
+  cursor: progress;
+}
+
+#error-list[data-busy="true"] .error-jump:hover .error-path {
+  text-decoration: none;
+}
+
 .panel {
   padding: 12px;
   background: var(--canvas-bg);

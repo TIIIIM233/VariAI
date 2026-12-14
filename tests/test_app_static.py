@@ -2,8 +2,21 @@
 
 from __future__ import annotations
 
+import re
 import unittest
 from pathlib import Path
+
+
+def function_body(source: str, name: str) -> str:
+    """Return the block body of a top-level `function name(...) {...}`."""
+    match = re.search(
+        r"function " + re.escape(name) + r"\([^)]*\) \{(.*?)\n\}",
+        source,
+        re.S,
+    )
+    if match is None:
+        raise AssertionError(f"function {name} not found")
+    return match.group(1)
 
 
 class StaticTestCase(unittest.TestCase):
@@ -109,16 +122,20 @@ class UXContractTests(StaticTestCase):
     def test_dirty_state_covers_local_and_pending_work(self):
         app = (self.root / "app.mjs").read_text(encoding="utf-8")
         # A local draft, a typed field edit, and an in-flight PUT are all
-        # work the saved file does not contain yet (R6/R7/R9).
-        for fragment in ("state.dirty", "state.drafts", "state.editBase",
-                         "state.putInFlight", "state.serverVersion", "renderHeader"):
-            self.assertIn(fragment, app)
+        # work the saved file does not contain yet (R6/R7/R9/R12).
+        dirty = function_body(app, "isDirty")
+        for fragment in ("state.dirty", "state.drafts.size", "state.editBase",
+                         "state.putInFlight", "state.varSaving"):
+            self.assertIn(fragment, dirty)
+        busy = function_body(app, "documentBusy")
+        # R12: a running save is a mutation, so the controls stay locked.
+        self.assertIn("state.saving", busy)
+        self.assertIn("state.saving", app)
+        self.assertIn("renderHeader", app)
 
     def test_errors_are_clickable_and_keyboard_shortcuts_are_wired(self):
         app = (self.root / "app.mjs").read_text(encoding="utf-8")
-        # Located errors become buttons carrying the server JSON path; the
-        # resolver maps modules.<name>... and variables.<name>... onto a scope
-        # plus a selected node.
+        # Located errors become buttons carrying the server JSON path.
         for fragment in ("data-path", "error-jump", "resolveErrorPath", "jumpToError"):
             self.assertIn(fragment, app)
         # Keyboard: Escape (R11) plus Delete and Ctrl/Cmd+S for this task.
@@ -128,6 +145,36 @@ class UXContractTests(StaticTestCase):
         self.assertIn("ctrlKey", app)
         self.assertIn("saveModel", app)
         self.assertIn("isFormControl", app)
+
+    def test_error_path_parsing_is_dom_free_and_unit_tested(self):
+        paths = (self.root / "paths.mjs").read_text(encoding="utf-8")
+        self.assertIn("export function resolveErrorPath", paths)
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        self.assertIn('from "./paths.mjs"', app)
+        self.assertNotIn("function resolveErrorPath", app)
+        unit_test = Path(__file__).parent / "js" / "paths.test.mjs"
+        self.assertTrue(unit_test.is_file())
+        self.assertIn("resolveErrorPath", unit_test.read_text(encoding="utf-8"))
+
+    def test_save_flushes_and_serializes_through_the_mutation_chain(self):
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        save = function_body(app, "saveModel")
+        # R12: pending field edits go out before the POST, the save joins the
+        # shared chain, and the reply is adopted only while it is not stale.
+        self.assertLess(save.index("flushFieldEdits"), save.index("/api/model/save"))
+        self.assertIn("state.putChain", save)
+        self.assertIn("state.saving = true", save)
+        self.assertIn("state.serverVersion !== version", save)
+        self.assertIn("state.docVersion += 1", save)
+        # A repeated save while one runs is answered, never silently dropped.
+        self.assertIn("正在保存模型，请稍候", save)
+        # R13: Escape may not clear a selection while an edit is pending.
+        keys = function_body(app, "onGlobalKeydown")
+        self.assertLess(keys.index('"Escape"'), keys.index("documentBusy()"))
+        # A busy error click is queued and replayed, not silently dropped.
+        jump = function_body(app, "jumpToError")
+        self.assertIn("state.pendingJump", jump)
+        self.assertIn("flushPendingJump", app)
 
 
 if __name__ == "__main__":

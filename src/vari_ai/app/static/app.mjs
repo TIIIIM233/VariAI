@@ -41,6 +41,7 @@ import {
   withoutModules,
 } from "./doc.mjs";
 import { layoutScope } from "./layout.mjs";
+import { resolveErrorPath } from "./paths.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -95,6 +96,9 @@ const state = {
   savedAt: null,
   saving: false,
   serverVersion: 0,
+  // An error jump requested while the mutation chain was busy: replayed once
+  // the chain settles instead of being silently dropped.
+  pendingJump: null,
   varSaving: false,
   fieldTarget: null,
   editBase: null,
@@ -323,70 +327,35 @@ function renderErrors(errors) {
 }
 
 /**
- * Resolve one server JSON path into the scope that owns it plus a selectable
- * node. Documents report paths like `modules.<name>`, `modules.<name>.modules...`
- * (nested scopes), `modules.<name>.variables.<name>`, `modules.<name>.inputs[0]`,
- * and `variables.<name>.shape[1]`. A path the shell does not understand (a
- * file path, `version`, an unknown top-level field) returns null, which keeps
- * that issue text-only.
- */
-function resolveErrorPath(path) {
-  if (typeof path !== "string" || path === "") {
-    return null;
-  }
-  const tokens = path.split(".").map((token) => token.split("[")[0]);
-  if (tokens.some((token) => token === "")) {
-    return null;
-  }
-  let scope = [];
-  let index = 0;
-  while (index < tokens.length) {
-    const kind = tokens[index];
-    const name = tokens[index + 1];
-    if (name === undefined) {
-      return null;
-    }
-    if (kind === "variables") {
-      return { kind: "variable", scope, name };
-    }
-    if (kind !== "modules") {
-      return null;
-    }
-    const next = tokens[index + 2];
-    if (next === undefined) {
-      return { kind: "module", scope, name };
-    }
-    if (next === "modules") {
-      scope = [...scope, name];
-      index += 2;
-      continue;
-    }
-    if (next === "variables") {
-      const variable = tokens[index + 3];
-      if (variable === undefined) {
-        return null;
-      }
-      return { kind: "variable", scope: [...scope, name], name: variable };
-    }
-    // A field, port, or list index belongs to the module that owns it.
-    return { kind: "module", scope, name };
-  }
-  return null;
-}
-
-/**
  * Click on a located issue: move to the owning scope and select the variable
  * or module it names. An issue inside a subgraph enters that subgraph's scope.
- * A jump is refused while a document mutation is pending so a typed field edit
- * is never thrown away by a repaint; a jump that already matches the current
- * selection does not repaint either.
+ * While the mutation chain is busy the jump is queued (and the busy hint says
+ * so) so a typed field edit is never thrown away by a repaint; a jump that
+ * already matches the current selection does not repaint either.
  */
 function jumpToError(path) {
   const target = resolveErrorPath(path);
-  if (target === null || !state.doc || documentBusy()) {
+  if (target === null || !state.doc) {
+    return false;
+  }
+  if (documentBusy()) {
+    state.pendingJump = target;
+    renderBusy();
+    els.busy.hidden = false;
+    els.busy.textContent = "正在同步修改，稍后再定位…";
     return false;
   }
   return applyErrorJump(target);
+}
+
+/** Replay an error jump queued while the mutation chain was busy. */
+function flushPendingJump() {
+  const target = state.pendingJump;
+  if (target === null || documentBusy()) {
+    return;
+  }
+  state.pendingJump = null;
+  applyErrorJump(target);
 }
 
 /** Move to the scope and selection one resolved error path names. */
@@ -463,65 +432,89 @@ function markServerChanged() {
 }
 
 /**
- * Save the server document to its file. Pending field edits are local-only
- * until their debounce fires, so they are flushed first; a busy mutation is
- * awaited and, if it is still running, save refuses instead of writing a
- * document that misses it. Draft nodes never ride in a PUT (R7), so when any
- * remain the save still runs but the header and error list keep saying that
- * local work is unsaved until wiring promotes the drafts.
+ * Save the server document to its file.
+ *
+ * R12 serializes the save against every document mutation: `state.saving` is
+ * part of `documentBusy()`, so no new PUT can start while the POST is pending;
+ * pending field edits are flushed first; any PUT that was already in flight is
+ * awaited through the shared chain; and the save itself is appended to that
+ * same chain. The reply is adopted only when no accepted PUT landed while the
+ * POST ran (`serverVersion` still matches): a stale reply must never clobber
+ * newer local state. On a mismatch the local document is kept and a visible
+ * "save again" warning is shown instead.
+ *
+ * Draft nodes never ride in a PUT (R7), so when any remain the save still runs
+ * but the header and error list keep saying that local work is unsaved until
+ * wiring promotes the drafts. A repeated save while one is already running is
+ * answered with a visible message instead of being silently swallowed.
  */
 async function saveModel() {
-  if (!state.doc || state.saving) {
+  if (!state.doc) {
     return;
   }
-  if (documentBusy()) {
-    const flushed = await flushFieldEdits();
-    if (documentBusy()) {
-      try {
-        await state.putChain;
-      } catch {
-        // The mutation reports its own error; the busy check below decides.
+  if (state.saving) {
+    renderErrors([issue("", "正在保存模型，请稍候…")]);
+    return;
+  }
+  // Claim the busy state synchronously: every mutation entry point checks
+  // documentBusy(), so nothing can start while the save is pending.
+  state.saving = true;
+  renderBusy();
+  try {
+    // A typed field edit is local-only until its debounce; flush it first.
+    if (state.editBase !== null || state.fieldTimer !== null) {
+      const flushed = await flushFieldEdits();
+      if (!flushed) {
+        // The rejected field edit already rendered its own located error.
+        return;
       }
     }
-    if (documentBusy()) {
+    // Mutations that started before this save may still be settling; the chain
+    // runs to completion even when one of them failed.
+    await state.putChain;
+    if (state.putInFlight > 0) {
       renderErrors([issue("", "正在同步其他修改，请稍后再保存")]);
       return;
     }
-    if (!flushed) {
-      // The typed field edit was rejected; its located error is already shown.
-      return;
-    }
-  }
-  const version = state.serverVersion;
-  state.saving = true;
-  renderHeader();
-  try {
-    const payload = await fetchJson("/api/model/save", { method: "POST" });
+    const version = state.serverVersion;
+    const saveRun = state.putChain.then(async () => {
+      try {
+        return await fetchJson("/api/model/save", { method: "POST" });
+      } catch (error) {
+        return { ok: false, thrown: messageOf(error) };
+      }
+    });
+    state.putChain = saveRun.then(() => undefined, () => undefined);
+    const payload = await saveRun;
     if (!payload || payload.ok !== true) {
-      renderErrors(payloadErrors(payload, "无法保存模型"));
+      const failure = payload && payload.thrown
+        ? [issue("", `无法保存模型: ${payload.thrown}`)]
+        : payloadErrors(payload, "无法保存模型");
+      renderErrors(failure);
       return;
     }
+    if (state.serverVersion !== version) {
+      // An accepted PUT landed while the POST ran: the reply is stale. Keep
+      // the newer local document and ask for a second save.
+      renderErrors([issue("", "保存期间又有新的修改，请再次保存")]);
+      return;
+    }
+    // Only now is the reply known to describe the current document.
     state.shapes = shapeTable(payload.shapes);
     state.doc = withDrafts(payload.doc, state.doc);
+    state.docVersion += 1;
+    state.dirty = false;
+    state.savedAt = new Date();
     const warnings = [];
-    if (state.serverVersion === version) {
-      state.dirty = false;
-      state.savedAt = new Date();
-    } else {
-      // A PUT landed while the POST was running; the file may miss it.
-      warnings.push(issue("", "保存期间又有新的修改，请再次保存"));
-    }
     if (state.drafts.size > 0) {
       const count = state.drafts.size;
       warnings.push(issue("", `${count} 个草稿节点尚未保存：连线提升后才能写入文件`));
     }
     renderErrors(warnings);
     render();
-  } catch (error) {
-    renderErrors([issue("", `无法保存模型: ${messageOf(error)}`)]);
   } finally {
     state.saving = false;
-    renderHeader();
+    renderBusy();
   }
 }
 
@@ -597,10 +590,14 @@ function documentBusy() {
   return state.putInFlight > 0
     || state.fieldTimer !== null
     || state.editBase !== null
-    || state.varSaving;
+    || state.varSaving
+    || state.saving;
 }
 
 function busyMessage() {
+  if (state.saving) {
+    return "正在保存模型…";
+  }
   if (state.varSaving) {
     return "正在应用变量…";
   }
@@ -630,13 +627,17 @@ function renderBusy() {
   if (busy) {
     els.busy.textContent = busyMessage();
   }
+  // A busy chain cannot honour a jump yet; the pointer says "wait" instead of
+  // pretending the error entry is inert.
+  els.errorList.dataset.busy = busy ? "true" : "false";
   const selected = selectedModule();
   const target = state.fieldTarget;
   const sameTarget = Boolean(
     target && selected
     && samePath(target.path, state.path) && target.name === selected.name,
   );
-  const blockFields = state.varSaving
+  const blockFields = state.saving
+    || state.varSaving
     || (state.putKind !== null && state.putKind !== "field")
     || (state.editBase !== null && !sameTarget);
   for (const input of els.fieldList.querySelectorAll("[data-field]")) {
@@ -645,6 +646,10 @@ function renderBusy() {
   renderModuleControls();
   renderVariableControls();
   renderHeader();
+  if (!busy && state.pendingJump !== null) {
+    // No jump from inside a paint: let this render finish, then replay it.
+    window.setTimeout(flushPendingJump, 0);
+  }
 }
 
 function renderVariableControls() {
@@ -784,11 +789,16 @@ function onGlobalKeydown(event) {
       exitScope();
       return;
     }
-    if (state.selected !== null) {
-      event.preventDefault();
-      state.selected = null;
-      render();
+    if (state.selected === null) {
+      return;
     }
+    // R13: never drop a selection while its field edit is still pending.
+    if (documentBusy()) {
+      return;
+    }
+    event.preventDefault();
+    state.selected = null;
+    render();
     return;
   }
   if (event.key !== "Delete" || event.repeat || isFormControl(event.target)) {
@@ -1754,6 +1764,9 @@ function applyFieldInput(event) {
  * field edit; every other document mutation waits for it to finish.
  */
 function fieldMutationBlocked(selected) {
+  if (state.saving) {
+    return true;
+  }
   if (state.varSaving) {
     return true;
   }
