@@ -128,6 +128,13 @@ export function removeVariable(doc, path, name) {
  * inherited from an ancestor scope can be renamed from a nested scope. A
  * same-name private declaration in a descendant scope is a different
  * variable: it and everything under it are left untouched.
+ *
+ * Renaming must never silently rebind a wire, so the whole operation is
+ * validated before anything mutates: the new name may not already be visible
+ * at the declaration scope (an added declaration would shadow an ancestor and
+ * capture its references), and a descendant scope that privately declares the
+ * new name may not have a reachable old-name reference (rewriting it would
+ * bind that wire to the private new name instead of the renamed variable).
  */
 export function renameVariable(doc, path, oldName, newName) {
   const chain = scopeChain(doc, path);
@@ -145,9 +152,21 @@ export function renameVariable(doc, path, oldName, newName) {
   if (newName === oldName) {
     return doc;
   }
+  // A new name already visible from the declaration scope (itself or an
+  // ancestor) would be shadowed by the new declaration, rebinding every
+  // reference that used to resolve to the ancestor.
+  for (let index = 0; index <= declaredAt; index += 1) {
+    if (Object.hasOwn(chain[index].variables, newName)) {
+      fail(path, `变量 "${newName}" 已存在`);
+    }
+  }
   const scope = chain[declaredAt];
-  if (Object.hasOwn(scope.variables, newName)) {
-    fail(path, `变量 "${newName}" 已存在`);
+  const conflictPath = findRenameConflict(scope, oldName, newName, path.slice(0, declaredAt));
+  if (conflictPath !== null) {
+    fail(
+      conflictPath,
+      `改名会把变量 "${oldName}" 的引用重绑到私有变量 "${newName}"`,
+    );
   }
   renameInScope(scope, oldName, newName);
   return doc;
@@ -669,4 +688,35 @@ function renameInScope(scope, oldName, newName) {
       }
     }
   }
+}
+
+/**
+ * Find a descendant scope where renaming would rebind a wire: the scope
+ * privately declares `newName`, so rewriting an old-name reference under it
+ * would make that port resolve to the private new name. Returns the located
+ * scope path, or null when the rename is safe. `findVariableReference` walks
+ * exactly the references that would be rewritten (it already stops at scopes
+ * privately declaring the old name), so validation and mutation agree.
+ */
+function findRenameConflict(scope, oldName, newName, path) {
+  for (const [name, node] of Object.entries(scope.modules)) {
+    if (!isSubgraph(node)) {
+      continue;
+    }
+    if (Object.hasOwn(node.variables, oldName)) {
+      // The subtree resolves the old name privately: nothing there is rewritten.
+      continue;
+    }
+    if (Object.hasOwn(node.variables, newName)) {
+      if (findVariableReference(node, oldName) !== null) {
+        return [...path, name];
+      }
+      continue;
+    }
+    const conflict = findRenameConflict(node, oldName, newName, [...path, name]);
+    if (conflict !== null) {
+      return conflict;
+    }
+  }
+  return null;
 }

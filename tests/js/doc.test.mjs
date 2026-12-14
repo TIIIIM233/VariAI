@@ -154,3 +154,61 @@ test("rename stops at a shadowing private declaration", () => {
   renameVariable(doc, [], "x", "z");
   assert.deepEqual(getScope(doc, ["block"]).modules.inner.inputs, ["x", "x"]);
 });
+
+test("rename refuses to rebind a wire onto a descendant private new name", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addSubgraph(doc, [], "block");
+  addVariable(doc, ["block"], "z", { dtype: "int32" });
+  addModule(doc, ["block"], "inner", "add", ["x", "x"], ["z"], {});
+  assert.throws(() => renameVariable(doc, [], "x", "z"), /top › block/);
+  assert.deepEqual(getScope(doc, []).variables, { x: { dtype: "float32" } });
+  assert.deepEqual(getScope(doc, ["block"]).variables, { z: { dtype: "int32" } });
+  assert.deepEqual(getScope(doc, ["block"]).modules.inner.inputs, ["x", "x"]);
+});
+
+test("rename refuses to shadow an ancestor declaration", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "z", { dtype: "float32" });
+  addSubgraph(doc, [], "block");
+  addVariable(doc, ["block"], "x", { dtype: "float32" });
+  addModule(doc, ["block"], "inner", "add", ["x", "z"], [], {});
+  assert.throws(() => renameVariable(doc, ["block"], "x", "z"), /top › block/);
+  assert.deepEqual(Object.keys(getScope(doc, ["block"]).variables), ["x"]);
+  assert.deepEqual(getScope(doc, ["block"]).modules.inner.inputs, ["x", "z"]);
+});
+
+test("rename may shadow an unreferenced private new name below", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addSubgraph(doc, [], "block");
+  addVariable(doc, ["block"], "z", { dtype: "int32" });
+  renameVariable(doc, [], "x", "z");
+  assert.deepEqual(Object.keys(getScope(doc, []).variables), ["z"]);
+  assert.deepEqual(getScope(doc, ["block"]).variables, { z: { dtype: "int32" } });
+});
+
+test("setPort appends a port and rejects bad indices and ports", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addVariable(doc, [], "a", { dtype: "float32" });
+  addVariable(doc, [], "y", { dtype: "float32" });
+  addModule(doc, [], "copy", "add", ["x", "x"], ["y"], {});
+  const node = getScope(doc, []).modules.copy;
+
+  setPort(doc, [], "copy", "inputs", 2, "a");
+  assert.deepEqual(node.inputs, ["x", "x", "a"]);
+
+  // index == length is the append slot; anything past it is out of bounds.
+  assert.throws(() => setPort(doc, [], "copy", "inputs", 4, "a"));
+  assert.throws(() => setPort(doc, [], "copy", "inputs", -1, "a"));
+  assert.throws(() => setPort(doc, [], "copy", "inputs", 1.5, "a"));
+  assert.throws(() => setPort(doc, [], "copy", "inputs", 0, "missing"));
+  assert.throws(() => setPort(doc, [], "bogus", "inputs", 0, "a"));
+  assert.throws(() => setPort(doc, [], "missing", "inputs", 0, "a"));
+  // Port invariants: no duplicate outputs, no name that is also an input.
+  assert.throws(() => setPort(doc, [], "copy", "outputs", 1, "y"));
+  assert.throws(() => setPort(doc, [], "copy", "outputs", 0, "x"));
+  assert.deepEqual(node.inputs, ["x", "x", "a"]);
+  assert.deepEqual(node.outputs, ["y"]);
+});
