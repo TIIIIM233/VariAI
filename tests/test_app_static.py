@@ -24,5 +24,15 @@ class StaticContractTests(StaticTestCase):
         self.assertIn("layoutScope", app)
 
 
+class VariablePanelContractTests(StaticTestCase):
+    def test_variable_form_controls_exist(self):
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        for control in ("var-name", "var-dtype", "var-shape", "var-apply"):
+            self.assertIn('id="' + control + '"', html)
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        self.assertIn("setVariable", app)
+        self.assertIn("parseShapeInput", app)
+
+
 if __name__ == "__main__":
     unittest.main()

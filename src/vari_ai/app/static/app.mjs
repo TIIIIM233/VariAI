@@ -2,12 +2,19 @@
  * Browser shell for the VariAI model editor.
  *
  * The shell loads the model and the op catalog in parallel, lays the current
- * scope out with `layoutScope`, and repaints one SVG from scratch. This task
- * is read-only: editing controls render disabled in `index.html`, and the
- * inspector stays empty until a later task fills it from a selection.
+ * scope out with `layoutScope`, and repaints one SVG from scratch. Selecting
+ * a variable opens the inspector, where its dtype and pinned shape can be
+ * edited; every edit is validated by the server and redrawn from its reply.
+ * Module editing and saving arrive in later tasks.
  */
 
-import { formatShape, scopeLabel } from "./doc.mjs";
+import {
+  formatShape,
+  parseShapeInput,
+  scopeLabel,
+  setVariable,
+  visibleVariables,
+} from "./doc.mjs";
 import { layoutScope } from "./layout.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -26,6 +33,7 @@ const LABEL_PAD_BOTTOM = 32;
 
 const state = {
   doc: null,
+  shapes: {},
   ops: [],
   path: [],
   selected: null,
@@ -36,6 +44,11 @@ const els = {
   errors: document.getElementById("errors"),
   breadcrumb: document.getElementById("breadcrumb"),
   opPicker: document.getElementById("op-picker"),
+  variableForm: document.getElementById("variable-form"),
+  varName: document.getElementById("var-name"),
+  varDtype: document.getElementById("var-dtype"),
+  varShape: document.getElementById("var-shape"),
+  varApply: document.getElementById("var-apply"),
 };
 
 const svg = document.createElementNS(SVG_NS, "svg");
@@ -61,6 +74,7 @@ async function load() {
     errors.push(...payloadErrors(payload, "无法加载模型"));
     if (payload && payload.ok && payload.doc) {
       state.doc = payload.doc;
+      state.shapes = shapeTable(payload.shapes);
     }
   } else {
     errors.push(issue("", `无法加载模型: ${messageOf(modelResult.reason)}`));
@@ -84,8 +98,8 @@ async function load() {
 }
 
 /** One JSON request; a non-JSON body (or a bare non-JSON error) is a failure. */
-async function fetchJson(url) {
-  const response = await fetch(url);
+async function fetchJson(url, options) {
+  const response = await fetch(url, options);
   let payload;
   try {
     payload = await response.json();
@@ -166,6 +180,7 @@ function renderErrors(errors) {
 /** Repaint the whole shell from the current document and scope path. */
 function render() {
   renderBreadcrumb();
+  renderInspector();
   drawGraph(state.doc ? layoutScope(state.doc, state.path) : null);
 }
 
@@ -173,6 +188,50 @@ function renderBreadcrumb() {
   els.breadcrumb.textContent = state.doc
     ? scopeLabel(state.doc, state.path)
     : "top";
+}
+
+// --- selection and inspector ---------------------------------------------
+
+function selectVariable(name) {
+  if (!state.doc) {
+    return;
+  }
+  if (!Object.hasOwn(visibleVariables(state.doc, state.path), name)) {
+    return;
+  }
+  state.selected = { kind: "variable", path: [...state.path], name };
+  render();
+}
+
+function selectedVariable() {
+  const selection = state.selected;
+  if (!selection || selection.kind !== "variable" || !state.doc) {
+    return null;
+  }
+  if (!samePath(selection.path, state.path)) {
+    return null;
+  }
+  const body = visibleVariables(state.doc, state.path)[selection.name];
+  return body === undefined ? null : { name: selection.name, body };
+}
+
+function samePath(left, right) {
+  return Array.isArray(left) && Array.isArray(right)
+    && left.length === right.length
+    && left.every((segment, index) => segment === right[index]);
+}
+
+/** Show the selected variable in the inspector, or hide the form. */
+function renderInspector() {
+  const variable = selectedVariable();
+  if (!variable) {
+    els.variableForm.hidden = true;
+    return;
+  }
+  els.varName.value = variable.name;
+  els.varDtype.value = typeof variable.body.dtype === "string" ? variable.body.dtype : "";
+  els.varShape.value = formatShape(variable.body.shape);
+  els.variableForm.hidden = false;
 }
 
 function drawGraph(layout) {
@@ -195,8 +254,9 @@ function drawGraph(layout) {
   for (const module of layout.modules) {
     svg.append(moduleNode(module));
   }
+  const visible = state.doc ? visibleVariables(state.doc, state.path) : {};
   for (const variable of layout.variables) {
-    svg.append(variableNode(variable));
+    svg.append(variableNode(variable, visible[variable.name]));
   }
 }
 
@@ -280,16 +340,28 @@ function moduleNode(module) {
   return group;
 }
 
-function variableNode(variable) {
+function variableNode(variable, body) {
   const center = variableCenter(variable);
-  const shape = formatShape(variable.shape) || "?";
+  const shape = displayedShape(variable, body);
+  const pinned = isPinned(body);
+  const classes = ["variable"];
+  if (isSelected("variable", variable.name)) {
+    classes.push("selected");
+  }
+  if (pinned) {
+    classes.push("pinned");
+  }
   const group = svgEl("g", {
-    class: `variable${isSelected("variable", variable.name) ? " selected" : ""}`,
+    class: classes.join(" "),
     "data-kind": "variable",
     "data-name": variable.name,
+    "data-pinned": pinned ? "true" : null,
   });
+  group.addEventListener("click", () => selectVariable(variable.name));
   const title = svgEl("title");
-  title.textContent = `${variable.name} · ${shape}`;
+  title.textContent = pinned
+    ? `${variable.name} · ${shape}（固定）`
+    : `${variable.name} · ${shape}`;
   group.append(
     title,
     svgEl("circle", { cx: round(center.x), cy: round(center.y), r: VARIABLE_RADIUS }),
@@ -309,6 +381,58 @@ function variableNode(variable) {
   return group;
 }
 
+// --- editing --------------------------------------------------------------
+
+/** Copy the document so a rejected edit never mutates the displayed state. */
+function cloneDoc(doc) {
+  return JSON.parse(JSON.stringify(doc));
+}
+
+/**
+ * Apply the variable form: mutate a copy, send the whole document to the
+ * server, and adopt its reply only when the server accepted the edit.
+ */
+async function applyVariableEdit(event) {
+  event.preventDefault();
+  const selected = selectedVariable();
+  if (!selected || els.varApply.disabled) {
+    return;
+  }
+  const patch = {
+    dtype: els.varDtype.value.trim(),
+    shape: parseShapeInput(els.varShape.value),
+  };
+  let draft;
+  try {
+    draft = cloneDoc(state.doc);
+    setVariable(draft, state.path, selected.name, patch);
+  } catch (error) {
+    renderErrors([issue("", messageOf(error))]);
+    return;
+  }
+
+  renderErrors([]);
+  els.varApply.disabled = true;
+  try {
+    const payload = await fetchJson("/api/model", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(draft),
+    });
+    if (!payload || payload.ok !== true || !payload.doc) {
+      renderErrors(payloadErrors(payload, "无法更新模型"));
+      return;
+    }
+    state.doc = payload.doc;
+    state.shapes = shapeTable(payload.shapes);
+    render();
+  } catch (error) {
+    renderErrors([issue("", `无法更新模型: ${messageOf(error)}`)]);
+  } finally {
+    els.varApply.disabled = false;
+  }
+}
+
 // --- helpers --------------------------------------------------------------
 
 function isSelected(kind, name) {
@@ -319,6 +443,25 @@ function isSelected(kind, name) {
 
 function variableCenter(variable) {
   return { x: variable.x + VARIABLE_RADIUS, y: variable.y + VARIABLE_RADIUS };
+}
+
+/** Shape text for one variable: the server-derived shape first, then the pin. */
+function displayedShape(variable, body) {
+  const fromServer = state.shapes[variable.name];
+  const shape = Array.isArray(fromServer)
+    ? fromServer
+    : (body && Array.isArray(body.shape) ? body.shape : variable.shape);
+  return formatShape(shape) || "?";
+}
+
+/** A non-empty shape declaration is a pin; unpinned inputs keep an empty []. */
+function isPinned(body) {
+  return Boolean(body && Array.isArray(body.shape) && body.shape.length > 0);
+}
+
+/** Keep only a plain name -> shape table from an API reply. */
+function shapeTable(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
 }
 
 /** Vertical center of port `index` out of `total` on a module edge. */
@@ -380,6 +523,8 @@ function round(value) {
 }
 
 // --- startup --------------------------------------------------------------
+
+els.variableForm.addEventListener("submit", applyVariableEdit);
 
 load().catch((error) => {
   renderErrors([issue("", `页面初始化失败: ${messageOf(error)}`)]);

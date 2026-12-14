@@ -208,6 +208,55 @@ select:disabled {
   font-weight: 600;
 }
 
+.form-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.field-label {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.field input {
+  width: 100%;
+  padding: 4px 8px;
+  font: inherit;
+  color: var(--control-fg);
+  background: var(--control-bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.field input[readonly] {
+  opacity: 0.75;
+}
+
+.field input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.form-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 10px;
+}
+
+.form-actions button[type="submit"] {
+  color: var(--bg);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
 /* Graph marks. */
 .graph .edge {
   stroke: var(--edge);
@@ -249,6 +298,12 @@ select:disabled {
 .graph .variable-shape {
   fill: var(--muted);
   font-size: 10px;
+}
+
+/* A pinned shape is a declaration, so its label is called out. */
+.graph .variable.pinned .variable-shape {
+  fill: var(--accent);
+  font-weight: 600;
 }
 
 /* Selection state; the read-only shell applies it once a selection exists. */

@@ -25,8 +25,25 @@
     <aside id="inspector" aria-label="属性面板">
       <ul id="errors" class="errors" aria-live="polite"></ul>
       <form id="variable-form" class="panel" hidden>
-        <fieldset disabled>
+        <fieldset>
           <legend>变量</legend>
+          <div class="form-fields">
+            <label class="field">
+              <span class="field-label">名称</span>
+              <input id="var-name" type="text" readonly autocomplete="off" spellcheck="false">
+            </label>
+            <label class="field">
+              <span class="field-label">dtype</span>
+              <input id="var-dtype" type="text" autocomplete="off" spellcheck="false">
+            </label>
+            <label class="field">
+              <span class="field-label">固定形状</span>
+              <input id="var-shape" type="text" placeholder="留空表示不固定" autocomplete="off" spellcheck="false">
+            </label>
+          </div>
+          <div class="form-actions">
+            <button id="var-apply" type="submit">应用</button>
+          </div>
         </fieldset>
       </form>
       <form id="module-form" class="panel" hidden>
