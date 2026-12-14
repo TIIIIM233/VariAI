@@ -717,6 +717,26 @@ class PythonOpRegistrationContractTests(StaticTestCase):
         self.assertIn("setSelectionRange", locate)
         self.assertIn("scrollTop", locate)
 
+    def test_source_editor_rows_fit_the_longest_one_click_example(self):
+        html = self._html()
+        app = self._app()
+        source = self._tag(html, "op-source")
+        rows = re.search(r'\brows="(\d+)"', source)
+        self.assertIsNotNone(rows, source)
+        start = app.index("const OP_EXAMPLES = {")
+        block = app[start:app.index("\n};", start)]
+        examples = re.findall(r'source: "((?:[^"\\]|\\.)*)"', block)
+        self.assertEqual(len(examples), 6)
+        line_counts = [text.count("\\n") + 1 for text in examples]
+        # The tallest built-in example (Flatten, 7 lines) must be fully visible
+        # in the default textarea without internal scrolling after a reset.
+        self.assertEqual(max(line_counts), 7)
+        self.assertGreaterEqual(
+            int(rows.group(1)),
+            max(line_counts),
+            f"textarea rows={rows.group(1)} must fit the tallest example: {line_counts}",
+        )
+
     def test_preview_and_register_use_bounded_api_without_touching_the_model(self):
         app = self._app()
         self.assertIn('"/api/ops/preview"', app)
