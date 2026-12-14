@@ -1,0 +1,69 @@
+/* The web shell: a fixed viewport with a canvas and an inspector beside it. */
+
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans SC", sans-serif;
+  font-size: 14px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+}
+
+#toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid #d0d0d0;
+}
+
+#shell {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+#canvas {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  background: #fafafa;
+}
+
+#inspector {
+  width: 320px;
+  flex: none;
+  padding: 12px;
+  border-left: 1px solid #d0d0d0;
+  overflow: auto;
+}
+
+#errors {
+  margin: 0;
+  padding-left: 18px;
+  color: #b00020;
+}
+
+@media (prefers-color-scheme: dark) {
+  #toolbar,
+  #inspector {
+    border-color: #3a3a3a;
+  }
+
+  #canvas {
+    background: #1e1e1e;
+  }
+}

@@ -26,3 +26,4 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 vari_ai = ["py.typed"]
+"vari_ai.app" = ["static/*"]
