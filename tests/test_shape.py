@@ -1,6 +1,6 @@
 import unittest
 
-from vari_ai.shape import resolve_dim, resolve_shape
+from vari_ai.shape import broadcast_shape, resolve_dim, resolve_shape
 from vari_ai.errors import ShapeError
 
 
@@ -38,8 +38,7 @@ class ResolveTests(unittest.TestCase):
         self.assertEqual(resolve_dim("broadcast(B, M)"), "broadcast(B, M)")
         self.assertEqual(resolve_dim("B"), "B")
         self.assertEqual(resolve_dim("B", {"B": 4}), 4)
-        self.assertEqual(resolve_dim("broadcast(B, 1) + 1", {"B": 2}),
-                         "broadcast(2, 1) + 1")
+        self.assertEqual(resolve_dim("broadcast(B, 1) + 1", {"B": 2}), 3)
         with self.assertRaises(ShapeError):
             resolve_dim("N # comment")
         too_long = "N + " * 128 + "N"
@@ -62,3 +61,28 @@ class ResolveTests(unittest.TestCase):
         self.assertEqual(resolve_dim(resolve_dim("2 - N // M"),
                                     {"N": 3, "M": 2}),
                          resolve_dim("2 - N // M", {"N": 3, "M": 2}))
+
+
+class BroadcastTests(unittest.TestCase):
+    def test_aligns_trailing_axes(self):
+        self.assertEqual(broadcast_shape((2, 1), (3,)), (2, 3))
+        self.assertEqual(broadcast_shape(("B", 1), (3,)), ("B", 3))
+
+    def test_zero_is_a_real_extent(self):
+        self.assertEqual(broadcast_shape((0,), (1,)), (0,))
+
+    def test_symbolic_axes_become_a_constraint(self):
+        self.assertEqual(broadcast_shape(("B",), ("M",)), ("broadcast(B, M)",))
+
+    def test_incompatible_lengths_raise(self):
+        for a, b in [((2,), (3,)), ((2, 3), (2,)), ((2,), (2, 3))]:
+            with self.subTest(a=a, b=b), self.assertRaises(ShapeError):
+                broadcast_shape(a, b)
+
+    def test_symbolic_constraints_fold_once_known(self):
+        self.assertEqual(resolve_dim("broadcast(B, M)"), "broadcast(B, M)")
+        self.assertEqual(resolve_dim("broadcast(B, M)", {"B": 2, "M": 1}), 2)
+        self.assertEqual(resolve_dim("broadcast(B, M)", {"B": 2, "M": 2}), 2)
+        self.assertEqual(resolve_dim("broadcast(B, 1)"), "B")
+        with self.assertRaises(ShapeError):
+            resolve_dim("broadcast(B, M)", {"B": 2, "M": 3})

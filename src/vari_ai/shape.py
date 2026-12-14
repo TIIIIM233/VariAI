@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 from collections.abc import Mapping
 from dataclasses import dataclass
+from itertools import zip_longest
 from typing import Callable
 
 from .errors import ShapeError
@@ -282,6 +283,41 @@ def _render_sum(expr: _Sum) -> str:
     return text
 
 
+# --- broadcasting ----------------------------------------------------------
+
+
+def _to_value(dim: Dim) -> _Value:
+    """Lift a public dimension into an expression value."""
+    if isinstance(dim, int):
+        return dim
+    return _Name(dim)
+
+
+def _to_dim(value: _Value) -> Dim:
+    """Render an expression value back into a public dimension."""
+    if isinstance(value, int):
+        return value
+    return _render(value)
+
+
+def _broadcast_dim(*dims: _Value) -> _Value:
+    """Merge one axis: ``1`` yields, equal extents collapse, the rest constrain."""
+    distinct: list[_Value] = []
+    for dim in dims:
+        if dim == 1:
+            continue
+        if dim not in distinct:
+            distinct.append(dim)
+    if not distinct:
+        return 1
+    if len(distinct) == 1:
+        return distinct[0]
+    if sum(1 for dim in distinct if isinstance(dim, int)) > 1:
+        lengths = ", ".join(_render(dim) for dim in distinct)
+        raise ShapeError(f"无法广播的维度: {lengths}")
+    return _Call("broadcast", tuple(distinct))
+
+
 # --- parsing ---------------------------------------------------------------
 
 
@@ -332,7 +368,7 @@ def _fold_call(node: ast.Call, symbols: Mapping[str, int] | None) -> _Value:
     if node.keywords or len(node.args) < 2:
         raise ShapeError("broadcast 需要至少两个位置参数")
     arguments = tuple(_fold(argument, symbols) for argument in node.args)
-    return _Call("broadcast", arguments)
+    return _broadcast_dim(*arguments)
 
 
 _DISPATCH: dict[type, Callable[..., _Value]] = {
@@ -392,4 +428,13 @@ def resolve_shape(shape: Shape, symbols: Mapping[str, int] | None = None) -> Sha
     return tuple(resolve_dim(dim, symbols) for dim in shape)
 
 
-__all__ = ["Dim", "Shape", "resolve_dim", "resolve_shape"]
+def broadcast_shape(*shapes: Shape) -> Shape:
+    """Broadcast shapes together, aligning axes from the trailing side."""
+    merged: list[Dim] = []
+    for axis in zip_longest(*(reversed(shape) for shape in shapes), fillvalue=1):
+        merged.append(_to_dim(_broadcast_dim(*(_to_value(dim) for dim in axis))))
+    merged.reverse()
+    return tuple(merged)
+
+
+__all__ = ["Dim", "Shape", "broadcast_shape", "resolve_dim", "resolve_shape"]
