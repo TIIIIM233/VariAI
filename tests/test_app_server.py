@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from dataclasses import dataclass, field
 from http.client import HTTPConnection
 from pathlib import Path
 from unittest import mock
@@ -17,7 +18,7 @@ from unittest import mock
 from vari_ai.app.__main__ import import_modules, main
 from vari_ai.app.server import AppState, LoopbackOnlyError, create_server
 from vari_ai.errors import DocumentError
-from vari_ai.module import registered
+from vari_ai.module import Module, registered
 
 
 class ServerTestCase(unittest.TestCase):
@@ -213,3 +214,33 @@ class MainTests(unittest.TestCase):
             with contextlib.redirect_stderr(stderr):
                 self.assertEqual(main([str(path), "--port", "0"]), 2)
             self.assertIn("<document>", stderr.getvalue())
+
+
+@dataclass
+class CatalogProbe(Module):
+    """A custom op whose fields the catalog must advertise."""
+
+    kernel: int = 3
+    tags: list[str] = field(default_factory=list)
+
+    def infer(self) -> None:
+        pass
+
+
+class CatalogTests(ServerTestCase):
+    def test_ops_include_builtins_and_custom_fields(self) -> None:
+        status, body, _ = self.get("/api/ops")
+        self.assertEqual(status, 200)
+        ops = {item["op"]: item for item in json.loads(body)["ops"]}
+        self.assertIn("add", ops)
+        self.assertEqual(ops["add"]["fields"], [])
+        axis = ops["concat"]["fields"][0]
+        self.assertEqual(
+            (axis["name"], axis["type"], axis["nullable"]),
+            ("axis", "int", True),
+        )
+        probe = {f["name"]: f for f in ops["CatalogProbe"]["fields"]}
+        self.assertEqual(
+            (probe["kernel"]["type"], probe["kernel"]["default"]), ("int", 3)
+        )
+        self.assertEqual(probe["tags"]["type"], "json")

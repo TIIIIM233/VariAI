@@ -19,6 +19,7 @@ from urllib.parse import unquote, urlsplit
 
 from ..document import Document
 from ..errors import DocumentError
+from .catalog import catalog
 
 _STATIC_ROOT = Path(__file__).resolve().parent / "static"
 
@@ -123,7 +124,7 @@ class _Server(HTTPServer):
 
 
 class _Handler(BaseHTTPRequestHandler):
-    """Serve `/api/model` and the fixed files under `static/`."""
+    """Serve `/api/model`, `/api/ops`, and the fixed files under `static/`."""
 
     server: _Server
     protocol_version = "HTTP/1.1"
@@ -139,6 +140,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if target == "/api/model":
             self._respond_json(HTTPStatus.OK, self.server.state.payload())
+            return
+        if target == "/api/ops":
+            self._respond_json(HTTPStatus.OK, {"ops": catalog()})
             return
         self._respond_static(target)
 
