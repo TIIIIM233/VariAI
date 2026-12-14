@@ -10,13 +10,18 @@ without folding, so ``broadcast`` can become a constraint instead of a value.
 from __future__ import annotations
 
 import ast
+import math
 from collections.abc import Callable, Sequence
+from numbers import Real
 from typing import Any
 
 from .errors import Ambiguous, ShapeError, SolverMissing, Unsolved
 
 # Two dimension expressions (512 characters each) plus the separator.
 _MAX_EQUATION_LENGTH = 2 * 512 + 16
+
+# z3's timeout is a C unsigned int; clamp longer waits instead of overflowing.
+_MAX_TIMEOUT_MILLISECONDS = 2**31 - 1
 
 
 def _load_z3() -> Any:
@@ -36,6 +41,29 @@ def _probe() -> bool:
 
 
 SOLVER_AVAILABLE = _probe()
+
+
+def _timeout_milliseconds(limit_seconds: object) -> int:
+    """Validate a timeout and turn it into a positive z3 millisecond value.
+
+    z3 treats ``timeout=0`` as "no timeout" and rejects negative values, so
+    the public contract never hands it anything but a positive integer.
+    """
+    message = f"limit_seconds 必须是有限正数，收到 {limit_seconds!r}"
+    if isinstance(limit_seconds, bool) or not isinstance(limit_seconds, Real):
+        raise Unsolved(message)
+    if limit_seconds <= 0:
+        raise Unsolved(message)
+    try:
+        seconds = float(limit_seconds)
+    except (TypeError, ValueError, OverflowError):
+        # A positive integer too large for a float is still an enormous wait.
+        return _MAX_TIMEOUT_MILLISECONDS
+    if not math.isfinite(seconds):
+        raise Unsolved(message)
+    if seconds >= _MAX_TIMEOUT_MILLISECONDS / 1000:
+        return _MAX_TIMEOUT_MILLISECONDS
+    return math.ceil(seconds * 1000)
 
 
 def _parse_expression(text: str) -> ast.expr:
@@ -153,9 +181,11 @@ def solve(
     """Solve dimension equations and return every symbol's unique value.
 
     Raises :class:`SolverMissing` when z3 is not installed, :class:`Unsolved`
-    when the equations have no solution (or the search times out), and
-    :class:`Ambiguous` when more than one assignment satisfies them.
+    when the equations have no solution, the search times out, or
+    ``limit_seconds`` is not a finite positive number, and :class:`Ambiguous`
+    when more than one assignment satisfies them.
     """
+    timeout_milliseconds = _timeout_milliseconds(limit_seconds)
     try:
         z3 = _load_z3()
     except ImportError:
@@ -163,7 +193,7 @@ def solve(
     symbols: dict[str, Any] = {}
     constraints: list[Any] = []
     solver = z3.Solver()
-    solver.set("timeout", int(limit_seconds * 1000))
+    solver.set("timeout", timeout_milliseconds)
     for equation in equations:
         left, right = _split(equation)
         solver.add(

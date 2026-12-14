@@ -44,5 +44,38 @@ class MissingDepTests(unittest.TestCase):
                 solver.solve(["N = 3"])
 
 
+class TimeoutTests(unittest.TestCase):
+    def test_invalid_timeouts_are_unsolved(self):
+        invalid = (
+            0,
+            -1,
+            -0.5,
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "2",
+            None,
+        )
+        for limit in invalid:
+            with self.subTest(limit=limit), self.assertRaises(Unsolved):
+                solver.solve(["N = 3"], limit_seconds=limit)
+
+    def test_positive_limit_becomes_a_positive_millisecond_count(self):
+        self.assertEqual(solver._timeout_milliseconds(0.0004), 1)
+        self.assertEqual(solver._timeout_milliseconds(1), 1000)
+        self.assertEqual(solver._timeout_milliseconds(2.0), 2000)
+        self.assertEqual(solver._timeout_milliseconds(10**400), 2**31 - 1)
+
+    @unittest.skipUnless(solver.SOLVER_AVAILABLE, "需要 pip install vari_ai[solver]")
+    def test_unknown_check_is_reported_as_a_timeout(self):
+        z3 = solver._load_z3()
+        with mock.patch.object(z3.Solver, "check", return_value=z3.unknown):
+            with self.assertRaises(Unsolved) as ctx:
+                solver.solve(["N = 3"], limit_seconds=0.5)
+        self.assertIn("超时", ctx.exception.message)
+
+
 if __name__ == "__main__":
     unittest.main()
