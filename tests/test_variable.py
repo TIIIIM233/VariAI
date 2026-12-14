@@ -32,17 +32,6 @@ class VariableTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             v.normalize_axis(1.0)
 
-    def test_input_shapes_require_matching_dtypes(self) -> None:
-        x = Variable("x", "float32", ("N",))
-        a = Variable("a", "float32")
-        self.assertEqual(Variable.input_shapes(x, a), (("N",), ()))
-        with self.assertRaisesRegex(ValueError, "dtype"):
-            Variable.input_shapes(x, Variable("b", "int32"))
-        with self.assertRaises(ValueError):
-            Variable.input_shapes()
-        with self.assertRaises(TypeError):
-            Variable.input_shapes(x, 2)
-
     def test_dict_roundtrip(self) -> None:
         v = Variable("P", "float32", ("B", "N_o", 2))
         self.assertEqual(v.to_dict(), {"name": "P", "dtype": "float32", "shape": ["B", "N_o", 2]})

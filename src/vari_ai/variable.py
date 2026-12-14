@@ -41,16 +41,6 @@ class Variable:
             raise ValueError(f"invalid axis {axis} for shape {self.shape}")
         return axis % rank
 
-    @staticmethod
-    def input_shapes(*inputs: Variable) -> tuple[Shape, ...]:
-        if not inputs:
-            raise ValueError("at least one input is required")
-        if not all(isinstance(x, Variable) for x in inputs):
-            raise TypeError("inputs must be variables")
-        if any(x.dtype != inputs[0].dtype for x in inputs):
-            raise ValueError("input dtypes must be equal")
-        return tuple(x.resolve_shape() for x in inputs)
-
     def to_dict(self) -> dict[str, object]:
         return {"name": self.name, "dtype": self.dtype, "shape": list(self.shape)}
 

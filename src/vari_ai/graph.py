@@ -92,24 +92,24 @@ class BaseGraph(ABC):
         for module in self.steps:
             module.infer()
 
-    def _local(self, nested: bool) -> Mapping[str, Variable]:
+    def _private(self, nested: bool) -> Mapping[str, Variable]:
         if not nested:
             return self.variables
         return {k: v for k, v in self.variables.items() if k not in self.inputs and k not in self.outputs}
 
     def to_dict(self) -> dict[str, object]:
         """Store each variable once, at the outermost scope where it is visible."""
-        return {"version": 1, **self._body(nested=False)}
+        return {"version": 1, **self._scope(nested=False)}
 
-    def _body(self, *, nested: bool) -> dict[str, object]:
+    def _scope(self, *, nested: bool) -> dict[str, object]:
         variables = {}
-        for name, var in self._local(nested).items():
+        for name, var in self._private(nested).items():
             spec = var.to_dict()
             if spec.pop("name") != name:
                 raise ValueError(f"rebuild graph after renaming {name!r}")
             variables[name] = spec
         modules = {
-            name: node._body(nested=True) if isinstance(node, BaseGraph) else node.to_dict()
+            name: node._scope(nested=True) if isinstance(node, BaseGraph) else node.to_dict()
             for name, node in self.modules.items()
         }
         return {"variables": variables, "modules": modules}
@@ -145,7 +145,7 @@ def _restore(
             nodes[name] = Module.from_dict(node, scope, custom_modules=custom_modules)
     nested = outer is not None
     graph = Graph(nodes, defer_inference=nested)
-    invalid = specs.keys() ^ graph._local(nested).keys()
+    invalid = specs.keys() ^ graph._private(nested).keys()
     if invalid:
         raise ValueError(f"unreferenced or incorrectly scoped variables: {invalid}")
     return graph

@@ -12,6 +12,17 @@ from .shape import Dim, Shape, broadcast_shape, resolve_dim
 from .variable import Variable
 
 
+def shapes_of(variables: tuple[Variable, ...]) -> tuple[Shape, ...]:
+    """Symbolic shapes of a port list; all ports must share one dtype."""
+    if not variables:
+        raise ValueError("at least one input is required")
+    if not all(isinstance(v, Variable) for v in variables):
+        raise TypeError("inputs must be variables")
+    if any(v.dtype != variables[0].dtype for v in variables):
+        raise ValueError("input dtypes must be equal")
+    return tuple(v.resolve_shape() for v in variables)
+
+
 @dataclass(frozen=True, slots=True)
 class Module(ABC):
     """A leaf in the plan, whether built in or defined by a user."""
@@ -37,17 +48,13 @@ class Module(ABC):
         if any(x is y for x in self.inputs for y in self.outputs):
             raise ValueError("a module cannot overwrite its own input")
         counts = len(self.inputs), len(self.outputs)
-        if not all(self._accepts(limit, count) for limit, count in zip(self.ports, counts)):
-            raise ValueError(f"{type(self).__name__} ports: expected {self.ports}, got {counts}")
+        for limit, count in zip(self.ports, counts):
+            if (count < 2 if limit is None else count != limit):
+                raise ValueError(f"{type(self).__name__} ports: expected {self.ports}, got {counts}")
 
     def _check_axis(self) -> None:
         if self.axis is not None and type(self.axis) is not int:
             raise TypeError("axis must be an integer")
-
-    @staticmethod
-    def _accepts(limit: int | None, count: int) -> bool:
-        """None means two or more ports."""
-        return count >= 2 if limit is None else count == limit
 
     @property
     def expression(self) -> str:
@@ -145,7 +152,7 @@ class Add(Module):
         super().__init__((left, right), (output,))
 
     def infer(self) -> None:
-        self.set_output(0, broadcast_shape(*Variable.input_shapes(*self.inputs)))
+        self.set_output(0, broadcast_shape(*shapes_of(self.inputs)))
 
 
 class Sub(Module):
@@ -158,7 +165,7 @@ class Sub(Module):
         super().__init__((left, right), (output,))
 
     def infer(self) -> None:
-        self.set_output(0, broadcast_shape(*Variable.input_shapes(*self.inputs)))
+        self.set_output(0, broadcast_shape(*shapes_of(self.inputs)))
 
 
 class Mul(Module):
@@ -171,7 +178,7 @@ class Mul(Module):
         super().__init__((left, right), (output,))
 
     def infer(self) -> None:
-        self.set_output(0, broadcast_shape(*Variable.input_shapes(*self.inputs)))
+        self.set_output(0, broadcast_shape(*shapes_of(self.inputs)))
 
 
 class Div(Module):
@@ -184,7 +191,7 @@ class Div(Module):
         super().__init__((left, right), (output,))
 
     def infer(self) -> None:
-        self.set_output(0, broadcast_shape(*Variable.input_shapes(*self.inputs)))
+        self.set_output(0, broadcast_shape(*shapes_of(self.inputs)))
 
 
 class Concat(Module):
@@ -201,7 +208,7 @@ class Concat(Module):
         return cls(inputs, output, axis)
 
     def infer(self) -> None:
-        first, *others = Variable.input_shapes(*self.inputs)
+        first, *others = shapes_of(self.inputs)
         axis = self.inputs[0].normalize_axis(self.axis)
         total = first[axis]
         for shape in others:

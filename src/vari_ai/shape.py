@@ -27,7 +27,34 @@ def _size(value: int) -> int:
     return value
 
 
-def _term(node: ast.expr) -> tuple[int, ast.expr]:
+def _is_broadcast_call(node: ast.expr) -> bool:
+    """broadcast(...) is a dimension constraint, never a Python call."""
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "broadcast"
+        and len(node.args) >= 2
+        and not node.keywords
+    )
+
+
+def _fold_broadcast(node: ast.Call, symbols: Mapping[str, int]) -> ast.expr:
+    folded = [_fold(arg, symbols) for arg in node.args]
+    dims = [_size(a.value) if isinstance(a, ast.Constant) else ast.unparse(a) for a in folded]
+    result = _broadcast_dim(*dims)
+    if isinstance(result, int):
+        return ast.Constant(result)
+    return ast.parse(result, mode="eval").body
+
+
+def _fold_negation(node: ast.UnaryOp, symbols: Mapping[str, int]) -> ast.expr:
+    value = _fold(node.operand, symbols)
+    if isinstance(value, ast.Constant):
+        return ast.Constant(-value.value)
+    return ast.UnaryOp(node.op, value)
+
+
+def _fold_term(node: ast.expr) -> tuple[int, ast.expr]:
     """Separate an integer coefficient so concat and split can cancel exactly."""
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
         if isinstance(node.left, ast.Constant):
@@ -37,6 +64,31 @@ def _term(node: ast.expr) -> tuple[int, ast.expr]:
     return 1, node
 
 
+def _fold_binop(node: ast.expr, symbols: Mapping[str, int]) -> ast.expr:
+    if not isinstance(node, ast.BinOp) or type(node.op) not in _OPS:
+        raise ValueError("expected integers, names, broadcast(...) or + - * // %")
+    left, right = _fold(node.left, symbols), _fold(node.right, symbols)
+    if isinstance(node.op, (ast.FloorDiv, ast.Mod)) and getattr(right, "value", None) == 0:
+        raise ValueError("division by zero in dimension")
+    if isinstance(left, ast.Constant) and isinstance(right, ast.Constant):
+        return ast.Constant(_OPS[type(node.op)](left.value, right.value))
+    return _fold_algebra(node, left, right)
+
+
+def _fold_algebra(node: ast.BinOp, left: ast.expr, right: ast.expr) -> ast.expr:
+    """Cancel coefficients so N + N and (2 * N) // 2 stay exact."""
+    if isinstance(node.op, ast.Add):
+        left_factor, left_term = _fold_term(left)
+        right_factor, right_term = _fold_term(right)
+        if ast.unparse(left_term) == ast.unparse(right_term):
+            return ast.BinOp(ast.Constant(left_factor + right_factor), ast.Mult(), left_term)
+    if isinstance(node.op, ast.FloorDiv) and isinstance(right, ast.Constant):
+        factor, term = _fold_term(left)
+        if factor == right.value:
+            return term
+    return ast.BinOp(left, node.op, right)
+
+
 def _fold(node: ast.expr, symbols: Mapping[str, int]) -> ast.expr:
     if isinstance(node, ast.Name):
         if node.id in symbols:
@@ -44,38 +96,11 @@ def _fold(node: ast.expr, symbols: Mapping[str, int]) -> ast.expr:
         return node
     if isinstance(node, ast.Constant) and type(node.value) is int:
         return node
-    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-            and node.func.id == "broadcast" and len(node.args) >= 2 and not node.keywords):
-        # A dimension constraint, never a Python function call.
-        args = [_fold(arg, symbols) for arg in node.args]
-        dims = [_size(a.value) if isinstance(a, ast.Constant) else ast.unparse(a) for a in args]
-        result = _broadcast_dim(*dims)
-        if isinstance(result, int):
-            return ast.Constant(result)
-        return ast.parse(result, mode="eval").body
+    if _is_broadcast_call(node):
+        return _fold_broadcast(node, symbols)
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-        value = _fold(node.operand, symbols)
-        if isinstance(value, ast.Constant):
-            return ast.Constant(-value.value)
-    if not isinstance(node, ast.BinOp) or type(node.op) not in _OPS:
-        raise ValueError("expected integers, names, broadcast(...) or + - * // %")
-
-    left, right = _fold(node.left, symbols), _fold(node.right, symbols)
-    if isinstance(node.op, (ast.FloorDiv, ast.Mod)) and isinstance(right, ast.Constant):
-        if right.value == 0:
-            raise ValueError("division by zero in dimension")
-    if isinstance(left, ast.Constant) and isinstance(right, ast.Constant):
-        return ast.Constant(_OPS[type(node.op)](left.value, right.value))
-    if isinstance(node.op, ast.Add):
-        a, x = _term(left)
-        b, y = _term(right)
-        if ast.unparse(x) == ast.unparse(y):
-            return ast.BinOp(ast.Constant(a + b), ast.Mult(), x)
-    if isinstance(node.op, ast.FloorDiv) and isinstance(right, ast.Constant):
-        factor, term = _term(left)
-        if factor == right.value:
-            return term
-    return ast.BinOp(left, node.op, right)
+        return _fold_negation(node, symbols)
+    return _fold_binop(node, symbols)
 
 
 def resolve_dim(dim: Dim, symbols: Mapping[str, int] | None = None) -> Dim:

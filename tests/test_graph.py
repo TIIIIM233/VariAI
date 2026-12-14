@@ -6,7 +6,7 @@ from graphlib import CycleError
 from pathlib import Path
 
 from vari_ai import (
-    Add, Concat, Div, Graph, Module, Mul, Split, Sub, Variable, resolve_shape,
+    Add, Concat, Div, Graph, Module, Mul, Split, Sub, Variable, resolve_shape, shapes_of,
 )
 
 
@@ -73,6 +73,17 @@ class GraphTests(unittest.TestCase):
 
 
 class ModuleTests(unittest.TestCase):
+    def test_port_shapes_require_one_dtype(self) -> None:
+        x = Variable("x", "float32", ("N",))
+        a = Variable("a", "float32")
+        self.assertEqual(shapes_of((x, a)), (("N",), ()))
+        with self.assertRaisesRegex(ValueError, "dtype"):
+            shapes_of((x, Variable("b", "int32")))
+        with self.assertRaises(ValueError):
+            shapes_of(())
+        with self.assertRaises(TypeError):
+            shapes_of((x, 2))
+
     def test_primitives_inherit_module_directly(self) -> None:
         for cls in (Add, Sub, Mul, Div, Concat, Split):
             with self.subTest(module=cls.__name__):
