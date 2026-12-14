@@ -77,7 +77,11 @@ class BaseGraph(ABC):
             self.infer()
 
     def infer(self) -> None:
-        """Infer every leaf module once, in dependency order."""
+        """Infer every leaf module once, in dependency order.
+
+        A parent's ``infer`` drives its subgraphs' flattened steps, so a
+        child built with ``defer_inference=True`` is inferred from here.
+        """
         for module in self.steps:
             module.infer()
 

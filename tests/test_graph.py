@@ -6,7 +6,7 @@ import unittest
 
 from vari_ai.errors import CycleError, WireError
 from vari_ai.graph import BaseGraph, Graph
-from vari_ai.module import Add, Mul
+from vari_ai.module import Add, Module, Mul
 from vari_ai.variable import Variable
 
 
@@ -131,6 +131,48 @@ class ScopeTests(unittest.TestCase):
         x = Variable("x", "float32", (2,))
         with self.assertRaisesRegex(WireError, "同时读写"):
             Graph({"bridge": _Bridge(x)})
+
+
+class BlockRowSum(Module):
+    """Reduce a block to its leading axis, like a row-wise sum."""
+
+    def infer(self) -> None:
+        (x,) = self.inputs
+        self.set_output(0, x.shape[:1])
+
+
+class Block(BaseGraph):
+    """A reusable subgraph that owns one private variable per instance."""
+
+    def build(self, x: Variable, y: Variable) -> dict[str, Module]:
+        sums = Variable("sums", x.dtype)
+        return {
+            "reduce": BlockRowSum((x,), (sums,)),
+            "square": Mul(sums, sums, y),
+        }
+
+
+class SubgraphTests(unittest.TestCase):
+    def test_boundary_and_private_variables(self) -> None:
+        x = Variable("x", "float32", ("B", "N"))
+        a, b, out = (Variable(n, "float32") for n in ("a", "b", "out"))
+        g = Graph(
+            {"one": Block(x, a), "two": Block(x, b), "sum": Add(a, b, out)}
+        )
+        self.assertEqual(out.shape, ("B",))
+        self.assertEqual(tuple(g.variables), ("x", "a", "b", "out"))
+        one, two = g.modules["one"], g.modules["two"]
+        self.assertIsInstance(one, BaseGraph)
+        self.assertEqual(one.variables["sums"].name, "sums")
+        self.assertIsNot(one.variables["sums"], two.variables["sums"])
+
+    def test_defer_inference(self) -> None:
+        x = Variable("x", "float32", ("B", "N"))
+        y = Variable("y", "float32")
+        block = Block(x, y, defer_inference=True)
+        self.assertEqual(y.shape, ())
+        block.infer()
+        self.assertEqual(y.shape, ("B",))
 
 
 if __name__ == "__main__":
