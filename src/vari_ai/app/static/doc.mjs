@@ -192,6 +192,78 @@ export function setModuleField(doc, path, name, field, value) {
 }
 
 /**
+ * The default the catalog reports for one field, copied for the document.
+ * A field the catalog could not carry as JSON (a factory default) reports
+ * `null`, so seeding is always JSON-safe.
+ */
+export function catalogFieldDefault(field) {
+  if (!isPlainObject(field)) {
+    return null;
+  }
+  const value = Object.hasOwn(field, "default") ? field.default : null;
+  return value === undefined ? null : cloneJson(value);
+}
+
+/**
+ * Whether a catalog field's default was degraded to `null` because the wire
+ * cannot carry it (a factory default, or another non-JSON default). Such a
+ * field is optional and non-nullable, so a strict module may reject `null`.
+ */
+export function isFactoryField(field) {
+  if (!isPlainObject(field)) {
+    return false;
+  }
+  if (field.required !== false || field.nullable !== false) {
+    return false;
+  }
+  return field.default === null || field.default === undefined;
+}
+
+const EMPTY_FIELD_VALUES = { bool: false, int: 0, float: 0, str: "", json: [] };
+
+/**
+ * A type-appropriate empty value for a factory field whose `null` default
+ * the server rejected; unknown catalog types fall back to `null`.
+ */
+export function emptyFieldValue(type) {
+  return Object.hasOwn(EMPTY_FIELD_VALUES, type)
+    ? cloneJson(EMPTY_FIELD_VALUES[type])
+    : null;
+}
+
+/**
+ * Seed every catalog field missing from a module node with its catalog
+ * default (`null` for factory defaults), so `setModuleField` can stay strict
+ * while a node loaded without optional fields is still editable.
+ */
+export function seedModuleFields(doc, path, name, fields) {
+  const scope = getScope(doc, path);
+  if (!Object.hasOwn(scope.modules, name)) {
+    fail(path, `模块 "${name}" 不存在`);
+  }
+  const node = scope.modules[name];
+  if (isSubgraph(node)) {
+    fail(path, `节点 "${name}" 不是模块`);
+  }
+  if (!Array.isArray(fields)) {
+    fail(path, `模块 "${name}" 的字段描述必须是数组`);
+  }
+  for (const field of fields) {
+    if (!isPlainObject(field) || typeof field.name !== "string" || field.name === "") {
+      continue;
+    }
+    if (RESERVED_MODULE_KEYS.includes(field.name)) {
+      continue;
+    }
+    if (Object.hasOwn(node, field.name)) {
+      continue;
+    }
+    node[field.name] = catalogFieldDefault(field);
+  }
+  return doc;
+}
+
+/**
  * Delete a module or a whole subgraph. A module whose output is still read by
  * another module in the same scope stays, because dropping it would orphan
  * that input; a subgraph is one node and always goes as a whole.
@@ -218,6 +290,40 @@ export function removeModule(doc, path, name) {
   }
   delete scope.modules[name];
   return doc;
+}
+
+/**
+ * Copy `doc` without the modules named by `refs` (each `{path, name}`).
+ * The web editor sends non-draft documents to the server this way: a local
+ * draft node must never ride along in a whole-document PUT.
+ */
+export function withoutModules(doc, refs) {
+  const copy = cloneJson(doc);
+  for (const ref of normalizeModuleRefs(refs)) {
+    const scope = scopeAt(copy, ref.path);
+    if (scope !== null) {
+      delete scope.modules[ref.name];
+    }
+  }
+  return copy;
+}
+
+/**
+ * Copy `doc` and overlay the modules named by `refs` from `source`. Used to
+ * re-merge local draft nodes after the server accepted a PUT reply; a ref
+ * missing from either side is skipped.
+ */
+export function withModules(doc, source, refs) {
+  const copy = cloneJson(doc);
+  for (const ref of normalizeModuleRefs(refs)) {
+    const from = scopeAt(source, ref.path);
+    const to = scopeAt(copy, ref.path);
+    if (from === null || to === null || !Object.hasOwn(from.modules, ref.name)) {
+      continue;
+    }
+    to.modules[ref.name] = cloneJson(from.modules[ref.name]);
+  }
+  return copy;
 }
 
 // --- shape text -----------------------------------------------------------
@@ -306,6 +412,48 @@ function copyVariableBody(body) {
     copy.shape = [...body.shape];
   }
   return copy;
+}
+
+function cloneJson(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+function scopeAt(doc, path) {
+  if (!isScope(doc) || !Array.isArray(path)) {
+    return null;
+  }
+  let scope = doc;
+  for (const segment of path) {
+    if (typeof segment !== "string" || !Object.hasOwn(scope.modules, segment)) {
+      return null;
+    }
+    const node = scope.modules[segment];
+    if (!isScope(node)) {
+      return null;
+    }
+    scope = node;
+  }
+  return scope;
+}
+
+function normalizeModuleRefs(refs) {
+  if (!Array.isArray(refs)) {
+    throw new Error("模块引用必须是数组");
+  }
+  return refs.map((ref) => {
+    if (!isPlainObject(ref) || typeof ref.name !== "string" || ref.name === "") {
+      throw new Error("模块引用必须包含非空 name");
+    }
+    if (!Array.isArray(ref.path)) {
+      throw new Error("模块引用的 path 必须是数组");
+    }
+    for (const segment of ref.path) {
+      if (typeof segment !== "string" || segment.length === 0) {
+        throw new Error("模块引用路径的每一段必须是非空字符串");
+      }
+    }
+    return { path: ref.path, name: ref.name };
+  });
 }
 
 function requireName(name, path, kind) {

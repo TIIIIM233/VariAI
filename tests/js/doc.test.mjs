@@ -4,6 +4,8 @@ import {
   emptyDoc, getScope, visibleVariables, addVariable, setVariable, removeVariable,
   addModule, addSubgraph, removeModule, setModuleField, isSubgraph, scopeLabel,
   parseShapeInput, formatShape,
+  catalogFieldDefault, isFactoryField, emptyFieldValue, seedModuleFields,
+  withoutModules, withModules,
 } from "../../src/vari_ai/app/static/doc.mjs";
 
 test("variables live in a scope and round-trip shape text", () => {
@@ -62,4 +64,69 @@ test("module fields update through doc.mjs", () => {
   setModuleField(doc, [], "conv", "kernel", 5);
   assert.equal(getScope(doc, []).modules.conv.kernel, 5);
   assert.throws(() => setModuleField(doc, [], "conv", "missing", 1));
+});
+
+test("catalog defaults seed missing fields while setModuleField stays strict", () => {
+  const fields = [
+    { name: "kernel", type: "int", nullable: false, required: false, default: 3 },
+    { name: "tags", type: "json", nullable: false, required: false, default: null },
+    { name: "axis", type: "int", nullable: true, required: false, default: null },
+    { name: "note", type: "str", nullable: true, required: true, default: null },
+  ];
+  assert.equal(catalogFieldDefault(fields[0]), 3);
+  assert.equal(catalogFieldDefault(fields[1]), null);
+  assert.deepEqual(fields.map(isFactoryField), [false, true, false, false]);
+  assert.deepEqual(
+    ["bool", "int", "float", "str", "json", "other"].map(emptyFieldValue),
+    [false, 0, 0, "", [], null],
+  );
+
+  const doc = emptyDoc();
+  addModule(doc, [], "conv", "CatalogProbe", [], [], { kernel: 3 });
+  seedModuleFields(doc, [], "conv", fields);
+  assert.deepEqual(getScope(doc, []).modules.conv, {
+    op: "CatalogProbe", inputs: [], outputs: [], kernel: 3, tags: null, axis: null, note: null,
+  });
+  setModuleField(doc, [], "conv", "kernel", 9);
+  seedModuleFields(doc, [], "conv", fields);
+  assert.equal(getScope(doc, []).modules.conv.kernel, 9);
+  assert.throws(() => seedModuleFields(doc, [], "missing", fields));
+});
+
+test("draft helpers strip and re-merge modules at scoped paths", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addModule(doc, [], "keep", "add", ["x", "x"], [], {});
+  addModule(doc, [], "draft", "mul", [], [], {});
+  addSubgraph(doc, [], "block");
+  addModule(doc, ["block"], "inner", "mul", [], [], {});
+  const refs = [{ path: [], name: "draft" }, { path: ["block"], name: "inner" }];
+
+  const wire = withoutModules(doc, refs);
+  assert.deepEqual(Object.keys(getScope(wire, []).modules), ["keep", "block"]);
+  assert.deepEqual(Object.keys(getScope(wire, ["block"]).modules), []);
+  assert.deepEqual(Object.keys(getScope(doc, []).modules), ["keep", "draft", "block"]);
+
+  const server = {
+    version: 2,
+    variables: { x: { dtype: "float32" } },
+    modules: {
+      keep: { op: "add", inputs: [], outputs: [] },
+      block: { variables: {}, modules: {} },
+    },
+  };
+  const merged = withModules(server, doc, refs);
+  assert.deepEqual(Object.keys(getScope(merged, []).modules), ["keep", "block", "draft"]);
+  assert.deepEqual(Object.keys(getScope(merged, ["block"]).modules), ["inner"]);
+  assert.deepEqual(Object.keys(getScope(server, []).modules), ["keep", "block"]);
+
+  const emptySource = { version: 2, variables: {}, modules: {} };
+  assert.deepEqual(
+    Object.keys(getScope(withModules(server, emptySource, refs), []).modules),
+    ["keep", "block"],
+  );
+  assert.deepEqual(
+    Object.keys(getScope(withModules(server, doc, [{ path: ["nope"], name: "inner" }]), []).modules),
+    ["keep", "block"],
+  );
 });

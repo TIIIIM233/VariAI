@@ -41,5 +41,13 @@ class NodePanelContractTests(StaticTestCase):
             self.assertIn('id="' + control + '"', html)
 
 
+class ModuleEditContractTests(StaticTestCase):
+    def test_draft_and_catalog_helpers_are_wired(self):
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        for symbol in ("seedModuleFields", "withoutModules", "withModules",
+                       "emptyFieldValue", "isFactoryField"):
+            self.assertIn(symbol, app)
+
+
 if __name__ == "__main__":
     unittest.main()

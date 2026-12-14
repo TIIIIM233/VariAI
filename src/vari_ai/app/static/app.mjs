@@ -12,15 +12,21 @@
 
 import {
   addModule,
+  catalogFieldDefault,
+  emptyFieldValue,
   formatShape,
   getScope,
+  isFactoryField,
   isSubgraph,
   parseShapeInput,
   removeModule,
   scopeLabel,
+  seedModuleFields,
   setModuleField,
   setVariable,
   visibleVariables,
+  withModules,
+  withoutModules,
 } from "./doc.mjs";
 import { layoutScope } from "./layout.mjs";
 
@@ -48,11 +54,18 @@ const state = {
   path: [],
   selected: null,
   pendingOp: "",
+  // Server-relevant local edits since the last accepted PUT. Draft-only
+  // changes (create/edit/delete of a local draft) do not bump this because
+  // drafts are never part of a PUT payload (R7).
   docVersion: 0,
+  // Modules created locally (R6/R7) that no PUT has persisted: set of keys
+  // `JSON.stringify([...path, name])`.
+  drafts: new Set(),
   fieldTimer: null,
   fieldPromise: null,
   fieldSaving: false,
   fieldQueued: false,
+  fieldPending: false,
   editBase: null,
   putChain: Promise.resolve(),
 };
@@ -217,10 +230,7 @@ function catalogFields(op) {
 function catalogDefaults(op) {
   const fields = {};
   for (const field of catalogFields(op)) {
-    const value = Object.hasOwn(field, "default") && field.default !== undefined
-      ? field.default
-      : null;
-    fields[field.name] = value === null ? null : JSON.parse(JSON.stringify(value));
+    fields[field.name] = catalogFieldDefault(field);
   }
   return fields;
 }
@@ -443,7 +453,7 @@ function currentFieldValue(node, field) {
   if (Object.hasOwn(node, field.name)) {
     return node[field.name];
   }
-  return Object.hasOwn(field, "default") ? field.default : null;
+  return catalogFieldDefault(field);
 }
 
 function formatFieldValue(value, type) {
@@ -617,6 +627,50 @@ function cloneDoc(doc) {
   return JSON.parse(JSON.stringify(doc));
 }
 
+function draftKey(path, name) {
+  return JSON.stringify([...path, name]);
+}
+
+function isDraft(path, name) {
+  return state.drafts.has(draftKey(path, name));
+}
+
+function draftRefsFrom(keys) {
+  return [...keys].map((key) => {
+    const segments = JSON.parse(key);
+    return { path: segments.slice(0, -1), name: segments[segments.length - 1] };
+  });
+}
+
+/** A snapshot of the local document and the draft set at one moment (R7). */
+function snapshotLocal() {
+  return { doc: cloneDoc(state.doc), drafts: new Set(state.drafts) };
+}
+
+/** Put the current draft modules back into a server document (R7 re-merge). */
+function withDrafts(doc, local) {
+  return withModules(doc, local, draftRefsFrom(state.drafts));
+}
+
+/**
+ * Restore non-draft content from a snapshot while keeping the current local
+ * drafts, including drafts created or removed after the snapshot was taken.
+ */
+function restoreLocal(snapshot, local) {
+  const base = withoutModules(snapshot.doc, draftRefsFrom(snapshot.drafts));
+  return withModules(base, local, draftRefsFrom(state.drafts));
+}
+
+/** The PUT body: the local document without draft nodes (R7). */
+function withoutDrafts(doc) {
+  return withoutModules(doc, draftRefsFrom(state.drafts));
+}
+
+/** Whether the server accepted a PUT reply and returned a document. */
+function accepted(payload) {
+  return Boolean(payload && payload.ok === true && payload.doc);
+}
+
 /**
  * Send one whole-document PUT. Requests run one after another so two replies
  * can never cross, and each caller adopts its reply only when the document
@@ -630,6 +684,34 @@ function putModel(draft) {
   }));
   state.putChain = run.then(() => undefined, () => undefined);
   return run;
+}
+
+/**
+ * Replace null defaults of factory fields (R8) with type-appropriate empty
+ * values. Returns true when anything changed so the caller can retry once.
+ */
+function fillFactoryNulls(doc) {
+  let changed = false;
+  const visit = (scope) => {
+    for (const node of Object.values(scope.modules)) {
+      if (isSubgraph(node)) {
+        visit(node);
+        continue;
+      }
+      for (const field of catalogFields(node.op)) {
+        if (!isFactoryField(field)) {
+          continue;
+        }
+        if (!Object.hasOwn(node, field.name) || node[field.name] !== null) {
+          continue;
+        }
+        node[field.name] = emptyFieldValue(field.type);
+        changed = true;
+      }
+    }
+  };
+  visit(doc);
+  return changed;
 }
 
 /** Read one generated field input as the value the document stores. */
@@ -683,9 +765,11 @@ function scheduleFieldFlush() {
 }
 
 /**
- * Push accumulated field edits: clone the local document, send it, and adopt
- * the server reply. A rejected edit restores the document from before the
- * edit burst, while the typed input stays put so it can be corrected.
+ * Push accumulated field edits: clone the local document (without drafts),
+ * send it, and adopt the server reply. A rejected edit restores the document
+ * from before the edit burst, while the typed input stays put so it can be
+ * corrected. If a newer edit landed while a PUT was in flight, that edit is
+ * kept and retried; a persistently bad document eventually reverts to base.
  */
 async function flushFieldEdits() {
   cancelFieldTimer();
@@ -697,16 +781,34 @@ async function flushFieldEdits() {
     return state.fieldPromise;
   }
   state.fieldSaving = true;
+  state.fieldQueued = false;
   const task = (async () => {
     let ok = true;
     try {
-      do {
+      while (state.editBase !== null) {
+        cancelFieldTimer();
         state.fieldQueued = false;
-        ok = await pushFieldEdit();
-      } while (ok && state.fieldQueued && state.editBase !== null);
+        const outcome = await pushFieldEdit();
+        if (outcome === "adopted") {
+          ok = true;
+          break;
+        }
+        if (outcome === "reverted") {
+          ok = false;
+          break;
+        }
+        // "stale" or "retry": a newer edit landed while the PUT was in
+        // flight, so send the newer local document next. The newer edit's
+        // value is never dropped by the older reply.
+        ok = outcome === "stale";
+        if (!state.fieldPending) {
+          break;
+        }
+      }
     } finally {
       state.fieldSaving = false;
       state.fieldPromise = null;
+      state.fieldQueued = false;
     }
     return ok;
   })();
@@ -716,42 +818,107 @@ async function flushFieldEdits() {
 
 async function pushFieldEdit() {
   const version = state.docVersion;
-  const base = cloneDoc(state.editBase);
-  const draft = cloneDoc(state.doc);
+  const base = {
+    doc: cloneDoc(state.editBase.doc),
+    drafts: new Set(state.editBase.drafts),
+  };
+  const wire = withoutDrafts(state.doc);
+  state.fieldPending = false;
+  let payload;
   try {
-    const payload = await putModel(draft);
-    if (!payload || payload.ok !== true || !payload.doc) {
-      if (state.docVersion === version) {
-        state.doc = base;
-        state.docVersion += 1;
-        redrawGraph();
+    payload = await putModel(wire);
+  } catch (error) {
+    return failFieldEdit(version, base, [issue("", `无法更新模型: ${messageOf(error)}`)]);
+  }
+  if (!accepted(payload)) {
+    // R8: factory defaults arrive as null; if the server rejects one, retry
+    // once with a type-appropriate empty value before reporting the error.
+    const fallback = cloneDoc(wire);
+    if (fillFactoryNulls(fallback)) {
+      try {
+        const retry = await putModel(fallback);
+        if (accepted(retry)) {
+          return adoptFieldPayload(retry, version);
+        }
+        payload = retry;
+      } catch (error) {
+        return failFieldEdit(version, base, [issue("", `无法更新模型: ${messageOf(error)}`)]);
       }
-      state.editBase = null;
-      renderErrors(payloadErrors(payload, "无法更新模型"));
-      return false;
     }
-    state.shapes = shapeTable(payload.shapes);
-    if (state.docVersion === version) {
-      state.doc = payload.doc;
-      state.docVersion += 1;
-      state.editBase = null;
-    }
+    return failFieldEdit(version, base, payloadErrors(payload, "无法更新模型"));
+  }
+  return adoptFieldPayload(payload, version);
+}
+
+/** The accepted wire document plus current drafts: rollback base for newer edits. */
+function acceptedBase(payload) {
+  return { doc: withDrafts(payload.doc, state.doc), drafts: new Set(state.drafts) };
+}
+
+function adoptFieldPayload(payload, version) {
+  state.shapes = shapeTable(payload.shapes);
+  if (state.docVersion === version) {
+    // No newer server-relevant edit exists: adopt the canonical non-draft
+    // document and re-merge the current drafts (R7). Draft-only local
+    // changes do not bump docVersion, so they survive this adoption.
+    state.doc = withDrafts(payload.doc, state.doc);
+    state.docVersion += 1;
+    state.editBase = null;
+    refreshFieldInputs();
     renderErrors([]);
     redrawGraph();
-    return true;
-  } catch (error) {
-    if (state.docVersion === version) {
-      state.doc = base;
-      state.docVersion += 1;
-      redrawGraph();
-    }
+    return "adopted";
+  }
+  // A newer edit is pending. Keep the newer local document and make the
+  // accepted wire document (plus current drafts) the rollback base for the
+  // retry; a persistently bad document eventually reverts to this base.
+  state.editBase = acceptedBase(payload);
+  renderErrors([]);
+  redrawGraph();
+  return "stale";
+}
+
+function failFieldEdit(version, base, errors) {
+  renderErrors(errors);
+  if (state.docVersion === version) {
+    state.doc = restoreLocal(base, state.doc);
+    state.docVersion += 1;
     state.editBase = null;
-    renderErrors([issue("", `无法更新模型: ${messageOf(error)}`)]);
-    return false;
+    redrawGraph();
+    return "reverted";
+  }
+  // A newer edit landed while this PUT was in flight: keep the pre-burst base
+  // and retry the newer local document; a persistently bad document fails
+  // that retry with state.docVersion === version and reverts to base then.
+  return "retry";
+}
+
+/** Refresh non-focused field inputs from the adopted document. */
+function refreshFieldInputs() {
+  const selected = selectedModule();
+  if (!selected) {
+    return;
+  }
+  const fields = new Map(catalogFields(selected.node.op).map((field) => [field.name, field]));
+  for (const input of els.fieldList.querySelectorAll("[data-field]")) {
+    if (input === document.activeElement) {
+      continue;
+    }
+    const field = fields.get(input.dataset.field);
+    if (!field) {
+      continue;
+    }
+    const type = fieldType(field);
+    const value = currentFieldValue(selected.node, field);
+    if (type === "bool") {
+      input.checked = Boolean(value);
+    } else {
+      input.value = formatFieldValue(value, type);
+    }
   }
 }
 
-/** One field input: apply it to the local document and debounce a PUT. */
+/** One field input: seed missing catalog fields, apply, and debounce a PUT. */
 function applyFieldInput(event) {
   const input = event.target;
   if (!(input instanceof HTMLElement) || !input.dataset || !input.dataset.field) {
@@ -770,27 +937,36 @@ function applyFieldInput(event) {
     renderErrors([issue("", messageOf(error))]);
     return;
   }
+  const fields = catalogFields(selected.node.op);
   let draft;
   try {
     draft = cloneDoc(state.doc);
+    seedModuleFields(draft, state.path, selected.name, fields);
     setModuleField(draft, state.path, selected.name, fieldName, value);
   } catch (error) {
     renderErrors([issue("", messageOf(error))]);
     return;
   }
+  if (isDraft(state.path, selected.name)) {
+    // R7: edits to a local draft stay local until Task 9 promotes it.
+    state.doc = draft;
+    renderErrors([]);
+    return;
+  }
   if (state.editBase === null) {
-    state.editBase = cloneDoc(state.doc);
+    state.editBase = snapshotLocal();
   }
   state.doc = draft;
   state.docVersion += 1;
+  state.fieldPending = true;
   renderErrors([]);
   scheduleFieldFlush();
 }
 
 /**
  * Add a node from catalog defaults. A fresh node has empty ports, which the
- * server's built-in arity checks reject until wiring exists, so the draft
- * stays local (R6) and the box appears immediately.
+ * server's built-in arity checks reject until wiring exists, so the node is a
+ * local draft (R6/R7): it stays out of PUT payloads and appears immediately.
  */
 async function createNode() {
   if (!state.doc) {
@@ -812,7 +988,7 @@ async function createNode() {
   }
   state.editBase = null;
   state.doc = draft;
-  state.docVersion += 1;
+  state.drafts.add(draftKey(state.path, name));
   state.selected = { kind: "module", path: [...state.path], name };
   setPendingOp(op);
   renderErrors([]);
@@ -820,59 +996,75 @@ async function createNode() {
 }
 
 /**
- * Delete the selected module. The local document is cloned first; a reference
- * guard fails without a request, and a rejected PUT restores the old document.
+ * Delete the selected module. Draft nodes are removed locally only (R7); a
+ * real module is deleted optimistically, with the PUT body stripped of drafts.
+ * A rejected PUT restores the old document only when no newer edit landed.
  */
 async function deleteSelectedModule() {
-  const selected = selectedModule();
-  if (!selected || !state.doc) {
+  const initial = selectedModule();
+  if (!initial || !state.doc) {
     return;
   }
   const flushed = await flushFieldEdits();
   if (!flushed || !state.doc) {
     return;
   }
-  const still = selectedModule();
-  if (!still || still.name !== selected.name) {
+  const selected = selectedModule();
+  if (!selected || selected.name !== initial.name) {
     return;
   }
-  const previous = state.doc;
+  const previous = snapshotLocal();
   const previousVersion = state.docVersion;
   let draft;
   try {
-    draft = cloneDoc(previous);
+    draft = cloneDoc(previous.doc);
     removeModule(draft, state.path, selected.name);
   } catch (error) {
     renderErrors([issue("", messageOf(error))]);
     return;
   }
   state.editBase = null;
-  state.doc = draft;
-  state.docVersion = previousVersion + 1;
   state.selected = null;
   renderErrors([]);
+  if (isDraft(state.path, selected.name)) {
+    state.drafts.delete(draftKey(state.path, selected.name));
+    state.doc = draft;
+    render();
+    return;
+  }
+  state.doc = draft;
+  state.docVersion = previousVersion + 1;
   render();
+  const deleteVersion = state.docVersion;
   try {
-    const payload = await putModel(draft);
-    if (!payload || payload.ok !== true || !payload.doc) {
-      restoreAfterFailedDelete(previous, selected);
+    const payload = await putModel(withoutDrafts(draft));
+    if (!accepted(payload)) {
+      restoreAfterFailedDelete(previous, selected, deleteVersion);
       renderErrors(payloadErrors(payload, "无法删除节点"));
       return;
     }
     state.shapes = shapeTable(payload.shapes);
-    if (state.docVersion === previousVersion + 1) {
-      state.doc = payload.doc;
+    if (state.docVersion === deleteVersion) {
+      state.doc = withDrafts(payload.doc, state.doc);
       state.docVersion += 1;
     }
     render();
   } catch (error) {
-    restoreAfterFailedDelete(previous, selected);
+    restoreAfterFailedDelete(previous, selected, deleteVersion);
     renderErrors([issue("", `无法删除节点: ${messageOf(error)}`)]);
   }
 }
 
-function restoreAfterFailedDelete(previous, selected) {
-  state.doc = previous;
+/**
+ * Undo an optimistic delete only when no newer server-relevant edit landed
+ * while the PUT was in flight; otherwise keep the newer state and selection.
+ * Drafts created during the flight are preserved either way.
+ */
+function restoreAfterFailedDelete(previous, selected, deleteVersion) {
+  if (state.docVersion !== deleteVersion) {
+    return;
+  }
+  state.doc = restoreLocal(previous, state.doc);
   state.docVersion += 1;
   if (state.selected === null) {
     state.selected = { kind: "module", path: [...state.path], name: selected.name };
@@ -881,38 +1073,59 @@ function restoreAfterFailedDelete(previous, selected) {
 }
 
 /**
- * Apply the variable form: mutate a copy, send the whole document to the
- * server, and adopt its reply only when the server accepted the edit.
+ * Apply the variable form: flush pending field edits, mutate a copy without
+ * drafts, send the whole document to the server, and adopt its reply only
+ * when the document version still matches (R7).
  */
 async function applyVariableEdit(event) {
   event.preventDefault();
-  const selected = selectedVariable();
-  if (!selected || els.varApply.disabled) {
+  const initial = selectedVariable();
+  if (!initial || els.varApply.disabled) {
     return;
   }
   const patch = {
     dtype: els.varDtype.value.trim(),
     shape: parseShapeInput(els.varShape.value),
   };
-  let draft;
-  try {
-    draft = cloneDoc(state.doc);
-    setVariable(draft, state.path, selected.name, patch);
-  } catch (error) {
-    renderErrors([issue("", messageOf(error))]);
-    return;
-  }
-
-  renderErrors([]);
   els.varApply.disabled = true;
   try {
+    const flushed = await flushFieldEdits();
+    if (!flushed) {
+      return;
+    }
+    const selected = selectedVariable();
+    if (!selected || selected.name !== initial.name) {
+      return;
+    }
+    let draft;
+    try {
+      draft = withoutDrafts(state.doc);
+      setVariable(draft, state.path, selected.name, patch);
+    } catch (error) {
+      renderErrors([issue("", messageOf(error))]);
+      return;
+    }
+    const version = state.docVersion;
+    renderErrors([]);
     const payload = await putModel(draft);
-    if (!payload || payload.ok !== true || !payload.doc) {
+    if (!accepted(payload)) {
       renderErrors(payloadErrors(payload, "无法更新模型"));
       return;
     }
-    state.doc = payload.doc;
     state.shapes = shapeTable(payload.shapes);
+    if (state.docVersion === version) {
+      state.doc = withDrafts(payload.doc, state.doc);
+      state.docVersion += 1;
+    } else {
+      // A newer local edit landed while the PUT was in flight: rebase the
+      // accepted variable patch onto it instead of clobbering it.
+      try {
+        setVariable(state.doc, state.path, selected.name, patch);
+        state.docVersion += 1;
+      } catch {
+        // The variable no longer exists in the newer local state.
+      }
+    }
     render();
   } catch (error) {
     renderErrors([issue("", `无法更新模型: ${messageOf(error)}`)]);
