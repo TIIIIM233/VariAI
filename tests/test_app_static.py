@@ -321,23 +321,24 @@ class GraphFlowContractTests(StaticTestCase):
         self.assertNotIn("subgraph-port", html)
         self.assertNotRegex(html, r'id="[^"]*port[^"]*"')
 
-    def test_custom_operator_help_is_compact_and_points_to_readme(self):
+    def test_python_op_registration_entry_and_dialog_replace_help(self):
         html = (self.root / "index.html").read_text(encoding="utf-8")
         readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
         section = re.search(r'<section[^>]*data-group="nodes".*?</section>', html, re.S)
         self.assertIsNotNone(section, "nodes group section missing")
         nodes = section.group(0)
-        self.assertIn('<details id="op-help"', nodes)
-        self.assertIn("<summary", nodes)
-        for fragment in (
-            "没有上传或执行 Python 的入口",
-            "python -m vari_ai.app model.json --import my_ops",
-            "README",
-            "自定义变量、模块与子图",
-        ):
-            self.assertIn(fragment, nodes)
+        self.assertNotIn("op-help", html)
+        self.assertNotIn("<details", nodes)
+        entry = re.search(r'<button[^>]*id="op-register-open"[^>]*>', nodes)
+        self.assertIsNotNone(entry, "op-register-open button missing")
+        self.assertIn('type="button"', entry.group(0))
+        self.assertIn('aria-haspopup="dialog"', entry.group(0))
+        self.assertIn('aria-controls="op-dialog"', entry.group(0))
+        self.assertIn("注册 Python 算子", nodes)
+        self.assertLess(nodes.index('id="op-register-open"'), nodes.index('id="module-form"'))
         self.assertNotIn('type="file"', html)
-        for fragment in ("没有上传或执行 Python 的入口", "算子下拉", "--import"):
+        self.assertIn("注册 Python 算子", readme)
+        for fragment in ("算子下拉", "--import", ".ops.json"):
             self.assertIn(fragment, readme)
 
     def test_marquee_and_group_controls_are_wired(self):
@@ -381,11 +382,217 @@ class GraphFlowContractTests(StaticTestCase):
         self.assertIn("pointer-events: none", marquee)
         self.assertIn("stroke: var(--accent)", marquee)
         self.assertIn("var(--accent)", css_rule(css, r"\.graph \.node\.group-selected rect"))
-        self.assertRegex(css, r"\.op-help\s*\{")
+        self.assertRegex(css, r"#op-register-open\s*\{")
         self.assertRegex(css, r"#group-selection\s*\{")
         button = re.search(r'<button[^>]*id="group-selection"[^>]*>', html)
         self.assertIsNotNone(button, "group-selection button missing")
         self.assertIn("disabled", button.group(0))
+
+
+class PythonOpRegistrationContractTests(StaticTestCase):
+    """The web registration panel: entry, accessible dialog, preview, wiring."""
+
+    def _html(self) -> str:
+        return (self.root / "index.html").read_text(encoding="utf-8")
+
+    def _app(self) -> str:
+        return (self.root / "app.mjs").read_text(encoding="utf-8")
+
+    def _css(self) -> str:
+        return (self.root / "style.css").read_text(encoding="utf-8")
+
+    def _tag(self, html: str, element_id: str) -> str:
+        match = re.search(r'<[^>]*\bid="' + re.escape(element_id) + r'"[^>]*>', html)
+        self.assertIsNotNone(match, f"element {element_id} missing")
+        return match.group(0)
+
+    def test_dialog_is_a_native_modal_with_all_required_hooks(self):
+        html = self._html()
+        dialog = self._tag(html, "op-dialog")
+        self.assertTrue(dialog.startswith("<dialog"))
+        self.assertIn('aria-labelledby="op-dialog-title"', dialog)
+        self.assertIn('aria-describedby="op-dialog-lead"', dialog)
+        self.assertIn('id="op-dialog-title"', html)
+        self.assertIn('id="op-dialog-lead"', html)
+        for element_id in (
+            "op-examples", "op-source", "op-cases", "op-add-case",
+            "op-preview", "op-preview-result", "op-errors",
+            "op-cancel", "op-close", "op-submit", "op-status",
+        ):
+            self.assertIn('id="' + element_id + '"', html, element_id)
+        source = self._tag(html, "op-source")
+        self.assertTrue(source.startswith("<textarea"), source)
+        self.assertIn('spellcheck="false"', source)
+        result = self._tag(html, "op-preview-result")
+        self.assertIn('aria-live="polite"', result)
+        errors = self._tag(html, "op-errors")
+        self.assertIn('role="alert"', errors)
+        status = self._tag(html, "op-status")
+        self.assertIn('role="status"', status)
+        # One default input row, with an add button; 1..8 rows are managed in JS.
+        self.assertEqual(html.count('class="op-case"'), 1)
+        self.assertIn('class="op-case-input"', html)
+        self.assertIn('id="op-add-case"', html)
+        # The modal sits at the end of the body, outside the inspector.
+        self.assertGreater(html.index('id="op-dialog"'), html.index('id="inspector"'))
+        self.assertLess(html.index('id="op-dialog"'), html.index('src="/app.mjs"'))
+
+    def test_tutorial_and_five_one_click_examples_cover_the_subset(self):
+        html = self._html()
+        app = self._app()
+        tutorial = html[html.index('id="op-dialog-lead"'):html.index('id="op-source"')]
+        for fragment in (
+            "受限 Python 形状函数",
+            "不是通用 Python",
+            "不会执行任意代码",
+            "1–8",
+            "行号",
+            "预览形状",
+            ".ops.json",
+            "--import",
+            "算子下拉",
+        ):
+            self.assertIn(fragment, tutorial)
+        for name in ("RowSum", "Transpose", "Keep", "AddDim", "JoinDims"):
+            self.assertIn(name, html)
+            self.assertIn("def " + name + "(", app)
+        for fragment in (
+            "return x[:-1]",
+            "return (x[1], x[0])",
+            "return x + (1,)",
+            "return x + y",
+            "return x",
+        ):
+            self.assertIn(fragment, app)
+        self.assertIn('data-example="rowsum"', html)
+        self.assertEqual(html.count('data-example="'), 5)
+        self.assertIn("OP_EXAMPLES", app)
+        apply_example = function_body(app, "applyOpExample")
+        self.assertIn("els.opSource.value", apply_example)
+        self.assertIn("setOpCases", apply_example)
+
+    def test_preview_and_register_use_bounded_api_without_touching_the_model(self):
+        app = self._app()
+        self.assertIn('"/api/ops/preview"', app)
+        self.assertIn('"/api/ops"', app)
+        self.assertIn('"X-VariAI-Request": "1"', app)
+        self.assertIn('"Content-Type": "application/json"', app)
+        headers = function_body(app, "opHeaders")
+        self.assertIn("X-VariAI-Request", headers)
+        self.assertIn("Content-Type", headers)
+
+        preview = function_body(app, "previewShapeOp")
+        self.assertIn("/api/ops/preview", preview)
+        self.assertIn("opHeaders()", preview)
+        self.assertIn("payloadErrors", preview)
+        self.assertIn("opPreviewResult", preview)
+        self.assertNotIn("/api/model", preview)
+        self.assertNotIn("putModel", preview)
+        self.assertNotIn("renderOpPicker", preview)
+        self.assertNotIn("state.doc", preview)
+
+        register = function_body(app, "registerShapeOp")
+        self.assertIn("/api/ops", register)
+        self.assertIn("opHeaders()", register)
+        self.assertIn("renderOpPicker", register)
+        self.assertIn("state.ops", register)
+        self.assertIn("closeOpDialog", register)
+        self.assertIn("showOpStatus", register)
+        # Registering must never reload the document or throw away local edits.
+        for fragment in (
+            "putModel", "/api/model", "adoptShapes", "state.doc",
+            "state.drafts", "state.selected", "state.pendingOp", "render()",
+        ):
+            self.assertNotIn(fragment, register)
+        self.assertIn("state.pendingOp", function_body(app, "renderOpPicker"))
+
+    def test_cancel_escape_and_shortcuts_do_not_write_or_clear_edits(self):
+        app = self._app()
+        close = function_body(app, "closeOpDialog")
+        self.assertIn(".close()", close)
+        self.assertNotIn("fetch", close)
+        self.assertNotIn("/api/", close)
+        self.assertIn('els.opDialog.addEventListener("cancel"', app)
+        cancel_block = app[app.index('els.opDialog.addEventListener("cancel"'):]
+        self.assertIn("preventDefault", cancel_block[:400])
+        self.assertIn("opDialog.busy", cancel_block[:400])
+        self.assertIn('els.opCancel.addEventListener("click"', app)
+        self.assertIn('els.opClose.addEventListener("click"', app)
+        self.assertIn('els.opDialog.addEventListener("close"', app)
+        close_block = app[app.index('els.opDialog.addEventListener("close"'):]
+        self.assertIn("opRegisterOpen.focus()", close_block[:400])
+
+        open_dialog = function_body(app, "openOpDialog")
+        self.assertIn("showModal", open_dialog)
+        self.assertIn("focus", open_dialog)
+
+        keys = function_body(app, "onGlobalKeydown")
+        self.assertIn("opDialogOpen()", keys)
+        self.assertLess(keys.index("opDialogOpen()"), keys.index('"Escape"'))
+        self.assertLess(keys.index('"Escape"'), keys.index("documentBusy()"))
+
+        # Errors are located by line and clicking one selects that editor line.
+        self.assertIn("locateOpLine", app)
+        self.assertIn("data-op-line", app)
+        self.assertIn("setSelectionRange", app)
+        self.assertIn('els.opErrors.addEventListener("click"', app)
+        self.assertIn("opDialog.busy", function_body(app, "setOpBusy"))
+
+        # 1..8 case rows: removal stops at one, addition at eight.
+        self.assertIn("MAX_OP_CASES = 8", app)
+        self.assertIn("rows.length <= 1", function_body(app, "syncOpCases"))
+        self.assertIn("MAX_OP_CASES", function_body(app, "addOpCase"))
+
+    def test_entry_and_dialog_styles_use_tokens_in_light_and_dark(self):
+        css = self._css()
+        entry = css_rule(css, r"#op-register-open")
+        self.assertIn("var(--accent)", entry)
+        self.assertIn("var(--accent-soft)", entry)
+        self.assertIn("width: 100%", entry)
+        self.assertIn("font-weight: 600", entry)
+        dialog = css_rule(css, r"\.op-dialog")
+        self.assertIn("var(--panel-bg)", dialog)
+        self.assertIn("var(--text)", dialog)
+        self.assertRegex(css, r"\.op-dialog::backdrop\s*\{")
+        self.assertRegex(css, r"\.op-dialog\[open\]\s*\{")
+        self.assertRegex(css, r"\.op-case-input\s*\{")
+        self.assertRegex(css, r"\.op-preview-result\s*\{")
+        self.assertRegex(css, r"\.op-errors\s*\{")
+        self.assertGreaterEqual(css.count("--accent-soft:"), 2)
+        self.assertGreaterEqual(css.count("--accent-soft-border:"), 2)
+        self.assertRegex(css, r"#op-register-open:focus-visible|#op-register-open\s*\{")
+        self.assertIn("outline: 2px solid var(--accent)", css)
+        # Register reuses the form primary style; save remains the unique header CTA.
+        action = css_rule(css, r'\.form-actions button\[type="submit"\]')
+        self.assertIn("var(--accent)", action)
+        self.assertRegex(css, r"#save\s*\{")
+        self.assertNotRegex(css, r"#op-submit\s*\{")
+        self.assertNotIn(".op-help", css)
+
+    def test_readme_documents_the_web_registration_path_and_limits(self):
+        readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+        for fragment in (
+            "注册 Python 算子",
+            "受限 Python 形状函数",
+            "不是通用 Python",
+            "不会执行任意代码",
+            ".ops.json",
+            "RowSum",
+            "def RowSum(x):",
+            "Transpose",
+            "Keep",
+            "AddDim",
+            "JoinDims",
+            "X-VariAI-Request",
+            "16 KiB",
+            "第 N 行",
+            "--import",
+            "算子下拉",
+            "预览形状",
+            "回环",
+        ):
+            self.assertIn(fragment, readme)
+        self.assertNotIn("没有上传或执行 Python 的入口", readme)
 
 
 if __name__ == "__main__":

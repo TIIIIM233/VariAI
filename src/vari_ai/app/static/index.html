@@ -90,6 +90,10 @@
       </section>
       <section class="inspector-group" data-group="nodes">
         <h2 class="group-title">节点</h2>
+        <button id="op-register-open" class="op-register-open" type="button" aria-haspopup="dialog" aria-controls="op-dialog">
+          <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9"></path></svg>注册 Python 算子
+        </button>
+        <p id="op-status" class="op-status" role="status" aria-live="polite" hidden></p>
         <form id="module-form" class="panel">
           <fieldset>
             <legend class="sr-only">模块</legend>
@@ -110,14 +114,6 @@
             <div id="field-list" class="form-fields field-list"></div>
           </fieldset>
         </form>
-        <details id="op-help" class="op-help">
-          <summary>自定义算子怎么加？</summary>
-          <div class="op-help-body">
-            <p>网页里没有上传或执行 Python 的入口。先在 Python 里继承 <code>Module</code> 并实现 <code>infer()</code>，启动服务前用 <code>--import</code> 注册，重启服务并刷新页面后，算子才会出现在「节点」的算子下拉中。</p>
-            <pre><code>python -m vari_ai.app model.json --import my_ops</code></pre>
-            <p>详见 README 的「本地网页」与「自定义变量、模块与子图」两节。</p>
-          </div>
-        </details>
       </section>
       <section class="inspector-group" data-group="scope">
         <h2 class="group-title">作用域</h2>
@@ -141,6 +137,63 @@
       </section>
     </aside>
   </main>
+  <dialog id="op-dialog" class="op-dialog" aria-labelledby="op-dialog-title" aria-describedby="op-dialog-lead">
+    <div class="op-dialog-inner">
+      <header class="op-dialog-head">
+        <h2 id="op-dialog-title">注册 Python 算子</h2>
+        <button id="op-close" type="button" class="op-close" aria-label="关闭对话框">×</button>
+      </header>
+      <div class="op-dialog-body">
+        <p id="op-dialog-lead" class="op-dialog-lead">用一段<strong>受限 Python 形状函数</strong>声明新算子。它<strong>不是通用 Python</strong>：只会解析形状数据、推导输出形状，<strong>不会执行任意代码</strong>，也不会把 Python 写进模型文件。</p>
+        <ol class="op-steps">
+          <li>函数名就是算子名，形参按顺序接收输入 shape 元组（1–8 个），返回一个输出 shape 元组。例如 <code>def RowSum(x): return x[:-1]</code>。</li>
+          <li>只支持：参数、正整数、下标 <code>x[0]</code> / <code>x[-1]</code>、切片 <code>x[:-1]</code>、元组 <code>(x[1], x[0])</code>、<code>+</code> 拼接（如 <code>x + (1,)</code>、<code>x + y</code>）。不支持 import、类、循环、if、函数调用、属性、字符串、赋值。</li>
+          <li>选一个示例或直接写源码，填好用例输入形状后点<strong>预览形状</strong>查看输出；出错会标出行号，点错误可跳到对应行。</li>
+          <li>点<strong>注册</strong>后算子立即出现在两个<strong>算子下拉</strong>里，并保存到模型旁的 <code>&lt;model&gt;.ops.json</code>（不改模型文件）。</li>
+          <li>需要带配置字段的完整 Python <code>Module</code> 时，仍用启动前 <code>--import</code>，见 README。</li>
+        </ol>
+        <div class="op-examples-wrap">
+          <span id="op-examples-label" class="field-label">一键示例（填入源码与输入形状）</span>
+          <div id="op-examples" class="op-examples" role="group" aria-labelledby="op-examples-label">
+            <button type="button" class="op-example" data-example="rowsum">RowSum · 行求和</button>
+            <button type="button" class="op-example" data-example="transpose">Transpose · 转置</button>
+            <button type="button" class="op-example" data-example="keep">Keep · 保形</button>
+            <button type="button" class="op-example" data-example="adddim">AddDim · 扩维</button>
+            <button type="button" class="op-example" data-example="joindims">JoinDims · 拼接多输入</button>
+          </div>
+        </div>
+        <form id="op-form" class="op-form" novalidate>
+          <label class="field" for="op-source">
+            <span class="field-label">源码（受限 Python 形状函数）</span>
+            <textarea id="op-source" name="source" rows="6" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off" aria-describedby="op-dialog-lead" placeholder="def RowSum(x):&#10;    return x[:-1]"></textarea>
+          </label>
+          <div class="op-cases-wrap">
+            <div class="op-cases-head">
+              <span id="op-cases-label" class="field-label">用例输入形状（按参数顺序，留空 = 标量）</span>
+              <button id="op-add-case" type="button">添加输入</button>
+            </div>
+            <div id="op-cases" class="op-cases" role="group" aria-labelledby="op-cases-label">
+              <div class="op-case">
+                <span class="op-case-label" aria-hidden="true">输入 1</span>
+                <input class="op-case-input" type="text" aria-label="输入 1 形状" placeholder="例如 B, N（留空 = 标量）" autocomplete="off" spellcheck="false">
+                <button type="button" class="op-case-remove" aria-label="移除输入 1" disabled>×</button>
+              </div>
+            </div>
+          </div>
+          <div class="op-preview-row">
+            <button id="op-preview" type="button">预览形状</button>
+            <span id="op-preview-result" class="op-preview-result" aria-live="polite"></span>
+            <span id="op-busy" class="op-busy" aria-live="polite" hidden></span>
+          </div>
+          <ul id="op-errors" class="errors op-errors" role="alert"></ul>
+          <div class="op-actions form-actions">
+            <button id="op-cancel" type="button">取消</button>
+            <button id="op-submit" type="submit">注册</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </dialog>
   <script type="module" src="/app.mjs"></script>
 </body>
 </html>

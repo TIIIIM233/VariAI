@@ -116,7 +116,41 @@ python -m vari_ai.app my_model.json --import my_ops --import more_ops
 
 类定义即登记，所以 JSON 里用到的自定义 `op` 必须这样先 import 进来。
 
-网页里没有上传或执行 Python 的入口：自定义 `Module` 要在启动前用 `--import` 注册，重启服务并刷新页面后才会出现在「节点」的算子下拉中。
+网页里可以注册**受限 Python 形状函数**：点「节点」组顶部的 **注册 Python 算子**，在对话框里写一段形状函数、用示例和用例形状预览后点「注册」，算子立即进入两个算子下拉并保存到模型旁的 `<model>.ops.json`（详见下一节）。完整 `Module`（带配置字段与 `infer()`）仍要在启动前用 `--import` 注册，重启服务并刷新页面后才会出现在「节点」的算子下拉中。
+
+### 在网页里注册受限 Python 形状算子
+
+右栏「节点」组顶部的 **注册 Python 算子** 按钮打开原生模态对话框（`Esc` 或「取消」/关闭直接收起，不发请求、不改图）。这里用一段**受限 Python 形状函数**声明新算子：**不是通用 Python**，只解析形状数据来推导输出形状，**不会执行任意代码**，也不会把 Python 写进模型文件。
+
+一个算子就是一个顶层 `def`：函数名即算子名（`[A-Za-z][A-Za-z0-9_]{0,31}`），形参按顺序接收输入 shape 元组（1–8 个），返回一个输出 shape 元组。对话框提供一键示例、源码编辑器、按参数顺序的用例输入形状（留空 = 标量，1–8 行），以及 **预览形状**：先看输出再注册，减少盲注册。示例：
+
+```python
+def RowSum(x):       # (B, N) -> (B,)
+    return x[:-1]
+
+def Transpose(x):    # (N, B) -> (B, N)
+    return (x[1], x[0])
+
+def Keep(x):         # 原样返回
+    return x
+
+def AddDim(x):       # (B, N) -> (B, N, 1)
+    return x + (1,)
+
+def JoinDims(x, y):  # (B, N) + (M,) -> (B, N, M)
+    return x + y
+```
+
+支持的子集只有：形参、正整数维度、下标 `x[0]` / `x[-1]`、切片 `x[:-1]`（不支持步长）、元组 `(x[1], x[0])`、以及两侧都是形状元组的 `+` 拼接；负整数只能用作下标或切片边界。import、类、循环、if、比较、函数或方法调用、属性、lambda、字符串、赋值、嵌套元组、`x[1] + y[1]`、`x[0] + 1`、`return 1` 等一律拒绝。上限：源码 ≤ 4096 字符、≤ 120 行、AST ≤ 200 节点、1–8 个形参、形状元组 ≤ 64 项、维度字面量 ≤ 1,000,000、输入秩 ≤ 64。源码错误带 1 起始的行列（例如 `第 N 行第 M 列`），错误列表可点击跳到对应行；输入或求值错误（下标越界、参数个数不符等）也会定位。
+
+注册与持久化：
+
+- 注册成功即生效：`/api/ops` 与两个**算子下拉**立即出现新算子，不用重启或刷新；注册只刷新算子目录，不重新加载模型、不丢原图、草稿、选中或未保存编辑。新算子没有配置字段，添加节点与草稿提升走原有流程。
+- 定义原子保存在模型旁的 `<model>.ops.json`（例如 `examples/model.json` → `examples/model.json.ops.json`），格式为 `{"version": 1, "ops": [{"name": "RowSum", "source": "..."}]}`，按 name 排序、源码原样；模型 JSON 里永远只有 `op` 名，不写 Python。注册成功即写盘；模型文件仍只在点「保存」时写入。预览、取消、打开对话框只读，不改文件或图。
+- 启动顺序：`--import` → 加载并校验整个 ops 文件 → 加载模型。每个服务进程只服务一个模型，ops 文件按模型隔离，开第二个项目不会共用；重启后模型里引用该算子的节点照常推导。
+- 失败无污染：语法/子集/静态类型/重名/写盘失败时，登记表、`/api/ops`、ops 文件和文档都不变；重名（内置、`--import`、已注册或文件内重名）返回 409 `op-exists`，其他源码错误 400，写盘失败 500，文件保持原状。ops 文件损坏、版本不对、重名或与已登记模块冲突时启动失败（`DocumentError` 定位到 ops 文件与行列，CLI 退出 2），不会加载模型。
+- 接口：`POST /api/ops/preview`（`{source, inputs: ["B, N", ...]}` → `{ok, name, params, output}`）与 `POST /api/ops`（`{source}` → `{ok, op, ops}`）。两者只接受 `Content-Type: application/json` 且要求 `X-VariAI-Request: 1`，请求体上限 16 KiB（超限先回 413 并断开，不读取请求体）；只监听回环地址，所有请求要求 `Host` 为回环主机（`localhost` / `127.0.0.1` / `::1` 等，可带端口），带 `Origin` 时必须是 `http://` + 当前 `Host`，`Sec-Fetch-Site` 只允许 `same-origin` / `none`，否则 403；无 CORS 头、无鉴权，不要暴露到网络。
+- 不提供算子编辑/删除或管理平台；不执行任意 Python、不支持第三方依赖。
 
 ### 编辑操作与草稿
 
@@ -140,10 +174,10 @@ PowerShell 里可以这样跑（依赖已按上面 `python -m pip install -e .` 
 
 ```powershell
 python -m unittest discover -s tests -v
-node --test tests/js/doc.test.mjs tests/js/layout.test.mjs tests/js/paths.test.mjs
+node --test tests/js/doc.test.mjs tests/js/layout.test.mjs tests/js/paths.test.mjs tests/js/routing.test.mjs
 ```
 
-第一条包含 server、catalog、静态页面与端到端测试；第二条逐个列出三个 JS 测试文件（PowerShell 不会展开 `*.test.mjs`，所以不用通配符），只测前端纯函数，可选，运行应用不需要 Node。`solve` 需要 z3 时仍是可选依赖：`python -m pip install -e ".[solver]"`。
+第一条包含 server、catalog、静态页面与端到端测试；第二条逐个列出四个 JS 测试文件（PowerShell 不会展开 `*.test.mjs`，所以不用通配符），只测前端纯函数，可选，运行应用不需要 Node。`solve` 需要 z3 时仍是可选依赖：`python -m pip install -e ".[solver]"`。
 
 `/api/model` 的 GET/PUT 响应里，`shapes` 仍是根作用域的形状表；`scope_shapes` 是按作用域路径（`""`、`"block"`、`"block/deep"`）分组的形状表，给出该作用域可见变量的当前形状，最近的声明优先。
 

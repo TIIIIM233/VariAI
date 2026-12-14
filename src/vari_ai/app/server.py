@@ -21,6 +21,8 @@ from urllib.parse import unquote, urlsplit
 from ..document import Document
 from ..errors import DocumentError
 from ..graph import BaseGraph
+from ..shape_ops import ShapeOp, ShapeOpError
+from . import op_store
 from .catalog import catalog
 
 _STATIC_ROOT = Path(__file__).resolve().parent / "static"
@@ -37,6 +39,11 @@ _CONTENT_TYPES = {
 }
 
 _INDEX = "index.html"
+
+#: Hard cap for the JSON bodies of the new /api/ops endpoints (16 KiB).
+_MAX_OP_BODY = 16 * 1024
+_OPS_PATH = "/api/ops"
+_OPS_PREVIEW_PATH = "/api/ops/preview"
 
 
 class LoopbackOnlyError(ValueError):
@@ -60,6 +67,69 @@ def _is_ipv6(host: str) -> bool:
         return ipaddress.ip_address(host.strip().lower()).version == 6
     except ValueError:
         return False
+
+
+def _host_name(value: str) -> str | None:
+    """Extract the host part of a Host header, rejecting malformed values."""
+    host = value.strip()
+    if not host:
+        return None
+    if host.startswith("["):
+        end = host.find("]")
+        if end < 0:
+            return None
+        name = host[1:end]
+        rest = host[end + 1:]
+        if rest and (not rest.startswith(":") or not rest[1:].isdigit()):
+            return None
+        return name
+    if host.count(":") == 1:
+        name, port = host.rsplit(":", 1)
+        if not port.isdigit():
+            return None
+        return name
+    return host
+
+
+def _host_allowed(value: str | None) -> bool:
+    """Every loopback name or address is allowed, including 127/8 and [::1]."""
+    if value is None:
+        return False
+    name = _host_name(value)
+    return name is not None and _is_loopback(name)
+
+
+def _origin_allowed(origin: str | None, host: str) -> bool:
+    """A present Origin must be exactly http:// plus this request's Host."""
+    if origin is None:
+        return True
+    return origin.strip().lower() == f"http://{host.strip()}".lower()
+
+
+def _fetch_site_allowed(value: str | None) -> bool:
+    """Sec-Fetch-Site, when sent, must be same-origin or none."""
+    if value is None:
+        return True
+    return value.strip().lower() in ("same-origin", "none")
+
+
+def _op_error_issue(exc: ShapeOpError) -> dict[str, object]:
+    """Render one ShapeOpError as the shared located issue envelope."""
+    if exc.path is not None:
+        path = exc.path
+    elif exc.line is not None:
+        path = f"第 {exc.line} 行第 {exc.column or 1} 列"
+    else:
+        path = ""
+    issue: dict[str, object] = {
+        "path": path,
+        "code": exc.code,
+        "message": exc.message,
+    }
+    if exc.line is not None:
+        issue["line"] = exc.line
+        issue["column"] = exc.column or 1
+    return issue
 
 
 def _shape_table(document: Document) -> dict[str, list[Any]]:
@@ -127,6 +197,10 @@ class AppState:
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
+        self.ops_path = op_store.ops_path(self.path)
+        # Shape ops load before the model: their names must be registered
+        # before Document.load rebuilds and infers nodes that reference them.
+        self.ops: dict[str, ShapeOp] = op_store.load_ops(self.path)
         try:
             source = (
                 self.path.read_text(encoding="utf-8")
@@ -187,6 +261,17 @@ class AppState:
                 temporary.unlink()
             raise
 
+    def register_op(self, source: str) -> ShapeOp:
+        """Persist and install one web-registered shape op.
+
+        The ops file is written before the op is installed; any failure leaves
+        `self.ops`, the file, and the registry untouched.  The model document
+        itself is never modified here.
+        """
+        op = op_store.register_op(self.ops_path, self.ops, source)
+        self.ops[op.name] = op
+        return op
+
 
 class _Server(HTTPServer):
     """An HTTP server that carries the app state through to its handler."""
@@ -210,6 +295,8 @@ class _Handler(BaseHTTPRequestHandler):
     sys_version = ""
 
     def do_GET(self) -> None:
+        if self._reject_forbidden():
+            return
         try:
             target = urlsplit(self.path).path
         except ValueError:
@@ -227,10 +314,13 @@ class _Handler(BaseHTTPRequestHandler):
     def do_PUT(self) -> None:
         """Replace the whole document in memory; nothing touches the file.
 
-        The body is read before any check so a client that is still sending
-        it finishes cleanly before the response closes the connection; a
-        rejected request is never left half-read.
+        Host and same-origin guards run first; the body is then read before
+        route and content checks so a client that is still sending it finishes
+        cleanly before the response closes the connection.  A rejected request
+        is never left half-read.
         """
+        if self._reject_forbidden(drain=True):
+            return
         body = self._read_body()
         if body is None:
             return
@@ -272,10 +362,15 @@ class _Handler(BaseHTTPRequestHandler):
         self._respond_json(HTTPStatus.OK, envelope)
 
     def do_POST(self) -> None:
-        """Save the in-memory document; only `/api/model/save` exists."""
-        if self._read_body() is None:
+        """Save the in-memory document and register shape ops over JSON."""
+        if self._reject_forbidden(drain=True):
             return
         target = self._request_target()
+        if target in (_OPS_PATH, _OPS_PREVIEW_PATH):
+            self._handle_ops_post(target)
+            return
+        if self._read_body() is None:
+            return
         if target != "/api/model/save":
             self._respond_missing(target)
             return
@@ -298,6 +393,164 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
         self._respond_json(HTTPStatus.OK, self.server.state.payload())
+
+    def _reject_forbidden(self, *, drain: bool = False) -> bool:
+        """Enforce loopback Host, same-origin Origin and Sec-Fetch-Site."""
+        host = self.headers.get("Host")
+        if not _host_allowed(host):
+            if drain:
+                self._drain_small_body()
+            self._respond_failure(
+                HTTPStatus.FORBIDDEN, "", "forbidden",
+                "只接受回环主机访问（Host 必须是回环地址）",
+            )
+            return True
+        origin = self.headers.get("Origin")
+        if not _origin_allowed(origin, host or ""):
+            if drain:
+                self._drain_small_body()
+            self._respond_failure(
+                HTTPStatus.FORBIDDEN, "", "forbidden",
+                "请求来源（Origin）不被允许",
+            )
+            return True
+        site = self.headers.get("Sec-Fetch-Site")
+        if not _fetch_site_allowed(site):
+            if drain:
+                self._drain_small_body()
+            self._respond_failure(
+                HTTPStatus.FORBIDDEN, "", "forbidden",
+                "不允许跨站请求（Sec-Fetch-Site）",
+            )
+            return True
+        return False
+
+    def _drain_small_body(self) -> None:
+        """Consume a small rejected body so closing the socket does not reset.
+
+        Only used after a request was already refused before routing; bodies
+        over the ops limit are never read.
+        """
+        raw = self.headers.get("Content-Length")
+        if raw is None:
+            return
+        try:
+            length = int(raw)
+        except ValueError:
+            return
+        if 0 <= length <= _MAX_OP_BODY:
+            with contextlib.suppress(OSError):
+                self.rfile.read(length)
+
+    def _handle_ops_post(self, target: str) -> None:
+        """Serve POST /api/ops/preview and POST /api/ops as bounded JSON."""
+        body = self._read_body(limit=_MAX_OP_BODY)
+        if body is None:
+            return
+        if not self._is_json_request():
+            self._respond_failure(
+                HTTPStatus.BAD_REQUEST, "", "content-type",
+                "请求必须使用 Content-Type: application/json",
+            )
+            return
+        if self.headers.get("X-VariAI-Request") != "1":
+            self._respond_failure(
+                HTTPStatus.FORBIDDEN, "", "forbidden",
+                "缺少或错误的 X-VariAI-Request 请求头",
+            )
+            return
+        try:
+            payload = json.loads(body)
+        except ValueError as exc:
+            self._respond_failure(
+                HTTPStatus.BAD_REQUEST, "", "json",
+                f"请求不是合法 JSON: {exc}",
+            )
+            return
+        if not isinstance(payload, dict):
+            self._respond_failure(
+                HTTPStatus.BAD_REQUEST, "", "request",
+                "请求体必须是 JSON 对象",
+            )
+            return
+        source = payload.get("source")
+        if not isinstance(source, str):
+            self._respond_failure(
+                HTTPStatus.BAD_REQUEST, "source", "request",
+                "source 必须是字符串",
+            )
+            return
+        if target == _OPS_PREVIEW_PATH:
+            raw_inputs = payload.get("inputs", [])
+            if not isinstance(raw_inputs, list) or any(
+                not isinstance(item, str) for item in raw_inputs
+            ):
+                self._respond_failure(
+                    HTTPStatus.BAD_REQUEST, "inputs", "request",
+                    "inputs 必须是形状字符串数组",
+                )
+                return
+            try:
+                preview = op_store.preview_op(source, raw_inputs)
+            except ShapeOpError as exc:
+                self._respond_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "errors": [_op_error_issue(exc)]},
+                )
+                return
+            except Exception as exc:
+                self._respond_failure(
+                    HTTPStatus.INTERNAL_SERVER_ERROR, "/api/ops/preview",
+                    "internal", f"无法预览形状: {exc}",
+                )
+                return
+            self._respond_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "name": preview["name"],
+                    "params": preview["params"],
+                    "output": preview["output"],
+                },
+            )
+            return
+        try:
+            op = self.server.state.register_op(source)
+        except ShapeOpError as exc:
+            status = (
+                HTTPStatus.CONFLICT
+                if exc.code == "op-exists"
+                else HTTPStatus.BAD_REQUEST
+            )
+            self._respond_json(
+                status, {"ok": False, "errors": [_op_error_issue(exc)]}
+            )
+            return
+        except OSError as exc:
+            self._respond_failure(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                str(self.server.state.ops_path), "io",
+                f"无法保存算子定义: {exc}",
+            )
+            return
+        except Exception as exc:
+            self._respond_failure(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                str(self.server.state.ops_path), "internal",
+                f"无法注册算子: {exc}",
+            )
+            return
+        try:
+            ops = catalog()
+        except Exception as exc:
+            self._respond_failure(
+                HTTPStatus.INTERNAL_SERVER_ERROR, "/api/ops", "internal",
+                f"无法生成算子目录: {exc}",
+            )
+            return
+        self._respond_json(
+            HTTPStatus.OK, {"ok": True, "op": op.name, "ops": ops}
+        )
 
     def _respond_ops(self) -> None:
         """Answer the op catalog; a bug there must not drop the connection."""
@@ -366,8 +619,8 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self.path
 
-    def _read_body(self) -> bytes | None:
-        """Consume exactly the declared body; a bad length closes the link."""
+    def _read_body(self, limit: int | None = None) -> bytes | None:
+        """Consume the declared body; over `limit` answers 413 before reading."""
         raw = self.headers.get("Content-Length", "0")
         try:
             length = int(raw)
@@ -378,6 +631,13 @@ class _Handler(BaseHTTPRequestHandler):
             self._respond_failure(
                 HTTPStatus.BAD_REQUEST, "", "length",
                 "Content-Length 必须是非负整数",
+            )
+            return None
+        if limit is not None and length > limit:
+            self.close_connection = True
+            self._respond_failure(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "", "too-large",
+                f"请求体过大（上限 {limit} 字节）",
             )
             return None
         try:

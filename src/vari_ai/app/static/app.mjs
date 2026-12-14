@@ -27,6 +27,12 @@
  * panel can then group the selection into a new subgraph with inferred
  * inputs, outputs and private variables. A compact disclosure in the nodes
  * panel explains that custom ops are registered with `--import` before start.
+ * inputs, outputs and private variables. A prominent button in the nodes
+ * panel opens a native dialog for registering a restricted Python shape
+ * function (not general Python): it previews output shapes, locates errors by
+ * line, and updates both op selects from the server catalog without reloading
+ * the document or dropping local drafts and selection. Full Python `Module`s
+ * still use `--import` before start.
  *
  * Graph marks: variable name/shape labels sit under their circle; wires are
  * routed in ./routing.mjs (horizontal-tangent curves for local links, bounded
@@ -96,6 +102,9 @@ const GRAPH_PADDING = 24;
 // A blank-canvas press becomes a marquee only after the pointer moves past
 // this many CSS pixels, so a plain click stays a click.
 const MARQUEE_THRESHOLD = 5;
+
+// The registration dialog manages 1..8 ordered input-shape rows.
+const MAX_OP_CASES = 8;
 
 // Shown when the rectangle fully contains a local draft node: drafts have no
 // stable ports yet, so they cannot be grouped until they are wired.
@@ -188,6 +197,21 @@ const els = {
   groupSelection: document.getElementById("group-selection"),
   groupCount: document.getElementById("group-count"),
   groupHint: document.getElementById("group-hint"),
+  opRegisterOpen: document.getElementById("op-register-open"),
+  opStatus: document.getElementById("op-status"),
+  opDialog: document.getElementById("op-dialog"),
+  opForm: document.getElementById("op-form"),
+  opExamples: document.getElementById("op-examples"),
+  opSource: document.getElementById("op-source"),
+  opCases: document.getElementById("op-cases"),
+  opAddCase: document.getElementById("op-add-case"),
+  opPreview: document.getElementById("op-preview"),
+  opPreviewResult: document.getElementById("op-preview-result"),
+  opErrors: document.getElementById("op-errors"),
+  opBusy: document.getElementById("op-busy"),
+  opCancel: document.getElementById("op-cancel"),
+  opClose: document.getElementById("op-close"),
+  opSubmit: document.getElementById("op-submit"),
 };
 
 const svg = document.createElementNS(SVG_NS, "svg");
@@ -345,6 +369,345 @@ function catalogDefaults(op) {
   }
   return fields;
 }
+
+// --- restricted Python shape op registration -------------------------------
+
+// One-click examples fill both the source editor and the ordered input rows.
+const OP_EXAMPLES = {
+  rowsum: {
+    source: "def RowSum(x):\n    return x[:-1]",
+    inputs: ["B, N"],
+  },
+  transpose: {
+    source: "def Transpose(x):\n    return (x[1], x[0])",
+    inputs: ["N, B"],
+  },
+  keep: {
+    source: "def Keep(x):\n    return x",
+    inputs: ["B, N"],
+  },
+  adddim: {
+    source: "def AddDim(x):\n    return x + (1,)",
+    inputs: ["B, N"],
+  },
+  joindims: {
+    source: "def JoinDims(x, y):\n    return x + y",
+    inputs: ["B, N", "M"],
+  },
+};
+
+// Local state of the registration dialog only: never part of the document.
+const opDialog = { busy: false };
+
+function opDialogOpen() {
+  return Boolean(els.opDialog && els.opDialog.open);
+}
+
+/** Headers required by the bounded JSON ops endpoints (same-origin only). */
+function opHeaders() {
+  return {
+    "Content-Type": "application/json",
+    "X-VariAI-Request": "1",
+  };
+}
+
+function opCaseCount() {
+  return els.opCases.querySelectorAll(".op-case").length;
+}
+
+/** Renumber case rows and keep the add/remove disabled states in sync. */
+function syncOpCases() {
+  const rows = [...els.opCases.querySelectorAll(".op-case")];
+  rows.forEach((row, index) => {
+    const label = row.querySelector(".op-case-label");
+    const input = row.querySelector(".op-case-input");
+    const remove = row.querySelector(".op-case-remove");
+    if (label) {
+      label.textContent = `输入 ${index + 1}`;
+    }
+    if (input) {
+      input.setAttribute("aria-label", `输入 ${index + 1} 形状`);
+      input.disabled = opDialog.busy;
+    }
+    if (remove) {
+      remove.setAttribute("aria-label", `移除输入 ${index + 1}`);
+      remove.disabled = opDialog.busy || rows.length <= 1;
+    }
+  });
+  els.opAddCase.disabled = opDialog.busy || rows.length >= MAX_OP_CASES;
+}
+
+function addOpCase(value) {
+  if (opCaseCount() >= MAX_OP_CASES) {
+    return;
+  }
+  const row = document.createElement("div");
+  row.className = "op-case";
+  const label = document.createElement("span");
+  label.className = "op-case-label";
+  label.setAttribute("aria-hidden", "true");
+  const input = document.createElement("input");
+  input.className = "op-case-input";
+  input.type = "text";
+  input.placeholder = "例如 B, N（留空 = 标量）";
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  input.value = value;
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.className = "op-case-remove";
+  remove.textContent = "×";
+  row.append(label, input, remove);
+  els.opCases.append(row);
+  syncOpCases();
+}
+
+/** Replace all case rows, always keeping at least one input row. */
+function setOpCases(values) {
+  const list = Array.isArray(values) && values.length > 0 ? values : [""];
+  els.opCases.replaceChildren();
+  for (const value of list.slice(0, MAX_OP_CASES)) {
+    addOpCase(String(value));
+  }
+  syncOpCases();
+}
+
+function removeOpCase(button) {
+  const row = button.closest(".op-case");
+  if (!row || opCaseCount() <= 1) {
+    return;
+  }
+  row.remove();
+  syncOpCases();
+}
+
+function collectOpCaseInputs() {
+  return [...els.opCases.querySelectorAll(".op-case-input")].map(
+    (input) => input.value.trim(),
+  );
+}
+
+function clearOpErrors() {
+  els.opErrors.replaceChildren();
+}
+
+/** Pull a 1-based line out of a located path such as 第 2 行第 12 列. */
+function parseOpLine(path) {
+  const match = /第\s*(\d+)\s*行/.exec(typeof path === "string" ? path : "");
+  return match ? Number(match[1]) : null;
+}
+
+/** Render located errors; errors with a line become buttons that jump there. */
+function showOpErrors(errors) {
+  const items = errors.map((error) => {
+    const item = document.createElement("li");
+    item.className = "error";
+    const path = typeof error?.path === "string" ? error.path : "";
+    const message = typeof error?.message === "string"
+      ? error.message
+      : "无法完成操作";
+    const line = Number.isInteger(error?.line)
+      ? error.line
+      : parseOpLine(path);
+    const parts = [];
+    if (path) {
+      const location = document.createElement("span");
+      location.className = "error-path";
+      location.textContent = path;
+      parts.push(location);
+    }
+    const text = document.createElement("span");
+    text.className = "error-message";
+    text.textContent = message;
+    parts.push(text);
+    if (line !== null) {
+      item.classList.add("error-locatable");
+      const jump = document.createElement("button");
+      jump.type = "button";
+      jump.className = "error-jump";
+      jump.dataset.opLine = String(line);
+      jump.title = `定位到第 ${line} 行`;
+      jump.append(...parts);
+      item.append(jump);
+    } else {
+      item.append(...parts);
+    }
+    return item;
+  });
+  els.opErrors.replaceChildren(...items);
+}
+
+/** Focus the editor and select one 1-based source line. */
+function locateOpLine(line) {
+  const lines = els.opSource.value.split("\n");
+  const target = Math.min(
+    Math.max(Number(line) || 1, 1),
+    Math.max(lines.length, 1),
+  );
+  let start = 0;
+  for (let index = 0; index < target - 1; index += 1) {
+    start += lines[index].length + 1;
+  }
+  const end = start + (lines[target - 1]?.length ?? 0);
+  els.opSource.focus();
+  els.opSource.setSelectionRange(start, end);
+  els.opSource.scrollTop = Math.max(0, (target - 2) * 20);
+}
+
+function setOpBusy(busy, label) {
+  opDialog.busy = busy;
+  els.opSource.disabled = busy;
+  for (const button of [
+    els.opPreview,
+    els.opSubmit,
+    els.opCancel,
+    els.opClose,
+    ...els.opExamples.querySelectorAll("button"),
+  ]) {
+    button.disabled = busy;
+  }
+  els.opBusy.hidden = !busy;
+  els.opBusy.textContent = busy ? label : "";
+  syncOpCases();
+}
+
+function resetOpDialogTransient() {
+  setOpBusy(false, "");
+  clearOpErrors();
+  els.opPreviewResult.textContent = "";
+}
+
+function showOpStatus(text) {
+  els.opStatus.textContent = text;
+  els.opStatus.hidden = !text;
+}
+
+/** Open the modal: focus the editor and clear any previous errors. */
+function openOpDialog() {
+  if (opDialogOpen()) {
+    return;
+  }
+  resetOpDialogTransient();
+  els.opStatus.hidden = true;
+  els.opStatus.textContent = "";
+  if (opCaseCount() === 0) {
+    addOpCase("");
+  }
+  syncOpCases();
+  els.opDialog.showModal();
+  els.opSource.focus();
+}
+
+/** Close the modal; no request is sent and no document state is touched. */
+function closeOpDialog() {
+  if (!opDialogOpen() || opDialog.busy) {
+    return;
+  }
+  els.opDialog.close();
+}
+
+/** Fill the editor and ordered input rows from one built-in example. */
+function applyOpExample(key) {
+  const example = OP_EXAMPLES[key];
+  if (!example || opDialog.busy) {
+    return;
+  }
+  els.opSource.value = example.source;
+  setOpCases(example.inputs);
+  clearOpErrors();
+  els.opPreviewResult.textContent = "";
+  els.opSource.focus();
+}
+
+function formatOpOutput(output) {
+  if (!Array.isArray(output)) {
+    return "[]";
+  }
+  return "[" + output.map((dim) => JSON.stringify(dim)).join(", ") + "]";
+}
+
+/** Ask the server for the output shape only; nothing is written or registered. */
+async function previewShapeOp() {
+  if (opDialog.busy || !opDialogOpen()) {
+    return;
+  }
+  const source = els.opSource.value;
+  const inputs = collectOpCaseInputs();
+  clearOpErrors();
+  els.opPreviewResult.textContent = "";
+  setOpBusy(true, "正在预览形状…");
+  let payload = null;
+  let failure = null;
+  try {
+    payload = await fetchJson("/api/ops/preview", {
+      method: "POST",
+      headers: opHeaders(),
+      body: JSON.stringify({ source, inputs }),
+    });
+  } catch (error) {
+    failure = [issue("", `无法预览形状: ${messageOf(error)}`)];
+  }
+  setOpBusy(false, "");
+  if (failure !== null) {
+    showOpErrors(failure);
+    return;
+  }
+  if (!payload || payload.ok !== true) {
+    showOpErrors(payloadErrors(payload, "无法预览形状"));
+    return;
+  }
+  els.opPreviewResult.textContent = `输出形状：${formatOpOutput(payload.output)}`;
+}
+
+/**
+ * Register the source, adopt the returned catalog, and refresh both op selects.
+ * The document, drafts, selection and pending op stay exactly as they were:
+ * this never PUTs /api/model, never adopts shapes and never reloads the graph.
+ */
+async function registerShapeOp(event) {
+  if (event) {
+    event.preventDefault();
+  }
+  if (opDialog.busy) {
+    return;
+  }
+  const source = els.opSource.value;
+  clearOpErrors();
+  setOpBusy(true, "正在注册算子…");
+  let payload = null;
+  let failure = null;
+  try {
+    payload = await fetchJson("/api/ops", {
+      method: "POST",
+      headers: opHeaders(),
+      body: JSON.stringify({ source }),
+    });
+  } catch (error) {
+    failure = [issue("", `无法注册算子: ${messageOf(error)}`)];
+  }
+  setOpBusy(false, "");
+  if (failure !== null) {
+    showOpErrors(failure);
+    return;
+  }
+  if (!payload || payload.ok !== true) {
+    showOpErrors(payloadErrors(payload, "无法注册算子"));
+    return;
+  }
+  const ops = Array.isArray(payload.ops)
+    ? payload.ops.filter((entry) => entry && typeof entry.op === "string")
+    : [];
+  state.ops = ops;
+  renderOpPicker();
+  const name = typeof payload.op === "string" ? payload.op : "";
+  closeOpDialog();
+  showOpStatus(
+    name
+      ? `已注册算子 ${name}，可直接在算子下拉中使用。`
+      : "算子已注册，可直接在算子下拉中使用。",
+  );
+}
+
 
 // --- errors ---------------------------------------------------------------
 
@@ -972,6 +1335,10 @@ function isFormControl(target) {
  */
 function onGlobalKeydown(event) {
   if (event.defaultPrevented || state.wireDrag) {
+    return;
+  }
+  // The native modal owns Escape, Delete and Ctrl+S while it is open.
+  if (opDialogOpen()) {
     return;
   }
   if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey
@@ -3122,6 +3489,53 @@ els.nodeOp.addEventListener("change", () => setPendingOp(els.nodeOp.value));
 els.fieldList.addEventListener("input", applyFieldInput);
 els.save.addEventListener("click", saveModel);
 els.solveToggle.addEventListener("change", toggleSolve);
+els.opRegisterOpen.addEventListener("click", openOpDialog);
+els.opExamples.addEventListener("click", (event) => {
+  const target = event.target instanceof Element
+    ? event.target.closest("[data-example]")
+    : null;
+  if (target && els.opExamples.contains(target)) {
+    applyOpExample(target.dataset.example);
+  }
+});
+els.opCases.addEventListener("click", (event) => {
+  const target = event.target instanceof Element
+    ? event.target.closest(".op-case-remove")
+    : null;
+  if (target && els.opCases.contains(target) && !target.disabled) {
+    removeOpCase(target);
+  }
+});
+els.opAddCase.addEventListener("click", () => addOpCase(""));
+els.opPreview.addEventListener("click", previewShapeOp);
+els.opForm.addEventListener("submit", registerShapeOp);
+els.opCancel.addEventListener("click", () => {
+  if (!opDialog.busy) {
+    closeOpDialog();
+  }
+});
+els.opClose.addEventListener("click", () => {
+  if (!opDialog.busy) {
+    closeOpDialog();
+  }
+});
+els.opDialog.addEventListener("cancel", (event) => {
+  if (opDialog.busy) {
+    event.preventDefault();
+  }
+});
+els.opDialog.addEventListener("close", () => {
+  resetOpDialogTransient();
+  els.opRegisterOpen.focus();
+});
+els.opErrors.addEventListener("click", (event) => {
+  const target = event.target instanceof Element
+    ? event.target.closest("[data-op-line]")
+    : null;
+  if (target && els.opErrors.contains(target)) {
+    locateOpLine(Number(target.dataset.opLine));
+  }
+});
 els.errorList.addEventListener("click", (event) => {
   const jump = event.target instanceof Element
     ? event.target.closest("[data-path]")
