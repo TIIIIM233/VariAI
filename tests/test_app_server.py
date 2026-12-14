@@ -291,3 +291,114 @@ class CatalogFailureTests(ServerTestCase):
         self.assertTrue(payload["errors"])
         # The handler thread survived the failure and keeps serving.
         self.assertEqual(self.get("/api/model")[0], 200)
+
+
+class ModelMutationTests(ServerTestCase):
+    """R1: PUT validates the whole document and never writes the file."""
+
+    def put(self, payload: object) -> tuple[int, dict]:
+        body = json.dumps(payload).encode()
+        self.conn.request(
+            "PUT", "/api/model", body, {"Content-Type": "application/json"}
+        )
+        response = self.conn.getresponse()
+        return response.status, json.loads(response.read())
+
+    def test_put_updates_memory_but_not_disk(self) -> None:
+        original = self.path.read_text(encoding="utf-8")
+        payload = dict(self.model)
+        payload["variables"] = {
+            "x": {"dtype": "float32", "shape": ["B"]},
+            "y": {"dtype": "float32", "shape": ["B"]},
+        }
+        status, body = self.put(payload)
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["errors"], [])
+        self.assertIn("y", body["doc"]["variables"])
+        self.assertEqual(body["shapes"]["y"], ["B"])
+        self.assertEqual(self.path.read_text(encoding="utf-8"), original)
+
+    def test_invalid_put_is_located_and_atomic(self) -> None:
+        original = self.path.read_text(encoding="utf-8")
+        payload = {
+            "version": 2,
+            "variables": {},
+            "modules": {"m": {"op": "nope", "inputs": [], "outputs": []}},
+        }
+        status, body = self.put(payload)
+        self.assertEqual(status, 400)
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["errors"][0]["path"], "modules.m")
+        status, current, _ = self.get("/api/model")
+        self.assertEqual(
+            json.loads(current)["doc"]["variables"], self.model["variables"]
+        )
+        self.assertEqual(self.path.read_text(encoding="utf-8"), original)
+
+    def test_put_rejects_non_json_content_type_without_desync(self) -> None:
+        body = json.dumps(self.model).encode()
+        self.conn.request(
+            "PUT", "/api/model", body, {"Content-Type": "text/plain"}
+        )
+        response = self.conn.getresponse()
+        status = response.status
+        payload = json.loads(response.read())
+        self.assertEqual(status, 400)
+        self.assertFalse(payload["ok"])
+        # The request body was still consumed, so the connection stays usable.
+        self.assertEqual(self.get("/api/model")[0], 200)
+
+    def test_save_writes_canonical_document(self) -> None:
+        self.conn.request("POST", "/api/model/save")
+        response = self.conn.getresponse()
+        self.assertEqual(response.status, 200)
+        saved = self.path.read_text(encoding="utf-8")
+        self.assertEqual(json.loads(saved)["version"], 2)
+        # setUp wrote compact JSON; save re-emits the canonical indented form.
+        self.assertIn('\n  "variables":', saved)
+
+    def test_save_failure_is_a_json_500(self) -> None:
+        with mock.patch.object(
+            self.server.state, "save", side_effect=OSError("boom")
+        ):
+            self.conn.request("POST", "/api/model/save")
+            response = self.conn.getresponse()
+            status = response.status
+            payload = json.loads(response.read())
+        self.assertEqual(status, 500)
+        self.assertFalse(payload["ok"])
+        self.assertTrue(payload["errors"])
+
+
+class SaveMissingModelTests(unittest.TestCase):
+    """A missing file starts empty, and an explicit save creates it.
+
+    Kept out of ``MissingModelTests``: a second class of that name would
+    shadow the first, silently dropping its no-file-on-GET coverage.
+    """
+
+    def test_missing_file_starts_empty_and_save_creates_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "new.json"
+            server = create_server(path, port=0)
+            thread = threading.Thread(
+                target=server.serve_forever, daemon=True
+            )
+            thread.start()
+            conn = HTTPConnection(
+                "127.0.0.1", server.server_address[1], timeout=5
+            )
+            try:
+                conn.request("GET", "/api/model")
+                response = conn.getresponse()
+                self.assertEqual(
+                    json.loads(response.read())["doc"]["variables"], {}
+                )
+                conn.request("POST", "/api/model/save")
+                self.assertEqual(conn.getresponse().status, 200)
+                self.assertTrue(path.exists())
+            finally:
+                conn.close()
+                server.shutdown()
+                server.server_close()

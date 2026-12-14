@@ -8,6 +8,7 @@ loopback only, has no authentication, and serves the frontend straight from
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
 import socket
@@ -109,6 +110,42 @@ class AppState:
             "errors": [],
         }
 
+    def replace(self, payload: object) -> dict[str, Any]:
+        """Validate a whole document and adopt it only when it loads.
+
+        The payload is re-serialised first so validation always sees the
+        same JSON text a reload would; on success both the document and its
+        shape table are replaced, and on failure the old state is untouched.
+        """
+        try:
+            text = json.dumps(payload)
+        except (TypeError, ValueError) as exc:
+            message = f"文档无法序列化为 JSON: {exc}"
+            raise DocumentError(
+                message, [{"path": "", "code": "json", "message": message}]
+            ) from exc
+        document = Document.load(text)
+        self.document = document
+        self.text = document.dump()
+        self.shapes = _shape_table(document)
+        return self.payload()
+
+    def save(self) -> None:
+        """Write the canonical text atomically: a temp file then a replace.
+
+        Writing beside the target keeps the rename on one filesystem, so a
+        reader never observes a half-written model file; a failed write
+        removes its temp file and propagates the OSError for a 500.
+        """
+        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
+        try:
+            temporary.write_text(self.text, encoding="utf-8")
+            temporary.replace(self.path)
+        except OSError:
+            with contextlib.suppress(OSError):
+                temporary.unlink()
+            raise
+
 
 class _Server(HTTPServer):
     """An HTTP server that carries the app state through to its handler."""
@@ -145,6 +182,80 @@ class _Handler(BaseHTTPRequestHandler):
             self._respond_ops()
             return
         self._respond_static(target)
+
+    def do_PUT(self) -> None:
+        """Replace the whole document in memory; nothing touches the file.
+
+        The body is read before any check so a rejected request still
+        consumes it and the keep-alive connection stays in sync.
+        """
+        body = self._read_body()
+        if body is None:
+            return
+        target = self._request_target()
+        if target != "/api/model":
+            self._respond_missing(target)
+            return
+        if not self._is_json_request():
+            self._respond_failure(
+                HTTPStatus.BAD_REQUEST,
+                "",
+                "content-type",
+                "请求必须使用 Content-Type: application/json",
+            )
+            return
+        try:
+            payload = json.loads(body)
+        except ValueError as exc:
+            self._respond_failure(
+                HTTPStatus.BAD_REQUEST, "", "json",
+                f"文档不是合法 JSON: {exc}",
+            )
+            return
+        try:
+            envelope = self.server.state.replace(payload)
+        except DocumentError as exc:
+            self._respond_json(
+                HTTPStatus.BAD_REQUEST, {"ok": False, "errors": exc.issues}
+            )
+            return
+        except Exception as exc:  # any other bug becomes a JSON 500
+            self._respond_failure(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "/api/model",
+                "internal",
+                f"无法更新文档: {exc}",
+            )
+            return
+        self._respond_json(HTTPStatus.OK, envelope)
+
+    def do_POST(self) -> None:
+        """Save the in-memory document; only `/api/model/save` exists."""
+        if self._read_body() is None:
+            return
+        target = self._request_target()
+        if target != "/api/model/save":
+            self._respond_missing(target)
+            return
+        try:
+            self.server.state.save()
+        except OSError as exc:
+            self._respond_failure(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                str(self.server.state.path),
+                "io",
+                f"无法保存模型文件: {exc}",
+            )
+            return
+        except Exception as exc:  # any other bug becomes a JSON 500
+            self._respond_failure(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                str(self.server.state.path),
+                "internal",
+                f"无法保存模型文件: {exc}",
+            )
+            return
+        self._respond_json(HTTPStatus.OK, self.server.state.payload())
 
     def _respond_ops(self) -> None:
         """Answer the op catalog; a bug there must not drop the connection."""
@@ -202,6 +313,53 @@ class _Handler(BaseHTTPRequestHandler):
                 "errors": [
                     {"path": "", "code": "not-found",
                      "message": f"未知路径: {target}"}
+                ],
+            },
+        )
+
+    def _request_target(self) -> str:
+        """The URL path of this request; a malformed URL reads as itself."""
+        try:
+            return urlsplit(self.path).path
+        except ValueError:
+            return self.path
+
+    def _read_body(self) -> bytes | None:
+        """Consume exactly the declared body; a bad length closes the link."""
+        raw = self.headers.get("Content-Length", "0")
+        try:
+            length = int(raw)
+        except ValueError:
+            length = -1
+        if length < 0:
+            self.close_connection = True
+            self._respond_failure(
+                HTTPStatus.BAD_REQUEST, "", "length",
+                "Content-Length 必须是非负整数",
+            )
+            return None
+        try:
+            return self.rfile.read(length)
+        except OSError:
+            self.close_connection = True
+            return None
+
+    def _is_json_request(self) -> bool:
+        """Accept `application/json`, with or without a charset parameter."""
+        content_type = self.headers.get("Content-Type", "")
+        media_type = content_type.split(";", 1)[0].strip().lower()
+        return media_type == "application/json"
+
+    def _respond_failure(
+        self, status: HTTPStatus, path: str, code: str, message: str
+    ) -> None:
+        """The shared invalid-request envelope: one located issue."""
+        self._respond_json(
+            status,
+            {
+                "ok": False,
+                "errors": [
+                    {"path": path, "code": code, "message": message}
                 ],
             },
         )
