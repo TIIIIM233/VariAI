@@ -2,25 +2,28 @@
 
 ## 目的
 
-给一张由算子组成的有向图，在没有任何张量数据的前提下，推导出每个变量的符号形状。
+给一张由算子组成的有向图，在没有任何张量数据的前提下，推导出每个变量的符号形状；再把这张图落成一份可读写、可校验的 v2 文档。
 
 ## 全局约束
 
 - 变量只描述自己：名称、类型、形状。
 - 算子只回答一个问题：输出应该是什么形状。
 - 图只负责接线、排序和序列化。
+- 文档只负责版本、错误定位与往返。
 - 跨层的知识只通过接口传递，不共享内部状态。
 
-## 四层与接缝
+## 核心四层与文档层
 
 ```text
 shape      维度语言          ← 接缝：字符串表达式
   │
 variable   值                ← 接缝：名字 / 类型 / 形状
   │
-module     算子              ← 接缝：端口与端口规则
+module     算子              ← 接缝：端口、字段 schema、op 名称
   │
-graph      组合与序列化      ← 接缝：JSON
+graph      组合与序列化      ← 接缝：作用域树（JSON 片段）
+  │
+document   文档              ← 接缝：带版本的 JSON 文本 + 错误位置
 ```
 
 ---
@@ -42,19 +45,19 @@ broadcast_shape(*shapes: Shape) -> Shape
 - 维度是非负整数，或只含整数、名字、`broadcast(...)`、`+ - * // %` 的表达式。
 - 表达式经语法树求值，任何 Python 调用都会被拒绝。
 - 同名符号在一次代入中取相同值。
+- 加法项、乘法因子与 `broadcast(...)` 参数按同一稳定顺序折叠；等价写法得到同一个字符串。
 
 ### 错误模式
 
 | 情况 | 异常 |
 | --- | --- |
 | 维度不是 `int` 或 `str` | `TypeError` |
-| 负维度、非法表达式、除以零 | `ValueError` |
+| 负维度、非法表达式、除以零、无法广播 | `ShapeError`（`ValueError` 子类） |
 | 形状不是元组 | `TypeError` |
-| 两轴长度既不相同也不含 `1` | `ValueError` |
 
 ### 实现
 
-AST 解析、常量折叠、系数约简（`N + N → 2 * N`、`(2 * N) // 2 → N`）、广播约束生成。
+AST 解析、常量折叠、系数约简（`N + N → 2 * N`、`(2 * N) // 2 → N`）、交换律归一（`N + M → M + N`）、广播约束生成。
 
 ---
 
@@ -63,9 +66,10 @@ AST 解析、常量折叠、系数约简（`N + N → 2 * N`、`(2 * N) // 2 →
 ### 接口
 
 ```python
-Variable(name, dtype, shape=())
+Variable(name, dtype, shape=(), pinned=False)
 .resolve_shape(symbols=None) -> Shape
-.set_shape(shape, dtype=None) -> None
+.set_shape(shape) -> None
+.conflict() -> tuple[Shape, Shape] | None
 .normalize_axis(axis) -> int
 .to_dict() -> dict
 .from_dict(data) -> Variable
@@ -74,16 +78,17 @@ Variable(name, dtype, shape=())
 ### 不变量
 
 - `name` 与 `dtype` 是标识符。
-- `shape` 必须是合法形状。
+- `shape` 必须是合法形状，并在构造与写入时归一化。
 - 同一个变量对象被多个算子共享；`set_shape` 原地更新，读者引用不变。
+- `pinned` 变量把构造时的形状记进 `declared`；推导写形状不改声明，冲突只记录不抛出。
 
 ### 错误模式
 
-非法名字 / 类型 / 形状 → `ValueError` 或 `TypeError`；非整数 axis → `TypeError`；axis 越界 → `ValueError`。
+非法名字 / 类型 / 形状 → `ShapeError` 或 `TypeError`；非整数 axis → `TypeError`；axis 越界 → `ValueError`（模块层会把它翻译成 `ShapeError`）。
 
 ### 实现
 
-标识符校验、形状合法性检查、符号代入。
+标识符校验、形状合法性检查、符号代入、冲突记录。
 
 ---
 
@@ -92,12 +97,13 @@ Variable(name, dtype, shape=())
 ### 接口
 
 ```python
-Module(inputs: tuple[Variable, ...], outputs: tuple[Variable, ...], axis=None)
-.infer() -> None
+Module(inputs: tuple[Variable, ...], outputs: tuple[Variable, ...])
+.infer() -> None                       # 抽象：只写输出形状，不读数据
+.set_output(index: int, shape: Shape) -> None
 .expression -> str
 .to_dict() -> dict
-.from_dict(data, variables, *, custom_modules=()) -> Module
-shapes_of(ports) -> tuple[Shape, ...]
+.from_dict(data, variables) -> Module  # 按字段重建，不重放 __init__
+registered() -> Mapping[str, type[Module]]
 ```
 
 内置算子：`Add`、`Sub`、`Mul`、`Div`、`Concat`、`Split`。
@@ -105,17 +111,19 @@ shapes_of(ports) -> tuple[Shape, ...]
 ### 不变量
 
 - 端口是变量元组；输出互不重复；输出不能与任何输入是同一对象。
-- 端口数量符合类上的 `ports`。
-- 所有输入 dtype 相同。
-- `infer()` 只写输出元数据，不读取任何数据。
+- 端口数量由类自己的构造决定，基类不预设；需要固定数量的类在构造或 `__post_init__` 里自检（`Concat` ≥2 进 1 出，`Split` 1 进 ≥1 出）。
+- 类定义即登记：以 `name` ClassVar 或类名为键，重名在类定义时 `WireError`。
+- dataclass 字段是唯一的序列化 schema；`inputs` / `outputs` 是基类字段，`axis` 这类配置由子类声明。
+- 配置字段名不能是 `op`、`inputs`、`outputs`（线格式保留名），否则 `WireError`。
+- `infer()` 只写输出形状，不读取、不写入任何数据。
 
 ### 错误模式
 
-端口不是变量 → `TypeError`；重复输出 / 覆盖输入 / 端口数不符 / 形状不兼容 / dtype 不一致 → `ValueError`。
+端口不是变量 / 端口列表不是元组 → `TypeError`；重复输出、输出覆盖输入、端口数不符、保留配置字段名、未知变量 → `WireError`；未知或缺失配置字段 → `UnknownField`；未登记的 op → `UnknownOp`；非整数 axis → `TypeMismatch`；未知/rank-0 形状上取轴、axis 越界、形状不兼容、dtype 不一致 → `ShapeError`。
 
 ### 实现
 
-端口校验、形状规则（广播 / 拼接 / 等分）、表达式渲染、JSON 编解码。
+端口校验、形状规则（广播 / 拼接 / 等分）、表达式渲染、字段级 JSON 编解码、类定义登记表。
 
 ---
 
@@ -128,7 +136,6 @@ Graph({name: Module | BaseGraph}, defer_inference=False)
 .inputs / .outputs / .variables / .modules / .steps
 .infer() -> None
 .to_dict() -> dict
-.from_dict(data, *, custom_modules=()) -> Graph
 ```
 
 ### 不变量
@@ -136,16 +143,59 @@ Graph({name: Module | BaseGraph}, defer_inference=False)
 - 同名变量必须是同一个对象。
 - 每个变量最多一个写者。
 - 节点依赖关系无环。
-- 子图私有变量不跨边界出现。
+- 子图私有变量不跨边界出现；边界变量只在拥有它的外层作用域里出现。
 - 嵌套子图延迟推导，由父图统一触发。
 
 ### 错误模式
 
-节点类型不对 → `TypeError`；同名不同对象 / 多写者 / 私有变量泄漏 / JSON 字段错误 → `ValueError`；环 → `CycleError`。
+节点类型不对 → `TypeError`；同名不同对象 / 多写者 / 同节点读写同一变量 → `WireError`；环 → `CycleError`。
 
 ### 实现
 
-接线校验、拓扑排序、边界变量识别、子图展开、JSON 编解码与作用域恢复。
+接线校验、拓扑排序、边界变量识别、子图展开、作用域树序列化（`_scope`）。
+
+---
+
+## 第 5 层：document
+
+### 接口
+
+```python
+Document.load(text: str) -> Document
+.dump() -> str
+.shapes() -> dict[str, Shape]
+.graph / .solve
+```
+
+### 不变量
+
+- 文档顶层固定 `version: 2`、可选的 `solve`，再加 `variables` / `modules`；其它版本与未知字段拒绝。
+- 每个作用域只存自己的变量：嵌套作用域只写私有变量，跨边界的变量留在外层作用域。
+- 声明了但未接线的变量按作用域保留，`dump` 重新发出。
+- 同一作用域里，一个名字不能既是声明又被接线到另一个变量对象；这种冲突以 `variables.<name>` + `wire` 拒绝，绝不静默丢声明。
+- 加载顺序：重建图 → 每个叶子模块推导一次 → 冲突检查；`solve` 打开时冲突转成方程、求解、再推导一次。
+- 失败都是 `DocumentError`，`issues` 每项带 `path`、`code`、`message`。
+- `dump` 按 key 排序，`load`/`dump` 往返字节稳定。
+- 图输入没有写者，序列化的是它的当前形状：未声明的输入会落成 `shape: []`（标量声明），因为没人写它所以不会制造冲突。
+
+### 错误模式
+
+| 情况 | code |
+| --- | --- |
+| JSON 语法 / 顶层不是对象 / 字段类型 | `json`、`type` |
+| 版本不是 2 | `version` |
+| 未知字段 | `unknown-field` |
+| 接线、重复声明与接线冲突、保留字段 | `wire` |
+| 环 | `cycle` |
+| 推导失败（含用户模块泄漏的 `ValueError`） | `shape` |
+| 声明与推导不符 | `shape-conflict` |
+| 方程无解 / 多解 / 超时 | `unsolved`、`ambiguous` |
+| 没有 z3 | `solver-missing` |
+| 未登记的 op | `unknown-op` |
+
+### 实现
+
+版本与信封校验、按作用域递归重建、错误路径拼接、冲突收集、可选求解、确定性排序输出。
 
 ---
 
@@ -155,16 +205,19 @@ Graph({name: Module | BaseGraph}, defer_inference=False)
 | --- | --- | --- | --- |
 | 维度表达式 | `shape` | `variable`、`module` | 只有形状语言关心语法树；上层只传字符串 |
 | 端口规则 | `module` | `graph` | 图只需要知道读写关系，不需要知道算子细节 |
-| JSON 结构 | 各层的 `to_dict` / `from_dict` | 上层 | 谁拥有数据，谁负责编码 |
-| 自定义算子 | `custom_modules` 参数 | `graph` | 反序列化时显式注入，不从 JSON 里动态导入 |
+| 字段即 schema | `module`（dataclass 字段） | `document` | 谁拥有配置，谁负责编解码；反序列化不重放构造 |
+| 自定义算子 | 类定义即登记（`registered()`） | `document` | 加载时按 `op` 查表，不从 JSON 动态导入代码 |
+| 作用域树 | `graph._scope` | `document` | 变量归属由作用域决定，文档只负责外层包装 |
+| 错误定位 | `document`（`DocumentError.issues`） | 调用方 | 只有文档知道 JSON 路径；下层只抛稳定错误码 |
 
 ## 重做顺序与验收
 
 | 顺序 | 层 | 验收 | 状态 |
 | --- | --- | --- | --- |
-| 1 | `shape` | 单元测试覆盖折叠、约简、广播、非法输入 | 已完成 |
-| 2 | `variable` | 单元测试覆盖校验、代入、原地更新、JSON | 已完成 |
-| 3 | `module` | 单元测试覆盖六个算子、端口校验、JSON 往返 | 已完成 |
-| 4 | `graph` | 单元测试覆盖排序、边界、子图、JSON 往返、环检测 | 已完成 |
+| 1 | `shape` | 单元测试覆盖折叠、约简、交换律归一、广播、非法输入 | 已完成 |
+| 2 | `variable` | 单元测试覆盖校验、代入、原地更新、冲突记录、JSON | 已完成 |
+| 3 | `module` | 单元测试覆盖六个算子、端口校验、字段 schema、保留字段、形状错误 | 已完成 |
+| 4 | `graph` | 单元测试覆盖排序、边界、子图、作用域序列化、环检测 | 已完成 |
+| 5 | `document` | 单元测试覆盖 v2 往返、嵌套作用域、未接线声明、错误定位、解方程 | 已完成 |
 
 每层验收标准：本层测试通过，且上层既有测试不回归。

@@ -28,11 +28,11 @@ assert temp.shape == ("B", "N") and y.shape == ("B", "N")
 assert graph.steps == (add, mul)
 ```
 
-在 Python 中直接使用具体模块。只有在 JSON 读写时，内置模块才用 `"op": "add"` 等稳定名称表示；原有模型文件无需迁移。
+在 Python 中直接使用具体模块。只有在 JSON 里读写模型时，模块才用 `"op": "add"` 这类稳定名称表示，见 [v2 文档格式](#v2-文档格式)。
 
 ## 广播与四则运算
 
-四则模块把输入对齐到共同的广播形状，只写入输出变量的 `shape` 和 `dtype`。对齐从最后一维开始，缺少的轴按 `1` 处理；每个轴的长度必须相同，或者其中一个为 `1`。例如 `(2, 1)` 与 `(3,)` 得到 `(2, 3)`，`(0,)` 与 `(1,)` 得到 `(0,)`。
+四则模块把输入对齐到共同的广播形状，只写入输出变量的 `shape`。对齐从最后一维开始，缺少的轴按 `1` 处理；每个轴的长度必须相同，或者其中一个为 `1`。例如 `(2, 1)` 与 `(3,)` 得到 `(2, 3)`，`(0,)` 与 `(1,)` 得到 `(0,)`。
 
 ```python
 from vari_ai import Div, Sub, Variable, broadcast_shape
@@ -56,14 +56,14 @@ assert Div(x, a, y).symbol == "/"
 `Add`、`Sub`、`Mul`、`Div` 各自声明运算符号 `symbol`，并实现 `infer()` 写出广播后的形状。`node.expression` 只读端口名称，不需要任何数据。输入类型必须一致，输出不能兼作输入。
 
 ```python
-from vari_ai import Add, Variable
+from vari_ai import Add, ShapeError, Variable
 
 x = Variable("x", "float32", (2, 3))
 y = Variable("y", "float32", (2,))
 try:
     Add(x, y, Variable("result", "float32")).infer()
-except ValueError as error:
-    assert "broadcast" in str(error)
+except ShapeError as error:
+    assert "广播" in str(error)
 else:
     raise AssertionError("(2, 3) and (2,) cannot broadcast")
 ```
@@ -105,13 +105,13 @@ assert y.resolve_shape({"N": 3}) == ("B", 6)
 
 | 继承 | 用户实现 | 基类负责 |
 | --- | --- | --- |
-| `Module` | `infer()` | 端口校验、输出更新和 JSON 读写 |
+| `Module` | 字段 + `infer()` | 端口校验、输出更新和 JSON 读写 |
 | `BaseGraph` | `build()` 返回节点字典 | 变量共享、依赖排序、嵌套和 JSON 读写 |
 
-`ports` 指定输入和输出的个数，默认 `(1, 1)`。`None` 表示两个或更多，例如 `Concat` 是 `(None, 1)`，`Split` 是 `(1, None)`。可变参数仍通过变量传入。
+基类不预设端口数量：数量就是 `len(inputs)` / `len(outputs)`，0 进 0 出、1 进 N 出都由类自己决定。要早报错的类在自己的构造或 `__post_init__` 里写一行检查。`Concat` 与 `Split` 就是这样要求「至少两个输入」「至少一个输出」的。
 
 ```python
-from vari_ai import Add, BaseGraph, Graph, Module, Mul, Variable
+from vari_ai import Module, Variable
 
 
 class RowSum(Module):
@@ -122,11 +122,14 @@ class RowSum(Module):
         self.set_output(0, x.shape[:1])
 ```
 
-`set_output(序号, 形状, dtype)` 原地更新变量，`dtype` 默认取第一个输入的类型。它只改元数据，不碰 `data`。
+`set_output(序号, 形状)` 原地写入那个输出变量的形状；它只改元数据，不碰任何数据。输出变量的 `dtype` 在创建变量时确定，`infer()` 不改它。
 
 构图参数会传给 `build()`。它只在创建图时调用一次，后续推导复用同一批变量和连接：
 
 ```python
+from vari_ai import Add, BaseGraph, Graph, Mul, Variable
+
+
 class SquaredRowSum(BaseGraph):
     def build(self, x, y):
         sums = Variable("sums", x.dtype)
@@ -144,18 +147,63 @@ custom_graph = Graph({
     "double": Add(y, y, out),
 })
 assert out.shape == ("B",)
-
-doc = custom_graph.to_dict()
-doc["modules"]["block"]["modules"]["square"]["op"] = "add"
-edited = Graph.from_dict(doc, custom_modules=[RowSum])
-assert edited.outputs["out"].shape == ("B",)
 ```
 
-- 子图的源变量 `inputs` 和未被内部使用的结果 `outputs` 与父图共享。中间变量 `sums` 只存在于子图内部，不同实例可以使用相同的局部名称。
+- 子图的边界变量 `inputs` 和未被内部使用的 `outputs` 与父图共享。中间变量 `sums` 只存在于子图内部，不同实例可以使用相同的局部名称。
 - 若子图输入的形状需要父图先推导，构建子图时传入 `defer_inference=True`。
-- JSON 保存子图结构和自定义模块类名，不保存 Python 代码。加载后子图是普通 `Graph`，自定义模块只从显式传入的可信类列表中查找；未提供或重名都会报错。
+- **类定义即登记**：`Module` 的子类一旦定义（有具体 `infer()`）就以 `name` 或类名为键进入登记表，重名在类定义时报错。JSON 里的 `op` 按这张表解析，因此自定义类必须在加载文档前被 import；没有 `custom_modules` 名单，也不从 JSON 动态导入代码。
 
-运行 [自定义示例](examples/custom.py)：`python examples/custom.py`。
+## v2 文档格式
+
+文档是 AI 与人共用的唯一模型。顶层固定为：
+
+```json
+{
+  "version": 2,
+  "solve": false,
+  "variables": {
+    "x": {"dtype": "float32", "shape": ["B", "N"]},
+    "gain": {"dtype": "float32"},
+    "scaled": {"dtype": "float32"}
+  },
+  "modules": {
+    "scale": {"op": "mul", "inputs": ["x", "gain"], "outputs": ["scaled"]}
+  }
+}
+```
+
+- `version` 必须是 `2`；其它版本（包括旧的 v1）报 `version` 错误并指出收到的值。
+- `variables` 的名字只由键决定，体内不再重复 `name`。`dtype` 必填；`shape` 可选，写了就是**声明**（固定形状），推导结果与声明不符会报 `shape-conflict` 或（打开 `solve` 时）当方程解。
+- `modules` 的每个值要么是算子对象 `{"op": ..., "inputs": [...], "outputs": [...], <配置字段>}`，要么是裸的作用域对象 `{"variables": {}, "modules": {}}`（子图）。
+- 算子对象只从 dataclass 字段取配置：未知字段拒绝（`unknown-field`），缺必填字段拒绝，有默认值的字段可以省略。字段名 `op`、`inputs`、`outputs` 是线格式保留名，不能当配置字段。
+- 端口名在当前作用域查不到时会去外层作用域找。**嵌套作用域只存自己的私有变量**：跨边界的变量属于拥有它的外层作用域；子图里可以私有地重用外层同名变量（词法遮蔽），父图看不到那个私有对象。
+- **未接线的声明也会保存**：变量表里声明了、暂时没有任何端口引用的变量会原样落盘，方便「先声明、后接线」。
+- `solve` 可选，默认 `false`；打开后，声明与推导的差会作为方程交给 z3（`pip install vari_ai[solver]` 装上可选依赖），解不出、多解、超时都会报错而不是猜一个值。
+- 加载顺序：重建图 → 每个叶子模块推导一次 → 检查冲突（或解方程后再推导一次）。任何失败都是 `DocumentError`，`issues` 里每项带 `path`、`code`、`message`；常见 `code` 有 `json`、`version`、`unknown-field`、`type`、`wire`、`cycle`、`shape`、`shape-conflict`、`unsolved`、`ambiguous`、`solver-missing`、`unknown-op`。
+- 保存按 key 排序，`load`/`dump` 往返字节稳定。
+
+### 输入形状的落盘语义
+
+图输入没有写入者，它的形状不会在推导中被改写；因此 `dump` 时为每个输入写**当前形状**。一个没有声明形状的输入，当前形状是 `()`，落盘就是 `"shape": []`——也就是一个标量声明。因为没有任何模块写它，重新加载后不会因此产生冲突；但要知道：**保存可能把未指定的输入固定成标量**。想要别的形状，就在文档里显式写出来。
+
+### `Document.shapes()` 看到什么
+
+`Document.shapes()` 只报告根作用域里形状已知的变量：声明过形状的（包括 `()` 标量声明），或推导写出了非空当前形状的。尚未推导出形状的 rank-0 占位符、以及只存在于子图内部的变量都不在其中——它是给人看的视图，不是完整模型。
+
+```python
+import json
+from pathlib import Path
+
+from vari_ai import Document
+
+doc = Document.load(Path("examples/model.json").read_text(encoding="utf-8"))
+assert doc.shapes()["y"] == ("B", "2 * N")
+
+body = json.loads(doc.dump())
+body["modules"]["join"]["axis"] = 0          # 把拼接方向从按列改成按行
+edited = Document.load(json.dumps(body))
+assert edited.shapes()["y"] == ("2 * B", "N")
+```
 
 ## 符号形状
 
@@ -171,21 +219,27 @@ assert resolve_dim("(H + 2 * P - K) // S + 1", {"H": 9, "P": 1, "K": 3, "S": 2})
 
 维度支持整数、符号、括号、`+ - * // %` 以及广播约束。`broadcast(B, M)` 表示两个轴的长度未定，代入尺寸后再检查是否相等或其中一个为 `1`。同名符号在一次代入中必须取相同的值。所有表达式都只解析语法树，不执行 Python 调用。
 
+加法与乘法的操作数、`broadcast(...)` 的参数都按同一顺序折叠，所以等价写法得到同一个字符串：`N + M`、`M + N` 都写作 `M + N`，`broadcast(B, M)` 与 `broadcast(M, B)` 都写作 `broadcast(B, M)`。声明与推导因此能直接按字符串比较，重排操作数不会制造假冲突。
+
 若只有 `2 * N` 而没有独立的 `N`，用 `y.resolve_shape({"N": 3})` 或 `Graph.infer()` 的上下文明确指定；不猜测方程的解。
 
 ## 让 AI 编辑模型
 
-JSON 中 `variables` 按名称保存变量，模块用 `op` 或 `custom` 指定操作，`inputs` 和 `outputs` 引用变量名。以最开始的拼接示例为例，将拼接方向从按列改为按行：
+JSON 中 `variables` 按名称保存变量，模块用 `op` 指定操作，`inputs` 和 `outputs` 引用变量名。以最开始的拼接示例为例，把拼接方向从按列改成按行：
 
 ```python
 import json
+from pathlib import Path
 
-doc = graph.to_dict()
-doc["modules"]["join"]["axis"] = 0
-edited = Graph.from_dict(json.loads(json.dumps(doc)))
-assert edited.variables["y"].shape == ("2 * B", "N")
+from vari_ai import Document
+
+doc = Document.load(Path("examples/model.json").read_text(encoding="utf-8"))
+body = json.loads(doc.dump())
+body["modules"]["join"]["axis"] = 0
+edited = Document.load(json.dumps(body))
+assert edited.shapes()["y"] == ("2 * B", "N")
 ```
 
-`to_dict()` 只保存名称、类型和形状，不保存任何数据。`from_dict()` 按名称恢复共享引用并重新推导形状。编辑时修改源变量或连接，不要手改推导结果。
+`dump()` 只保存名称、类型、形状和连线，不保存任何数据，也不保存推导结果。`load()` 按名称恢复共享引用并重新推导形状。编辑时修改源变量、配置字段或连线，不要手改推导结果。
 
 `Concat((x, y), z, axis=1)` 沿指定轴拼接，`Split(z, (a, b), axis=1)` 沿指定轴等分。这两个操作不接受广播。
