@@ -82,6 +82,32 @@ class ServerShellTests(ServerTestCase):
         self.assertEqual(status, 404)
 
 
+class ConnectionCloseTests(ServerTestCase):
+    """R5: a single-threaded server must not hold idle keep-alive sockets.
+
+    Browsers open several connections for module imports and parallel API
+    calls; a keep-alive socket left open after the response would block the
+    one request thread and stall the page.
+    """
+
+    def test_every_response_asks_the_client_to_close(self) -> None:
+        requests = (
+            ("GET", "/", None, {}),
+            ("GET", "/api/model", None, {}),
+            ("GET", "/api/ops", None, {}),
+            ("GET", "/missing.mjs", None, {}),
+            ("PUT", "/api/model", b"not json", {"Content-Type": "application/json"}),
+            ("POST", "/api/model/save", b"", {}),
+            ("DELETE", "/", None, {}),
+        )
+        for method, path, body, headers in requests:
+            with self.subTest(method=method, path=path):
+                self.conn.request(method, path, body, headers)
+                response = self.conn.getresponse()
+                response.read()
+                self.assertEqual(response.getheader("Connection"), "close")
+
+
 class ImportTests(unittest.TestCase):
     def test_import_modules_makes_custom_ops_available(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

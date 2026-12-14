@@ -1,13 +1,61 @@
-/* The web shell: a fixed viewport with a canvas and an inspector beside it. */
+/* The web shell: a fixed viewport with a graph canvas and an inspector beside it. */
 
 :root {
   color-scheme: light dark;
   font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans SC", sans-serif;
   font-size: 14px;
+
+  --bg: #ffffff;
+  --canvas-bg: #f6f7f9;
+  --panel-bg: #ffffff;
+  --border: #d5d9df;
+  --text: #1f2328;
+  --muted: #6b7280;
+  --accent: #2563eb;
+  --node-fill: #ffffff;
+  --node-stroke: #98a2b3;
+  --subgraph-fill: #eef2ff;
+  --subgraph-stroke: #8b93c9;
+  --variable-fill: #ffffff;
+  --variable-stroke: #4b5563;
+  --edge: #8b93a3;
+  --error-bg: #fdecec;
+  --error-border: #d93025;
+  --error-text: #8c1d18;
+  --control-bg: #f3f4f6;
+  --control-fg: #1f2328;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15171a;
+    --canvas-bg: #1b1e22;
+    --panel-bg: #1f2328;
+    --border: #343a42;
+    --text: #e6e8eb;
+    --muted: #9aa3af;
+    --accent: #60a5fa;
+    --node-fill: #252a31;
+    --node-stroke: #566070;
+    --subgraph-fill: #232a3d;
+    --subgraph-stroke: #7c86bd;
+    --variable-fill: #252a31;
+    --variable-stroke: #aab2bf;
+    --edge: #6f7a88;
+    --error-bg: #3a1d1d;
+    --error-border: #f28b82;
+    --error-text: #ffd7d5;
+    --control-bg: #2a3038;
+    --control-fg: #e6e8eb;
+  }
 }
 
 * {
   box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
 }
 
 html,
@@ -19,6 +67,8 @@ body {
 body {
   display: flex;
   flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
 }
 
 #toolbar {
@@ -27,7 +77,50 @@ body {
   justify-content: space-between;
   gap: 12px;
   padding: 8px 12px;
-  border-bottom: 1px solid #d0d0d0;
+  background: var(--panel-bg);
+  border-bottom: 1px solid var(--border);
+}
+
+#breadcrumb {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.toolbar-controls {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+
+.toolbar-divider {
+  width: 1px;
+  height: 20px;
+  background: var(--border);
+}
+
+button,
+select {
+  padding: 4px 10px;
+  font: inherit;
+  color: var(--control-fg);
+  background: var(--control-bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+button:not(:disabled),
+select:not(:disabled) {
+  cursor: pointer;
+}
+
+button:disabled,
+select:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
 }
 
 #shell {
@@ -39,31 +132,133 @@ body {
 #canvas {
   flex: 1;
   min-width: 0;
+  padding: 8px;
   overflow: auto;
-  background: #fafafa;
+  background: var(--canvas-bg);
+}
+
+#canvas .graph {
+  display: block;
 }
 
 #inspector {
-  width: 320px;
+  display: flex;
   flex: none;
+  flex-direction: column;
+  gap: 12px;
+  width: 320px;
   padding: 12px;
-  border-left: 1px solid #d0d0d0;
   overflow: auto;
+  background: var(--panel-bg);
+  border-left: 1px solid var(--border);
 }
 
-#errors {
+.errors {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   margin: 0;
-  padding-left: 18px;
-  color: #b00020;
+  padding: 0;
+  list-style: none;
 }
 
-@media (prefers-color-scheme: dark) {
-  #toolbar,
-  #inspector {
-    border-color: #3a3a3a;
-  }
+.errors:empty {
+  display: none;
+}
 
-  #canvas {
-    background: #1e1e1e;
-  }
+.error {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  overflow-wrap: anywhere;
+  color: var(--error-text);
+  background: var(--error-bg);
+  border-left: 3px solid var(--error-border);
+  border-radius: 4px;
+}
+
+.error-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.error-message {
+  font-size: 13px;
+}
+
+.panel {
+  padding: 12px;
+  background: var(--canvas-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.panel fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.panel legend {
+  padding: 0;
+  margin-bottom: 8px;
+  font-weight: 600;
+}
+
+/* Graph marks. */
+.graph .edge {
+  stroke: var(--edge);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+
+.graph .node rect {
+  fill: var(--node-fill);
+  stroke: var(--node-stroke);
+  stroke-width: 1.5;
+}
+
+.graph .node.subgraph rect {
+  fill: var(--subgraph-fill);
+  stroke: var(--subgraph-stroke);
+  stroke-dasharray: 6 4;
+}
+
+.graph .node-label {
+  fill: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.graph .variable circle {
+  fill: var(--variable-fill);
+  stroke: var(--variable-stroke);
+  stroke-width: 1.5;
+}
+
+.graph .variable-name {
+  fill: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.graph .variable-shape {
+  fill: var(--muted);
+  font-size: 10px;
+}
+
+/* Selection state; the read-only shell applies it once a selection exists. */
+.graph .node.selected rect,
+.graph .variable.selected circle {
+  stroke: var(--accent);
+  stroke-width: 2.5;
+}
+
+.graph .selected .node-label,
+.graph .selected .variable-name {
+  fill: var(--accent);
 }

@@ -4,18 +4,38 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>VariAI</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
   <header id="toolbar">
     <span id="breadcrumb">top</span>
-    <button id="save" type="button" disabled>保存</button>
+    <div class="toolbar-controls">
+      <select id="op-picker" aria-label="算子" disabled>
+        <option value="">选择算子…</option>
+      </select>
+      <button id="add-node" type="button" disabled>添加节点</button>
+      <button id="remove-node" type="button" disabled>删除节点</button>
+      <span class="toolbar-divider" aria-hidden="true"></span>
+      <button id="save" type="button" disabled>保存</button>
+    </div>
   </header>
   <main id="shell">
     <div id="canvas" role="img" aria-label="模型图"></div>
-    <aside id="inspector">
-      <ul id="errors"></ul>
+    <aside id="inspector" aria-label="属性面板">
+      <ul id="errors" class="errors" aria-live="polite"></ul>
+      <form id="variable-form" class="panel" hidden>
+        <fieldset disabled>
+          <legend>变量</legend>
+        </fieldset>
+      </form>
+      <form id="module-form" class="panel" hidden>
+        <fieldset disabled>
+          <legend>模块</legend>
+        </fieldset>
+      </form>
     </aside>
   </main>
+  <script type="module" src="/app.mjs"></script>
 </body>
 </html>

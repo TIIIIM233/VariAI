@@ -186,8 +186,9 @@ class _Handler(BaseHTTPRequestHandler):
     def do_PUT(self) -> None:
         """Replace the whole document in memory; nothing touches the file.
 
-        The body is read before any check so a rejected request still
-        consumes it and the keep-alive connection stays in sync.
+        The body is read before any check so a client that is still sending
+        it finishes cleanly before the response closes the connection; a
+        rejected request is never left half-read.
         """
         body = self._read_body()
         if body is None:
@@ -371,6 +372,9 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        # One request per connection: the server is single-threaded, so an idle
+        # keep-alive socket would block a second browser connection forever.
+        self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 

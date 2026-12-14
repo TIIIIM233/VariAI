@@ -1,0 +1,28 @@
+"""Static contract of the browser shell: required controls and API wiring."""
+
+from __future__ import annotations
+
+import unittest
+from pathlib import Path
+
+
+class StaticTestCase(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(__file__).parent.parent / "src" / "vari_ai" / "app" / "static"
+
+
+class StaticContractTests(StaticTestCase):
+    def test_shell_has_required_ids_and_api_calls(self):
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        for element_id in ("canvas", "inspector", "errors", "breadcrumb", "save",
+                           "op-picker", "add-node", "remove-node", "variable-form", "module-form"):
+            self.assertIn('id="' + element_id + '"', html)
+        self.assertIn('type="module"', html)
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        self.assertIn("/api/model", app)
+        self.assertIn("/api/ops", app)
+        self.assertIn("layoutScope", app)
+
+
+if __name__ == "__main__":
+    unittest.main()
