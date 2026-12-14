@@ -1,0 +1,44 @@
+{
+  "version": 2,
+  "variables": {
+    "x": {
+      "dtype": "float32",
+      "shape": [
+        "B",
+        "N"
+      ]
+    },
+    "gain": {
+      "dtype": "float32"
+    },
+    "scaled": {
+      "dtype": "float32"
+    },
+    "y": {
+      "dtype": "float32"
+    }
+  },
+  "modules": {
+    "scale": {
+      "op": "mul",
+      "inputs": [
+        "x",
+        "gain"
+      ],
+      "outputs": [
+        "scaled"
+      ]
+    },
+    "join": {
+      "op": "concat",
+      "inputs": [
+        "x",
+        "scaled"
+      ],
+      "outputs": [
+        "y"
+      ],
+      "axis": 1
+    }
+  }
+}
