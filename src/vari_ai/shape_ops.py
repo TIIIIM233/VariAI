@@ -537,12 +537,23 @@ class _StaticChecker:
             raise _node_error("unsupported", f"不能给形参赋值: {name}", target)
         if name in _BUILTIN_NAMES:
             raise _node_error("unsupported", f"不能给内建名赋值: {name}", target)
-        if name not in env and name not in self._locals:
-            if len(self._locals) >= MAX_LOCALS:
-                raise _node_error(
-                    "limit", f"局部变量过多（上限 {MAX_LOCALS} 个）", target
-                )
-            self._locals.add(name)
+        # A loop variable is scoped to its own loop and is dropped when the
+        # loop exits.  Reusing a name that already exists as a local (assigned
+        # earlier, assigned in an untaken branch, an outer loop variable or a
+        # previous loop variable) would shadow that value; reject it here so
+        # static checks and evaluation agree and no name silently disappears.
+        if name in self._locals:
+            raise _node_error(
+                "name",
+                f"循环变量不能复用已有局部名: {name}"
+                "（会遮蔽已有值，请换一个新的循环变量名）",
+                target,
+            )
+        if len(self._locals) >= MAX_LOCALS:
+            raise _node_error(
+                "limit", f"局部变量过多（上限 {MAX_LOCALS} 个）", target
+            )
+        self._locals.add(name)
         body_env = dict(env)
         body_env[name] = loop_type
         self._maybe.discard(name)

@@ -560,6 +560,39 @@ class ControlFlowEvaluateTests(ShapeOpTestCase):
         self.assertEqual(self.eval(counted, (1, 1)), (0,))
         self.assertEqual(self.eval(counted, ()), (0,))
 
+    def test_legal_accumulators_and_fresh_loop_variables_still_work(self) -> None:
+        summed = (
+            "def SumDims(x):\n"
+            "    total = 0\n"
+            "    for dim in x:\n"
+            "        total += dim\n"
+            "    return (total,)\n"
+        )
+        self.assertEqual(self.eval(summed, ("B", "N")), ("B + N",))
+        self.assertEqual(self.eval(summed, (2, 3)), (5,))
+        self.assertEqual(self.eval(summed, ()), (0,))
+        nested = (
+            "def NestCount(x):\n"
+            "    count = 0\n"
+            "    for i in range(len(x)):\n"
+            "        for j in range(2):\n"
+            "            count += 1\n"
+            "    return (count,)\n"
+        )
+        self.assertEqual(self.eval(nested, ("B", "N", "M")), (6,))
+        self.assertEqual(self.eval(nested, ()), (0,))
+        # After the loop the loop variable is out of scope, but the same name
+        # may still be introduced again by an ordinary assignment.
+        reused = (
+            "def ReuseAfterLoop(x):\n"
+            "    for dim in x:\n"
+            "        last = dim\n"
+            "    dim = x[0]\n"
+            "    return (dim,)\n"
+        )
+        self.assertEqual(self.eval(reused, ("B", "N")), ("B",))
+        self.assertEqual(self.eval(reused, (3, 4)), (3,))
+
 
 class ControlFlowStaticTests(ShapeOpTestCase):
     def test_all_branches_and_loop_paths_are_statically_validated(self) -> None:
@@ -672,6 +705,88 @@ class ControlFlowStaticTests(ShapeOpTestCase):
         for source, code, line, column in cases:
             with self.subTest(source=source):
                 self.assertOpError(source, code, line=line, column=column)
+
+    def test_loop_variables_must_not_shadow_an_existing_local(self) -> None:
+        cases = [
+            # The reported case: y = 1 outside, an inner loop reuses y, then
+            # return (y,) used to pass static checks and raise KeyError.
+            (
+                "def Bad(x):\n"
+                "    y = 1\n"
+                "    for i in range(2):\n"
+                "        for y in x[1:]:\n"
+                "            z = y\n"
+                "    return (y,)\n",
+                4, 13, "y",
+            ),
+            # An inner loop may not reuse the outer loop's variable.
+            (
+                "def Bad(x):\n"
+                "    for y in x:\n"
+                "        for y in x:\n"
+                "            z = y\n"
+                "    return x\n",
+                3, 13, "y",
+            ),
+            # Two consecutive loops may not share one loop variable name.
+            (
+                "def Bad(x):\n"
+                "    for y in x:\n"
+                "        z = y\n"
+                "    for y in x:\n"
+                "        z = y\n"
+                "    return x\n",
+                4, 9, "y",
+            ),
+            # The empty-loop form is still a shadowing declaration.
+            (
+                "def Bad(x):\n"
+                "    y = 1\n"
+                "    for y in range(0):\n"
+                "        z = y\n"
+                "    return (y,)\n",
+                3, 9, "y",
+            ),
+            # A local assigned only in a branch that is never taken still owns
+            # the name: all branches are statically checked.
+            (
+                "def Bad(x):\n"
+                "    if False:\n"
+                "        y = 1\n"
+                "    for y in x:\n"
+                "        z = y\n"
+                "    return x\n",
+                4, 9, "y",
+            ),
+            # A branch that may not be taken at runtime behaves the same way.
+            (
+                "def Bad(x):\n"
+                "    if len(x) > 5:\n"
+                "        y = 1\n"
+                "    for y in x:\n"
+                "        z = y\n"
+                "    return x\n",
+                4, 9, "y",
+            ),
+            # Sibling branches share the function-level local namespace.
+            (
+                "def Bad(x):\n"
+                "    if len(x) > 1:\n"
+                "        for y in x:\n"
+                "            z = y\n"
+                "    else:\n"
+                "        for y in x:\n"
+                "            z = y\n"
+                "    return x\n",
+                6, 13, "y",
+            ),
+        ]
+        for source, line, column, name in cases:
+            with self.subTest(source=source):
+                error = self.assertOpError(source, "name", line=line, column=column)
+                self.assertIn("循环变量", error.message)
+                self.assertIn("已有局部名", error.message)
+                self.assertIn(name, error.message)
 
     def test_evaluation_and_size_limits_are_located(self) -> None:
         self.assertEqual(MAX_EVAL_STEPS, 10_000)

@@ -1003,6 +1003,50 @@ class OpsHttpTests(OpsServerBase):
         self.assertEqual(status, 200, payload)
         self.assertEqual(payload["output"], ["B"])
 
+    def test_loop_variable_shadowing_is_rejected_before_preview_or_register(self) -> None:
+        shadow = (
+            "def ShapeLoopShadow(x):\n"
+            "    y = 1\n"
+            "    for i in range(2):\n"
+            "        for y in x[1:]:\n"
+            "            z = y\n"
+            "    return (y,)\n"
+        )
+        status, payload = self._preview(shadow, ["B, N, M"])
+        self.assertEqual(status, 400)
+        self.assertFalse(payload["ok"])
+        issue = payload["errors"][0]
+        self.assertEqual(issue["code"], "name")
+        self.assertEqual(issue["path"], "第 4 行第 13 列")
+        self.assertEqual((issue["line"], issue["column"]), (4, 13))
+        self.assertIn("循环变量", issue["message"])
+        self.assertIn("已有局部名", issue["message"])
+        self.assertFalse(self.ops_file.exists())
+        self.assertNotIn("ShapeLoopShadow", registered())
+
+        status, payload = self._register(shadow)
+        self.assertEqual(status, 400)
+        self.assertFalse(payload["ok"])
+        issue = payload["errors"][0]
+        self.assertEqual(issue["code"], "name")
+        self.assertEqual(issue["path"], "第 4 行第 13 列")
+        self.assertFalse(self.ops_file.exists())
+        self.assertNotIn("ShapeLoopShadow", registered())
+        self.assertNotIn("ShapeLoopShadow", self._catalog_names())
+
+        fine = (
+            "def ShapeLoopFine(x):\n"
+            "    y = 1\n"
+            "    for i in range(2):\n"
+            "        for d in x[1:]:\n"
+            "            z = d\n"
+            "    return (y,)\n"
+        )
+        status, payload = self._preview(fine, ["B, N, M"])
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["output"], [1])
+        self.assertFalse(self.ops_file.exists())
+
     def test_register_updates_catalog_and_writes_ops_file_only(self) -> None:
         model_before = self.path.read_bytes()
         source = _shape_source("ShapeHttpReg")
