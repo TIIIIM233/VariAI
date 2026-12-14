@@ -35,10 +35,11 @@ class Module(ABC):
     axis: int | None = None
 
     def __post_init__(self) -> None:
-        self._check_ports()
+        self._check_variables()
+        self._check_counts()
         self._check_axis()
 
-    def _check_ports(self) -> None:
+    def _check_variables(self) -> None:
         if not isinstance(self.inputs, tuple) or not isinstance(self.outputs, tuple):
             raise TypeError("inputs and outputs must be tuples")
         if not all(isinstance(v, Variable) for v in (*self.inputs, *self.outputs)):
@@ -47,6 +48,8 @@ class Module(ABC):
             raise ValueError("duplicate output variable")
         if any(x is y for x in self.inputs for y in self.outputs):
             raise ValueError("a module cannot overwrite its own input")
+
+    def _check_counts(self) -> None:
         counts = len(self.inputs), len(self.outputs)
         for limit, count in zip(self.ports, counts):
             if (count < 2 if limit is None else count != limit):
@@ -79,7 +82,7 @@ class Module(ABC):
 
     def set_output(self, index: int, shape: Shape, dtype: str | None = None) -> None:
         """Update the existing output variable, preserving every reader's reference."""
-        self.outputs[index].set_spec(shape, self.inputs[0].dtype if dtype is None else dtype)
+        self.outputs[index].set_shape(shape, self.inputs[0].dtype if dtype is None else dtype)
 
     def to_dict(self) -> dict[str, object]:
         """Store the operation tag and port names, never the shape."""

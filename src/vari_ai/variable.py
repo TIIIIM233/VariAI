@@ -12,7 +12,7 @@ from .shape import Shape, resolve_shape
 
 @dataclass(slots=True)
 class Variable:
-    """Two modules share one object; updating it updates every reader."""
+    """Shared by reference: updating one variable updates every reader."""
 
     name: str
     dtype: str
@@ -21,16 +21,18 @@ class Variable:
     def __post_init__(self) -> None:
         check_identifier(self.name, "variable name")
         check_identifier(self.dtype, "dtype")
-        self.resolve_shape()
+        resolve_shape(self.shape)
 
     def resolve_shape(self, symbols: Mapping[str, int] | None = None) -> Shape:
         """Resolve known dimensions without specializing the stored formula."""
         return resolve_shape(self.shape, symbols)
 
-    def set_spec(self, shape: Shape, dtype: str) -> None:
-        """Update this object so every reader keeps the same reference."""
-        check_identifier(dtype, "dtype")
-        self.dtype, self.shape = dtype, resolve_shape(shape)
+    def set_shape(self, shape: Shape, dtype: str | None = None) -> None:
+        """Update in place so every reader keeps the same reference."""
+        if dtype is not None:
+            check_identifier(dtype, "dtype")
+            self.dtype = dtype
+        self.shape = resolve_shape(shape)
 
     def normalize_axis(self, axis: int | None) -> int:
         axis = 0 if axis is None else axis

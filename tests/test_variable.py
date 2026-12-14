@@ -15,10 +15,10 @@ class VariableTests(unittest.TestCase):
         self.assertEqual(x.resolve_shape({"N": 3}), ("B", 6))
         self.assertEqual(x.shape, ("B", "2 * N"))
 
-    def test_set_spec_updates_in_place(self) -> None:
+    def test_set_shape_updates_in_place(self) -> None:
         y = Variable("y", "float32")
         reader = y
-        y.set_spec(("B", 3), "int32")
+        y.set_shape(("B", 3), "int32")
         self.assertIs(reader, y)
         self.assertEqual((y.shape, y.dtype), (("B", 3), "int32"))
 
