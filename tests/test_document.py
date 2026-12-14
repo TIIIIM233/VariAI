@@ -58,6 +58,39 @@ SHADOWED = {
 }
 
 
+UNWIRED = {
+    "version": 2,
+    "variables": {
+        "x": {"dtype": "float32", "shape": ["B"]},
+        "y": {"dtype": "float32"},
+        "unwired": {"dtype": "float32", "shape": ["N"]},
+        "scalar": {"dtype": "float32", "shape": []},
+        "loose": {"dtype": "float32"},
+    },
+    "modules": {"id": {"op": "add", "inputs": ["x", "x"], "outputs": ["y"]}},
+}
+
+NESTED_UNWIRED = {
+    "version": 2,
+    "variables": {
+        "x": {"dtype": "float32", "shape": ["B"]},
+        "y": {"dtype": "float32"},
+    },
+    "modules": {
+        "block": {
+            "variables": {"private": {"dtype": "float32", "shape": [3]}},
+            "modules": {
+                "double": {
+                    "op": "add",
+                    "inputs": ["x", "x"],
+                    "outputs": ["y"],
+                }
+            },
+        },
+    },
+}
+
+
 class DocumentTests(unittest.TestCase):
     def test_roundtrip_and_shapes(self) -> None:
         doc = Document.load(json.dumps(MODEL))
@@ -132,6 +165,29 @@ class NestedDocumentTests(unittest.TestCase):
         self.assertEqual(Document.load(doc.dump()).dump(), doc.dump())
 
 
+class UnwiredVariableTests(unittest.TestCase):
+    def test_root_unwired_declarations_survive_and_shape(self) -> None:
+        doc = Document.load(json.dumps(UNWIRED))
+        self.assertEqual(doc.shapes()["unwired"], ("N",))
+        self.assertEqual(doc.shapes()["scalar"], ())
+        self.assertEqual(doc.shapes()["y"], ("B",))
+        self.assertNotIn("loose", doc.shapes())
+        body = json.loads(doc.dump())
+        self.assertEqual(
+            set(body["variables"]),
+            {"x", "y", "unwired", "scalar", "loose"},
+        )
+        self.assertEqual(Document.load(doc.dump()).dump(), doc.dump())
+
+    def test_nested_unwired_declaration_survives(self) -> None:
+        doc = Document.load(json.dumps(NESTED_UNWIRED))
+        self.assertEqual(doc.shapes()["y"], ("B",))
+        body = json.loads(doc.dump())
+        private = body["modules"]["block"]["variables"]["private"]
+        self.assertEqual(private, {"dtype": "float32", "shape": [3]})
+        self.assertEqual(Document.load(doc.dump()).dump(), doc.dump())
+
+
 class LocatedErrorTests(unittest.TestCase):
     def test_unknown_variable_field_is_located(self) -> None:
         payload = {
@@ -153,7 +209,7 @@ class LocatedErrorTests(unittest.TestCase):
         with self.assertRaises(DocumentError) as ctx:
             Document.load(json.dumps(payload))
         self.assertEqual(ctx.exception.issues[0]["path"], "variables.x.shape[1]")
-        self.assertEqual(ctx.exception.issues[0]["code"], "json")
+        self.assertEqual(ctx.exception.issues[0]["code"], "type")
 
     def test_inference_error_is_located(self) -> None:
         payload = {
@@ -207,6 +263,31 @@ class LocatedErrorTests(unittest.TestCase):
             ctx.exception.issues[0]["path"], "modules.block.modules.m"
         )
         self.assertEqual(ctx.exception.issues[0]["code"], "unknown-op")
+
+    def test_bad_node_type_is_a_type_issue(self) -> None:
+        payload = {"version": 2, "variables": {}, "modules": {"m": 5}}
+        with self.assertRaises(DocumentError) as ctx:
+            Document.load(json.dumps(payload))
+        self.assertEqual(ctx.exception.issues[0]["path"], "modules.m")
+        self.assertEqual(ctx.exception.issues[0]["code"], "type")
+
+    def test_bad_port_type_is_a_type_issue(self) -> None:
+        cases = [
+            ({"inputs": "x", "outputs": []}, "modules.m.inputs"),
+            ({"inputs": ["x", 5], "outputs": []}, "modules.m.inputs[1]"),
+        ]
+        for ports, path in cases:
+            with self.subTest(path=path):
+                with self.assertRaises(DocumentError) as ctx:
+                    Document.load(
+                        json.dumps({
+                            "version": 2,
+                            "variables": {"x": {"dtype": "float32"}},
+                            "modules": {"m": {"op": "add", **ports}},
+                        })
+                    )
+            self.assertEqual(ctx.exception.issues[0]["path"], path)
+            self.assertEqual(ctx.exception.issues[0]["code"], "type")
 
 
 if __name__ == "__main__":

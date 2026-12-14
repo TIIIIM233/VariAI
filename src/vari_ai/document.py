@@ -6,7 +6,8 @@ and an optional ``solve`` switch; every scope owns ``variables`` and
 graph by name, re-infers every shape exactly once, and reports any failure as
 a :class:`DocumentError` whose ``issues`` point at the JSON path that caused
 it.  Dumping sorts keys, so loading and re-dumping a document is
-byte-for-byte stable.
+byte-for-byte stable.  Variables declared but not yet wired are kept per
+scope, so the edit flow of declare first and wire later round-trips.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from collections import ChainMap
 from collections.abc import Mapping
 from typing import Any
 
-from .errors import DocumentError, VariError
+from .errors import CycleError, DocumentError, VariError, WireError
 from .graph import BaseGraph, Graph
 from .module import Module
 from .shape import Shape, resolve_dim
@@ -92,11 +93,19 @@ class Document:
         return json.dumps(data, ensure_ascii=False, indent=2)
 
     def shapes(self) -> dict[str, Shape]:
-        """Return the known shape of every variable that has one."""
+        """Return the known shape of every root-scope variable.
+
+        A shape is known when inference filled one in or when the variable
+        was declared with one; a rank-0 ``()`` declaration is a known shape
+        too.  Declarations not yet wired into any node still count, so the
+        declare-first-wire-later flow keeps its shapes.
+        """
+        detached = getattr(self.graph, "detached", {})
+        variables = [*self.graph.variables.values(), *detached.values()]
         return {
             variable.name: variable.shape
-            for variable in self.graph.variables.values()
-            if variable.shape
+            for variable in variables
+            if variable.declared is not None or variable.shape
         }
 
 
@@ -130,7 +139,7 @@ class _ScopeLoader:
     ) -> Graph:
         """Rebuild one scope: local variables first, then its nodes."""
         if not isinstance(scope, Mapping):
-            raise _issue(_scope_path(prefix), "json", "作用域必须是对象")
+            raise _issue(_scope_path(prefix), "type", "作用域必须是对象")
         unknown = set(scope) - _SCOPE_FIELDS
         if unknown:
             key = sorted(unknown)[0]
@@ -139,17 +148,17 @@ class _ScopeLoader:
         local = self._variables(scope.get("variables", {}), prefix)
         merged = ChainMap(local, inherited)
         nodes = self._modules(scope.get("modules", {}), prefix, merged)
+        # Only wiring failures are caught here; a TypeError from this point
+        # on would be an internal bug, not a document problem.
         try:
-            return Graph(nodes, defer_inference=True)
-        except VariError as exc:
+            return _ScopeGraph(nodes, local)
+        except (WireError, CycleError) as exc:
             raise _issue(_scope_path(prefix), exc.code, exc.message) from exc
-        except TypeError as exc:
-            raise _issue(_scope_path(prefix), "json", str(exc)) from exc
 
     def _variables(self, raw: Any, prefix: str) -> dict[str, Variable]:
         """Create every variable declared in this scope; names live in keys."""
         if not isinstance(raw, Mapping):
-            raise _issue(f"{prefix}variables", "json", "variables 必须是对象")
+            raise _issue(f"{prefix}variables", "type", "variables 必须是对象")
         local: dict[str, Variable] = {}
         for name, body in raw.items():
             local[name] = self._variable(name, body,
@@ -158,7 +167,7 @@ class _ScopeLoader:
 
     def _variable(self, name: str, body: Any, path: str) -> Variable:
         if not isinstance(body, Mapping):
-            raise _issue(path, "json", "变量定义必须是对象")
+            raise _issue(path, "type", "变量定义必须是对象")
         unknown = set(body) - _VARIABLE_FIELDS
         if unknown:
             key = sorted(unknown)[0]
@@ -170,7 +179,7 @@ class _ScopeLoader:
         except VariError as exc:
             raise _issue(path, exc.code, exc.message) from exc
         except TypeError as exc:
-            raise _issue(path, "json", str(exc)) from exc
+            raise _issue(path, "type", str(exc)) from exc
 
     @staticmethod
     def _check_shape(raw: Any, path: str) -> None:
@@ -178,7 +187,7 @@ class _ScopeLoader:
         if raw is None:
             return
         if not isinstance(raw, (list, tuple)):
-            raise _issue(f"{path}.shape", "json", "shape 必须是数组")
+            raise _issue(f"{path}.shape", "type", "shape 必须是数组")
         for index, dim in enumerate(raw):
             try:
                 resolve_dim(dim)
@@ -186,7 +195,7 @@ class _ScopeLoader:
                 raise _issue(f"{path}.shape[{index}]", exc.code,
                              exc.message) from exc
             except TypeError as exc:
-                raise _issue(f"{path}.shape[{index}]", "json",
+                raise _issue(f"{path}.shape[{index}]", "type",
                              str(exc)) from exc
 
     def _modules(
@@ -196,7 +205,7 @@ class _ScopeLoader:
         merged: Mapping[str, Variable],
     ) -> dict[str, Module | BaseGraph]:
         if not isinstance(raw, Mapping):
-            raise _issue(f"{prefix}modules", "json", "modules 必须是对象")
+            raise _issue(f"{prefix}modules", "type", "modules 必须是对象")
         nodes: dict[str, Module | BaseGraph] = {}
         for name, body in raw.items():
             path = f"{prefix}modules.{name}"
@@ -211,8 +220,9 @@ class _ScopeLoader:
     ) -> Module | BaseGraph:
         """A node with ``op`` is a module; a bare scope object is a subgraph."""
         if not isinstance(body, Mapping):
-            raise _issue(path, "json", "节点必须是对象")
+            raise _issue(path, "type", "节点必须是对象")
         if "op" in body:
+            self._check_ports(body, path)
             module = self._module(body, path, merged)
             self._paths[id(module)] = path
             return module
@@ -222,6 +232,21 @@ class _ScopeLoader:
             raise _issue(f"{path}.{key}", "unknown-field",
                          f"子图节点包含未知字段: {key}")
         return self.load(body, path + ".", merged)
+
+    @staticmethod
+    def _check_ports(body: Mapping[str, Any], path: str) -> None:
+        """Reject wrong-typed port lists before the module layer sees them."""
+        for key in ("inputs", "outputs"):
+            if key not in body:
+                continue
+            raw = body[key]
+            if not isinstance(raw, (list, tuple)):
+                raise _issue(f"{path}.{key}", "type",
+                             f"{key} 必须是变量名数组")
+            for index, name in enumerate(raw):
+                if not isinstance(name, str):
+                    raise _issue(f"{path}.{key}[{index}]", "type",
+                                 f"{key} 的元素必须是变量名")
 
     @staticmethod
     def _module(
@@ -234,7 +259,38 @@ class _ScopeLoader:
         except VariError as exc:
             raise _issue(path, exc.code, exc.message) from exc
         except TypeError as exc:
-            raise _issue(path, "json", str(exc)) from exc
+            raise _issue(path, "type", str(exc)) from exc
+
+
+class _ScopeGraph(Graph):
+    """A graph that also remembers variables declared but not yet wired.
+
+    The editor flow is declare first, wire later: an unwired declaration is
+    real document content even though no port references it.  It stays out
+    of ``variables`` (which describes the wiring) and is re-emitted by
+    ``_scope``, so dump never loses it and reload never invents it.
+    """
+
+    def __init__(
+        self,
+        nodes: Mapping[str, Module | BaseGraph],
+        declared: Mapping[str, Variable],
+    ) -> None:
+        super().__init__(nodes, defer_inference=True)
+        self.detached = {
+            name: variable
+            for name, variable in declared.items()
+            if name not in self.variables
+        }
+
+    def _scope(self, *, nested: bool) -> dict[str, object]:
+        scope = super()._scope(nested=nested)
+        variables = scope["variables"]
+        if isinstance(variables, dict):
+            for name, variable in self.detached.items():
+                variables[name] = self._variable_body(name, variable)
+            scope["variables"] = variables
+        return scope
 
 
 def _infer(graph: BaseGraph, paths: Mapping[int, str]) -> None:
