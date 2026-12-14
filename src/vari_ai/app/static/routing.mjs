@@ -7,6 +7,9 @@
  * circles and ports. Exact segment tests keep long channel routes cheap; only
  * short curves are sampled. `orderedPorts` and `graphSignature` describe the
  * drawn state so the shell can skip repaints that only move the selection.
+ * `arrowForRoute` derives the small direction arrow drawn just outside an
+ * input port; subgraph edges bind to the read-only boundary ports that
+ * `layoutScope` derives on the layout entry.
  * Nothing here touches the DOM, so `node --test` can check the behaviour.
  */
 
@@ -48,14 +51,68 @@ export function appendY(box, portCount) {
  * entry, and two inputs may read the same variable.
  */
 export function orderedPorts(layout, nodes) {
-  return layout.modules.map((module) => {
-    const node = nodes[module.name];
-    return [
-      module.name,
-      node && Array.isArray(node.inputs) ? [...node.inputs] : [],
-      node && Array.isArray(node.outputs) ? [...node.outputs] : [],
-    ];
-  });
+  return layout.modules.map((module) => [
+    module.name,
+    [...declaredPorts(module, nodes, "inputs")],
+    [...declaredPorts(module, nodes, "outputs")],
+  ]);
+}
+
+/** Declared ports for one layout entry: derived for subgraphs, node ports for leaves. */
+function declaredPorts(module, nodes, side) {
+  if (module.kind === "subgraph") {
+    const ports = side === "inputs" ? module.inputs : module.outputs;
+    return Array.isArray(ports) ? ports : [];
+  }
+  const node = nodes[module.name];
+  return node && Array.isArray(node[side]) ? node[side] : [];
+}
+
+/**
+ * Arrow polygon for an input edge, or null for an output edge.
+ *
+ * The arrow points along the final tangent of the route and stops 8px before
+ * the port center (the port circle radius is 6, so every arrow point stays at
+ * least 7px from the center). The route itself is never modified: segments
+ * still end at the port center, so endpoints and port hit tests do not move.
+ */
+export function arrowForRoute(route) {
+  if (!route || route.fromVariable !== true || !route.port) {
+    return null;
+  }
+  const tangent = finalTangent(route.segments);
+  const port = route.port;
+  const tip = { x: port.x - tangent.x * 8, y: port.y - tangent.y * 8 };
+  const base = { x: port.x - tangent.x * 18, y: port.y - tangent.y * 18 };
+  const normal = { x: -tangent.y, y: tangent.x };
+  const left = { x: base.x + normal.x * 4, y: base.y + normal.y * 4 };
+  const right = { x: base.x - normal.x * 4, y: base.y - normal.y * 4 };
+  const notch = { x: port.x - tangent.x * 15, y: port.y - tangent.y * 15 };
+  return { tip, points: [tip, left, notch, right] };
+}
+
+/** Unit tangent at the end of a route; degenerate tails fall back to earlier segments. */
+function finalTangent(segments) {
+  if (Array.isArray(segments)) {
+    for (let index = segments.length - 1; index >= 0; index -= 1) {
+      const segment = segments[index];
+      if (!segment) {
+        continue;
+      }
+      const from = segment.type === "cubic" ? segment.p2 : segment.p0;
+      const to = segment.type === "cubic" ? segment.p3 : segment.p1;
+      if (!from || !to) {
+        continue;
+      }
+      const dx = to.x - from.x;
+      const dy = to.y - from.y;
+      const length = Math.hypot(dx, dy);
+      if (length > 1e-9) {
+        return { x: dx / length, y: dy / length };
+      }
+    }
+  }
+  return { x: 1, y: 0 };
 }
 
 /** Cache key for the drawn graph: everything that changes geometry or text, never selection. */
@@ -101,8 +158,7 @@ export function planEdgeRoutes(layout, nodes, textBoxes) {
       if (!variable || !module) {
         continue;
       }
-      const node = nodes[module.name];
-      const declared = node && Array.isArray(node.inputs) ? node.inputs : [];
+      const declared = declaredPorts(module, nodes, "inputs");
       let index = declared.indexOf(edge.to.port);
       if (index < 0) {
         index = takePort(inputSeen, edge.to.name);
@@ -123,8 +179,7 @@ export function planEdgeRoutes(layout, nodes, textBoxes) {
       if (!module || !variable) {
         continue;
       }
-      const node = nodes[module.name];
-      const declared = node && Array.isArray(node.outputs) ? node.outputs : [];
+      const declared = declaredPorts(module, nodes, "outputs");
       let index = declared.indexOf(edge.from.port);
       if (index < 0) {
         index = takePort(outputSeen, edge.from.name);
@@ -155,6 +210,27 @@ function edgeObstacles(layout, nodes, textBoxes) {
   const ports = [];
   for (const module of layout.modules) {
     if (module.kind === "subgraph") {
+      // Derived boundary ports are read-only obstacles, with no append hotspot.
+      const inputs = Array.isArray(module.inputs) ? module.inputs : [];
+      const outputs = Array.isArray(module.outputs) ? module.outputs : [];
+      inputs.forEach((name, index) => ports.push({
+        module: module.name,
+        kind: "inputs",
+        index,
+        append: false,
+        x: module.x,
+        y: portY(module, index, inputs.length),
+        r: PORT_RADIUS,
+      }));
+      outputs.forEach((name, index) => ports.push({
+        module: module.name,
+        kind: "outputs",
+        index,
+        append: false,
+        x: module.x + module.w,
+        y: portY(module, index, outputs.length),
+        r: PORT_RADIUS,
+      }));
       continue;
     }
     const node = nodes[module.name];

@@ -505,6 +505,161 @@ export function withModules(doc, source, refs) {
   return copy;
 }
 
+/**
+ * Move selected leaf modules of the scope at `path` into a new subgraph.
+ *
+ * Non-mutating: the input document is never changed, and a fresh document is
+ * returned. Boundary inference follows the v2 scope rules:
+ *
+ * - A variable only written inside is an output: its declaration stays where
+ *   it is (the parent graph derives a read-only output port).
+ * - A variable only read inside is an input, including a shared input read
+ *   both inside and outside (the parent graph derives an input port).
+ * - A variable written and read inside becomes private to the new subgraph:
+ *   its declaration moves in verbatim (no shape is derived). This is refused
+ *   when an unselected module still reads it (fan-out), when the declaration
+ *   is inherited from an outer scope, or when a descendant scope still
+ *   resolves the name to this declaration.
+ *
+ * `drafts` names local draft modules in the current scope; selecting one is
+ * refused because a draft has no stable ports yet. Every validation runs
+ * before anything is copied, so a rejected call leaves the document as it was.
+ */
+export function groupModulesIntoSubgraph(doc, path, moduleNames, name, drafts = []) {
+  const scope = getScope(doc, path);
+  if (!Array.isArray(moduleNames)) {
+    fail(path, "至少选择一个模块");
+  }
+  const selected = [];
+  const selectedSet = new Set();
+  for (const moduleName of moduleNames) {
+    if (typeof moduleName !== "string" || moduleName.trim() === "") {
+      fail(path, "模块名必须是非空字符串");
+    }
+    if (selectedSet.has(moduleName)) {
+      fail(path, `模块 "${moduleName}" 重复选择`);
+    }
+    selectedSet.add(moduleName);
+    selected.push(moduleName);
+  }
+  if (selected.length === 0) {
+    fail(path, "至少选择一个模块");
+  }
+  const draftSet = drafts instanceof Set
+    ? drafts
+    : new Set(Array.isArray(drafts) ? drafts : []);
+  for (const moduleName of selected) {
+    if (!Object.hasOwn(scope.modules, moduleName)) {
+      fail(path, `模块 "${moduleName}" 不存在`);
+    }
+    if (isSubgraph(scope.modules[moduleName])) {
+      fail(path, `节点 "${moduleName}" 是子图，不是模块`);
+    }
+    if (draftSet.has(moduleName)) {
+      fail(path, `模块 "${moduleName}" 是草稿节点，请先完成连线后再建子图`);
+    }
+  }
+  if (typeof name !== "string" || name.trim() === "") {
+    fail(path, "子图名称必须是非空字符串");
+  }
+  if (Object.hasOwn(scope.modules, name)) {
+    fail(path, `名称 "${name}" 已存在，请换一个子图名称`);
+  }
+
+  const writtenInside = new Set();
+  const readInside = new Set();
+  const outsideReaders = new Map();
+  for (const [moduleName, node] of Object.entries(scope.modules)) {
+    if (isSubgraph(node)) {
+      continue;
+    }
+    const inputs = Array.isArray(node.inputs) ? node.inputs : [];
+    const outputs = Array.isArray(node.outputs) ? node.outputs : [];
+    if (selectedSet.has(moduleName)) {
+      for (const port of inputs) {
+        readInside.add(port);
+      }
+      for (const port of outputs) {
+        writtenInside.add(port);
+      }
+      continue;
+    }
+    for (const port of inputs) {
+      if (!outsideReaders.has(port)) {
+        outsideReaders.set(port, []);
+      }
+      const readers = outsideReaders.get(port);
+      if (!readers.includes(moduleName)) {
+        readers.push(moduleName);
+      }
+    }
+  }
+
+  const privateSet = new Set();
+  for (const variable of writtenInside) {
+    if (readInside.has(variable)) {
+      privateSet.add(variable);
+    }
+  }
+  const orderedPrivate = [];
+  for (const variable of Object.keys(scope.variables)) {
+    if (privateSet.has(variable)) {
+      orderedPrivate.push(variable);
+    }
+  }
+  for (const variable of privateSet) {
+    if (!orderedPrivate.includes(variable)) {
+      orderedPrivate.push(variable);
+    }
+  }
+  for (const variable of orderedPrivate) {
+    const readers = outsideReaders.get(variable) ?? [];
+    if (readers.length > 0) {
+      const list = readers.map((reader) => `"${reader}"`).join("、");
+      fail(
+        path,
+        `变量 "${variable}" 既被选入模块写入和读取，又仍被未选入的模块 ${list} 读取；请把读取它的外部模块一并选入子图`,
+      );
+    }
+    if (!Object.hasOwn(scope.variables, variable)) {
+      fail(
+        path,
+        `变量 "${variable}" 不是当前作用域的声明（来自外层作用域），不能移入新子图；请先在当前作用域声明它`,
+      );
+    }
+    const reference = descendantReference(scope, variable, [...path]);
+    if (reference !== null) {
+      fail(
+        path,
+        `变量 "${variable}" 仍被子作用域 "${label(reference)}" 引用，移入新子图后会悬空；请先处理该子作用域的引用`,
+      );
+    }
+  }
+
+  const next = cloneJson(doc);
+  const nextScope = getScope(next, path);
+  const privateVariables = {};
+  for (const [variable, body] of Object.entries(nextScope.variables)) {
+    if (privateSet.has(variable)) {
+      privateVariables[variable] = body;
+    }
+  }
+  const movedModules = {};
+  for (const [moduleName, node] of Object.entries(nextScope.modules)) {
+    if (selectedSet.has(moduleName)) {
+      movedModules[moduleName] = node;
+    }
+  }
+  for (const variable of Object.keys(privateVariables)) {
+    delete nextScope.variables[variable];
+  }
+  for (const moduleName of Object.keys(movedModules)) {
+    delete nextScope.modules[moduleName];
+  }
+  nextScope.modules[name] = { variables: privateVariables, modules: movedModules };
+  return next;
+}
+
 // --- shape text -----------------------------------------------------------
 
 /**
@@ -795,6 +950,41 @@ function findRenameConflict(scope, oldName, newName, path) {
     const conflict = findRenameConflict(node, oldName, newName, [...path, name]);
     if (conflict !== null) {
       return conflict;
+    }
+  }
+  return null;
+}
+
+/**
+ * First descendant scope path whose modules still resolve `variable` to a
+ * declaration outside that descendant (shadowing stops the walk), or null.
+ */
+function descendantReference(scope, variable, path) {
+  for (const moduleName of Object.keys(scope.modules).sort()) {
+    const node = scope.modules[moduleName];
+    if (!isSubgraph(node)) {
+      continue;
+    }
+    const childPath = [...path, moduleName];
+    if (Object.hasOwn(node.variables, variable)) {
+      // Shadowed: everything below resolves to this private declaration.
+      continue;
+    }
+    for (const leaf of Object.values(node.modules)) {
+      if (isSubgraph(leaf)) {
+        continue;
+      }
+      const ports = [
+        ...(Array.isArray(leaf.inputs) ? leaf.inputs : []),
+        ...(Array.isArray(leaf.outputs) ? leaf.outputs : []),
+      ];
+      if (ports.includes(variable)) {
+        return childPath;
+      }
+    }
+    const deeper = descendantReference(node, variable, childPath);
+    if (deeper !== null) {
+      return deeper;
     }
   }
   return null;

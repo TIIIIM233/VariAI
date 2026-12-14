@@ -2,7 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { emptyDoc, getScope, addVariable, addModule, addSubgraph } from "../../src/vari_ai/app/static/doc.mjs";
-import { layoutScope } from "../../src/vari_ai/app/static/layout.mjs";
+import { groupModulesIntoSubgraph } from "../../src/vari_ai/app/static/doc.mjs";
+import {
+  layoutScope,
+  modulesInRect,
+  subgraphBoundary,
+} from "../../src/vari_ai/app/static/layout.mjs";
 
 // Matches layout.mjs VARIABLE_W/VARIABLE_H: variables are drawn as 24px boxes.
 const VARIABLE_SIZE = 24;
@@ -161,4 +166,142 @@ test("嵌套与环状布局也保持盒间空隙", () => {
   addModule(cyclic, [], "m1", "op", ["q"], ["p"], {});
   addModule(cyclic, [], "m2", "op", ["p"], ["q"], {});
   assertClearance(layoutScope(cyclic, []), MIN_CLEARANCE);
+});
+
+test("marquee selects leaf modules fully contained in the rectangle", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addVariable(doc, [], "a", { dtype: "float32" });
+  addVariable(doc, [], "b", { dtype: "float32" });
+  addModule(doc, [], "alpha", "add", ["x", "x"], ["a"], {});
+  addModule(doc, [], "beta", "mul", ["a", "x"], ["b"], {});
+  const layout = layoutScope(doc, []);
+  const alpha = layout.modules.find((m) => m.name === "alpha");
+  const beta = layout.modules.find((m) => m.name === "beta");
+
+  // Exactly the alpha box, boundaries included.
+  assert.deepEqual(
+    modulesInRect(layout, { x: alpha.x, y: alpha.y, w: alpha.w, h: alpha.h }),
+    ["alpha"],
+  );
+  // Alpha plus half of beta still selects only alpha; variables never count.
+  const partial = {
+    x: alpha.x,
+    y: Math.min(alpha.y, beta.y),
+    w: beta.x + beta.w / 2 - alpha.x,
+    h: Math.max(alpha.y + alpha.h, beta.y + beta.h) - Math.min(alpha.y, beta.y),
+  };
+  assert.deepEqual(modulesInRect(layout, partial), ["alpha"]);
+  // One pixel short of alpha's left edge excludes it.
+  assert.deepEqual(
+    modulesInRect(layout, { x: alpha.x - 1, y: alpha.y, w: alpha.w, h: alpha.h }),
+    [],
+  );
+  // Both boxes, returned in layout order.
+  const both = {
+    x: Math.min(alpha.x, beta.x),
+    y: Math.min(alpha.y, beta.y),
+    w: Math.max(alpha.x + alpha.w, beta.x + beta.w) - Math.min(alpha.x, beta.x),
+    h: Math.max(alpha.y + alpha.h, beta.y + beta.h) - Math.min(alpha.y, beta.y),
+  };
+  assert.deepEqual(modulesInRect(layout, both), ["alpha", "beta"]);
+  assert.deepEqual(modulesInRect(layout, { x: 0, y: 0, w: 0, h: 0 }), []);
+});
+
+test("marquee skips subgraphs and drafts and stays within the current scope", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addVariable(doc, [], "z", { dtype: "float32" });
+  addVariable(doc, [], "y", { dtype: "float32" });
+  addModule(doc, [], "scale", "mul", ["x", "x"], ["z"], {});
+  addSubgraph(doc, [], "block");
+  addModule(doc, ["block"], "inner_sum", "add", ["x", "x"], ["y"], {});
+
+  const rootLayout = layoutScope(doc, []);
+  const full = { x: -10000, y: -10000, w: 20000, h: 20000 };
+  assert.deepEqual(modulesInRect(rootLayout, full), ["scale"]);
+  assert.deepEqual(
+    modulesInRect(layoutScope(doc, ["block"]), full),
+    ["inner_sum"],
+  );
+
+  // A draft is a leaf module like any other until the caller excludes it.
+  addModule(doc, [], "draft", "add", [], [], {});
+  const withDraft = layoutScope(doc, []);
+  assert.deepEqual(modulesInRect(withDraft, full), ["draft", "scale"]);
+  assert.deepEqual(modulesInRect(withDraft, full, ["draft"]), ["scale"]);
+  assert.deepEqual(modulesInRect(withDraft, full, new Set(["draft"])), ["scale"]);
+});
+
+test("subgraph boundaries are derived from internal reads and writes", () => {
+  const grouped = groupModulesIntoSubgraph(EXAMPLE, [], ["scale", "join"], "subgraph");
+  assert.deepEqual(subgraphBoundary(grouped, [], "subgraph"), {
+    inputs: ["x", "gain"],
+    outputs: ["y"],
+  });
+  const layout = layoutScope(grouped, []);
+  const entry = layout.modules.find((m) => m.name === "subgraph");
+  assert.equal(entry.kind, "subgraph");
+  assert.deepEqual(entry.inputs, ["x", "gain"]);
+  assert.deepEqual(entry.outputs, ["y"]);
+  assert.deepEqual(layout.variables.map((v) => v.name), ["gain", "x", "y"]);
+  assert.deepEqual(layout.edges, [
+    { from: { kind: "variable", name: "x" }, to: { kind: "module", name: "subgraph", port: "x" } },
+    { from: { kind: "variable", name: "gain" }, to: { kind: "module", name: "subgraph", port: "gain" } },
+    { from: { kind: "module", name: "subgraph", port: "y" }, to: { kind: "variable", name: "y" } },
+  ]);
+  // The document itself never receives boundary fields.
+  assert.deepEqual(Object.keys(getScope(grouped, []).modules.subgraph).sort(), [
+    "modules", "variables",
+  ]);
+});
+
+test("cross-boundary outputs, shared inputs and nested scopes derive parent ports", () => {
+  const solo = groupModulesIntoSubgraph(EXAMPLE, [], ["scale"], "solo");
+  const soloLayout = layoutScope(solo, []);
+  const soloEntry = soloLayout.modules.find((m) => m.name === "solo");
+  assert.deepEqual(soloEntry.inputs, ["x", "gain"]);
+  assert.deepEqual(soloEntry.outputs, ["scaled"]);
+  assert.ok(soloLayout.edges.some((e) => e.from.kind === "module"
+    && e.from.name === "solo" && e.from.port === "scaled"
+    && e.to.kind === "variable" && e.to.name === "scaled"));
+  assert.ok(soloLayout.edges.some((e) => e.from.kind === "variable"
+    && e.from.name === "scaled"
+    && e.to.kind === "module" && e.to.name === "join"));
+
+  const reader = groupModulesIntoSubgraph(EXAMPLE, [], ["join"], "reader");
+  const readerEntry = layoutScope(reader, []).modules.find((m) => m.name === "reader");
+  assert.deepEqual(readerEntry.inputs, ["x", "scaled"]);
+  assert.deepEqual(readerEntry.outputs, ["y"]);
+
+  // A private declaration inside the subgraph shadows the parent variable.
+  const shadow = emptyDoc();
+  addVariable(shadow, [], "x", { dtype: "float32" });
+  addVariable(shadow, [], "z", { dtype: "float32" });
+  addVariable(shadow, [], "y", { dtype: "float32" });
+  addSubgraph(shadow, [], "outer");
+  addVariable(shadow, ["outer"], "x", { dtype: "float32" });
+  addModule(shadow, ["outer"], "inner", "add", ["x", "x"], ["y"], {});
+  assert.deepEqual(subgraphBoundary(shadow, [], "outer"), { inputs: [], outputs: ["y"] });
+
+  // A direct module and a nested scope both pass outer reads/writes upward.
+  const direct = emptyDoc();
+  addVariable(direct, [], "x", { dtype: "float32" });
+  addVariable(direct, [], "z", { dtype: "float32" });
+  addVariable(direct, [], "y", { dtype: "float32" });
+  addSubgraph(direct, [], "outer");
+  addModule(direct, ["outer"], "worker", "add", ["x", "x"], ["y"], {});
+  assert.deepEqual(subgraphBoundary(direct, [], "outer"), { inputs: ["x"], outputs: ["y"] });
+
+  const nested = emptyDoc();
+  addVariable(nested, [], "x", { dtype: "float32" });
+  addVariable(nested, [], "z", { dtype: "float32" });
+  addVariable(nested, [], "y", { dtype: "float32" });
+  addSubgraph(nested, [], "outer");
+  addSubgraph(nested, ["outer"], "deep");
+  addModule(nested, ["outer", "deep"], "worker", "add", ["x", "x"], ["y"], {});
+  assert.deepEqual(subgraphBoundary(nested, [], "outer"), { inputs: ["x"], outputs: ["y"] });
+  const outerEntry = layoutScope(nested, []).modules.find((m) => m.name === "outer");
+  assert.deepEqual(outerEntry.inputs, ["x"]);
+  assert.deepEqual(outerEntry.outputs, ["y"]);
 });

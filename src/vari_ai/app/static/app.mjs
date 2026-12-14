@@ -19,6 +19,15 @@
  * the document's own `solve` switch, so the checkbox is server state, not UI
  * state.
  *
+ * Data-flow arrows are painted outside input ports only (see
+ * ./routing.mjs `arrowForRoute`). Subgraphs show read-only boundary ports
+ * derived from the reads and writes inside them, so the parent graph keeps its
+ * wires after grouping without writing any boundary field to the document.
+ * Dragging on blank canvas selects fully covered leaf modules; the scope
+ * panel can then group the selection into a new subgraph with inferred
+ * inputs, outputs and private variables. A compact disclosure in the nodes
+ * panel explains that custom ops are registered with `--import` before start.
+ *
  * Graph marks: variable name/shape labels sit under their circle; wires are
  * routed in ./routing.mjs (horizontal-tangent curves for local links, bounded
  * channel routes for long or blocked links) around labels, unrelated
@@ -36,6 +45,7 @@ import {
   emptyFieldValue,
   formatShape,
   getScope,
+  groupModulesIntoSubgraph,
   isFactoryField,
   isSubgraph,
   parseShapeInput,
@@ -51,13 +61,14 @@ import {
   withModules,
   withoutModules,
 } from "./doc.mjs";
-import { layoutScope } from "./layout.mjs";
+import { layoutScope, modulesInRect } from "./layout.mjs";
 import { resolveErrorPath } from "./paths.mjs";
 import {
   PORT_ADD_RADIUS,
   PORT_RADIUS,
   VARIABLE_RADIUS,
   appendY,
+  arrowForRoute,
   edgePathData,
   graphSignature,
   orderedPorts,
@@ -81,6 +92,14 @@ const VARIABLE_SHAPE_OFFSET = 61;
 // The graph is framed by its real boxes and label bounds: the frame is
 // centered on the boxes/text union and padded symmetrically on all sides.
 const GRAPH_PADDING = 24;
+
+// A blank-canvas press becomes a marquee only after the pointer moves past
+// this many CSS pixels, so a plain click stays a click.
+const MARQUEE_THRESHOLD = 5;
+
+// Shown when the rectangle fully contains a local draft node: drafts have no
+// stable ports yet, so they cannot be grouped until they are wired.
+const GROUP_DRAFT_HINT = "框选范围内有草稿节点，请先完成连线后再建子图";
 
 const state = {
   doc: null,
@@ -126,6 +145,12 @@ const state = {
   // Drag-from-variable wiring state: {name, line} while a pointer is down.
   wireDrag: null,
   ignorePortClick: false,
+  // Blank-canvas marquee selection: module names, the scope they belong to,
+  // the draft hint (or null) and the in-progress drag gesture.
+  marqueeNames: [],
+  marqueePath: [],
+  marqueeHint: null,
+  marqueeDrag: null,
 };
 
 const els = {
@@ -160,6 +185,9 @@ const els = {
   subgraphForm: document.getElementById("subgraph-form"),
   subgraphName: document.getElementById("subgraph-name"),
   addSubgraph: document.getElementById("add-subgraph"),
+  groupSelection: document.getElementById("group-selection"),
+  groupCount: document.getElementById("group-count"),
+  groupHint: document.getElementById("group-hint"),
 };
 
 const svg = document.createElementNS(SVG_NS, "svg");
@@ -211,6 +239,7 @@ async function load() {
     state.pendingOp = "";
   }
   renderOpPicker();
+  clearMarqueeSelection();
   render();
   renderErrors(errors);
 }
@@ -407,6 +436,7 @@ function applyErrorJump(target) {
     if (selectionIs("variable", target.scope, target.name)) {
       return true;
     }
+    clearMarqueeSelection();
     state.path = [...target.scope];
     state.selected = { kind: "variable", path: [...target.scope], name: target.name };
   } else {
@@ -431,6 +461,7 @@ function applyErrorJump(target) {
       if (selectionIs("module", target.scope, target.name)) {
         return true;
       }
+      clearMarqueeSelection();
       state.path = [...target.scope];
       state.selected = { kind: "module", path: [...target.scope], name: target.name };
       setPendingOp(typeof scope.modules[target.name].op === "string" ? scope.modules[target.name].op : "");
@@ -625,6 +656,7 @@ function render() {
  * so routing a large graph is never repeated for a mere selection.
  */
 function redrawGraph() {
+  reconcileMarquee();
   const layout = state.doc ? layoutScope(state.doc, state.path) : null;
   const signature = currentGraphSignature(layout);
   if (signature === graphCache.signature) {
@@ -674,6 +706,7 @@ function applyGraphSelection() {
   for (const group of svg.querySelectorAll(".node, .variable")) {
     group.classList.toggle("selected", isSelected(group.dataset.kind, group.dataset.name));
   }
+  applyMarqueeHighlight();
 }
 
 /**
@@ -752,6 +785,9 @@ function busyMessage() {
   }
   if (state.putKind === "subgraph") {
     return "正在新建子图…";
+  }
+  if (state.putKind === "group") {
+    return "正在由选区建子图…";
   }
   if (state.putKind === "port") {
     return "正在移除端口…";
@@ -888,6 +924,7 @@ function enterSubgraph(name) {
   if (!isSubgraph(scope.modules[name])) {
     return;
   }
+  clearMarqueeSelection();
   state.path = [...state.path, name];
   state.selected = null;
   render();
@@ -898,6 +935,7 @@ function exitScope() {
   if (state.path.length === 0) {
     return;
   }
+  clearMarqueeSelection();
   state.path = state.path.slice(0, -1);
   state.selected = null;
   render();
@@ -908,6 +946,7 @@ function goToDepth(depth) {
   if (!Number.isInteger(depth) || depth < 0 || depth >= state.path.length) {
     return;
   }
+  clearMarqueeSelection();
   state.path = state.path.slice(0, depth);
   state.selected = null;
   render();
@@ -944,6 +983,16 @@ function onGlobalKeydown(event) {
     return;
   }
   if (event.key === "Escape") {
+    if (state.marqueeDrag) {
+      event.preventDefault();
+      cancelMarqueeDrag();
+      return;
+    }
+    if (state.marqueeNames.length > 0 || state.marqueeHint !== null) {
+      event.preventDefault();
+      clearMarqueeSelection();
+      return;
+    }
     if (state.path.length > 0) {
       event.preventDefault();
       exitScope();
@@ -995,6 +1044,7 @@ function selectVariable(name) {
   if (!Object.hasOwn(visibleVariables(state.doc, state.path), name)) {
     return;
   }
+  clearMarqueeSelection();
   state.selected = { kind: "variable", path: [...state.path], name };
   els.varNewName.value = "";
   render();
@@ -1015,6 +1065,7 @@ function selectModule(name) {
   if (!node || isSubgraph(node)) {
     return;
   }
+  clearMarqueeSelection();
   state.selected = { kind: "module", path: [...state.path], name };
   setPendingOp(typeof node.op === "string" ? node.op : "");
   render();
@@ -1035,6 +1086,7 @@ function selectSubgraph(name) {
   if (!node || !isSubgraph(node)) {
     return;
   }
+  clearMarqueeSelection();
   state.selected = { kind: "subgraph", path: [...state.path], name };
   render();
 }
@@ -1177,6 +1229,7 @@ function renderModuleControls() {
   els.nodeDelete.disabled = !selected || busy;
   els.addSubgraph.disabled = !hasDoc || busy;
   els.subgraphName.disabled = !hasDoc || busy;
+  renderGroupControls();
 }
 
 function fieldHint(text) {
@@ -1247,6 +1300,7 @@ function formatFieldValue(value, type) {
 }
 
 function drawGraph(layout) {
+  reconcileMarquee();
   svg.replaceChildren();
   if (!layout) {
     svg.setAttribute("width", "0");
@@ -1285,6 +1339,10 @@ function drawGraph(layout) {
     });
   for (const route of planEdgeRoutes(layout, nodes, textBoxes)) {
     svg.insertBefore(edgeEl(route.segments), anchor);
+    const arrow = arrowForRoute(route);
+    if (arrow) {
+      svg.insertBefore(arrowEl(route, arrow), anchor);
+    }
   }
   // Port hotspots paint last: a variable's name/shape label is wider than its
   // circle and must never swallow a drop aimed at a port underneath it.
@@ -1295,6 +1353,16 @@ function drawGraph(layout) {
       continue;
     }
     for (const hotspot of portHotspots(module, node)) {
+      ports.append(hotspot);
+    }
+  }
+  // Derived subgraph boundary ports paint on top like leaf ports, but take no
+  // pointer events: clicks fall through to the subgraph box.
+  for (const module of layout.modules) {
+    if (module.kind !== "subgraph") {
+      continue;
+    }
+    for (const hotspot of subgraphPorts(module)) {
       ports.append(hotspot);
     }
   }
@@ -1353,8 +1421,17 @@ function coreBBox() {
 function moduleNode(module) {
   const isSubgraph = module.kind === "subgraph";
   const label = isSubgraph ? module.name : `${module.name} · ${module.op || "?"}`;
+  const classes = ["node", module.kind];
+  if (isSelected(module.kind, module.name)) {
+    classes.push("selected");
+  }
+  if (module.kind === "module"
+      && samePath(state.marqueePath, state.path)
+      && state.marqueeNames.includes(module.name)) {
+    classes.push("group-selected");
+  }
   const group = svgEl("g", {
-    class: `node ${module.kind}${isSelected(module.kind, module.name) ? " selected" : ""}`,
+    class: classes.join(" "),
     "data-kind": module.kind,
     "data-name": module.name,
   });
@@ -1513,6 +1590,43 @@ function portAppend(module, x, y, kind, index) {
 }
 
 /**
+ * Read-only derived boundary ports of one subgraph: one circle per input on
+ * the left and per output on the right. These are display marks only: they
+ * have no click, context-menu or drag listeners and CSS makes them
+ * pointer-transparent, so events fall through to the subgraph box.
+ */
+function subgraphPorts(module) {
+  const hotspots = [];
+  const inputs = Array.isArray(module.inputs) ? module.inputs : [];
+  const outputs = Array.isArray(module.outputs) ? module.outputs : [];
+  for (const [index, name] of inputs.entries()) {
+    hotspots.push(subgraphPort(module, module.x, portY(module, index, inputs.length), "inputs", index, name));
+  }
+  for (const [index, name] of outputs.entries()) {
+    hotspots.push(subgraphPort(module, module.x + module.w, portY(module, index, outputs.length), "outputs", index, name));
+  }
+  return hotspots;
+}
+
+function subgraphPort(module, x, y, kind, index, name) {
+  const circle = svgEl("circle", {
+    class: "subgraph-port",
+    cx: round(x),
+    cy: round(y),
+    r: PORT_RADIUS,
+    "data-port-module": module.name,
+    "data-port-kind": kind,
+    "data-port-index": index,
+    "data-port-append": "false",
+    "data-port-derived": "true",
+  });
+  const title = svgEl("title");
+  title.textContent = `边界${kind === "inputs" ? "输入" : "输出"} ${name}（只读，双击子图进入）`;
+  circle.append(title);
+  return circle;
+}
+
+/**
  * Click-to-connect: the selected variable becomes the source, the clicked
  * hotspot the target. A click without a selected variable only explains the
  * gesture instead of guessing a source.
@@ -1608,6 +1722,303 @@ function cancelWireDrag() {
   window.removeEventListener("pointermove", onWireDragMove);
   window.removeEventListener("pointerup", onWireDragEnd);
   window.removeEventListener("keydown", onWireDragKey);
+}
+
+
+// --- marquee selection and grouping --------------------------------------
+
+/** Draft module names of the current scope, read from the local draft set. */
+function currentScopeDraftNames() {
+  const names = [];
+  for (const key of state.drafts) {
+    let segments;
+    try {
+      segments = JSON.parse(key);
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(segments) || segments.length === 0) {
+      continue;
+    }
+    if (samePath(segments.slice(0, -1), state.path)) {
+      names.push(segments[segments.length - 1]);
+    }
+  }
+  return names;
+}
+
+/** Paint the marquee highlight from state onto the drawn node boxes. */
+function applyMarqueeHighlight() {
+  for (const group of svg.querySelectorAll(".node")) {
+    const highlighted = group.dataset.kind === "module"
+      && samePath(state.marqueePath, state.path)
+      && state.marqueeNames.includes(group.dataset.name);
+    group.classList.toggle("group-selected", highlighted);
+  }
+}
+
+/** Drop the marquee selection, draft hint and count, keeping the selection itself. */
+function clearMarqueeSelection() {
+  state.marqueeNames = [];
+  state.marqueePath = [];
+  state.marqueeHint = null;
+  applyMarqueeHighlight();
+  renderGroupControls();
+}
+
+/**
+ * Keep the marquee selection attached to the current scope and layout: a
+ * scope change clears it, and any layout change prunes names that are gone,
+ * became drafts or are no longer leaf modules in this scope.
+ */
+function reconcileMarquee() {
+  const hasSelection = state.marqueeNames.length > 0
+    || state.marqueeHint !== null
+    || state.marqueePath.length > 0;
+  if (!hasSelection) {
+    return;
+  }
+  if (!state.doc || !samePath(state.marqueePath, state.path)) {
+    clearMarqueeSelection();
+    return;
+  }
+  let scope = null;
+  try {
+    scope = getScope(state.doc, state.path);
+  } catch {
+    scope = null;
+  }
+  const drafts = new Set(currentScopeDraftNames());
+  const names = state.marqueeNames.filter((name) => {
+    if (drafts.has(name) || scope === null || !Object.hasOwn(scope.modules, name)) {
+      return false;
+    }
+    return !isSubgraph(scope.modules[name]);
+  });
+  let hint = state.marqueeHint;
+  if (hint !== null && drafts.size === 0) {
+    hint = null;
+  }
+  const changed = names.length !== state.marqueeNames.length || hint !== state.marqueeHint;
+  state.marqueeNames = names;
+  state.marqueeHint = hint;
+  if (changed) {
+    applyMarqueeHighlight();
+  }
+  renderGroupControls();
+}
+
+/** Selection count, draft hint and the group button, derived from state. */
+function renderGroupControls() {
+  const names = state.marqueeNames;
+  const hint = state.marqueeHint;
+  els.groupCount.hidden = names.length === 0;
+  els.groupCount.textContent = names.length === 0 ? "" : `已选 ${names.length} 个模块`;
+  els.groupHint.hidden = !hint;
+  els.groupHint.textContent = hint || "";
+  els.groupSelection.disabled = !state.doc || documentBusy() || names.length === 0;
+}
+
+/**
+ * Group the marquee selection into a new subgraph. Validation and boundary
+ * inference run locally first; only an accepted candidate is sent as one
+ * whole-document PUT. The candidate is never adopted before the server
+ * accepts it, so a rejected or failed PUT leaves the document, selection,
+ * typed name and dirty state exactly as they were.
+ */
+async function groupSelection() {
+  if (!state.doc || documentBusy()) {
+    return;
+  }
+  const path = [...state.path];
+  const names = [...state.marqueeNames];
+  const name = els.subgraphName.value.trim() || nextSubgraphName();
+  const drafts = currentScopeDraftNames();
+  let next;
+  try {
+    next = groupModulesIntoSubgraph(state.doc, path, names, name, drafts);
+  } catch (error) {
+    renderErrors([issue("", messageOf(error))]);
+    return;
+  }
+  const version = state.docVersion;
+  try {
+    const payload = await putModel(() => withoutDrafts(next), "group");
+    if (!accepted(payload)) {
+      renderErrors(payloadErrors(payload, "无法由选区建子图"));
+      return;
+    }
+    adoptShapes(payload);
+    if (state.docVersion === version) {
+      state.doc = withDrafts(payload.doc, state.doc);
+      state.docVersion += 1;
+    }
+    els.subgraphName.value = "";
+    clearMarqueeSelection();
+    state.selected = null;
+    renderErrors([]);
+    render();
+  } catch (error) {
+    renderErrors([issue("", "无法由选区建子图: " + messageOf(error))]);
+  }
+}
+
+/** Whether a pointer target is blank canvas, not a node, mark or wire. */
+function isBlankCanvasTarget(target) {
+  return target instanceof Element
+    && els.canvas.contains(target)
+    && target.closest(".node, .variable, .port, .subgraph-port, .edge, .edge-arrow") === null;
+}
+
+/** Normalize two SVG points into an axis-aligned rectangle. */
+function normalizedRect(start, end) {
+  return {
+    x: Math.min(start.x, end.x),
+    y: Math.min(start.y, end.y),
+    w: Math.abs(end.x - start.x),
+    h: Math.abs(end.y - start.y),
+  };
+}
+
+/**
+ * Blank-canvas pointerdown: a press only becomes a marquee once it moves past
+ * MARQUEE_THRESHOLD, so a plain click stays a click. Node, variable, port and
+ * wire presses keep their own gestures; a busy mutation or wire drag wins.
+ */
+function startMarquee(event) {
+  if (event.button !== 0 || event.defaultPrevented) {
+    return;
+  }
+  if (!state.doc || documentBusy() || state.wireDrag || state.marqueeDrag) {
+    return;
+  }
+  if (!isBlankCanvasTarget(event.target)) {
+    return;
+  }
+  // Scrollbar drags belong to #canvas, not to the marquee: the content area
+  // ends at clientWidth/clientHeight, the scrollbar sits beyond it.
+  const canvasBox = els.canvas.getBoundingClientRect();
+  if (event.clientX >= canvasBox.left + els.canvas.clientWidth
+      || event.clientY >= canvasBox.top + els.canvas.clientHeight) {
+    return;
+  }
+  const start = svgPoint(event);
+  state.marqueeDrag = {
+    startClient: { x: event.clientX, y: event.clientY },
+    start,
+    current: { x: start.x, y: start.y },
+    active: false,
+    rect: null,
+  };
+  window.addEventListener("pointermove", onMarqueeMove);
+  window.addEventListener("pointerup", onMarqueeEnd);
+  window.addEventListener("pointercancel", onMarqueeCancel);
+  window.addEventListener("blur", onMarqueeCancel);
+}
+
+function updateMarqueeRect(drag) {
+  if (!drag.rect) {
+    return;
+  }
+  const rect = normalizedRect(drag.start, drag.current);
+  drag.rect.setAttribute("x", String(round(rect.x)));
+  drag.rect.setAttribute("y", String(round(rect.y)));
+  drag.rect.setAttribute("width", String(round(rect.w)));
+  drag.rect.setAttribute("height", String(round(rect.h)));
+}
+
+function onMarqueeMove(event) {
+  const drag = state.marqueeDrag;
+  if (!drag) {
+    return;
+  }
+  if (!drag.active) {
+    const dx = event.clientX - drag.startClient.x;
+    const dy = event.clientY - drag.startClient.y;
+    if (Math.hypot(dx, dy) <= MARQUEE_THRESHOLD) {
+      return;
+    }
+    drag.active = true;
+    clearMarqueeSelection();
+    state.selected = null;
+    applyGraphSelection();
+    renderInspector();
+    drag.rect = svgEl("rect", { class: "marquee", x: 0, y: 0, width: 0, height: 0 });
+    svg.append(drag.rect);
+  }
+  drag.current = svgPoint(event);
+  updateMarqueeRect(drag);
+}
+
+function onMarqueeEnd(event) {
+  const drag = state.marqueeDrag;
+  if (!drag) {
+    return;
+  }
+  detachMarqueeListeners();
+  state.marqueeDrag = null;
+  if (drag.rect) {
+    drag.rect.remove();
+  }
+  if (!drag.active) {
+    // A press that never moved is a plain blank click; a busy mutation is
+    // never interrupted by it.
+    if (event.type === "pointerup" && !documentBusy() && isBlankCanvasTarget(event.target)) {
+      clearMarqueeSelection();
+      state.selected = null;
+      render();
+    }
+    return;
+  }
+  if (!state.doc) {
+    clearMarqueeSelection();
+    return;
+  }
+  drag.current = svgPoint(event);
+  const rect = normalizedRect(drag.start, drag.current);
+  let layout;
+  try {
+    layout = layoutScope(state.doc, state.path);
+  } catch {
+    clearMarqueeSelection();
+    return;
+  }
+  const all = modulesInRect(layout, rect);
+  const draftNames = currentScopeDraftNames();
+  const names = modulesInRect(layout, rect, draftNames);
+  const containedDrafts = all.filter((name) => draftNames.includes(name));
+  state.marqueePath = [...state.path];
+  state.marqueeNames = names;
+  state.marqueeHint = containedDrafts.length > 0 ? GROUP_DRAFT_HINT : null;
+  applyMarqueeHighlight();
+  renderGroupControls();
+}
+
+function onMarqueeCancel() {
+  cancelMarqueeDrag();
+}
+
+function detachMarqueeListeners() {
+  window.removeEventListener("pointermove", onMarqueeMove);
+  window.removeEventListener("pointerup", onMarqueeEnd);
+  window.removeEventListener("pointercancel", onMarqueeCancel);
+  window.removeEventListener("blur", onMarqueeCancel);
+}
+
+/** Cancel an in-progress marquee; an already active drag also clears its selection. */
+function cancelMarqueeDrag() {
+  const drag = state.marqueeDrag;
+  detachMarqueeListeners();
+  if (!drag) {
+    return;
+  }
+  state.marqueeDrag = null;
+  if (drag.rect) {
+    drag.rect.remove();
+  }
+  if (drag.active) {
+    clearMarqueeSelection();
+  }
 }
 
 // --- editing --------------------------------------------------------------
@@ -2645,6 +3056,18 @@ function edgeEl(segments) {
   return svgEl("path", { class: "edge", d: edgePathData(segments) });
 }
 
+/** One input-arrow polygon; routed edges keep their own path untouched. */
+function arrowEl(route, arrow) {
+  return svgEl("polygon", {
+    class: "edge-arrow",
+    points: arrow.points.map((point) => `${round(point.x)},${round(point.y)}`).join(" "),
+    "data-arrow-module": route.module.name,
+    "data-arrow-kind": route.side,
+    "data-arrow-index": route.index,
+    "data-arrow-port": route.variable.name,
+  });
+}
+
 function svgEl(tag, attrs = {}) {
   const node = document.createElementNS(SVG_NS, tag);
   for (const [name, value] of Object.entries(attrs)) {
@@ -2684,6 +3107,7 @@ els.varNewName.addEventListener("keydown", (event) => {
 });
 els.subgraphForm.addEventListener("submit", (event) => event.preventDefault());
 els.addSubgraph.addEventListener("click", addSubgraphFromForm);
+els.groupSelection.addEventListener("click", groupSelection);
 els.subgraphName.addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
     addSubgraphFromForm(event);
@@ -2708,6 +3132,7 @@ els.errorList.addEventListener("click", (event) => {
   jumpToError(jump.dataset.path);
 });
 window.addEventListener("keydown", onGlobalKeydown);
+els.canvas.addEventListener("pointerdown", startMarquee);
 renderOpPicker();
 renderHeader();
 

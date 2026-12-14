@@ -19,6 +19,14 @@ def function_body(source: str, name: str) -> str:
     return match.group(1)
 
 
+def css_rule(css: str, selector: str) -> str:
+    """Return the declaration block of one CSS rule matched by `selector`."""
+    match = re.search(selector + r"\s*\{([^}]*)\}", css, re.S)
+    if match is None:
+        raise AssertionError(f"CSS rule {selector} not found")
+    return match.group(1)
+
+
 class StaticTestCase(unittest.TestCase):
     def setUp(self):
         self.root = Path(__file__).parent.parent / "src" / "vari_ai" / "app" / "static"
@@ -276,6 +284,108 @@ class AccessibleNameContractTests(StaticTestCase):
         self.assertIsNotNone(rule, ".sr-only rule missing")
         for fragment in ("position: absolute", "width: 1px", "height: 1px", "overflow: hidden"):
             self.assertIn(fragment, rule.group(1))
+
+
+class GraphFlowContractTests(StaticTestCase):
+    def test_input_edges_render_pointer_transparent_arrows(self):
+        routing = (self.root / "routing.mjs").read_text(encoding="utf-8")
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        css = (self.root / "style.css").read_text(encoding="utf-8")
+        self.assertIn("export function arrowForRoute", routing)
+        for fragment in ("arrowForRoute", "edge-arrow", "data-arrow-port"):
+            self.assertIn(fragment, app)
+        arrow_rule = css_rule(css, r"\.graph \.edge-arrow")
+        self.assertIn("fill: var(--accent)", arrow_rule)
+        self.assertIn("pointer-events: none", arrow_rule)
+        # The edge path itself stays pointer transparent as well.
+        self.assertIn("pointer-events: none", css_rule(css, r"\.graph \.edge"))
+
+    def test_subgraph_boundaries_are_derived_and_readonly(self):
+        layout = (self.root / "layout.mjs").read_text(encoding="utf-8")
+        routing = (self.root / "routing.mjs").read_text(encoding="utf-8")
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        css = (self.root / "style.css").read_text(encoding="utf-8")
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        self.assertIn("export function subgraphBoundary", layout)
+        self.assertIn("subgraphBoundary", function_body(layout, "layoutScope"))
+        self.assertIn('"subgraph"', routing)
+        self.assertIn("module.inputs", routing)
+        self.assertIn("module.outputs", routing)
+        for fragment in ("subgraph-port", "data-port-derived"):
+            self.assertIn(fragment, app)
+        # Derived ports are painted only: no click, context menu or wire drag.
+        port_body = function_body(app, "subgraphPort")
+        self.assertNotIn("addEventListener", port_body)
+        self.assertIn("pointer-events: none", css_rule(css, r"\.graph \.subgraph-port"))
+        # No new subgraph-port editor form was added to the page.
+        self.assertNotIn("subgraph-port", html)
+        self.assertNotRegex(html, r'id="[^"]*port[^"]*"')
+
+    def test_custom_operator_help_is_compact_and_points_to_readme(self):
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+        section = re.search(r'<section[^>]*data-group="nodes".*?</section>', html, re.S)
+        self.assertIsNotNone(section, "nodes group section missing")
+        nodes = section.group(0)
+        self.assertIn('<details id="op-help"', nodes)
+        self.assertIn("<summary", nodes)
+        for fragment in (
+            "没有上传或执行 Python 的入口",
+            "python -m vari_ai.app model.json --import my_ops",
+            "README",
+            "自定义变量、模块与子图",
+        ):
+            self.assertIn(fragment, nodes)
+        self.assertNotIn('type="file"', html)
+        for fragment in ("没有上传或执行 Python 的入口", "算子下拉", "--import"):
+            self.assertIn(fragment, readme)
+
+    def test_marquee_and_group_controls_are_wired(self):
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        doc = (self.root / "doc.mjs").read_text(encoding="utf-8")
+        layout = (self.root / "layout.mjs").read_text(encoding="utf-8")
+        for control in ("group-selection", "group-count", "group-hint"):
+            self.assertIn('id="' + control + '"', html)
+        self.assertIn("由选区建子图", html)
+        self.assertIn("export function groupModulesIntoSubgraph", doc)
+        self.assertIn("export function modulesInRect", layout)
+        for fragment in (
+            "groupModulesIntoSubgraph",
+            "modulesInRect",
+            "function groupSelection",
+            "group-selected",
+            "marquee",
+            "state.wireDrag",
+            "isDraft",
+            'state.putKind === "group"',
+        ):
+            self.assertIn(fragment, app)
+        body = function_body(app, "groupSelection")
+        for fragment in (
+            "documentBusy",
+            "groupModulesIntoSubgraph",
+            "withoutDrafts",
+            "putModel",
+            '"group"',
+            "withDrafts",
+            "adoptShapes",
+            "payloadErrors",
+        ):
+            self.assertIn(fragment, body)
+
+    def test_marquee_and_group_styles(self):
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        css = (self.root / "style.css").read_text(encoding="utf-8")
+        marquee = css_rule(css, r"\.graph \.marquee")
+        self.assertIn("pointer-events: none", marquee)
+        self.assertIn("stroke: var(--accent)", marquee)
+        self.assertIn("var(--accent)", css_rule(css, r"\.graph \.node\.group-selected rect"))
+        self.assertRegex(css, r"\.op-help\s*\{")
+        self.assertRegex(css, r"#group-selection\s*\{")
+        button = re.search(r'<button[^>]*id="group-selection"[^>]*>', html)
+        self.assertIsNotNone(button, "group-selection button missing")
+        self.assertIn("disabled", button.group(0))
 
 
 if __name__ == "__main__":

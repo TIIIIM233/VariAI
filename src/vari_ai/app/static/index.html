@@ -110,6 +110,14 @@
             <div id="field-list" class="form-fields field-list"></div>
           </fieldset>
         </form>
+        <details id="op-help" class="op-help">
+          <summary>自定义算子怎么加？</summary>
+          <div class="op-help-body">
+            <p>网页里没有上传或执行 Python 的入口。先在 Python 里继承 <code>Module</code> 并实现 <code>infer()</code>，启动服务前用 <code>--import</code> 注册，重启服务并刷新页面后，算子才会出现在「节点」的算子下拉中。</p>
+            <pre><code>python -m vari_ai.app model.json --import my_ops</code></pre>
+            <p>详见 README 的「本地网页」与「自定义变量、模块与子图」两节。</p>
+          </div>
+        </details>
       </section>
       <section class="inspector-group" data-group="scope">
         <h2 class="group-title">作用域</h2>
@@ -123,6 +131,11 @@
               </label>
               <button id="add-subgraph" type="button" disabled><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9"></path></svg>新建子图</button>
             </div>
+            <div class="group-row">
+              <span id="group-count" class="field-hint" aria-live="polite" hidden></span>
+              <button id="group-selection" type="button" disabled>由选区建子图</button>
+            </div>
+            <p id="group-hint" class="field-hint" aria-live="polite" hidden></p>
           </fieldset>
         </form>
       </section>

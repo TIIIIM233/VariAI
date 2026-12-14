@@ -8,6 +8,7 @@ import {
   catalogFieldDefault, isFactoryField, emptyFieldValue, seedModuleFields,
   withoutModules, withModules,
   setPort, removePort, renameVariable,
+  groupModulesIntoSubgraph,
 } from "../../src/vari_ai/app/static/doc.mjs";
 
 test("variables live in a scope and round-trip shape text", () => {
@@ -281,4 +282,267 @@ test("removePort removes a port, shifts indices, and guards references", () => {
   delete getScope(sparse, []).modules.m.inputs;
   setPort(sparse, [], "m", "inputs", 0, "q");
   assert.deepEqual(getScope(sparse, []).modules.m.inputs, ["q"]);
+});
+
+function exampleDoc() {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32", shape: ["B", "N"] });
+  addVariable(doc, [], "gain", { dtype: "float32" });
+  addVariable(doc, [], "scaled", { dtype: "float32" });
+  addVariable(doc, [], "y", { dtype: "float32" });
+  addModule(doc, [], "scale", "mul", ["x", "gain"], ["scaled"], {});
+  addModule(doc, [], "join", "concat", ["x", "scaled"], ["y"], { axis: 1 });
+  return doc;
+}
+
+function fanoutDoc() {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addVariable(doc, [], "t", { dtype: "float32" });
+  addVariable(doc, [], "y", { dtype: "float32" });
+  addVariable(doc, [], "z", { dtype: "float32" });
+  addModule(doc, [], "a", "add", ["x", "x"], ["t"], {});
+  addModule(doc, [], "b", "mul", ["t", "x"], ["y"], {});
+  addModule(doc, [], "c", "add", ["t", "t"], ["z"], {});
+  return doc;
+}
+
+function draftGroupDoc() {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addVariable(doc, [], "t", { dtype: "float32" });
+  addVariable(doc, [], "y", { dtype: "float32" });
+  addModule(doc, [], "a", "add", ["x", "x"], ["t"], {});
+  addModule(doc, [], "b", "mul", ["t", "x"], ["y"], {});
+  addModule(doc, [], "draft", "add", [], [], {});
+  return doc;
+}
+
+test("grouping moves selected modules and infers inputs, outputs and private variables", () => {
+  const doc = exampleDoc();
+  const before = JSON.parse(JSON.stringify(doc));
+  const next = groupModulesIntoSubgraph(doc, [], ["scale", "join"], "block");
+  assert.notEqual(next, doc);
+  assert.deepEqual(doc, before, "the input document must not be mutated");
+
+  const root = getScope(next, []);
+  assert.deepEqual(Object.keys(root.variables).sort(), ["gain", "x", "y"]);
+  assert.deepEqual(Object.keys(root.modules), ["block"]);
+  const block = root.modules.block;
+  assert.deepEqual(Object.keys(block).sort(), ["modules", "variables"]);
+  assert.deepEqual(Object.keys(block.variables), ["scaled"]);
+  assert.deepEqual(block.variables.scaled, { dtype: "float32" });
+  assert.equal(Object.hasOwn(block.variables.scaled, "shape"), false);
+  assert.deepEqual(Object.keys(block.modules), ["scale", "join"]);
+  assert.deepEqual(block.modules.scale, getScope(doc, []).modules.scale);
+  assert.deepEqual(block.modules.join, getScope(doc, []).modules.join);
+  assert.deepEqual(root.variables.x.shape, ["B", "N"]);
+});
+
+test("grouping rejects fan-out when an outside module reads a private variable", () => {
+  const doc = fanoutDoc();
+  const before = JSON.stringify(doc);
+  let message = "";
+  assert.throws(
+    () => groupModulesIntoSubgraph(doc, [], ["a", "b"], "block"),
+    (error) => { message = error.message; return true; },
+  );
+  assert.match(message, /top/);
+  assert.match(message, /"t"/);
+  assert.match(message, /"c"/);
+  assert.match(message, /选入/);
+  assert.equal(JSON.stringify(doc), before, "a rejected grouping must not mutate");
+
+  const next = groupModulesIntoSubgraph(doc, [], ["a", "b", "c"], "block");
+  const root = getScope(next, []);
+  assert.deepEqual(Object.keys(root.variables).sort(), ["x", "y", "z"]);
+  assert.deepEqual(Object.keys(root.modules), ["block"]);
+  assert.deepEqual(root.modules.block.variables, { t: { dtype: "float32" } });
+  assert.deepEqual(Object.keys(root.modules.block.modules), ["a", "b", "c"]);
+  assert.equal(JSON.stringify(doc), before, "grouping never mutates its input");
+});
+
+test("grouping rejects a private declaration inherited from an outer scope", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addVariable(doc, [], "q", { dtype: "float32" });
+  addVariable(doc, [], "y", { dtype: "float32" });
+  addSubgraph(doc, [], "outer");
+  addModule(doc, ["outer"], "a", "add", ["x", "x"], ["q"], {});
+  addModule(doc, ["outer"], "b", "mul", ["q", "x"], ["y"], {});
+  const before = JSON.stringify(doc);
+  let message = "";
+  assert.throws(
+    () => groupModulesIntoSubgraph(doc, ["outer"], ["a", "b"], "inner"),
+    (error) => { message = error.message; return true; },
+  );
+  assert.match(message, /top › outer/);
+  assert.match(message, /"q"/);
+  assert.match(message, /外层|当前作用域/);
+  assert.equal(JSON.stringify(doc), before);
+
+  // Once the scope declares q itself, the same grouping can privatize it.
+  const declared = JSON.parse(JSON.stringify(doc));
+  addVariable(declared, ["outer"], "q", { dtype: "float32" });
+  const next = groupModulesIntoSubgraph(declared, ["outer"], ["a", "b"], "inner");
+  const outer = getScope(next, ["outer"]);
+  assert.deepEqual(Object.keys(outer.modules), ["inner"]);
+  assert.deepEqual(outer.modules.inner.variables, { q: { dtype: "float32" } });
+  assert.deepEqual(outer.variables, {});
+  assert.deepEqual(Object.keys(getScope(next, []).variables).sort(), ["q", "x", "y"]);
+});
+
+test("grouping rejects a private declaration still referenced by a descendant scope", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addVariable(doc, [], "t", { dtype: "float32" });
+  addVariable(doc, [], "y", { dtype: "float32" });
+  addModule(doc, [], "a", "add", ["x", "x"], ["t"], {});
+  addModule(doc, [], "b", "mul", ["t", "x"], ["y"], {});
+  addSubgraph(doc, [], "block");
+  addModule(doc, ["block"], "probe", "add", ["t", "t"], [], {});
+  const before = JSON.stringify(doc);
+  let message = "";
+  assert.throws(
+    () => groupModulesIntoSubgraph(doc, [], ["a", "b"], "group"),
+    (error) => { message = error.message; return true; },
+  );
+  assert.match(message, /top/);
+  assert.match(message, /block/);
+  assert.match(message, /"t"/);
+  assert.equal(JSON.stringify(doc), before);
+});
+
+test("grouping allows a private declaration shadowed inside a descendant scope", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addVariable(doc, [], "t", { dtype: "float32" });
+  addVariable(doc, [], "y", { dtype: "float32" });
+  addModule(doc, [], "a", "add", ["x", "x"], ["t"], {});
+  addModule(doc, [], "b", "mul", ["t", "x"], ["y"], {});
+  addSubgraph(doc, [], "block");
+  addModule(doc, ["block"], "probe", "add", ["t", "t"], [], {});
+  addVariable(doc, ["block"], "t", { dtype: "float32" });
+
+  const next = groupModulesIntoSubgraph(doc, [], ["a", "b"], "group");
+  const root = getScope(next, []);
+  assert.deepEqual(root.modules.group.variables, { t: { dtype: "float32" } });
+  assert.deepEqual(getScope(next, ["block"]).variables, { t: { dtype: "float32" } });
+  assert.deepEqual(getScope(next, ["block"]).modules.probe, {
+    op: "add", inputs: ["t", "t"], outputs: [],
+  });
+});
+
+test("grouping rejects subgraphs, unknown names, empty selection and name collisions without mutating", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addVariable(doc, [], "y", { dtype: "float32" });
+  addModule(doc, [], "a", "add", ["x", "x"], ["y"], {});
+  addModule(doc, [], "b", "mul", ["y", "y"], [], {});
+  addSubgraph(doc, [], "sq");
+  const before = JSON.stringify(doc);
+  const cases = [
+    { names: [], name: "block", pattern: /至少|未选|空/, mentions: [] },
+    { names: ["sq"], name: "block", pattern: /子图|不是模块/, mentions: ["sq"] },
+    { names: ["missing"], name: "block", pattern: /不存在/, mentions: ["missing"] },
+    { names: ["a", "a"], name: "block", pattern: /重复/, mentions: ["a"] },
+    { names: ["a"], name: "b", pattern: /已存在/, mentions: ["b"] },
+    { names: ["a"], name: "sq", pattern: /已存在/, mentions: ["sq"] },
+    { names: ["a"], name: "  ", pattern: /名称/, mentions: [] },
+  ];
+  for (const item of cases) {
+    let message = "";
+    assert.throws(
+      () => groupModulesIntoSubgraph(doc, [], item.names, item.name),
+      (error) => { message = error.message; return true; },
+      JSON.stringify(item),
+    );
+    assert.match(message, /top/);
+    assert.match(message, item.pattern);
+    for (const mention of item.mentions) {
+      assert.ok(message.includes(mention), message);
+    }
+    assert.equal(JSON.stringify(doc), before);
+  }
+});
+
+test("grouping refuses drafts while allowing the same selection once real", () => {
+  const doc = draftGroupDoc();
+  const before = JSON.stringify(doc);
+  let message = "";
+  assert.throws(
+    () => groupModulesIntoSubgraph(doc, [], ["a", "b", "draft"], "block", ["draft"]),
+    (error) => { message = error.message; return true; },
+  );
+  assert.match(message, /草稿/);
+  assert.match(message, /"draft"/);
+  assert.match(message, /连线/);
+  assert.equal(JSON.stringify(doc), before);
+
+  // Four arguments skip the draft guard; the draft has no ports and stays put.
+  const withoutList = groupModulesIntoSubgraph(doc, [], ["a", "b"], "block");
+  assert.deepEqual(Object.keys(getScope(withoutList, []).modules).sort(), ["block", "draft"]);
+  assert.deepEqual(getScope(withoutList, []).modules.block.variables, { t: { dtype: "float32" } });
+  assert.equal(JSON.stringify(doc), before);
+
+  // Passing the draft list while selecting only real modules also succeeds.
+  const withList = groupModulesIntoSubgraph(doc, [], ["a", "b"], "block", ["draft"]);
+  assert.deepEqual(Object.keys(getScope(withList, []).modules).sort(), ["block", "draft"]);
+});
+
+test("grouping preserves module order, all fields and declared shapes verbatim", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32", shape: ["B", 2] });
+  addVariable(doc, [], "t", { dtype: "float32" });
+  addVariable(doc, [], "y", { dtype: "float32", shape: ["B", 2] });
+  addVariable(doc, [], "z", { dtype: "float32", shape: ["B"] });
+  addVariable(doc, [], "w", { dtype: "int32" });
+  addModule(doc, [], "m1", "add", ["x", "x"], ["t"], { alpha: 1, flag: true, nested: { k: [1, 2] } });
+  addModule(doc, [], "m2", "mul", ["t", "x"], ["y"], { axis: 2, tags: ["a"] });
+  addModule(doc, [], "m3", "add", ["x", "x"], ["z"], {});
+  addModule(doc, [], "m4", "mul", ["z", "z"], ["w"], {});
+  const original = JSON.parse(JSON.stringify(doc));
+
+  const next = groupModulesIntoSubgraph(doc, [], ["m4", "m2", "m1"], "block");
+  assert.deepEqual(doc, original);
+  const root = getScope(next, []);
+  assert.deepEqual(Object.keys(root.modules), ["m3", "block"]);
+  assert.deepEqual(root.modules.m3, original.modules.m3);
+  const block = root.modules.block;
+  assert.deepEqual(Object.keys(block).sort(), ["modules", "variables"]);
+  assert.deepEqual(Object.keys(block.modules), ["m1", "m2", "m4"]);
+  for (const name of ["m1", "m2", "m4"]) {
+    assert.deepEqual(block.modules[name], original.modules[name]);
+  }
+  assert.deepEqual(Object.keys(block.variables), ["t"]);
+  assert.deepEqual(block.variables.t, { dtype: "float32" });
+  assert.equal(Object.hasOwn(block.variables.t, "shape"), false);
+  assert.deepEqual(Object.keys(root.variables).sort(), ["w", "x", "y", "z"]);
+  assert.deepEqual(root.variables.x, original.variables.x);
+  assert.deepEqual(root.variables.y, original.variables.y);
+  assert.deepEqual(root.variables.z, original.variables.z);
+  assert.deepEqual(root.variables.w, original.variables.w);
+});
+
+test("grouping allows a cross-boundary output and a shared input", () => {
+  const doc = exampleDoc();
+  const before = JSON.stringify(doc);
+
+  const solo = groupModulesIntoSubgraph(doc, [], ["scale"], "solo");
+  assert.equal(JSON.stringify(doc), before);
+  let root = getScope(solo, []);
+  assert.deepEqual(root.modules.solo.variables, {});
+  assert.deepEqual(Object.keys(root.modules.solo.modules), ["scale"]);
+  assert.deepEqual(Object.keys(root.modules.solo).sort(), ["modules", "variables"]);
+  assert.deepEqual(Object.keys(root.modules), ["join", "solo"]);
+  assert.ok(Object.hasOwn(root.variables, "scaled"));
+  assert.deepEqual(root.modules.join, getScope(doc, []).modules.join);
+
+  const reader = groupModulesIntoSubgraph(doc, [], ["join"], "reader");
+  root = getScope(reader, []);
+  assert.deepEqual(root.modules.reader.variables, {});
+  assert.deepEqual(Object.keys(root.modules.reader.modules), ["join"]);
+  assert.deepEqual(Object.keys(root.modules.reader).sort(), ["modules", "variables"]);
+  assert.deepEqual(Object.keys(root.variables).sort(), ["gain", "scaled", "x", "y"]);
+  assert.equal(JSON.stringify(doc), before);
 });

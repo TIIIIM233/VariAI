@@ -5,7 +5,8 @@
  * plain coordinates: no DOM, no randomness, so the renderer can draw an SVG
  * and `node --test` can check the result. Modules are assigned to columns by
  * data depth, variables sit between their writer and their readers, and
- * subgraphs are treated as fixed-size boxes. Every returned `x`/`y` is the
+ * subgraphs are fixed-size boxes whose read-only input/output ports are derived
+ * from the reads and writes inside them. Every returned `x`/`y` is the
  * top-left corner of the element box (a variable is drawn as a box-sized
  * circle by the caller).
  */
@@ -38,7 +39,16 @@ const MIN_HEIGHT = 2 * ORIGIN;
 export function layoutScope(doc, path) {
   const scope = getScope(doc, path);
   const visible = visibleVariables(doc, path);
-  const modules = scopeModules(scope);
+  // Derive each subgraph's read-only boundary from its subtree before laying
+  // out, so boundary ports take part in depth, columns and edges like any
+  // other port. The document itself is never written to.
+  const boundaries = new Map();
+  for (const [name, node] of Object.entries(scope.modules)) {
+    if (isSubgraph(node)) {
+      boundaries.set(name, subgraphBoundary(doc, path, name));
+    }
+  }
+  const modules = scopeModules(scope, boundaries);
   const writersOf = writersByVariable(modules);
   const depths = moduleDepths(modules, writersOf);
   const variables = scopeVariables(scope, modules);
@@ -63,6 +73,10 @@ export function layoutScope(doc, path) {
       w: module.subgraph ? SUBGRAPH_W : MODULE_W,
       h: module.subgraph ? SUBGRAPH_H : MODULE_H,
     };
+    if (module.subgraph) {
+      entry.inputs = [...module.inputs];
+      entry.outputs = [...module.outputs];
+    }
     moduleEntries.set(module.name, entry);
     addToLane(lanes, depths.get(module.name), { name: module.name, kind: "module", box: entry });
   }
@@ -111,16 +125,106 @@ export function layoutScope(doc, path) {
   };
 }
 
+/**
+ * Derived read-only boundary of the subgraph `name` under `path`.
+ *
+ * Walks the whole subtree with lexical shadowing: a port resolves to a
+ * declaration on the chain from the subgraph down to its own scope, so a
+ * variable declared inside the subtree is private, while anything resolving
+ * above the subgraph is a parent-visible external variable. A name read and
+ * written outside is neither a pure input nor a pure output, so it is left
+ * off the boundary (the parent graph never draws a self-loop for it).
+ */
+export function subgraphBoundary(doc, path, name) {
+  const root = getScope(doc, [...path, name]);
+  const externalReads = [];
+  const externalWrites = [];
+  const seenReads = new Set();
+  const seenWrites = new Set();
+  const record = (list, seen, variable) => {
+    if (!seen.has(variable)) {
+      seen.add(variable);
+      list.push(variable);
+    }
+  };
+  const visit = (scope, inherited) => {
+    const internal = new Set(inherited);
+    for (const variable of Object.keys(scope.variables)) {
+      internal.add(variable);
+    }
+    for (const moduleName of Object.keys(scope.modules).sort(compareNames)) {
+      const node = scope.modules[moduleName];
+      if (isSubgraph(node)) {
+        visit(node, internal);
+        continue;
+      }
+      const inputs = Array.isArray(node.inputs) ? node.inputs : [];
+      const outputs = Array.isArray(node.outputs) ? node.outputs : [];
+      for (const variable of inputs) {
+        if (!internal.has(variable)) {
+          record(externalReads, seenReads, variable);
+        }
+      }
+      for (const variable of outputs) {
+        if (!internal.has(variable)) {
+          record(externalWrites, seenWrites, variable);
+        }
+      }
+    }
+  };
+  visit(root, new Set());
+  return {
+    inputs: externalReads.filter((variable) => !seenWrites.has(variable)),
+    outputs: externalWrites.filter((variable) => !seenReads.has(variable)),
+  };
+}
+
+/**
+ * Leaf modules of `layout` whose whole box lies inside `rect` (boundaries
+ * included), in layout order. Subgraphs and excluded names (drafts) are never
+ * selected; variables, ports and edges are not modules and never count.
+ */
+export function modulesInRect(layout, rect, excluded = []) {
+  if (!layout || !Array.isArray(layout.modules) || !rect) {
+    return [];
+  }
+  const skip = excluded instanceof Set
+    ? excluded
+    : new Set(Array.isArray(excluded) ? excluded : []);
+  const left = Math.min(rect.x, rect.x + rect.w);
+  const right = Math.max(rect.x, rect.x + rect.w);
+  const top = Math.min(rect.y, rect.y + rect.h);
+  const bottom = Math.max(rect.y, rect.y + rect.h);
+  return layout.modules
+    .filter((module) => module.kind === "module"
+      && !skip.has(module.name)
+      && left <= module.x
+      && top <= module.y
+      && module.x + module.w <= right
+      && module.y + module.h <= bottom)
+    .map((module) => module.name);
+}
+
 // --- document reading -----------------------------------------------------
 
-/** Current-scope modules in name order, flagging subgraphs as boxes. */
-function scopeModules(scope) {
+/**
+ * Current-scope modules in name order, flagging subgraphs as boxes. A
+ * subgraph entry carries the derived read-only `inputs`/`outputs` (copied onto
+ * the layout entry only; the document object is never touched).
+ */
+function scopeModules(scope, boundaries) {
   return Object.keys(scope.modules)
     .sort(compareNames)
     .map((name) => {
       const node = scope.modules[name];
       if (isSubgraph(node)) {
-        return { name, subgraph: true, inputs: [], outputs: [] };
+        const boundary = boundaries.get(name) ?? { inputs: [], outputs: [] };
+        return {
+          name,
+          subgraph: true,
+          inputs: [...boundary.inputs],
+          outputs: [...boundary.outputs],
+        };
       }
       return {
         name,
@@ -162,11 +266,12 @@ function writersByVariable(modules) {
 /**
  * Column of every module: `1 + max(depth(writer))`, or `0` with no writer.
  * A back edge on a cycle contributes nothing, so a malformed graph still
- * lays out instead of recursing forever. Subgraphs have no ports and always
- * sit in the first column.
+ * lays out instead of recursing forever. Subgraphs take part through their
+ * derived boundary ports, so inputs pull them right and outputs push readers
+ * right.
  */
 function moduleDepths(modules, writersOf) {
-  const byName = new Map(modules.filter((module) => !module.subgraph).map((module) => [module.name, module]));
+  const byName = new Map(modules.map((module) => [module.name, module]));
   const depths = new Map();
   const visiting = new Set();
 
@@ -192,7 +297,7 @@ function moduleDepths(modules, writersOf) {
   }
 
   for (const module of modules) {
-    depths.set(module.name, module.subgraph ? 0 : depthOf(module.name));
+    depths.set(module.name, depthOf(module.name));
   }
   return depths;
 }

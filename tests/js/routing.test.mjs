@@ -1,9 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { emptyDoc, getScope, addVariable, addModule } from "../../src/vari_ai/app/static/doc.mjs";
+import {
+  emptyDoc, getScope, addVariable, addModule, groupModulesIntoSubgraph,
+} from "../../src/vari_ai/app/static/doc.mjs";
 import { layoutScope } from "../../src/vari_ai/app/static/layout.mjs";
 import {
+  PORT_RADIUS,
+  arrowForRoute,
   graphSignature,
   orderedPorts,
   planEdgeRoutes,
@@ -231,5 +235,171 @@ test("multi-column long edges take bounded channel routes that avoid marks", () 
   for (const route of routes) {
     assertEndpoints(route, nodes);
     assert.deepEqual(routeViolations(route, layout, textBoxes), [], `${route.variable.name}->${route.module.name}`);
+  }
+});
+
+function samplePolygon(points, step) {
+  const samples = [];
+  for (let index = 0; index < points.length; index += 1) {
+    const a = points[index];
+    const b = points[(index + 1) % points.length];
+    const length = Math.hypot(b.x - a.x, b.y - a.y);
+    const steps = Math.max(1, Math.ceil(length / step));
+    for (let k = 0; k < steps; k += 1) {
+      const t = k / steps;
+      samples.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+    }
+  }
+  return samples;
+}
+
+function finalTangent(segments) {
+  for (let index = segments.length - 1; index >= 0; index -= 1) {
+    const segment = segments[index];
+    const from = segment.type === "cubic" ? segment.p2 : segment.p0;
+    const to = segment.type === "cubic" ? segment.p3 : segment.p1;
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const length = Math.hypot(dx, dy);
+    if (length > 1e-9) {
+      return { x: dx / length, y: dy / length };
+    }
+  }
+  return { x: 1, y: 0 };
+}
+
+test("input edges carry a themed arrow outside the input port, output edges carry none", () => {
+  const { layout, nodes, routes } = planFor(EXAMPLE);
+  assert.equal(routes.length, 6);
+  const inputRoutes = routes.filter((route) => route.fromVariable === true);
+  const outputRoutes = routes.filter((route) => route.fromVariable === false);
+  assert.equal(inputRoutes.length, 4);
+  assert.equal(outputRoutes.length, 2);
+  for (const route of outputRoutes) {
+    assert.equal(arrowForRoute(route), null, "output edges carry no arrow");
+  }
+  for (const route of inputRoutes) {
+    const beforeSegments = JSON.stringify(route.segments);
+    const beforePort = JSON.stringify(route.port);
+    const arrow = arrowForRoute(route);
+    assert.ok(arrow, `${route.module.name}:${route.variable.name} needs an arrow`);
+    assert.ok(Array.isArray(arrow.points) && arrow.points.length >= 3);
+    assert.equal(arrowForRoute(null), null);
+    assert.equal(arrowForRoute({ ...route, fromVariable: false }), null);
+
+    const distances = samplePolygon(arrow.points, 0.5)
+      .map((point) => Math.hypot(point.x - route.port.x, point.y - route.port.y));
+    const nearest = Math.min(...distances);
+    const farthest = Math.max(...distances);
+    assert.ok(nearest >= PORT_RADIUS + 1 - 1e-6, `arrow point inside port: ${nearest}`);
+    assert.ok(Math.abs(nearest - 8) <= 0.5, `arrow tip distance ${nearest}`);
+    assert.ok(farthest <= 20, `arrow too far from port: ${farthest}`);
+    assert.equal(JSON.stringify(route.segments), beforeSegments, "arrowForRoute never mutates segments");
+    assert.equal(JSON.stringify(route.port), beforePort, "arrowForRoute never mutates the port");
+    assertEndpoints(route, nodes);
+  }
+});
+
+test("arrow tips follow the final tangent on curves, loops and long routes", () => {
+  for (const doc of [EXAMPLE, joinDoc(["x", "scaled", "scaled"]), chainWithHub()]) {
+    const { routes } = planFor(doc);
+    const inputRoutes = routes.filter((route) => route.fromVariable === true);
+    assert.ok(inputRoutes.length > 0);
+    for (const route of inputRoutes) {
+      const arrow = arrowForRoute(route);
+      assert.ok(arrow);
+      const tangent = finalTangent(route.segments);
+      const expectedTip = {
+        x: route.port.x - tangent.x * 8,
+        y: route.port.y - tangent.y * 8,
+      };
+      assert.ok(
+        Math.hypot(arrow.tip.x - expectedTip.x, arrow.tip.y - expectedTip.y) <= 0.5,
+        `${route.module.name}:${route.variable.name} tip off the tangent`,
+      );
+      const centroid = arrow.points.reduce(
+        (sum, point) => ({ x: sum.x + point.x / arrow.points.length, y: sum.y + point.y / arrow.points.length }),
+        { x: 0, y: 0 },
+      );
+      const axis = { x: arrow.tip.x - centroid.x, y: arrow.tip.y - centroid.y };
+      const axisLength = Math.hypot(axis.x, axis.y);
+      const dot = (axis.x / axisLength) * tangent.x + (axis.y / axisLength) * tangent.y;
+      assert.ok(dot > 0.9, `${route.module.name}:${route.variable.name} arrow axis dot ${dot}`);
+      for (const point of arrow.points) {
+        const distance = Math.hypot(point.x - route.port.x, point.y - route.port.y);
+        assert.ok(distance >= PORT_RADIUS + 1 - 1e-6, `arrow point at ${distance} overlaps the port`);
+      }
+    }
+  }
+});
+
+test("subgraph boundary edges bind derived ports and carry input arrows", () => {
+  const grouped = groupModulesIntoSubgraph(EXAMPLE, [], ["scale", "join"], "subgraph");
+  const layout = layoutScope(grouped, []);
+  const nodes = getScope(grouped, []);
+  const textBoxes = textBoxesFor(layout);
+  const routes = planEdgeRoutes(layout, nodes, textBoxes);
+  assert.equal(routes.length, 3);
+  const subgraph = layout.modules.find((module) => module.name === "subgraph");
+  const inputRoutes = routes.filter((route) => route.fromVariable === true);
+  const outputRoutes = routes.filter((route) => route.fromVariable === false);
+  assert.equal(inputRoutes.length, 2);
+  assert.equal(outputRoutes.length, 1);
+
+  for (const route of inputRoutes) {
+    const index = subgraph.inputs.indexOf(route.variable.name);
+    assert.ok(index >= 0, `${route.variable.name} is a derived input`);
+    assert.equal(route.side, "inputs");
+    assert.equal(route.index, index);
+    assert.equal(route.total, 2);
+    assert.equal(route.port.x, subgraph.x);
+    assert.equal(route.port.y, portY(subgraph, index, 2));
+    const arrow = arrowForRoute(route);
+    assert.ok(arrow);
+  }
+  const out = outputRoutes[0];
+  assert.equal(arrowForRoute(out), null);
+  assert.equal(out.variable.name, "y");
+  assert.equal(out.side, "outputs");
+  assert.equal(out.index, 0);
+  assert.equal(out.total, 1);
+  assert.equal(out.port.x, subgraph.x + subgraph.w);
+  assert.equal(out.port.y, portY(subgraph, 0, 1));
+
+  for (const route of routes) {
+    const declared = route.side === "inputs" ? subgraph.inputs : subgraph.outputs;
+    assert.equal(route.total, declared.length);
+    assert.equal(route.index, declared.indexOf(route.variable.name));
+    assert.equal(route.port.x, route.side === "inputs" ? subgraph.x : subgraph.x + subgraph.w);
+    assert.equal(route.port.y, portY(subgraph, route.index, declared.length));
+    const points = sampleRoute(route.segments, 2);
+    const from = points[0];
+    const to = points[points.length - 1];
+    const center = { x: route.variable.x + VARIABLE_RADIUS, y: route.variable.y + VARIABLE_RADIUS };
+    const portDistance = (point) => Math.hypot(point.x - route.port.x, point.y - route.port.y);
+    const rimError = (point) => Math.abs(Math.hypot(point.x - center.x, point.y - center.y) - VARIABLE_RADIUS);
+    const fromIsPort = portDistance(from) <= 0.15;
+    const toIsPort = portDistance(to) <= 0.15;
+    assert.notEqual(fromIsPort, toIsPort, `${route.variable.name}->${route.module.name} must end on a port`);
+    assert.ok(rimError(fromIsPort ? to : from) <= 0.15, "other end must meet the variable rim");
+    assert.deepEqual(
+      routeViolations(route, layout, textBoxes),
+      [],
+      `${route.variable.name}->${route.module.name}`,
+    );
+    // Other derived boundary ports stay clear of every wire too.
+    for (const point of sampleRoute(route.segments, 1.5)) {
+      for (const kind of ["inputs", "outputs"]) {
+        subgraph[kind].forEach((name, index) => {
+          if (route.module.name === "subgraph" && route.side === kind && route.index === index) {
+            return;
+          }
+          const px = kind === "inputs" ? subgraph.x : subgraph.x + subgraph.w;
+          const py = portY(subgraph, index, subgraph[kind].length);
+          const distance = Math.hypot(point.x - px, point.y - py);
+          assert.ok(distance >= PORT_RADIUS - 0.01, `wire ${route.variable.name} grazes derived ${kind}:${name}`);
+        });
+      }
+    }
   }
 });
