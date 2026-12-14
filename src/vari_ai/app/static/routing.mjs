@@ -2,47 +2,61 @@
  * Pure geometry and routing for the VariAI editor graph.
  *
  * `planEdgeRoutes(layout, nodes, textBoxes)` turns a laid-out scope into SVG
- * path segments: short connections get gentle curves, long or blocked
- * connections use bounded-cost orthogonal channels that avoid labels, boxes,
- * circles and ports. Exact segment tests keep long channel routes cheap; only
- * short curves are sampled. `orderedPorts` and `graphSignature` describe the
- * drawn state so the shell can skip repaints that only move the selection.
- * `arrowForRoute` derives the small direction arrow drawn just outside an
- * input port; subgraph edges bind to the read-only boundary ports that
- * `layoutScope` derives on the layout entry.
- * Nothing here touches the DOM, so `node --test` can check the behaviour.
+ * path segments. Every edge keeps a horizontal 24px lead at both ends: at the
+ * module port and at the variable chip edge facing it. Local links are one
+ * straight horizontal line or one gentle S curve (horizontal tangents, x
+ * monotonic); blocked or multi-column links use a bounded orthogonal channel
+ * route over a free vertical band and the top/bottom bus. `portY` is the one
+ * source of truth for port geometry. `arrowForRoute` derives the open chevron
+ * drawn 4px outside an input port, on its horizontal lead. Subgraph edges bind
+ * to the read-only boundary ports that `layoutScope` derives on the layout
+ * entry. Nothing here touches the DOM, so `node --test` can check it.
  */
 
-export const VARIABLE_RADIUS = 12;
-export const PORT_RADIUS = 6;
+export const PORT_RADIUS = 5;
 export const PORT_ADD_RADIUS = 7;
+export const PORT_APPROACH = 24;
+export const ARROW_GAP = 4;
+export const ARROW_SPAN = 6;
+export const ARROW_HALF = 3.4;
 
 const ROUTE_MARGIN = 2;
 const ROUTE_STEP = 1.5;
 const ROUTE_CORNER = 10;
-// Curves longer than this are never sampled: they take a channel route instead.
-const CURVE_SCAN_LIMIT = 900;
-const CHANNEL_GAP = 8;
 const CHANNEL_MARGIN = 3;
+const BUS_CLEARANCE = 14;
+const BAND_EDGE_INSET = 0.5;
+// A channel is moved far enough from an anchor that the rounded corner still
+// leaves the full PORT_APPROACH lead intact.
+const LEAD = PORT_APPROACH + ROUTE_CORNER;
+const CURVE_SCAN_LIMIT = 900;
+const PORT_INSET = 16;
 
 // --- port geometry --------------------------------------------------------
 
-/** Center of the 24px square a variable circle is drawn in. */
+/** Center of the variable chip: used for wire drags and framing, not routing. */
 export function variableCenter(variable) {
-  return { x: variable.x + VARIABLE_RADIUS, y: variable.y + VARIABLE_RADIUS };
+  return { x: variable.x + variable.w / 2, y: variable.y + variable.h / 2 };
 }
 
 /** Vertical center of port `index` out of `total` on a module edge. */
 export function portY(box, index, total) {
-  if (total <= 0) {
+  if (total <= 1) {
     return box.y + box.h / 2;
   }
-  return box.y + (box.h * (index + 1)) / (total + 1);
+  const span = Math.max(0, box.h - 2 * PORT_INSET);
+  return box.y + PORT_INSET + (span * index) / (total - 1);
 }
 
-/** The "+" hotspot sits at the side center when empty, below the ports otherwise. */
+/**
+ * The "+" hotspot: centred on an empty side, and just below the box when
+ * ports already exist so it never covers a real port's hit area.
+ */
 export function appendY(box, portCount) {
-  return portCount === 0 ? box.y + box.h / 2 : portY(box, portCount, portCount);
+  if (portCount === 0) {
+    return box.y + box.h / 2;
+  }
+  return box.y + box.h + 10;
 }
 
 /**
@@ -69,26 +83,31 @@ function declaredPorts(module, nodes, side) {
 }
 
 /**
- * Arrow polygon for an input edge, or null for an output edge.
+ * Open chevron for an input edge, or null for an output edge.
  *
- * The arrow points along the final tangent of the route and stops 8px before
- * the port center (the port circle radius is 6, so every arrow point stays at
- * least 7px from the center). The route itself is never modified: segments
- * still end at the port center, so endpoints and port hit tests do not move.
+ * The arrow sits on the final horizontal lead: its tip is 9px before the port
+ * center (4px outside the 5px port circle), its wings span back to 15px and
+ * half-way open by 3.4px. The route itself is never modified, so endpoints and
+ * port hit tests do not move.
  */
 export function arrowForRoute(route) {
   if (!route || route.fromVariable !== true || !route.port) {
     return null;
   }
   const tangent = finalTangent(route.segments);
-  const port = route.port;
-  const tip = { x: port.x - tangent.x * 8, y: port.y - tangent.y * 8 };
-  const base = { x: port.x - tangent.x * 18, y: port.y - tangent.y * 18 };
   const normal = { x: -tangent.y, y: tangent.x };
-  const left = { x: base.x + normal.x * 4, y: base.y + normal.y * 4 };
-  const right = { x: base.x - normal.x * 4, y: base.y - normal.y * 4 };
-  const notch = { x: port.x - tangent.x * 15, y: port.y - tangent.y * 15 };
-  return { tip, points: [tip, left, notch, right] };
+  const port = route.port;
+  const tip = {
+    x: port.x - tangent.x * (PORT_RADIUS + ARROW_GAP),
+    y: port.y - tangent.y * (PORT_RADIUS + ARROW_GAP),
+  };
+  const wing = {
+    x: port.x - tangent.x * (PORT_RADIUS + ARROW_GAP + ARROW_SPAN),
+    y: port.y - tangent.y * (PORT_RADIUS + ARROW_GAP + ARROW_SPAN),
+  };
+  const left = { x: wing.x + normal.x * ARROW_HALF, y: wing.y + normal.y * ARROW_HALF };
+  const right = { x: wing.x - normal.x * ARROW_HALF, y: wing.y - normal.y * ARROW_HALF };
+  return { tip, points: [left, tip, right] };
 }
 
 /** Unit tangent at the end of a route; degenerate tails fall back to earlier segments. */
@@ -279,19 +298,22 @@ function edgeObstacles(layout, nodes, textBoxes) {
   return {
     texts: textBoxes,
     modules: layout.modules,
-    variables: layout.variables.map((variable) => {
-      const center = variableCenter(variable);
-      return { name: variable.name, x: center.x, y: center.y };
-    }),
+    variables: layout.variables.map((variable) => ({
+      name: variable.name,
+      x: variable.x,
+      y: variable.y,
+      w: variable.w,
+      h: variable.h,
+    })),
     ports,
   };
 }
 
-/** Shared channels for one repaint: obstacle boxes, free vertical gaps, top/bottom bus rows. */
+/** Shared channels for one repaint: free full-height bands and the bus rows. */
 function routeChannels(obstacles) {
   const boxes = obstacleBoxes(obstacles);
   if (boxes.length === 0) {
-    return { boxes, gaps: [], top: 0, bottom: 0 };
+    return { bands: [], top: 0, bottom: 0 };
   }
   let minX = Infinity;
   let maxX = -Infinity;
@@ -303,20 +325,29 @@ function routeChannels(obstacles) {
     minY = Math.min(minY, box.y);
     maxY = Math.max(maxY, box.y + box.h);
   }
-  const gaps = freeGaps(obstacleIntervals(boxes, CHANNEL_MARGIN), minX - 40, maxX + 40);
-  return { boxes, gaps, top: minY - CHANNEL_GAP, bottom: maxY + CHANNEL_GAP };
+  const bands = freeBands(
+    obstacleIntervals(boxes, CHANNEL_MARGIN),
+    minX - 80,
+    maxX + 80,
+  );
+  return {
+    bands,
+    top: minY - BUS_CLEARANCE,
+    bottom: maxY + BUS_CLEARANCE,
+  };
 }
 
-/** Route one edge: short curves first, channel routes for long or blocked wires. */
+/** Route one edge: straight or soft S first, then bounded channel routes. */
 function routeForEdge(spec, obstacles, channels) {
-  const center = variableCenter(spec.variable);
-  const port = spec.port;
-  const dx = port.x - center.x;
-  const far = Math.hypot(port.x - center.x, port.y - center.y) > CURVE_SCAN_LIMIT;
+  const { variable, port, fromVariable } = spec;
+  const anchor = chipAnchor(variable, port);
+  // Path direction: variable -> module for inputs, module -> variable for outputs.
+  const start = fromVariable ? anchor : port;
+  const end = fromVariable ? port : anchor;
   const blockers = {
     texts: obstacles.texts,
     modules: obstacles.modules.filter((module) => module.name !== spec.module.name),
-    variables: obstacles.variables.filter((variable) => variable.name !== spec.variable.name),
+    variables: obstacles.variables.filter((candidate) => candidate.name !== spec.variable.name),
     ports: obstacles.ports.filter((candidate) => !(
       candidate.module === spec.module.name
       && candidate.kind === spec.side
@@ -324,273 +355,187 @@ function routeForEdge(spec, obstacles, channels) {
       && !candidate.append
     )),
   };
-  const clean = (candidate) => {
-    if (candidate.exact) {
-      return !orthoBlocked(candidate.segments, blockers);
+  const cleanCurve = (segments) => routeLength(segments) <= CURVE_SCAN_LIMIT
+    && !routeBlocked(segments, blockers);
+
+  // 1. Horizontal straight line, or one gentle S with horizontal tangents.
+  const dx = end.x - start.x;
+  const smooth = [];
+  if (Math.abs(end.y - start.y) < 0.6 && dx >= PORT_APPROACH - 1e-6) {
+    smooth.push([lineSeg(start, end)]);
+  } else if (dx >= 2 * PORT_APPROACH) {
+    smooth.push(smoothRoute(start, end));
+  }
+  for (const segments of smooth) {
+    if (cleanCurve(segments)) {
+      return segments;
     }
-    if (routeLength(candidate.segments) > CURVE_SCAN_LIMIT) {
-      return false;
+  }
+
+  // 2. Bounded orthogonal routes: one shared free vertical band (a Z), or the
+  //    top/bottom bus through two free bands. Cost does not depend on length.
+  const candidates = busCandidates(spec, start, end, fromVariable, channels);
+  let best = null;
+  for (const candidate of candidates) {
+    if (!orthoBlocked(candidate, blockers)) {
+      if (best === null || routeLength(candidate) < routeLength(best) - 1e-6) {
+        best = candidate;
+      }
     }
-    return !routeBlocked(candidate.segments, blockers);
+  }
+  if (best !== null) {
+    return best;
+  }
+
+  // 3. A long, unblocked soft S (only reached when every channel failed).
+  for (const segments of smooth) {
+    if (!routeBlocked(segments, blockers)) {
+      return segments;
+    }
+  }
+  // 4. Last resort: the shortest channel route, or a direct segment.
+  if (candidates.length > 0) {
+    return candidates
+      .slice()
+      .sort((left, right) => routeLength(left) - routeLength(right))[0];
+  }
+  return [lineSeg(start, end)];
+}
+
+/**
+ * Candidate orthogonal routes for a blocked/back edge. Both leads are vertical
+ * channel moves hidden behind a rounded corner; `LEAD` keeps the visible
+ * horizontal tail at least PORT_APPROACH long.
+ */
+function busCandidates(spec, start, end, fromVariable, channels) {
+  if (channels.bands.length === 0) {
+    return [];
+  }
+  const forward = end.x >= start.x;
+  // Input edges enter their port from the left; output edges leave their port
+  // to the right; chip leads leave/arrive on the chip side facing the port.
+  const startLead = fromVariable ? (forward ? 1 : -1) : 1;
+  const endLead = fromVariable ? 1 : (forward ? 1 : -1);
+  const sourceXs = pickChannelXs(channels.bands, start.x, startLead, 3);
+  const targetXs = pickChannelXs(channels.bands, end.x, -endLead, 3);
+  const candidates = [];
+  const seen = new Set();
+  const add = (segments) => {
+    const key = segments.map((segment) => `${segment.type}:${round(segment.p0.x)},${round(segment.p0.y)}>${round(segment.p1.x ?? segment.p3.x)},${round(segment.p1.y ?? segment.p3.y)}`).join("|");
+    if (seen.has(key)) {
+      return;
+    }
+    seen.add(key);
+    candidates.push(segments);
   };
 
-  // 1. Direct curve: horizontal at the port, meeting the variable rim facing it.
-  let direct = null;
-  if (spec.fromVariable && dx > 24) {
-    const rim = pointOnCircle(center, port, VARIABLE_RADIUS);
-    const span = controlSpan(port.x - rim.x);
-    direct = [cubicSeg(rim, { x: rim.x + span, y: rim.y }, { x: port.x - span, y: port.y }, port)];
-  } else if (!spec.fromVariable && dx < -24) {
-    const rim = pointOnCircle(center, port, VARIABLE_RADIUS);
-    const span = controlSpan(rim.x - port.x);
-    direct = [cubicSeg(port, { x: port.x + span, y: port.y }, { x: rim.x - span, y: rim.y }, rim)];
-  }
-
-  // 2. Loops around the left/right rim for ports beside the variable column.
-  const ownTexts = obstacles.texts.filter((text) => text.owner === spec.variable.name);
-  const left = leftLoopRoute(spec, center, port, ownTexts);
-  const right = rightLoopRoute(spec, center, port);
-
-  // 3. A long name reaching far left of the circle gets a squared loop around
-  // the label rather than a curve that cuts across it.
-  const ownLeft = Math.min(...ownTexts.map((text) => text.x), center.x - VARIABLE_RADIUS);
-  let wide = null;
-  if (ownLeft < center.x - VARIABLE_RADIUS - 12) {
-    const rim = { x: center.x - VARIABLE_RADIUS, y: center.y };
-    const channel = ownLeft - 10;
-    wide = orthoRoute([
-      rim,
-      { x: channel, y: rim.y },
-      { x: channel, y: port.y },
-      port,
-    ]);
-  }
-
-  // 4. Back edge: a writer's output reaching a variable to its left exits right,
-  // climbs in a clear channel and comes back to the variable's right rim.
-  const back = [];
-  if (!spec.fromVariable && dx > 24) {
-    const rim = { x: center.x + VARIABLE_RADIUS, y: center.y };
-    for (const gap of [18, 34, 50, 66]) {
-      const channel = port.x + gap;
-      if (channel <= rim.x + 8) {
+  // Z route: both leads meet one free vertical band. Not used when there is
+  // no vertical travel to make (a same-y back edge must loop around).
+  if (Math.abs(end.y - start.y) > 0.6) {
+    for (const xSrc of sourceXs) {
+      const fitsTarget = endLead === 1
+        ? xSrc <= end.x - LEAD + 1e-6
+        : xSrc >= end.x + LEAD - 1e-6;
+      if (!fitsTarget) {
         continue;
       }
-      back.push(orthoRoute([
-        port,
-        { x: channel, y: port.y },
-        { x: channel, y: center.y },
-        rim,
+      add(orthoRoute([
+        start,
+        { x: xSrc, y: start.y },
+        { x: xSrc, y: end.y },
+        end,
       ]));
     }
   }
 
-  // 5. Orthogonal detours over/under the marks blocking a variable above/below
-  // its input port, then a free channel beside the target.
-  const detours = detourRoutes(spec, center, port, channels);
-  let approach = null;
-  if (spec.fromVariable && dx > 24) {
-    const rim = { x: center.x + VARIABLE_RADIUS, y: center.y };
-    const channel = port.x - 14;
-    if (channel > rim.x + 10) {
-      approach = orthoRoute([
-        rim,
-        { x: channel, y: center.y },
-        { x: channel, y: port.y },
-        port,
-      ]);
-    }
-  }
-
-  // 6. Bounded channel routes along a free bus row above/below the content.
-  const bus = busRoutes(spec, center, port, channels).map((segments) => ({ segments, exact: true }));
-
-  const curves = [];
-  if (direct) {
-    curves.push({ segments: direct, exact: false });
-  }
-  curves.push({ segments: left, exact: false });
-  if (wide) {
-    curves.push({ segments: wide, exact: true });
-  }
-  curves.push({ segments: right, exact: false });
-  for (const route of back) {
-    curves.push({ segments: route, exact: true });
-  }
-  for (const route of detours) {
-    curves.push({ segments: route, exact: true });
-  }
-  if (approach) {
-    curves.push({ segments: approach, exact: true });
-  }
-
-  // Far edges try the bus first; everything else keeps the local preference.
-  const ordered = far ? [...bus, ...curves] : [...curves, ...bus];
-  for (const candidate of ordered) {
-    if (clean(candidate)) {
-      return candidate.segments;
-    }
-  }
-  // Only when every checked candidate collides: prefer a bounded orthogonal
-  // route over an unchecked long curve.
-  const fallback = ordered.find((candidate) => candidate.exact) ?? ordered[0];
-  return fallback ? fallback.segments : [lineSeg(pointOnCircle(center, port, VARIABLE_RADIUS), port)];
-}
-
-/**
- * Channel routes along a free horizontal bus row and globally free vertical
- * channels: the cost is independent of wire length because the straight
- * segments are tested exactly instead of sampled.
- */
-function busRoutes(spec, center, port, channels) {
-  const gaps = channels.gaps;
-  if (gaps.length === 0) {
-    return [];
-  }
-  const buses = [channels.top, channels.bottom];
-  const routes = [];
-  if (spec.fromVariable) {
-    const direction = port.x >= center.x ? 1 : -1;
-    const rim = { x: center.x + direction * VARIABLE_RADIUS, y: center.y };
-    const sourceGaps = gaps
-      .filter((gap) => (direction > 0 ? gap > rim.x + 6 : gap < rim.x - 6))
-      .sort((a, b) => Math.abs(a - rim.x) - Math.abs(b - rim.x))
-      .slice(0, 2);
-    const targetGaps = gaps
-      .filter((gap) => gap < port.x - 6)
-      .sort((a, b) => b - a)
-      .slice(0, 2);
-    for (const source of sourceGaps) {
-      for (const target of targetGaps) {
-        if (source === target) {
-          routes.push(orthoRoute([
-            rim,
-            { x: source, y: rim.y },
-            { x: source, y: port.y },
-            port,
-          ]));
+  for (const xSrc of sourceXs) {
+    for (const xTgt of targetXs) {
+      for (const busY of [channels.top, channels.bottom]) {
+        if (Math.abs(xSrc - xTgt) < 0.01) {
+          // A U-turn at the bus would fold onto itself; use the Z form.
+          if (Math.abs(end.y - start.y) > 0.6) {
+            add(orthoRoute([
+              start,
+              { x: xSrc, y: start.y },
+              { x: xSrc, y: end.y },
+              end,
+            ]));
+          }
           continue;
         }
-        for (const busY of buses) {
-          routes.push(orthoRoute([
-            rim,
-            { x: source, y: rim.y },
-            { x: source, y: busY },
-            { x: target, y: busY },
-            { x: target, y: port.y },
-            port,
-          ]));
-        }
-      }
-    }
-  } else {
-    const rim = { x: center.x - VARIABLE_RADIUS, y: center.y };
-    const sourceGaps = gaps.filter((gap) => gap > port.x + 6).sort((a, b) => a - b).slice(0, 2);
-    const targetGaps = gaps.filter((gap) => gap < rim.x - 6).sort((a, b) => b - a).slice(0, 2);
-    for (const source of sourceGaps) {
-      for (const target of targetGaps) {
-        if (source === target) {
-          routes.push(orthoRoute([
-            port,
-            { x: source, y: port.y },
-            { x: source, y: rim.y },
-            rim,
-          ]));
-          continue;
-        }
-        for (const busY of buses) {
-          routes.push(orthoRoute([
-            port,
-            { x: source, y: port.y },
-            { x: source, y: busY },
-            { x: target, y: busY },
-            { x: target, y: rim.y },
-            rim,
-          ]));
-        }
+        add(orthoRoute([
+          start,
+          { x: xSrc, y: start.y },
+          { x: xSrc, y: busY },
+          { x: xTgt, y: busY },
+          { x: xTgt, y: end.y },
+          end,
+        ]));
       }
     }
   }
-  return routes.sort((left, right) => routeLength(left) - routeLength(right));
+  return candidates;
 }
 
-/**
- * Cubic that leaves the variable's left rim and enters an input port from the
- * left. A long name can reach past the circle, so the loop widens until it
- * clears the variable's own labels.
- */
-function leftLoopRoute(spec, center, port, ownTexts) {
-  const rim = { x: center.x - VARIABLE_RADIUS, y: center.y };
-  let reach = spec.fromVariable ? 28 : 36;
-  for (const text of ownTexts) {
-    reach = Math.max(reach, (rim.x - (text.x - 8)) / 0.75);
-  }
-  if (spec.fromVariable) {
-    return [cubicSeg(rim, { x: rim.x - reach, y: rim.y }, { x: port.x - reach, y: port.y }, port)];
-  }
-  return [cubicSeg(port, { x: port.x + reach, y: port.y }, { x: rim.x - reach, y: rim.y }, rim)];
-}
-
-/** Cubic that leaves the variable's right rim; used when the left side is blocked. */
-function rightLoopRoute(spec, center, port) {
-  const rim = { x: center.x + VARIABLE_RADIUS, y: center.y };
-  const reach = spec.fromVariable ? 28 : 36;
-  if (spec.fromVariable) {
-    return [cubicSeg(rim, { x: rim.x + reach, y: rim.y }, { x: port.x - reach, y: port.y }, port)];
-  }
-  return [cubicSeg(port, { x: port.x + reach, y: port.y }, { x: rim.x + reach, y: rim.y }, rim)];
-}
-
-/**
- * Detour candidates for a variable well above or below its input port: leave
- * the rim to the right, climb in a free vertical gap between marks, run across
- * above (or below) the blocking marks, then drop beside the target module into
- * the port. Every gap midpoint is tried; the collision check decides.
- */
-function detourRoutes(spec, center, port, channels) {
-  if (!spec.fromVariable || port.x - center.x <= 24) {
-    return [];
-  }
-  const below = center.y > port.y + 40;
-  const above = center.y < port.y - 40;
-  if (!below && !above) {
-    return [];
-  }
-  const rim = { x: center.x + VARIABLE_RADIUS, y: center.y };
-  const approach = port.x - 14;
-  if (approach <= rim.x + 16) {
-    return [];
-  }
-  const boxes = channels.boxes;
-  const gaps = channels.gaps.filter((gap) => gap > rim.x + 8 && gap < approach - 6);
-  const routes = [];
-  for (const x1 of gaps) {
-    const crossing = boxes.filter((box) => box.x < approach + 2 && box.x + box.w > x1 - 2);
-    if (crossing.length === 0) {
+/** Nearest usable x positions inside free vertical bands on one side of `origin`. */
+function pickChannelXs(bands, origin, direction, limit) {
+  const wanted = origin + direction * LEAD;
+  const picks = [];
+  for (const [low, high] of bands) {
+    const start = low + BAND_EDGE_INSET;
+    const finish = high - BAND_EDGE_INSET;
+    if (finish <= start) {
       continue;
     }
-    const channel = below
-      ? Math.min(...crossing.map((box) => box.y)) - CHANNEL_GAP
-      : Math.max(...crossing.map((box) => box.y + box.h)) + CHANNEL_GAP;
-    if (below && channel >= Math.min(center.y, port.y) - CHANNEL_GAP) {
-      continue;
+    if (direction > 0) {
+      if (finish < wanted) {
+        continue;
+      }
+      picks.push(Math.max(start, wanted));
+    } else {
+      if (start > wanted) {
+        continue;
+      }
+      picks.push(Math.min(finish, wanted));
     }
-    if (above && channel <= Math.max(center.y, port.y) + CHANNEL_GAP) {
-      continue;
-    }
-    routes.push(orthoRoute([
-      rim,
-      { x: x1, y: center.y },
-      { x: x1, y: channel },
-      { x: approach, y: channel },
-      { x: approach, y: port.y },
-      port,
-    ]));
   }
-  return routes;
+  picks.sort((left, right) => Math.abs(left - origin) - Math.abs(right - origin) || left - right);
+  const unique = [];
+  for (const value of picks) {
+    if (unique.every((existing) => Math.abs(existing - value) > 0.01)) {
+      unique.push(value);
+    }
+  }
+  return unique.slice(0, limit);
 }
 
-// --- obstacle geometry ----------------------------------------------------
+/** One gentle S between two anchors, both with horizontal 24px leads. */
+function smoothRoute(start, end) {
+  const x1 = start.x + PORT_APPROACH;
+  const x2 = end.x - PORT_APPROACH;
+  const mid = (x1 + x2) / 2;
+  return [
+    lineSeg(start, { x: x1, y: start.y }),
+    cubicSeg(
+      { x: x1, y: start.y },
+      { x: mid, y: start.y },
+      { x: mid, y: end.y },
+      { x: x2, y: end.y },
+    ),
+    lineSeg({ x: x2, y: end.y }, end),
+  ];
+}
+
+/** The chip edge midpoint facing the port: right edge normally, left when the port is left. */
+function chipAnchor(variable, port) {
+  const right = port.x >= variable.x + variable.w / 2;
+  return {
+    x: right ? variable.x + variable.w : variable.x,
+    y: variable.y + variable.h / 2,
+  };
+}
+
+// --- channels -------------------------------------------------------------
 
 /** Axis-aligned boxes for every mark a route should keep clear of. */
 function obstacleBoxes(obstacles) {
@@ -602,12 +547,7 @@ function obstacleBoxes(obstacles) {
     boxes.push({ x: module.x, y: module.y, w: module.w, h: module.h });
   }
   for (const variable of obstacles.variables) {
-    boxes.push({
-      x: variable.x - VARIABLE_RADIUS,
-      y: variable.y - VARIABLE_RADIUS,
-      w: 2 * VARIABLE_RADIUS,
-      h: 2 * VARIABLE_RADIUS,
-    });
+    boxes.push({ x: variable.x, y: variable.y, w: variable.w, h: variable.h });
   }
   for (const port of obstacles.ports) {
     boxes.push({ x: port.x - port.r, y: port.y - port.r, w: 2 * port.r, h: 2 * port.r });
@@ -632,20 +572,26 @@ function obstacleIntervals(boxes, margin) {
   return merged;
 }
 
-/** Midpoints of gaps at least 16px wide inside [min, max]. */
-function freeGaps(intervals, min, max) {
-  const gaps = [];
+/** Gaps between merged obstacle intervals within [min, max]. */
+function freeBands(intervals, min, max) {
+  const bands = [];
   let cursor = min;
   for (const [start, end] of intervals) {
-    if (start > cursor + 16) {
-      gaps.push((cursor + start) / 2);
+    if (start > cursor) {
+      const high = Math.min(start, max);
+      if (high - cursor > 0.01) {
+        bands.push([cursor, high]);
+      }
     }
     cursor = Math.max(cursor, end);
+    if (cursor >= max) {
+      break;
+    }
   }
-  if (max > cursor + 16) {
-    gaps.push((cursor + max) / 2);
+  if (max > cursor + 0.01) {
+    bands.push([cursor, max]);
   }
-  return gaps;
+  return bands;
 }
 
 // --- route shapes ---------------------------------------------------------
@@ -658,6 +604,16 @@ function orthoRoute(points, radius = ROUTE_CORNER) {
     const point = points[index];
     if (Math.abs(point.x - previous.x) < 0.01 && Math.abs(point.y - previous.y) < 0.01) {
       continue;
+    }
+    // Drop a collinear midpoint so a straight run stays one segment.
+    if (clean.length >= 2) {
+      const before = clean[clean.length - 2];
+      const sameX = Math.abs(before.x - previous.x) < 0.01 && Math.abs(previous.x - point.x) < 0.01;
+      const sameY = Math.abs(before.y - previous.y) < 0.01 && Math.abs(previous.y - point.y) < 0.01;
+      if (sameX || sameY) {
+        clean[clean.length - 1] = point;
+        continue;
+      }
     }
     clean.push(point);
   }
@@ -794,10 +750,9 @@ function narrowBlockers(segments, blockers) {
   const modules = blockers.modules.filter((module) => module.x < box.right
     && module.x + module.w > box.left && module.y < box.bottom
     && module.y + module.h > box.top);
-  const variableReach = VARIABLE_RADIUS + ROUTE_MARGIN;
-  const variables = blockers.variables.filter((variable) => variable.x + variableReach > box.left
-    && variable.x - variableReach < box.right && variable.y + variableReach > box.top
-    && variable.y - variableReach < box.bottom);
+  const variables = blockers.variables.filter((variable) => variable.x < box.right
+    && variable.x + variable.w > box.left && variable.y < box.bottom
+    && variable.y + variable.h > box.top);
   const ports = blockers.ports.filter((port) => {
     const reach = port.r + ROUTE_MARGIN;
     return port.x + reach > box.left && port.x - reach < box.right
@@ -825,7 +780,8 @@ function pointBlocked(x, y, near) {
     }
   }
   for (const variable of near.variables) {
-    if (Math.hypot(x - variable.x, y - variable.y) < VARIABLE_RADIUS + ROUTE_MARGIN) {
+    if (x > variable.x - ROUTE_MARGIN && x < variable.x + variable.w + ROUTE_MARGIN
+      && y > variable.y - ROUTE_MARGIN && y < variable.y + variable.h + ROUTE_MARGIN) {
       return true;
     }
   }
@@ -971,7 +927,12 @@ function orthoBlocked(segments, blockers) {
       }
     }
     for (const variable of near.variables) {
-      if (segmentHitsCircle(a, b, variable, VARIABLE_RADIUS + ROUTE_MARGIN)) {
+      if (segmentHitsRect(a, b, {
+        left: variable.x - ROUTE_MARGIN,
+        top: variable.y - ROUTE_MARGIN,
+        right: variable.x + variable.w + ROUTE_MARGIN,
+        bottom: variable.y + variable.h + ROUTE_MARGIN,
+      })) {
         return true;
       }
     }
@@ -985,19 +946,6 @@ function orthoBlocked(segments, blockers) {
 }
 
 // --- small helpers --------------------------------------------------------
-
-function pointOnCircle(center, toward, radius) {
-  const dx = toward.x - center.x;
-  const dy = toward.y - center.y;
-  const length = Math.hypot(dx, dy);
-  if (length === 0) {
-    return { x: center.x, y: center.y };
-  }
-  return {
-    x: center.x + (dx / length) * radius,
-    y: center.y + (dy / length) * radius,
-  };
-}
 
 function takePort(seen, name) {
   const index = seen.get(name) ?? 0;
@@ -1021,11 +969,6 @@ function quadToCubic(p0, control, p1) {
     { x: p1.x + (2 / 3) * (control.x - p1.x), y: p1.y + (2 / 3) * (control.y - p1.y) },
     p1,
   );
-}
-
-/** How far a port's horizontal tangent reaches toward its source. */
-function controlSpan(distance) {
-  return Math.max(14, Math.min(36, Math.abs(distance) * 0.38));
 }
 
 function round(value) {

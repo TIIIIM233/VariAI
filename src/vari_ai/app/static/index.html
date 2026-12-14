@@ -29,7 +29,7 @@
       <button id="remove-node" type="button" disabled><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.4 4.6h9.2M6.3 4.6V3.1h3.4v1.5M4.8 4.6l.55 8.3h5.3l.55-8.3M6.8 7.1v3.5M9.2 7.1v3.5"></path></svg>删除节点</button>
       <span class="toolbar-divider" aria-hidden="true"></span>
       <label class="toolbar-toggle" title="把声明与推导的差当方程交给 z3 求解">
-        <input id="solve-toggle" type="checkbox" disabled>
+        <span class="switch"><input id="solve-toggle" type="checkbox" disabled><span class="switch-knob" aria-hidden="true"></span></span>
         <span>解方程</span>
       </label>
     </div>
@@ -46,7 +46,7 @@
         <ul id="errors" class="errors" aria-live="polite"></ul>
       </div>
       <section class="inspector-group" data-group="variables">
-        <h2 class="group-title">变量</h2>
+        <h2 class="group-title"><svg class="group-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="4.6"></circle><circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"></circle></svg><span>变量</span><span class="group-count" id="variable-count"></span></h2>
         <form id="variable-create" class="panel">
           <fieldset>
             <legend class="sr-only">新建变量</legend>
@@ -89,7 +89,7 @@
         </form>
       </section>
       <section class="inspector-group" data-group="nodes">
-        <h2 class="group-title">节点</h2>
+        <h2 class="group-title"><svg class="group-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.8" y="3.8" width="10.4" height="8.4" rx="2.6"></rect><path d="M6 6.6h4"></path></svg><span>节点</span><span class="group-count" id="node-count"></span></h2>
         <button id="op-register-open" class="op-register-open" type="button" aria-haspopup="dialog" aria-controls="op-dialog">
           <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9"></path></svg>注册 Python 算子
         </button>
@@ -116,7 +116,7 @@
         </form>
       </section>
       <section class="inspector-group" data-group="scope">
-        <h2 class="group-title">作用域</h2>
+        <h2 class="group-title"><svg class="group-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.6 13.2 5.3 8 8 2.8 5.3 8 2.6ZM2.8 8 8 10.7 13.2 8M2.8 10.7 8 13.4l5.2-2.7"></path></svg><span>作用域</span></h2>
         <form id="subgraph-form" class="panel">
           <fieldset>
             <legend class="sr-only">子图</legend>

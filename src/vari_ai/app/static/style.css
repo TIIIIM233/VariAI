@@ -1,62 +1,122 @@
-/* The web shell: a fixed viewport with a graph canvas and an inspector beside it. */
+/* VariAI web shell: a quiet light/dark workbench with a graph canvas and inspector. */
 
 :root {
   color-scheme: light dark;
-  font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans SC", sans-serif;
+  font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Noto Sans SC", sans-serif;
   font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 
   --bg: #ffffff;
   --canvas-bg: #f6f7f9;
   --panel-bg: #ffffff;
-  --border: #d5d9df;
-  --text: #1f2328;
-  --muted: #6b7280;
-  --accent: #2563eb;
+  --border: #e7eaf0;
+  --border-soft: #eef0f4;
+  --text: #1b2431;
+  --muted: #6d7888;
+  --faint: #929cac;
+  --placeholder: #9aa4b2;
+  --accent: #2f6feb;
+  --accent-deep: #1d55c7;
+  --accent-soft: #edf4ff;
+  --accent-softer: #f5f9ff;
+  --accent-soft-border: #c9dbfb;
+  --save-bg: #2f6feb;
+  --save-fg: #ffffff;
+  --danger: #b85a50;
+  --edge: #7c8899;
+  --grid: #e1e5ec;
   --node-fill: #ffffff;
-  --node-stroke: #98a2b3;
-  --subgraph-fill: #eef2ff;
-  --subgraph-stroke: #8b93c9;
+  --node-stroke: #dfe4ec;
+  --node-hover: #b7c0cd;
+  --op-bg: #f2f4f8;
+  --op-text: #75808f;
+  --subgraph-fill: #eff3fc;
+  --subgraph-stroke: #b9c6e4;
+  --subgraph-name: #33415c;
+  --subgraph-eyebrow: #6d80a8;
+  --subgraph-port-fill: #eff3fc;
+  --subgraph-port: #7d94c4;
   --variable-fill: #ffffff;
-  --variable-stroke: #4b5563;
-  --edge: #8b93a3;
+  --variable-stroke: #dbe0e8;
+  --variable-dot: #a9b3c0;
+  --variable-shape: #7e8998;
+  --port-fill: #ffffff;
+  --port-stroke: #94a0b0;
+  --control-bg: #f3f5f8;
+  --control-border: #e8ebf0;
+  --control-fg: #1b2431;
+  --input-bg: #fbfcfd;
+  --input-border: #e1e5ec;
+  --button-bg: #ffffff;
+  --button-border: #e1e5ec;
+  --switch-track: #dde3eb;
+  --switch-knob: #ffffff;
+  --ok: #2f9a66;
+  --warning: #9a6700;
   --error-bg: #fdecec;
   --error-border: #d93025;
   --error-text: #8c1d18;
-  --control-bg: #f3f4f6;
-  --control-fg: #1f2328;
-  --ok: #1a7f37;
-  --warning: #9a6700;
-  --grid: #d7dce4;
-  --accent-soft: #eaf1ff;
-  --accent-soft-border: #a9c4f8;
+  --halo-op: 0.17;
+  --card-shadow: drop-shadow(0 1px 1px rgba(16, 24, 40, 0.04)) drop-shadow(0 7px 16px rgba(16, 24, 40, 0.06));
+  --chip-shadow: drop-shadow(0 1px 1px rgba(16, 24, 40, 0.04));
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #15171a;
-    --canvas-bg: #1b1e22;
-    --panel-bg: #1f2328;
-    --border: #343a42;
-    --text: #e6e8eb;
-    --muted: #9aa3af;
-    --accent: #60a5fa;
-    --node-fill: #252a31;
-    --node-stroke: #566070;
-    --subgraph-fill: #232a3d;
-    --subgraph-stroke: #7c86bd;
-    --variable-fill: #252a31;
-    --variable-stroke: #aab2bf;
-    --edge: #6f7a88;
+    --bg: #0c0e11;
+    --canvas-bg: #15181c;
+    --panel-bg: #1b1f24;
+    --border: #2a3038;
+    --border-soft: #242a31;
+    --text: #e9ecf0;
+    --muted: #98a3b2;
+    --faint: #74808f;
+    --placeholder: #6e7a8a;
+    --accent: #6ea8ff;
+    --accent-deep: #9cc4ff;
+    --accent-soft: #1b2b43;
+    --accent-softer: #172233;
+    --accent-soft-border: #2b405f;
+    --save-bg: #64a2ff;
+    --save-fg: #0c1522;
+    --danger: #e08c82;
+    --edge: #8d99aa;
+    --grid: #293039;
+    --node-fill: #20252c;
+    --node-stroke: #343c47;
+    --node-hover: #4c5867;
+    --op-bg: #2a3039;
+    --op-text: #9aa6b5;
+    --subgraph-fill: #1a2230;
+    --subgraph-stroke: #3c4b65;
+    --subgraph-name: #d3dbea;
+    --subgraph-eyebrow: #91a5c9;
+    --subgraph-port-fill: #1a2230;
+    --subgraph-port: #7f96c4;
+    --variable-fill: #1e2329;
+    --variable-stroke: #343c47;
+    --variable-dot: #6d7a8c;
+    --variable-shape: #93a0b0;
+    --port-fill: #20252c;
+    --port-stroke: #8e9aab;
+    --control-bg: #22272e;
+    --control-border: #2d343d;
+    --control-fg: #e9ecf0;
+    --input-bg: #161a1f;
+    --input-border: #303841;
+    --button-bg: #21262d;
+    --button-border: #343c47;
+    --switch-track: #3a434e;
+    --switch-knob: #e9ecf0;
+    --ok: #62c995;
+    --warning: #e3b341;
     --error-bg: #3a1d1d;
     --error-border: #f28b82;
     --error-text: #ffd7d5;
-    --control-bg: #2a3038;
-    --control-fg: #e6e8eb;
-    --ok: #4ade80;
-    --warning: #e3b341;
-    --grid: #323943;
-    --accent-soft: #1c2940;
-    --accent-soft-border: #39547f;
+    --halo-op: 0.24;
+    --card-shadow: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.35)) drop-shadow(0 7px 18px rgba(0, 0, 0, 0.42));
+    --chip-shadow: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.3));
   }
 }
 
@@ -77,6 +137,7 @@ body {
 body {
   display: flex;
   flex-direction: column;
+  overflow: hidden;
   background: var(--bg);
   color: var(--text);
 }
@@ -88,30 +149,29 @@ body {
   flex: none;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 10px;
-  height: 48px;
-  padding: 0 12px;
+  gap: 12px;
+  height: 52px;
+  padding: 0 16px;
   background: var(--panel-bg);
   border-bottom: 1px solid var(--border);
 }
 
-/* Brand mark: four connected points, a small original glyph for the graph editor. */
 .brand {
   display: inline-flex;
   flex: none;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
 }
 
 .brand-mark {
   flex: none;
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
 }
 
 .brand-name {
   color: var(--text);
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 700;
   letter-spacing: 0.01em;
   white-space: nowrap;
@@ -130,7 +190,7 @@ body {
   stroke-width: 1.4;
   stroke-linecap: round;
   stroke-linejoin: round;
-  opacity: 0.55;
+  opacity: 0.65;
 }
 
 .brand-dot {
@@ -140,83 +200,82 @@ body {
 .brand-dot-open {
   fill: var(--panel-bg);
   stroke: currentcolor;
-  stroke-width: 1.3;
+  stroke-width: 1.4;
 }
 
 #breadcrumb {
   display: flex;
   flex: none;
   align-items: center;
-  gap: 2px;
+  gap: 1px;
   min-width: 0;
   overflow: hidden;
   font-weight: 600;
   white-space: nowrap;
 }
 
-/* Breadcrumb steps are buttons: every ancestor is one click away. */
 .breadcrumb-step {
-  padding: 3px 7px;
+  max-width: 180px;
+  padding: 5px 9px;
   overflow: hidden;
-  font-size: 13px;
-  font-weight: inherit;
-  color: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--muted);
   text-overflow: ellipsis;
   white-space: nowrap;
   background: transparent;
   border: 1px solid transparent;
-  border-radius: 6px;
+  border-radius: 7px;
 }
 
 .breadcrumb-step:hover {
+  color: var(--text);
   background: var(--control-bg);
-  border-color: var(--border);
 }
 
 .breadcrumb-step[aria-current="page"] {
+  color: var(--text);
   background: var(--control-bg);
-  border-color: var(--border);
 }
 
 .breadcrumb-sep {
   flex: none;
-  color: var(--muted);
+  padding: 0 1px;
+  font-size: 12px;
+  color: var(--faint);
 }
 
-/* Editing controls sit centered between the scope path and the save area. */
 .toolbar-controls {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 5px;
   min-width: 0;
   margin-inline: auto;
 }
 
-/* Save state and the primary action stay together at the right edge, beside a
-   quiet rule that separates them from the editing controls. */
 .toolbar-primary {
   display: flex;
   flex: none;
   align-items: center;
-  gap: 10px;
-  padding-left: 12px;
-  border-left: 1px solid var(--border);
+  gap: 12px;
 }
 
 .toolbar-divider {
   flex: none;
   width: 1px;
-  height: 20px;
+  height: 18px;
+  margin: 0 5px;
   background: var(--border);
 }
 
-/* The solve switch edits the document's `solve` field, so it lives in the
-   toolbar next to save rather than in the inspector. */
+/* The solve switch edits the document's own `solve` field. */
 .toolbar-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  font-size: 12px;
+  gap: 7px;
+  height: 32px;
+  padding: 0 6px 0 5px;
+  font-size: 12.5px;
   color: var(--text);
   white-space: nowrap;
   cursor: pointer;
@@ -224,14 +283,58 @@ body {
 
 .toolbar-toggle:has(input:disabled) {
   cursor: not-allowed;
-  opacity: 0.6;
+  opacity: 0.55;
 }
 
-.toolbar-toggle input {
-  width: 14px;
-  height: 14px;
+.switch {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  width: 26px;
+  height: 15px;
+  border-radius: 99px;
+  background: var(--switch-track);
+  transition: background 0.14s ease;
+}
+
+.switch input {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
   margin: 0;
-  accent-color: var(--accent);
+  cursor: pointer;
+  opacity: 0;
+}
+
+.switch input:disabled {
+  cursor: not-allowed;
+}
+
+.switch-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--switch-knob);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.18);
+  transition: transform 0.14s ease;
+}
+
+.switch:has(input:checked) {
+  background: var(--accent);
+}
+
+.switch input:checked + .switch-knob {
+  transform: translateX(11px);
+}
+
+.toolbar-toggle:has(input:focus-visible) .switch {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .busy {
@@ -240,22 +343,22 @@ body {
   white-space: nowrap;
 }
 
-/* Save state: dot + text in the toolbar, right before #save. */
 .dirty {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   color: var(--muted);
   font-size: 12px;
   white-space: nowrap;
 }
 
 .dirty::before {
-  width: 8px;
-  height: 8px;
+  width: 6px;
+  height: 6px;
   content: "";
   background: currentcolor;
   border-radius: 50%;
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, currentcolor 16%, transparent);
 }
 
 .dirty[data-state="unsaved"] {
@@ -274,14 +377,16 @@ body {
 
 button,
 select {
-  padding: 5px 10px;
+  height: 32px;
+  padding: 0 10px;
   font: inherit;
-  font-size: 13px;
+  font-size: 12.5px;
+  font-weight: 500;
   line-height: 1.35;
   color: var(--control-fg);
-  background: var(--control-bg);
-  border: 1px solid var(--border);
-  border-radius: 6px;
+  background: var(--button-bg);
+  border: 1px solid var(--button-border);
+  border-radius: 7px;
 }
 
 button {
@@ -289,9 +394,9 @@ button {
   align-items: center;
   justify-content: center;
   gap: 5px;
+  white-space: nowrap;
 }
 
-/* Thin line icons share the button text color and never add weight. */
 .icon {
   flex: none;
   width: 14px;
@@ -326,40 +431,66 @@ select:disabled {
 }
 
 #op-picker {
-  max-width: 150px;
+  max-width: 146px;
+  height: 32px;
+  padding: 0 6px 0 10px;
+  color: var(--muted);
+  background: var(--input-bg);
+  border-color: var(--input-border);
+  border-radius: 8px;
 }
 
-/* The save button is the header's only solid accent action. */
+#add-node {
+  background: var(--control-bg);
+  border-color: var(--control-border);
+}
+
+#remove-node {
+  color: var(--muted);
+  background: transparent;
+  border-color: transparent;
+}
+
+#remove-node:not(:disabled):hover {
+  color: var(--danger);
+  background: var(--error-bg);
+  border-color: transparent;
+}
+
+#node-create {
+  background: var(--button-bg);
+}
+
+#node-delete {
+  color: var(--danger);
+  background: transparent;
+  border-color: transparent;
+}
+
+#node-delete:not(:disabled):hover {
+  background: var(--error-bg);
+  border-color: transparent;
+}
+
 #save {
-  padding: 5px 14px;
+  height: 32px;
+  padding: 0 14px;
   font-weight: 600;
-  color: var(--bg);
-  background: var(--accent);
-  border-color: var(--accent);
+  color: var(--save-fg);
+  background: var(--save-bg);
+  border-color: var(--save-bg);
+  border-radius: 8px;
+  box-shadow: 0 1px 2px rgba(31, 79, 180, 0.18);
 }
 
 #save:not(:disabled):hover {
-  filter: brightness(1.08);
-  border-color: var(--accent);
+  filter: brightness(1.06);
+  border-color: var(--save-bg);
 }
 
 #save:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
-}
-
-/* Danger actions: outline + text in the existing error hues, never solid. */
-#remove-node,
-#node-delete {
-  color: var(--error-text);
-  background: transparent;
-  border-color: var(--error-border);
-}
-
-#remove-node:not(:disabled):hover,
-#node-delete:not(:disabled):hover {
-  background: var(--error-bg);
-  border-color: var(--error-border);
 }
 
 /* --- shell --------------------------------------------------------------- */
@@ -377,14 +508,14 @@ select:disabled {
   padding: 12px;
   overflow: auto;
   background-color: var(--canvas-bg);
-  /* A quiet dot lattice: enough to read as a canvas, never a table. */
-  background-image: radial-gradient(circle, var(--grid) 1px, transparent 1.35px);
-  background-size: 20px 20px;
-  background-position: 0 0;
+  /* A quiet 24px dot lattice: enough to read as a canvas, never a table. */
+  background-image: radial-gradient(circle, var(--grid) 1px, transparent 1.3px);
+  background-size: 24px 24px;
+  background-position: 12px 12px;
   background-attachment: local;
 }
 
-/* Auto margins center the SVG while there is room, and collapse to zero when
+/* Auto margins centre the SVG while there is room and collapse to zero when
    the graph is larger than the viewport, so the top-left stays reachable. */
 #canvas .graph {
   display: block;
@@ -396,9 +527,9 @@ select:disabled {
   display: flex;
   flex: none;
   flex-direction: column;
-  gap: 10px;
-  width: 320px;
-  padding: 12px;
+  gap: 0;
+  width: 304px;
+  padding: 14px 16px 18px;
   overflow-x: hidden;
   overflow-y: auto;
   background: var(--panel-bg);
@@ -444,11 +575,10 @@ select:disabled {
 }
 
 .error-message {
-  font-size: 13px;
+  font-size: 12.5px;
   line-height: 1.45;
 }
 
-/* A located issue is one click target: the whole entry jumps to its node. */
 .error-locatable {
   padding: 0;
 }
@@ -460,6 +590,7 @@ select:disabled {
   justify-content: flex-start;
   gap: 2px;
   width: 100%;
+  height: auto;
   padding: 8px 10px;
   font: inherit;
   color: inherit;
@@ -468,6 +599,7 @@ select:disabled {
   background: transparent;
   border: 0;
   border-radius: inherit;
+  white-space: normal;
 }
 
 .error-jump:hover .error-path {
@@ -479,8 +611,6 @@ select:disabled {
   outline-offset: 1px;
 }
 
-/* A busy mutation chain queues the jump instead of running it now: show a
-   wait cursor and do not promise the underline until it can happen. */
 #error-list[data-busy="true"] .error-jump {
   cursor: progress;
 }
@@ -491,24 +621,56 @@ select:disabled {
 
 /* --- inspector groups ---------------------------------------------------- */
 
-/* One quiet panel per group; the forms inside are plain sections, not cards. */
 .inspector-group {
   display: flex;
   flex-direction: column;
   gap: 10px;
   min-width: 0;
-  padding: 10px 12px 12px;
-  background: var(--canvas-bg);
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  padding: 13px 0 15px;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--border-soft);
+  border-radius: 0;
+}
+
+#error-list + .inspector-group {
+  padding-top: 2px;
+}
+
+.inspector-group:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
 }
 
 .group-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
   margin: 0;
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 12.5px;
+  font-weight: 700;
   line-height: 1.35;
+  letter-spacing: 0.01em;
   color: var(--text);
+}
+
+.group-icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: var(--faint);
+  stroke-width: 1.35;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.group-count {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
 }
 
 .panel {
@@ -523,14 +685,13 @@ select:disabled {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 9px;
   min-width: 0;
   margin: 0;
   padding: 0;
   border: 0;
 }
 
-/* A legend hidden visually but still the fieldset's accessible name. */
 .sr-only {
   position: absolute;
   width: 1px;
@@ -546,13 +707,12 @@ select:disabled {
 .panel legend {
   padding: 0;
   margin-bottom: 0;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 600;
   line-height: 1.35;
   color: var(--muted);
 }
 
-/* Creation rows: the input takes the room, the action sits beside it. */
 .create-row {
   display: flex;
   align-items: flex-end;
@@ -569,7 +729,6 @@ select:disabled {
   flex: none;
 }
 
-/* Grouping row: selection count on the left, the ordinary action on the right. */
 .group-row {
   display: flex;
   align-items: center;
@@ -589,7 +748,18 @@ select:disabled {
 }
 
 #group-selection {
+  height: 30px;
+  padding: 0 10px;
   font-size: 12px;
+  color: var(--text);
+  background: var(--button-bg);
+  border-color: var(--button-border);
+}
+
+#group-selection:disabled {
+  color: var(--faint);
+  background: var(--control-bg);
+  border-color: transparent;
 }
 
 #group-hint {
@@ -597,15 +767,18 @@ select:disabled {
   overflow-wrap: anywhere;
 }
 
-/* Web shape-op registration: a prominent entry button in the nodes group. */
+/* Web shape-op registration: a light entry row in the nodes group. */
 #op-register-open {
   justify-content: flex-start;
   width: 100%;
-  padding: 8px 10px;
+  height: 34px;
+  padding: 0 10px;
+  font-size: 12.5px;
   font-weight: 600;
   color: var(--accent);
   background: var(--accent-soft);
   border: 1px solid var(--accent-soft-border);
+  border-radius: 8px;
 }
 
 #op-register-open .icon {
@@ -739,7 +912,8 @@ select:disabled {
 }
 
 .op-example {
-  padding: 4px 9px;
+  height: 28px;
+  padding: 0 9px;
   font-size: 12px;
 }
 
@@ -759,17 +933,11 @@ select:disabled {
   font-size: 12.5px;
   line-height: 1.5;
   color: var(--control-fg);
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 6px;
+  background: var(--input-bg);
+  border: 1px solid var(--input-border);
+  border-radius: 7px;
   resize: vertical;
   tab-size: 4;
-}
-
-@media (prefers-color-scheme: dark) {
-  .field textarea {
-    background: var(--control-bg);
-  }
 }
 
 .field textarea:focus-visible {
@@ -792,7 +960,8 @@ select:disabled {
 
 #op-add-case {
   flex: none;
-  padding: 3px 8px;
+  height: 28px;
+  padding: 0 8px;
   font-size: 12px;
 }
 
@@ -820,20 +989,15 @@ select:disabled {
 .op-case-input {
   width: 100%;
   min-width: 0;
-  padding: 5px 8px;
+  height: 32px;
+  padding: 0 8px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12.5px;
   line-height: 1.35;
   color: var(--control-fg);
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-}
-
-@media (prefers-color-scheme: dark) {
-  .op-case-input {
-    background: var(--control-bg);
-  }
+  background: var(--input-bg);
+  border: 1px solid var(--input-border);
+  border-radius: 7px;
 }
 
 .op-case-input:focus-visible {
@@ -895,7 +1059,6 @@ select:disabled {
   margin-top: 2px;
 }
 
-/* Name and op sit side by side so the node group stays compact. */
 .form-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -923,36 +1086,39 @@ select:disabled {
 .field {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
   min-width: 0;
 }
 
 .field-label {
   color: var(--muted);
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 600;
-  line-height: 1.35;
+  line-height: 1.2;
+  letter-spacing: 0.01em;
 }
 
 .field input,
 .field select {
   width: 100%;
   min-width: 0;
-  padding: 5px 8px;
+  height: 32px;
+  padding: 0 9px;
   font: inherit;
-  font-size: 13px;
+  font-size: 12.5px;
   line-height: 1.35;
   color: var(--control-fg);
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 6px;
+  background: var(--input-bg);
+  border: 1px solid var(--input-border);
+  border-radius: 7px;
 }
 
-@media (prefers-color-scheme: dark) {
-  .field input,
-  .field select {
-    background: var(--control-bg);
-  }
+.field input::placeholder {
+  color: var(--placeholder);
+}
+
+.field select {
+  padding-right: 4px;
 }
 
 .field input:hover:not(:disabled):not([readonly]),
@@ -961,13 +1127,12 @@ select:disabled {
 }
 
 .field input[readonly] {
-  opacity: 0.75;
+  opacity: 0.78;
 }
 
-/* A disabled field is read-only content (for example an inherited variable). */
 .field input:disabled {
   cursor: not-allowed;
-  opacity: 0.6;
+  opacity: 0.55;
 }
 
 .field input:focus-visible,
@@ -978,23 +1143,22 @@ select:disabled {
 
 .form-actions {
   display: flex;
-  gap: 8px;
+  gap: 6px;
   justify-content: flex-end;
-  margin-top: 0;
+  margin-top: 2px;
 }
 
 .form-actions button[type="submit"] {
-  color: var(--bg);
+  color: var(--save-fg);
   background: var(--accent);
   border-color: var(--accent);
 }
 
 .form-actions button[type="submit"]:not(:disabled):hover {
-  filter: brightness(1.08);
+  filter: brightness(1.06);
   border-color: var(--accent);
 }
 
-/* Boolean fields read better as a single row: box then label. */
 .field-bool {
   flex-direction: row;
   align-items: center;
@@ -1003,6 +1167,7 @@ select:disabled {
 
 .field-bool input {
   width: auto;
+  height: auto;
   accent-color: var(--accent);
 }
 
@@ -1015,9 +1180,9 @@ select:disabled {
 }
 
 .field-hint {
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 1.45;
+  color: var(--faint);
+  font-size: 11.5px;
+  line-height: 1.4;
 }
 
 /* --- graph marks --------------------------------------------------------- */
@@ -1031,23 +1196,19 @@ select:disabled {
   stroke: var(--edge);
   stroke-width: 1.5;
   stroke-linecap: round;
+  stroke-linejoin: round;
   pointer-events: none;
+  opacity: 0.95;
 }
 
-/* Input arrows sit outside the port circle and never take pointer events. */
+/* Open chevron on the port lead: same colour and weight family as the wire. */
 .graph .edge-arrow {
-  fill: var(--accent);
-  stroke: none;
+  fill: none;
+  stroke: var(--edge);
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
   pointer-events: none;
-}
-
-/* Derived subgraph boundary ports are read-only marks: no hover, click or menu. */
-.graph .subgraph-port {
-  fill: var(--variable-fill);
-  stroke: var(--accent);
-  stroke-width: 1.25;
-  pointer-events: none;
-  cursor: default;
 }
 
 .graph .marquee {
@@ -1055,40 +1216,28 @@ select:disabled {
   fill-opacity: 0.08;
   stroke: var(--accent);
   stroke-width: 1;
-  stroke-dasharray: 4 3;
   pointer-events: none;
-}
-
-.graph .node.group-selected rect {
-  stroke: var(--accent);
-  stroke-width: 2.5;
-}
-
-.graph .node rect {
-  fill: var(--node-fill);
-  stroke: var(--node-stroke);
-  stroke-width: 1.5;
-  filter: drop-shadow(0 1px 1.5px rgba(16, 24, 40, 0.1));
-}
-
-@media (prefers-color-scheme: dark) {
-  .graph .node rect {
-    filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.45));
-  }
 }
 
 .graph .node {
   cursor: pointer;
 }
 
-.graph .node:hover rect {
-  stroke: var(--accent);
+.graph .node-box {
+  fill: var(--node-fill);
+  stroke: var(--node-stroke);
+  stroke-width: 1;
+  filter: var(--card-shadow);
 }
 
-.graph .node.subgraph rect {
+.graph .node:hover .node-box {
+  stroke: var(--node-hover);
+}
+
+.graph .node.subgraph .node-box {
   fill: var(--subgraph-fill);
   stroke: var(--subgraph-stroke);
-  stroke-dasharray: 6 4;
+  stroke-width: 1.1;
 }
 
 /* A subgraph box is a door: double-clicking it enters its scope. */
@@ -1096,20 +1245,125 @@ select:disabled {
   cursor: pointer;
 }
 
-.graph .node-label {
-  fill: var(--text);
-  font-size: 13px;
-  font-weight: 600;
+.graph .node-halo {
+  display: none;
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 5;
+  stroke-opacity: var(--halo-op);
   pointer-events: none;
 }
 
-.graph .variable circle {
-  fill: var(--variable-fill);
-  stroke: var(--variable-stroke);
-  stroke-width: 1.5;
+.graph .node.selected .node-halo,
+.graph .node.group-selected .node-halo {
+  display: block;
 }
 
-/* A variable circle is the drag source for wiring; a port is the target. */
+.graph .node-name {
+  fill: var(--text);
+  font-size: 13.2px;
+  font-weight: 600;
+  letter-spacing: 0.005em;
+  pointer-events: none;
+}
+
+.graph .node.subgraph .node-name {
+  fill: var(--subgraph-name);
+}
+
+.graph .node-op-chip {
+  fill: var(--op-bg);
+  pointer-events: none;
+}
+
+.graph .node-op {
+  fill: var(--op-text);
+  font-family: "Cascadia Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 10.2px;
+  font-weight: 500;
+  letter-spacing: 0.035em;
+  pointer-events: none;
+}
+
+.graph .node-eyebrow {
+  fill: var(--subgraph-eyebrow);
+  font-size: 9.2px;
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  pointer-events: none;
+}
+
+/* Selected / marquee-selected nodes keep the blue accent. The generic rect
+   rule is intentionally overridden for the lighter box and pill below. */
+.graph .node.group-selected rect {
+  stroke: var(--accent);
+}
+
+.graph .node.selected .node-box {
+  stroke: var(--accent);
+  stroke-width: 1.6;
+}
+
+.graph .node.group-selected .node-box {
+  stroke: var(--accent);
+  stroke-width: 1.6;
+}
+
+.graph .node.selected .node-op-chip,
+.graph .node.group-selected .node-op-chip {
+  fill: var(--accent-soft);
+  stroke: none;
+}
+
+.graph .node.selected .node-halo,
+.graph .node.group-selected .node-halo {
+  stroke: var(--accent);
+  stroke-width: 5;
+}
+
+.graph .node.selected .node-name,
+.graph .node.group-selected .node-name {
+  fill: var(--accent-deep);
+}
+
+.graph .node.subgraph.selected .node-name {
+  fill: var(--accent-deep);
+}
+
+.graph .node.selected .node-op,
+.graph .node.group-selected .node-op {
+  fill: var(--accent-deep);
+}
+
+.graph .node.subgraph.selected .node-eyebrow {
+  fill: var(--accent-deep);
+}
+
+.graph .chip {
+  fill: var(--variable-fill);
+  stroke: var(--variable-stroke);
+  stroke-width: 1;
+  filter: var(--chip-shadow);
+}
+
+.graph .chip-halo {
+  display: none;
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 5;
+  stroke-opacity: var(--halo-op);
+  pointer-events: none;
+}
+
+.graph .variable.selected .chip-halo {
+  display: block;
+}
+
+.graph .chip-dot {
+  fill: var(--variable-dot);
+  pointer-events: none;
+}
+
 .graph .variable {
   cursor: grab;
 }
@@ -1118,88 +1372,175 @@ select:disabled {
   cursor: grabbing;
 }
 
-.graph .variable:hover circle {
+.graph .variable:hover .chip {
+  stroke: var(--node-hover);
+}
+
+.graph .variable.selected .chip {
+  fill: var(--accent-soft);
   stroke: var(--accent);
+  stroke-width: 1.5;
+}
+
+.graph .variable-name {
+  fill: var(--text);
+  font-size: 12.6px;
+  font-weight: 600;
+  letter-spacing: 0.005em;
+  pointer-events: none;
+}
+
+.graph .variable-shape {
+  fill: var(--variable-shape);
+  font-family: "Cascadia Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 10.4px;
+  font-weight: 400;
+  letter-spacing: 0.01em;
+  pointer-events: none;
+}
+
+.graph .variable.pinned .variable-shape {
+  fill: var(--accent);
+  font-weight: 600;
+}
+
+.graph .variable.selected .variable-name,
+.graph .variable.selected .variable-shape {
+  fill: var(--accent-deep);
+}
+
+/* Default ports are neutral: no blue at rest. Hover, a selected module and a
+   wire drag bring the accent back; the hit circle stays twice the visual size. */
+.graph .port-group {
+  cursor: crosshair;
 }
 
 .graph .port {
-  fill: var(--variable-fill);
+  fill: var(--port-fill);
+  stroke: var(--port-stroke);
+  stroke-width: 1.2;
+  pointer-events: none;
+  filter: drop-shadow(0 1px 1px rgba(16, 24, 40, 0.05));
+}
+
+.graph .port-halo {
+  fill: none;
   stroke: var(--accent);
-  stroke-width: 1.25;
-  cursor: crosshair;
-  /* The append hotspot is unfilled, so hit-test the whole circle, not just
-     its painted stroke. */
+  stroke-width: 4;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.graph .port-hit {
+  fill: transparent;
+  stroke: none;
   pointer-events: all;
+  cursor: crosshair;
+}
+
+.graph .port-group:hover .port {
+  fill: var(--accent);
+  stroke: var(--accent);
+}
+
+.graph .port-group:focus-within .port {
+  fill: var(--accent);
+  stroke: var(--accent);
+}
+
+.graph .port-group:hover .port-halo {
+  opacity: 0.16;
+}
+
+.graph .node.selected .port {
+  stroke: var(--accent);
+}
+
+.graph .node.group-selected .port {
+  stroke: var(--accent);
+}
+
+.graph .node.selected .port-halo {
+  opacity: 0.13;
+}
+
+.graph .node.group-selected .port-halo {
+  opacity: 0.13;
+}
+
+.graph.wiring .port-group[data-port-kind="inputs"] .port {
+  stroke: var(--accent);
+}
+
+.graph.wiring .port-group[data-port-kind="inputs"] .port-halo {
+  opacity: 0.12;
+}
+
+.graph.wiring .port-group[data-port-kind="inputs"]:hover .port {
+  fill: var(--accent);
+}
+
+.graph.wiring .port-group[data-port-kind="inputs"]:hover .port-halo {
+  opacity: 0.24;
 }
 
 .graph .port-add {
-  fill: none;
-  stroke: var(--muted);
-  stroke-dasharray: 3 2;
-}
-
-.graph .port:hover,
-.graph .port:focus-visible {
-  fill: var(--accent);
-  stroke: var(--accent);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
 }
 
 .graph .port-plus {
   fill: var(--muted);
   font-size: 10px;
   font-weight: 600;
+  opacity: 0;
   pointer-events: none;
+  transition: opacity 0.12s ease;
 }
 
-.graph .port:hover .port-plus,
-.graph .port:focus-visible .port-plus {
-  fill: var(--bg);
+.graph .node:hover .port-add,
+.graph .node:hover .port-plus,
+.graph.wiring .port-add,
+.graph.wiring .port-plus {
+  opacity: 1;
+}
+
+.graph .port-group:hover .port-add {
+  opacity: 1;
+  fill: var(--accent-soft);
+  stroke: var(--accent);
+}
+
+.graph .port-group:hover .port-plus {
+  opacity: 1;
+  fill: var(--accent-deep);
+}
+
+.graph .subgraph-port {
+  fill: var(--subgraph-port-fill);
+  stroke: var(--subgraph-port);
+  stroke-width: 1.2;
+  pointer-events: none;
+  cursor: default;
 }
 
 .graph .drag-edge {
   fill: none;
   stroke: var(--accent);
-  stroke-width: 1.5;
-  stroke-dasharray: 4 3;
+  stroke-width: 1.6;
+  stroke-linecap: round;
   pointer-events: none;
 }
 
-.graph .variable-name {
-  fill: var(--text);
-  font-size: 12px;
-  font-weight: 600;
-}
+/* --- responsive ---------------------------------------------------------- */
 
-.graph .variable-shape {
-  fill: var(--muted);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 11px;
-}
-
-/* A pinned shape is a declaration, so its label is called out. */
-.graph .variable.pinned .variable-shape {
-  fill: var(--accent);
-  font-weight: 600;
-}
-
-/* Selection state; the read-only shell applies it once a selection exists. */
-.graph .node.selected rect,
-.graph .variable.selected circle {
-  stroke: var(--accent);
-  stroke-width: 2.5;
-}
-
-.graph .selected .node-label,
-.graph .selected .variable-name {
-  fill: var(--accent);
-}
-
-/* Narrow viewports keep the toolbar on one row: drop the wordmark and rules
-   before any control has to wrap. */
-@media (max-width: 820px) {
+/* Narrow viewports: keep every control label, drop the wordmark and rules,
+   narrow the inspector and let the graph scroll inside its own canvas. */
+@media (max-width: 900px) {
   #toolbar {
     gap: 8px;
-    padding: 0 8px;
+    padding: 0 10px;
   }
 
   .brand-name,
@@ -1209,10 +1550,15 @@ select:disabled {
   }
 
   .toolbar-controls {
-    gap: 6px;
+    gap: 4px;
   }
 
   .toolbar-primary {
-    padding-left: 8px;
+    gap: 8px;
+  }
+
+  #inspector {
+    width: 264px;
+    padding: 12px 12px 16px;
   }
 }

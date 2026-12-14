@@ -67,12 +67,11 @@ import {
   withModules,
   withoutModules,
 } from "./doc.mjs";
-import { layoutScope, modulesInRect } from "./layout.mjs";
+import { chipLabels, layoutScope, modulesInRect } from "./layout.mjs";
 import { resolveErrorPath } from "./paths.mjs";
 import {
   PORT_ADD_RADIUS,
   PORT_RADIUS,
-  VARIABLE_RADIUS,
   appendY,
   arrowForRoute,
   edgePathData,
@@ -88,12 +87,12 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 // Field edits coalesce for this long before one whole-document PUT is sent.
 const FIELD_DEBOUNCE_MS = 200;
 
-// Layout draws every variable in a 24px square. The renderer centers a circle
-// in that square and hangs the name and shape labels underneath with a small
-// gap, so a label clears its own circle and never covers a neighbouring box.
-// Circle/port sizes and edge routing live in ./routing.mjs.
-const VARIABLE_NAME_OFFSET = 41;
-const VARIABLE_SHAPE_OFFSET = 61;
+// Ports draw a 5px circle but hit-test a 10px transparent circle, so the target
+// stays generous without looking heavy. The append "+" is 7px and only painted
+// on hover / while wiring; its hit circle stays live.
+const PORT_HIT_RADIUS = 10;
+const PORT_HALO_RADIUS = 9;
+const SUBGRAPH_PORT_RADIUS = 4.6;
 
 // The graph is framed by its real boxes and label bounds: the frame is
 // centered on the boxes/text union and padded symmetrically on all sides.
@@ -212,6 +211,8 @@ const els = {
   opCancel: document.getElementById("op-cancel"),
   opClose: document.getElementById("op-close"),
   opSubmit: document.getElementById("op-submit"),
+  varCount: document.getElementById("variable-count"),
+  nodeCount: document.getElementById("node-count"),
 };
 
 const svg = document.createElementNS(SVG_NS, "svg");
@@ -1020,7 +1021,7 @@ function render() {
  */
 function redrawGraph() {
   reconcileMarquee();
-  const layout = state.doc ? layoutScope(state.doc, state.path) : null;
+  const layout = state.doc ? layoutScope(state.doc, state.path, currentScopeShapes()) : null;
   const signature = currentGraphSignature(layout);
   if (signature === graphCache.signature) {
     applyGraphSelection();
@@ -1541,6 +1542,7 @@ function samePath(left, right) {
 
 /** Show the selected variable and module forms; hide the variable form. */
 function renderInspector() {
+  renderScopeCounts();
   const variable = selectedVariable();
   if (!variable) {
     els.variableForm.hidden = true;
@@ -1556,6 +1558,22 @@ function renderInspector() {
     els.variableForm.hidden = false;
   }
   renderModuleForm();
+}
+
+/** Small counts beside the inspector group headings (visible variables / nodes). */
+function renderScopeCounts() {
+  let scope = null;
+  try {
+    scope = state.doc ? getScope(state.doc, state.path) : null;
+  } catch {
+    scope = null;
+  }
+  if (els.varCount) {
+    els.varCount.textContent = scope ? String(Object.keys(visibleVariables(state.doc, state.path)).length) : "";
+  }
+  if (els.nodeCount) {
+    els.nodeCount.textContent = scope ? String(Object.keys(scope.modules).length) : "";
+  }
 }
 
 /** Rebuild the module panel: create controls, selected name, and fields. */
@@ -1669,6 +1687,7 @@ function formatFieldValue(value, type) {
 function drawGraph(layout) {
   reconcileMarquee();
   svg.replaceChildren();
+  svg.classList.remove("wiring");
   if (!layout) {
     svg.setAttribute("width", "0");
     svg.setAttribute("height", "0");
@@ -1685,13 +1704,13 @@ function drawGraph(layout) {
   // Boxes and labels are appended first: edge routing measures their real
   // bounds, then inserts the wires underneath so endpoints paint over them.
   for (const module of layout.modules) {
-    svg.append(moduleNode(module));
+    svg.append(moduleNode(module, nodes[module.name]));
   }
   for (const variable of layout.variables) {
     svg.append(variableNode(variable, visible[variable.name]));
   }
   const anchor = svg.firstChild;
-  const textBoxes = [...svg.querySelectorAll(".node-label, .variable-name, .variable-shape")]
+  const textBoxes = [...svg.querySelectorAll(".node-name, .node-op, .node-eyebrow, .variable-name, .variable-shape")]
     .map((label) => {
       const box = label.getBBox();
       const group = label.closest(".node, .variable");
@@ -1711,29 +1730,6 @@ function drawGraph(layout) {
       svg.insertBefore(arrowEl(route, arrow), anchor);
     }
   }
-  // Port hotspots paint last: a variable's name/shape label is wider than its
-  // circle and must never swallow a drop aimed at a port underneath it.
-  const ports = svgEl("g", { class: "ports" });
-  for (const module of layout.modules) {
-    const node = nodes[module.name];
-    if (module.kind === "subgraph" || !node) {
-      continue;
-    }
-    for (const hotspot of portHotspots(module, node)) {
-      ports.append(hotspot);
-    }
-  }
-  // Derived subgraph boundary ports paint on top like leaf ports, but take no
-  // pointer events: clicks fall through to the subgraph box.
-  for (const module of layout.modules) {
-    if (module.kind !== "subgraph") {
-      continue;
-    }
-    for (const hotspot of subgraphPorts(module)) {
-      ports.append(hotspot);
-    }
-  }
-  svg.append(ports);
   frameGraph(layout);
 }
 
@@ -1742,8 +1738,10 @@ function frameGraph(layout) {
   let all;
   let core;
   try {
-    all = svg.getBBox();
     core = coreBBox();
+    all = unionBBox(svg.querySelectorAll(
+      ".node-box, .chip, .node-name, .node-op, .node-eyebrow, .variable-name, .variable-shape, .edge, .edge-arrow",
+    ));
   } catch {
     all = null;
     core = null;
@@ -1765,15 +1763,28 @@ function frameGraph(layout) {
   svg.setAttribute("height", String(height));
 }
 
-/** Union of every node box, variable circle and label box currently drawn. */
+/** Union of every node box, variable chip and label box currently drawn. */
 function coreBBox() {
-  const marks = svg.querySelectorAll(".node rect, .variable circle, .node-label, .variable-name, .variable-shape");
+  return unionBBox(svg.querySelectorAll(
+    ".node-box, .chip, .node-name, .node-op, .node-eyebrow, .variable-name, .variable-shape",
+  ));
+}
+
+/**
+ * Bounding box of the given marks. Computed explicitly from the boxes, labels
+ * and wires so selection halos, hidden "+" hotspots and the like never shift
+ * the frame or make a fitting graph scroll.
+ */
+function unionBBox(elements) {
   let left = Infinity;
   let top = Infinity;
   let right = -Infinity;
   let bottom = -Infinity;
-  for (const mark of marks) {
+  for (const mark of elements) {
     const box = mark.getBBox();
+    if (box.width === 0 && box.height === 0) {
+      continue;
+    }
     left = Math.min(left, box.x);
     top = Math.min(top, box.y);
     right = Math.max(right, box.x + box.width);
@@ -1785,9 +1796,10 @@ function coreBBox() {
   return { x: left, y: top, width: right - left, height: bottom - top };
 }
 
-function moduleNode(module) {
+function moduleNode(module, node) {
   const isSubgraph = module.kind === "subgraph";
-  const label = isSubgraph ? module.name : `${module.name} · ${module.op || "?"}`;
+  const op = module.op || "?";
+  const label = isSubgraph ? module.name : `${module.name} · ${op}`;
   const classes = ["node", module.kind];
   if (isSelected(module.kind, module.name)) {
     classes.push("selected");
@@ -1810,29 +1822,86 @@ function moduleNode(module) {
     group.addEventListener("click", () => selectSubgraph(module.name));
     group.addEventListener("dblclick", () => enterSubgraph(module.name));
   }
+  const radius = isSubgraph ? 14 : 11;
+  const centerX = round(module.x + module.w / 2);
+  group.append(title);
+  // Selection halo paints first, only when the node is selected or marquee-
+  // highlighted (CSS toggles it), so it never changes the resting frame.
+  group.append(svgEl("rect", {
+    class: "node-halo",
+    x: round(module.x - 4),
+    y: round(module.y - 4),
+    width: round(module.w + 8),
+    height: round(module.h + 8),
+    rx: radius + 4,
+    ry: radius + 4,
+  }));
+  group.append(svgEl("rect", {
+    class: "node-box",
+    x: module.x,
+    y: module.y,
+    width: module.w,
+    height: module.h,
+    rx: radius,
+    ry: radius,
+  }));
+  if (isSubgraph) {
+    group.append(
+      svgText("子图", {
+        class: "node-eyebrow",
+        x: centerX,
+        y: round(module.y + 25),
+        "text-anchor": "middle",
+      }),
+      svgText(module.name, {
+        class: "node-name",
+        x: centerX,
+        y: round(module.y + 44),
+        "text-anchor": "middle",
+      }),
+    );
+    for (const hotspot of subgraphPorts(module)) {
+      group.append(hotspot);
+    }
+    return group;
+  }
+  // Two-level module: the name leads, the operator sits in a quiet mono pill.
+  const opWidth = Math.min(module.w - 24, Math.max(24, op.length * 6.3 + 16));
   group.append(
-    title,
-    svgEl("rect", {
-      x: module.x,
-      y: module.y,
-      width: module.w,
-      height: module.h,
-      rx: 8,
-      ry: 8,
+    svgText(module.name, {
+      class: "node-name",
+      x: centerX,
+      y: round(module.y + 27),
+      "text-anchor": "middle",
     }),
-    svgText(label, {
-      class: "node-label",
-      x: round(module.x + module.w / 2),
-      y: round(module.y + module.h / 2 + 4),
+    svgEl("rect", {
+      class: "node-op-chip",
+      x: round(centerX - opWidth / 2),
+      y: module.y + 35,
+      width: round(opWidth),
+      height: 17,
+      rx: 5,
+      ry: 5,
+    }),
+    svgText(op, {
+      class: "node-op",
+      x: centerX,
+      y: round(module.y + 46.6),
       "text-anchor": "middle",
     }),
   );
+  if (node) {
+    for (const hotspot of portHotspots(module, node)) {
+      group.append(hotspot);
+    }
+  }
   return group;
 }
 
 function variableNode(variable, body) {
   const center = variableCenter(variable);
   const shape = displayedShape(variable, body);
+  const labels = chipLabels(variable.name, shape, variable.w);
   const pinned = isPinned(body);
   const classes = ["variable"];
   if (isSelected("variable", variable.name)) {
@@ -1858,22 +1927,46 @@ function variableNode(variable, body) {
   title.textContent = pinned
     ? `${variable.name} · ${shape}（固定）`
     : `${variable.name} · ${shape}`;
+  // The whole pill is the hit area: click selects, drag starts a wire.
   group.append(
     title,
-    svgEl("circle", { cx: round(center.x), cy: round(center.y), r: VARIABLE_RADIUS }),
-    svgText(variable.name, {
-      class: "variable-name",
-      x: round(center.x),
-      y: round(variable.y + VARIABLE_NAME_OFFSET),
-      "text-anchor": "middle",
+    svgEl("rect", {
+      class: "chip-halo",
+      x: round(variable.x - 3.5),
+      y: round(variable.y - 3.5),
+      width: round(variable.w + 7),
+      height: round(variable.h + 7),
+      rx: 18.5,
+      ry: 18.5,
     }),
-    svgText(shape, {
-      class: "variable-shape",
-      x: round(center.x),
-      y: round(variable.y + VARIABLE_SHAPE_OFFSET),
-      "text-anchor": "middle",
+    svgEl("rect", {
+      class: "chip",
+      x: variable.x,
+      y: variable.y,
+      width: variable.w,
+      height: variable.h,
+      rx: 15,
+      ry: 15,
+    }),
+    svgEl("circle", {
+      class: "chip-dot",
+      cx: round(variable.x + 13.5),
+      cy: round(center.y),
+      r: 2.5,
+    }),
+    svgText(labels.name, {
+      class: "variable-name",
+      x: round(variable.x + 23),
+      y: round(center.y + 4.3),
     }),
   );
+  if (labels.shape !== "") {
+    group.append(svgText(labels.shape, {
+      class: "variable-shape",
+      x: round(variable.x + 23 + labels.nameWidth + 7),
+      y: round(center.y + 3.8),
+    }));
+  }
   return group;
 }
 
@@ -1898,62 +1991,94 @@ function portHotspots(module, node) {
 }
 
 function portHotspot(module, x, y, kind, index, name) {
-  const circle = svgEl("circle", {
-    class: "port",
+  const title = svgEl("title");
+  title.textContent = `${kind === "inputs" ? "输入" : "输出"} ${index + 1}: ${name}（右键移除）`;
+  // The transparent hit circle is twice the visual port: easy to grab without
+  // making the resting graph look heavy. The visual circle and halo paint below
+  // it and never take pointer events.
+  const hit = svgEl("circle", {
+    class: "port-hit",
     cx: round(x),
     cy: round(y),
-    r: PORT_RADIUS,
+    r: PORT_HIT_RADIUS,
     "data-port-module": module.name,
     "data-port-kind": kind,
     "data-port-index": index,
     "data-port-append": "false",
   });
-  const title = svgEl("title");
-  title.textContent = `${kind === "inputs" ? "输入" : "输出"} ${index + 1}: ${name}（右键移除）`;
-  circle.append(title);
-  circle.addEventListener("click", (event) => {
+  hit.append(title);
+  hit.addEventListener("click", (event) => {
     event.stopPropagation();
     if (state.ignorePortClick) {
       return;
     }
     connectSelectedVariable({ module: module.name, kind, index });
   });
-  circle.addEventListener("contextmenu", (event) => {
+  hit.addEventListener("contextmenu", (event) => {
     event.preventDefault();
     event.stopPropagation();
     removePortAt({ module: module.name, kind, index });
   });
-  return circle;
+  const group = svgEl("g", { class: "port-group", "data-port-kind": kind });
+  group.append(
+    svgEl("circle", { class: "port-halo", cx: round(x), cy: round(y), r: PORT_HALO_RADIUS }),
+    svgEl("circle", {
+      class: "port",
+      cx: round(x),
+      cy: round(y),
+      r: PORT_RADIUS,
+      "data-port-module": module.name,
+      "data-port-kind": kind,
+      "data-port-index": index,
+      "data-port-append": "false",
+    }),
+    hit,
+  );
+  return group;
 }
 
 function portAppend(module, x, y, kind, index) {
-  const circle = svgEl("circle", {
-    class: "port port-add",
+  const title = svgEl("title");
+  title.textContent = `追加${kind === "inputs" ? "输入" : "输出"}端口`;
+  const hit = svgEl("circle", {
+    class: "port-hit",
     cx: round(x),
     cy: round(y),
-    r: PORT_ADD_RADIUS,
+    r: PORT_HIT_RADIUS,
     "data-port-module": module.name,
     "data-port-kind": kind,
     "data-port-index": index,
     "data-port-append": "true",
   });
-  const title = svgEl("title");
-  title.textContent = `追加${kind === "inputs" ? "输入" : "输出"}端口`;
-  const plus = svgText("+", {
-    class: "port-plus",
-    x: round(x),
-    y: round(y + 3.5),
-    "text-anchor": "middle",
-  });
-  circle.append(title, plus);
-  circle.addEventListener("click", (event) => {
+  hit.append(title);
+  hit.addEventListener("click", (event) => {
     event.stopPropagation();
     if (state.ignorePortClick) {
       return;
     }
     connectSelectedVariable({ module: module.name, kind, index });
   });
-  return circle;
+  const group = svgEl("g", { class: "port-group port-group-add", "data-port-kind": kind });
+  group.append(
+    svgEl("circle", {
+      class: "port port-add",
+      cx: round(x),
+      cy: round(y),
+      r: PORT_ADD_RADIUS,
+      "data-port-module": module.name,
+      "data-port-kind": kind,
+      "data-port-index": index,
+      "data-port-append": "true",
+    }),
+    svgText("+", {
+      class: "port-plus",
+      x: round(x),
+      y: round(y + 3.5),
+      "text-anchor": "middle",
+    }),
+    hit,
+  );
+  return group;
 }
 
 /**
@@ -1980,7 +2105,7 @@ function subgraphPort(module, x, y, kind, index, name) {
     class: "subgraph-port",
     cx: round(x),
     cy: round(y),
-    r: PORT_RADIUS,
+    r: SUBGRAPH_PORT_RADIUS,
     "data-port-module": module.name,
     "data-port-kind": kind,
     "data-port-index": index,
@@ -2031,6 +2156,7 @@ function startWireDrag(name, center, event) {
     y2: round(point.y),
   });
   svg.append(line);
+  svg.classList.add("wiring");
   state.wireDrag = { name, line };
   window.addEventListener("pointermove", onWireDragMove);
   window.addEventListener("pointerup", onWireDragEnd);
@@ -2086,6 +2212,7 @@ function cancelWireDrag() {
     state.wireDrag.line.remove();
     state.wireDrag = null;
   }
+  svg.classList.remove("wiring");
   window.removeEventListener("pointermove", onWireDragMove);
   window.removeEventListener("pointerup", onWireDragEnd);
   window.removeEventListener("keydown", onWireDragKey);
@@ -2234,7 +2361,7 @@ async function groupSelection() {
 function isBlankCanvasTarget(target) {
   return target instanceof Element
     && els.canvas.contains(target)
-    && target.closest(".node, .variable, .port, .subgraph-port, .edge, .edge-arrow") === null;
+    && target.closest(".node, .variable, .port, .port-hit, .subgraph-port, .edge, .edge-arrow") === null;
 }
 
 /** Normalize two SVG points into an axis-aligned rectangle. */
@@ -2345,7 +2472,7 @@ function onMarqueeEnd(event) {
   const rect = normalizedRect(drag.start, drag.current);
   let layout;
   try {
-    layout = layoutScope(state.doc, state.path);
+    layout = layoutScope(state.doc, state.path, currentScopeShapes());
   } catch {
     clearMarqueeSelection();
     return;
@@ -3423,11 +3550,12 @@ function edgeEl(segments) {
   return svgEl("path", { class: "edge", d: edgePathData(segments) });
 }
 
-/** One input-arrow polygon; routed edges keep their own path untouched. */
+/** One open chevron on the port lead; routed edges keep their own path untouched. */
 function arrowEl(route, arrow) {
-  return svgEl("polygon", {
+  const [wing, tip, otherWing] = arrow.points;
+  return svgEl("path", {
     class: "edge-arrow",
-    points: arrow.points.map((point) => `${round(point.x)},${round(point.y)}`).join(" "),
+    d: `M ${round(wing.x)} ${round(wing.y)} L ${round(tip.x)} ${round(tip.y)} L ${round(otherWing.x)} ${round(otherWing.y)}`,
     "data-arrow-module": route.module.name,
     "data-arrow-kind": route.side,
     "data-arrow-index": route.index,

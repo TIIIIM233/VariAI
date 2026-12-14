@@ -295,8 +295,26 @@ class GraphFlowContractTests(StaticTestCase):
         for fragment in ("arrowForRoute", "edge-arrow", "data-arrow-port"):
             self.assertIn(fragment, app)
         arrow_rule = css_rule(css, r"\.graph \.edge-arrow")
-        self.assertIn("fill: var(--accent)", arrow_rule)
+        # Final style A: an open chevron in the wire's own colour.
+        self.assertIn("fill: none", arrow_rule)
+        self.assertIn("stroke: var(--edge)", arrow_rule)
+        self.assertIn("stroke-width: 1.75", arrow_rule)
         self.assertIn("pointer-events: none", arrow_rule)
+        self.assertNotIn("var(--accent)", arrow_rule)
+        self.assertNotIn("stroke-dasharray", css)
+        # Only A ships: no compact-solid B branch or switch.
+        self.assertNotIn("arrow-b", routing)
+        self.assertNotIn("arrow-b", css)
+        self.assertNotIn("closed", routing)
+        self.assertNotIn("arrowStyle", routing + app)
+        for constant in (
+            "PORT_APPROACH = 24",
+            "PORT_RADIUS = 5",
+            "ARROW_GAP = 4",
+            "ARROW_SPAN = 6",
+            "ARROW_HALF = 3.4",
+        ):
+            self.assertIn(constant, routing)
         # The edge path itself stays pointer transparent as well.
         self.assertIn("pointer-events: none", css_rule(css, r"\.graph \.edge"))
 
@@ -387,6 +405,119 @@ class GraphFlowContractTests(StaticTestCase):
         button = re.search(r'<button[^>]*id="group-selection"[^>]*>', html)
         self.assertIsNotNone(button, "group-selection button missing")
         self.assertIn("disabled", button.group(0))
+
+
+class GraphPolishContractTests(StaticTestCase):
+    """Visual grammar of the polished graph: chips, two-level nodes, quiet ports."""
+
+    def _sources(self) -> dict[str, str]:
+        return {
+            "app": (self.root / "app.mjs").read_text(encoding="utf-8"),
+            "css": (self.root / "style.css").read_text(encoding="utf-8"),
+            "html": (self.root / "index.html").read_text(encoding="utf-8"),
+            "layout": (self.root / "layout.mjs").read_text(encoding="utf-8"),
+            "routing": (self.root / "routing.mjs").read_text(encoding="utf-8"),
+        }
+
+    def test_variable_chips_module_levels_and_quiet_ports(self):
+        s = self._sources()
+        app, css = s["app"], s["css"]
+        variable = function_body(app, "variableNode")
+        for fragment in (
+            "variable.w",
+            "variable.h",
+            "rx: 15",
+            "chip-dot",
+            "chip-halo",
+            "variable-name",
+            "variable-shape",
+            'addEventListener("click"',
+            'addEventListener("pointerdown"',
+            "startWireDrag(variable.name, center, event)",
+        ):
+            self.assertIn(fragment, variable)
+        self.assertIn("chipLabels", app)
+        module = function_body(app, "moduleNode")
+        for fragment in ("node-name", "node-op-chip", "node-op", "node-eyebrow", "子图"):
+            self.assertIn(fragment, module)
+        # Default ports are neutral: the accent returns on hover, selection and
+        # while a wire drag is looking for a target.
+        port_rule = css_rule(css, r"\.graph \.port")
+        self.assertIn("var(--port-stroke)", port_rule)
+        self.assertNotIn("var(--accent)", port_rule)
+        self.assertIn("var(--accent)", css_rule(css, r"\.graph \.port-group:hover \.port"))
+        self.assertIn("var(--accent)", css_rule(css, r"\.graph \.node\.selected \.port"))
+        self.assertIn(
+            "var(--accent)",
+            css_rule(css, r'\.graph\.wiring \.port-group\[data-port-kind="inputs"\] \.port'),
+        )
+        # Generous transparent hit circle, quiet default "+" that appears on hover.
+        self.assertIn("PORT_HIT_RADIUS = 10", app)
+        self.assertIn('class: "port-hit"', app)
+        self.assertIn("r: PORT_HIT_RADIUS", app)
+        self.assertIn("pointer-events: all", css_rule(css, r"\.graph \.port-hit"))
+        self.assertIn("opacity: 0", css_rule(css, r"\.graph \.port-add"))
+        self.assertRegex(css, r"\.graph \.node:hover \.port-add")
+        # Port hotspot keeps the same data hooks whether it is painted or hit.
+        self.assertIn('"data-port-append": "false"', app)
+        self.assertIn('"data-port-append": "true"', app)
+
+    def test_graph_marks_are_quiet_and_keep_affordances(self):
+        s = self._sources()
+        app, css, layout, routing = s["app"], s["css"], s["layout"], s["routing"]
+        # No decorative dashes: subgraphs, append "+", drag wires and marquee are solid.
+        self.assertNotIn("stroke-dasharray", css)
+        canvas = css_rule(css, r"#canvas")
+        self.assertIn("background-size: 24px 24px", canvas)
+        self.assertIn("var(--grid)", canvas)
+        subgraph = function_body(app, "moduleNode")
+        self.assertNotIn("stroke-dasharray", subgraph)
+        self.assertIn("node-eyebrow", subgraph)
+        # Selected, marquee-selected and drag feedback keep the accent.
+        self.assertIn("var(--accent)", css_rule(css, r"\.graph \.variable\.selected \.chip"))
+        self.assertIn("var(--accent)", css_rule(css, r"\.graph \.node\.selected \.node-box"))
+        self.assertIn("var(--accent)", css_rule(css, r"\.graph \.node\.group-selected rect"))
+        self.assertIn("var(--accent)", css_rule(css, r"\.graph \.drag-edge"))
+        self.assertIn("outline: 2px solid var(--accent)", css)
+        self.assertRegex(css, r":focus-visible")
+        # Layout owns chip width; routing owns port geometry and the 24px lead.
+        for symbol in (
+            "export function chipWidth",
+            "export function chipLabels",
+            "w: chipWidth(name, shapeText)",
+            "h: CHIP_H",
+            "export function layoutScope(doc, path, shapes = {})",
+        ):
+            self.assertIn(symbol, layout)
+        for symbol in (
+            "export function portY",
+            "export function appendY",
+            "export function arrowForRoute",
+            "PORT_APPROACH",
+            "LEAD = PORT_APPROACH + ROUTE_CORNER",
+        ):
+            self.assertIn(symbol, routing)
+        # Shell rhythm: 52px toolbar, 304px inspector, 264px on narrow screens,
+        # and nothing lets the page itself scroll sideways.
+        self.assertIn("height: 52px", css_rule(css, r"#toolbar"))
+        self.assertIn("width: 304px", css_rule(css, r"#inspector"))
+        narrow = css[css.index("@media (max-width: 900px)"):]
+        self.assertIn("width: 264px", narrow)
+        self.assertRegex(css, r"\nbody \{[^}]*overflow: hidden")
+        self.assertIn("min-width: 0", css_rule(css, r"#canvas"))
+        # Inspector hierarchy: icons + counts, hairline groups instead of cards.
+        for control in ("variable-count", "node-count"):
+            self.assertIn('id="' + control + '"', s["html"])
+        self.assertIn("group-icon", s["html"])
+        self.assertIn("group-count", s["html"])
+        self.assertIn("renderScopeCounts", app)
+        group = css_rule(css, r"\.inspector-group")
+        self.assertIn("border-bottom", group)
+        self.assertNotIn("background: var(--canvas-bg)", group)
+        self.assertIn("var(--switch-track)", css)
+        self.assertIn('id="solve-toggle"', s["html"])
+        # Chips are rendered at layout's own width; long text stays reachable.
+        self.assertIn("variable.w", function_body(app, "variableNode"))
 
 
 class PythonOpRegistrationContractTests(StaticTestCase):

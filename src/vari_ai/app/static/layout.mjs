@@ -1,29 +1,172 @@
 /**
  * Deterministic layered layout for the VariAI model graph.
  *
- * `layoutScope(doc, path)` reads one scope of the v2 document and returns
- * plain coordinates: no DOM, no randomness, so the renderer can draw an SVG
- * and `node --test` can check the result. Modules are assigned to columns by
- * data depth, variables sit between their writer and their readers, and
- * subgraphs are fixed-size boxes whose read-only input/output ports are derived
- * from the reads and writes inside them. Every returned `x`/`y` is the
- * top-left corner of the element box (a variable is drawn as a box-sized
- * circle by the caller).
+ * `layoutScope(doc, path, shapes?)` reads one scope of the v2 document and
+ * returns plain coordinates: no DOM, no randomness, so the renderer can draw
+ * an SVG and `node --test` can check the result.
+ *
+ * Modules are assigned to columns by data depth, left to right. Variables are
+ * horizontal chips in their own columns, never sharing an x-range with a
+ * module: sources sit in a right-aligned column before the first module,
+ * intermediate values sit in the gap before their first reader, and terminal
+ * values sit in the rightmost column. Rows follow declared port order: a
+ * module's inputs run top to bottom, same-column chips are at least 70px
+ * apart, multi-reader variables anchor their rightmost reader, single-reader
+ * variables anchor their reader's port, and terminal values anchor their
+ * writer's output port. Anchors are solved as difference constraints so the
+ * example lands on its declared rows without any name special-casing.
+ *
+ * `shapes` is the server-derived shape table for this scope (name -> array or
+ * string). When present its text sets the chip width exactly as the renderer
+ * will draw it; without it the declared pin (or "?") is used. Every variable
+ * entry carries `w`/`h` so the renderer and the router share one geometry.
  */
 
-import { getScope, isSubgraph, visibleVariables } from "./doc.mjs";
+import {
+  formatShape,
+  getScope,
+  isSubgraph,
+  visibleVariables,
+} from "./doc.mjs";
+import { portY } from "./routing.mjs";
 
-const ORIGIN = 32;
-const COLUMN_GAP = 300;
-const ROW_GAP = 120;
+const ORIGIN = 20;
+// Each column gap has a floor and a content-driven minimum: a chip column
+// needs room for its widest chip plus its own leads on both sides.
+const SOURCE_GAP = 96;
+const MODULE_PITCH = 372;
+const CHIP_GAP_AFTER_MODULE = 70;
+const CHIP_GAP_BEFORE_MODULE = 52;
+const TERMINAL_GAP = 64;
 const MODULE_W = 160;
 const MODULE_H = 64;
-const SUBGRAPH_W = 180;
-const SUBGRAPH_H = 96;
-const VARIABLE_W = 24;
-const VARIABLE_H = 24;
+const SUBGRAPH_W = 172;
+const SUBGRAPH_H = 68;
+const CHIP_H = 30;
+const CHIP_SPACING = 70;
+const MODULE_ROW_GAP = 28;
 const MIN_WIDTH = 2 * ORIGIN;
 const MIN_HEIGHT = 2 * ORIGIN;
+
+// Chip metrics shared in spirit with the renderer: left/right padding, the
+// status dot and its gaps, then the name and the monospaced shape text.
+const CHIP_PAD_LEFT = 23;
+const CHIP_PAD_RIGHT = 11;
+const CHIP_GAP = 7;
+const CHIP_MIN_SHAPE_WIDTH = 7;
+const CHIP_MAX_WIDTH = 180;
+// Establishes the rendered width: proportional name text, monospaced shape
+// text. Wide glyphs (CJK, W/M, capitals) are budgeted generously so a name
+// never spills over its chip; the renderer fits its label with the same
+// functions before painting.
+const NAME_NARROW = "iljtfrI.,:;'!|()[] ";
+const NAME_NARROW_WIDTH = 4.2;
+const NAME_SPACE_WIDTH = 3.8;
+const NAME_LOWER_WIDTH = 7.1;
+const NAME_UPPER_WIDTH = 9.0;
+const NAME_DIGIT_WIDTH = 7.4;
+const NAME_WIDE_WIDTH = 12.8;
+const NAME_CJK_WIDTH = 13.2;
+const SHAPE_CHAR_WIDTH = 6.4;
+const SHAPE_CJK_WIDTH = 10.6;
+const CHIP_SAFETY = 2;
+
+/** Deterministic estimated advance of one proportional name glyph. */
+function nameGlyphWidth(char) {
+  const code = char.codePointAt(0);
+  if (code >= 0x2e80) return NAME_CJK_WIDTH;
+  if (char === " ") return NAME_SPACE_WIDTH;
+  if (char === "W" || char === "M") return NAME_WIDE_WIDTH;
+  if (char === "w" || char === "m") return NAME_WIDE_WIDTH - 2;
+  if (char >= "A" && char <= "Z") return NAME_UPPER_WIDTH;
+  if (char >= "0" && char <= "9") return NAME_DIGIT_WIDTH;
+  if (NAME_NARROW.includes(char)) return NAME_NARROW_WIDTH;
+  return NAME_LOWER_WIDTH;
+}
+
+/** Deterministic estimated advance of one monospaced shape glyph. */
+function shapeGlyphWidth(char) {
+  return char.codePointAt(0) >= 0x2e80 ? SHAPE_CJK_WIDTH : SHAPE_CHAR_WIDTH;
+}
+
+/** Estimated rendered width of a name in the chip's 12.6px semibold face. */
+export function chipNameWidth(text) {
+  let width = 0;
+  for (const char of String(text)) {
+    width += nameGlyphWidth(char);
+  }
+  return width;
+}
+
+/** Estimated rendered width of a shape in the chip's 10.4px mono face. */
+export function chipShapeWidth(text) {
+  let width = 0;
+  for (const char of String(text)) {
+    width += shapeGlyphWidth(char);
+  }
+  return width;
+}
+
+/** Width of the horizontal chip the renderer draws for `name` and `shapeText`. */
+export function chipWidth(name, shapeText) {
+  const nameWidth = Math.max(6, chipNameWidth(name));
+  const shapeWidth = Math.max(CHIP_MIN_SHAPE_WIDTH, chipShapeWidth(shapeText));
+  const natural = CHIP_PAD_LEFT + nameWidth + CHIP_GAP + shapeWidth + CHIP_PAD_RIGHT + CHIP_SAFETY;
+  return Math.min(CHIP_MAX_WIDTH, Math.ceil(natural));
+}
+
+/** Shape text a chip shows when the server has not supplied an inferred shape. */
+export function chipShapeText(name, shapes, body) {
+  let shape = null;
+  if (shapes && Object.hasOwn(shapes, name) && Array.isArray(shapes[name])) {
+    shape = shapes[name];
+  } else if (body && Array.isArray(body.shape)) {
+    shape = body.shape;
+  }
+  return formatShape(shape) || "?";
+}
+
+/**
+ * Text that fits the chip's fixed width: the name comes first, then the shape
+ * on the same line; a very long name is shortened with an ellipsis (its full
+ * value stays available in the element's title).
+ */
+export function chipLabels(name, shapeText, width) {
+  const available = width - CHIP_PAD_LEFT - CHIP_PAD_RIGHT - CHIP_SAFETY;
+  const fullNameWidth = chipNameWidth(name);
+  const fullShapeWidth = Math.max(CHIP_MIN_SHAPE_WIDTH, chipShapeWidth(shapeText));
+  if (fullNameWidth + CHIP_GAP + fullShapeWidth <= available + 1e-6) {
+    return { name, shape: shapeText, nameWidth: fullNameWidth };
+  }
+  const fit = (text, room, glyphWidth, kind) => {
+    const ellipsis = kind === "name" ? chipNameWidth("\u2026") : shapeGlyphWidth("\u2026");
+    let used = 0;
+    let out = "";
+    for (const char of text) {
+      const advance = glyphWidth === "name" ? nameGlyphWidth(char) : shapeGlyphWidth(char);
+      if (used + advance + ellipsis > room + 1e-6) {
+        break;
+      }
+      used += advance;
+      out += char;
+    }
+    if (out === "") {
+      return "";
+    }
+    return out + "\u2026";
+  };
+  if (fullNameWidth + CHIP_GAP + CHIP_MIN_SHAPE_WIDTH <= available + 1e-6) {
+    const shape = fit(
+      shapeText,
+      available - fullNameWidth - CHIP_GAP,
+      "shape",
+      "shape",
+    );
+    return { name, shape, nameWidth: fullNameWidth };
+  }
+  const fitted = fit(name, available, "name", "name");
+  return { name: fitted, shape: "", nameWidth: chipNameWidth(fitted) };
+}
 
 /**
  * Lay out the scope at `path`.
@@ -31,12 +174,12 @@ const MIN_HEIGHT = 2 * ORIGIN;
  * Returns `{ width, height, modules, variables, edges }` where
  * `modules` is `[{name, op, kind, x, y, w, h}]` (`kind` is `"module"` or
  * `"subgraph"`, `op` is `null` for a subgraph), `variables` is
- * `[{name, x, y, shape}]` (`shape` is a copied array or `null`), and `edges`
- * is `[{from: {kind, name, port?}, to: {kind, name, port?}}]`. Only modules
- * and subgraphs declared in this scope are drawn; a variable is drawn when
- * this scope declares it or one of its modules uses it as a port.
+ * `[{name, x, y, shape, w, h}]` (`shape` is a copied array or `null`), and
+ * `edges` is `[{from: {kind, name, port?}, to: {kind, name, port?}}]`. Only
+ * modules and subgraphs declared in this scope are drawn; a variable is drawn
+ * when this scope declares it or one of its modules uses it as a port.
  */
-export function layoutScope(doc, path) {
+export function layoutScope(doc, path, shapes = {}) {
   const scope = getScope(doc, path);
   const visible = visibleVariables(doc, path);
   // Derive each subgraph's read-only boundary from its subtree before laying
@@ -49,20 +192,41 @@ export function layoutScope(doc, path) {
     }
   }
   const modules = scopeModules(scope, boundaries);
-  const writersOf = writersByVariable(modules);
-  const depths = moduleDepths(modules, writersOf);
-  const variables = scopeVariables(scope, modules);
+  const variableNames = scopeVariables(scope, modules);
 
-  // One lane per numeric column; modules live on integer columns and
-  // variables on half columns so a lane never mixes the two kinds. A lane at
-  // `d + 0.5` is centered in the inter-column gap after depth `d`: the gap is
-  // COLUMN_GAP wide, the widest node box in a column is SUBGRAPH_W, and the
-  // 24px variable box sits at the midpoint of the remaining space, leaving
-  // the same room on both sides for its labels and the wires that reach it.
-  const lanes = new Map();
+  // Logical ports: duplicates only count at their first declared position for
+  // ordering and anchors; the renderer still draws every declared entry.
+  const ports = new Map();
+  for (const module of modules) {
+    ports.set(module.name, {
+      inputs: dedupe(module.inputs),
+      outputs: dedupe(module.outputs),
+    });
+  }
+  const readersOf = new Map();
+  const writerPorts = new Map();
+  for (const module of modules) {
+    const logical = ports.get(module.name);
+    logical.inputs.forEach((name, index) => {
+      addToMap(readersOf, name, { module: module.name, index });
+    });
+    logical.outputs.forEach((name, index) => {
+      addToMap(writerPorts, name, { module: module.name, index });
+    });
+  }
+  // Variable -> module names writing it (deduplicated, in module order).
+  const writersOf = new Map();
+  for (const [name, writers] of writerPorts) {
+    writersOf.set(name, [...new Set(writers.map((writer) => writer.module))]);
+  }
+  const depths = moduleDepths(modules, writersOf);
+  const maxDepth = modules.length === 0
+    ? -1
+    : Math.max(...modules.map((module) => depths.get(module.name)));
+
+  // --- entries -------------------------------------------------------------
   const moduleEntries = new Map();
   const variableEntries = new Map();
-
   for (const module of modules) {
     const entry = {
       name: module.name,
@@ -78,34 +242,220 @@ export function layoutScope(doc, path) {
       entry.outputs = [...module.outputs];
     }
     moduleEntries.set(module.name, entry);
-    addToLane(lanes, depths.get(module.name), { name: module.name, kind: "module", box: entry });
   }
-
-  for (const name of variables) {
-    const writers = writersOf.get(name) ?? [];
-    const column = writers.length === 0
-      ? 0
-      : Math.max(...writers.map((writer) => depths.get(writer))) + 0.5;
+  for (const name of variableNames) {
     const body = visible[name];
-    const entry = {
+    const shapeText = chipShapeText(name, shapes, body);
+    variableEntries.set(name, {
       name,
       x: 0,
       y: 0,
-      w: VARIABLE_W,
-      h: VARIABLE_H,
+      w: chipWidth(name, shapeText),
+      h: CHIP_H,
       shape: body !== undefined && Array.isArray(body.shape) ? [...body.shape] : null,
-    };
-    variableEntries.set(name, entry);
-    addToLane(lanes, column, { name, kind: "variable", box: entry });
+    });
   }
 
-  for (const { column, members } of [...lanes.values()].sort((a, b) => a.column - b.column)) {
-    // Stable order inside a lane keeps the layout reproducible for equal names.
-    members.sort(compareMembers);
-    members.forEach((member, row) => {
-      member.box.x = laneX(column);
-      member.box.y = ORIGIN + row * ROW_GAP;
+  // --- variable columns ----------------------------------------------------
+  // A slot is a half-integer chip column: -0.5 before module column 0,
+  // k + 0.5 in the gap after module column k, and maxDepth + 0.5 at the far
+  // right for terminal chips (and same-level/back readers).
+  const slotOf = new Map();
+  for (const name of variableNames) {
+    const writers = writersOf.get(name) ?? [];
+    const readers = readersOf.get(name) ?? [];
+    let slot;
+    if (writers.length === 0) {
+      slot = -0.5;
+    } else {
+      const maxWriterDepth = Math.max(...writers.map((writer) => depths.get(writer)));
+      const forward = readers.filter((reader) => depths.get(reader.module) > maxWriterDepth);
+      if (forward.length > 0) {
+        slot = Math.min(...forward.map((reader) => depths.get(reader.module))) - 0.5;
+      } else {
+        slot = maxDepth + 0.5;
+      }
+    }
+    slotOf.set(name, slot);
+  }
+  const columns = new Map();
+  for (const name of variableNames) {
+    const key = String(slotOf.get(name));
+    if (!columns.has(key)) {
+      columns.set(key, { slot: slotOf.get(name), names: [] });
+    }
+    columns.get(key).names.push(name);
+  }
+
+  // --- module rows (top to bottom within each depth column) ----------------
+  const sourceOrder = new Map();
+  const sourceColumn = columns.get("-0.5");
+  if (sourceColumn) {
+    const sourceNames = [...sourceColumn.names].sort((left, right) => {
+      const keyLeft = sourceKey(left, readersOf, depths);
+      const keyRight = sourceKey(right, readersOf, depths);
+      return compareTuples(keyLeft, keyRight) || compareNames(left, right);
     });
+    sourceColumn.names = sourceNames;
+    sourceNames.forEach((name, index) => sourceOrder.set(name, index));
+  }
+
+  const moduleRows = new Map();
+  const moduleColumns = new Map();
+  for (let depth = 0; depth <= maxDepth; depth += 1) {
+    const names = modules
+      .filter((module) => depths.get(module.name) === depth)
+      .map((module) => module.name);
+    names.sort((left, right) => {
+      const keyLeft = [moduleArrivalHint(left, ports, readersOf, writersOf, depths, moduleRows, sourceOrder), left];
+      const keyRight = [moduleArrivalHint(right, ports, readersOf, writersOf, depths, moduleRows, sourceOrder), right];
+      return compareTuples(keyLeft, keyRight) || compareNames(left, right);
+    });
+    names.forEach((name, index) => moduleRows.set(name, index));
+    moduleColumns.set(depth, names);
+  }
+
+  // --- chip orders inside their columns ------------------------------------
+  const chipColumns = new Map();
+  for (const [key, column] of columns) {
+    if (column.slot === -0.5) {
+      chipColumns.set(key, [...column.names]);
+      continue;
+    }
+    const names = [...column.names].sort((left, right) => {
+      const keyLeft = chipOrderKey(left, readersOf, writerPorts, depths, moduleRows);
+      const keyRight = chipOrderKey(right, readersOf, writerPorts, depths, moduleRows);
+      return compareTuples(keyLeft, keyRight) || compareNames(left, right);
+    });
+    column.names = names;
+    chipColumns.set(key, names);
+  }
+
+  // --- horizontal placement -------------------------------------------------
+  for (const [name, entry] of moduleEntries) {
+    entry.x = 0;
+    entry.y = 0;
+    void name;
+  }
+  const source = chipColumns.get("-0.5") ?? [];
+  const sourceMax = source.reduce((max, name) => Math.max(max, variableEntries.get(name).w), 0);
+  const sourceRight = ORIGIN + sourceMax;
+  for (const name of source) {
+    variableEntries.get(name).x = sourceRight - variableEntries.get(name).w;
+  }
+  const moduleX = new Map();
+  let previousModuleX = null;
+  for (let depth = 0; depth <= maxDepth; depth += 1) {
+    let x;
+    if (depth === 0) {
+      x = sourceRight + SOURCE_GAP;
+    } else {
+      const midKey = String(depth - 0.5);
+      const midNames = chipColumns.get(midKey) ?? [];
+      const midX = previousModuleX + MODULE_W + CHIP_GAP_AFTER_MODULE;
+      for (const name of midNames) {
+        variableEntries.get(name).x = midX;
+      }
+      const midMax = midNames.reduce((max, name) => Math.max(max, variableEntries.get(name).w), 0);
+      const afterChip = midNames.length > 0 ? midX + midMax + CHIP_GAP_BEFORE_MODULE : -Infinity;
+      x = Math.max(previousModuleX + MODULE_PITCH, afterChip);
+    }
+    moduleX.set(depth, x);
+    for (const name of moduleColumns.get(depth) ?? []) {
+      moduleEntries.get(name).x = x;
+    }
+    previousModuleX = x;
+  }
+  if (maxDepth >= 0) {
+    const terminalKey = String(maxDepth + 0.5);
+    const terminalNames = chipColumns.get(terminalKey) ?? [];
+    const terminalX = moduleX.get(maxDepth) + MODULE_W + TERMINAL_GAP;
+    for (const name of terminalNames) {
+      variableEntries.get(name).x = terminalX;
+    }
+  }
+
+  // --- anchors and vertical placement --------------------------------------
+  const anchors = chooseAnchors(variableNames, chipColumns, readersOf, writerPorts, depths, moduleRows);
+  const solveWith = (candidateAnchors) => {
+    const built = buildGroups(moduleEntries, variableEntries, candidateAnchors, ports);
+    const constraints = buildConstraints({
+      moduleColumns,
+      chipColumns,
+      moduleEntries,
+      variableEntries,
+      groupOf: built.groupOf,
+      relTop: built.relTop,
+      maxDepth,
+    });
+    const values = solveGroups(built.groupList, constraints);
+    return values === null ? null : { ...built, values };
+  };
+  // Try every anchor first. If the requested orderings contradict each other
+  // (possible after hand edits), relax the least important tier first: terminal
+  // chips, then source-column chips, then every non-terminal chip. Anchors on
+  // the remaining tiers still keep the main rows steady.
+  const terminalNames = new Set(chipColumns.get(String(maxDepth + 0.5)) ?? []);
+  const sourceNames = new Set(chipColumns.get("-0.5") ?? []);
+  const withoutTerminal = new Map([...anchors].map(([name, anchor]) => [name, terminalNames.has(name) ? null : anchor]));
+  const withoutSource = new Map([...anchors].map(([name, anchor]) => [name, sourceNames.has(name) ? null : anchor]));
+  const terminalOnly = new Map([...anchors].map(([name, anchor]) => [name, terminalNames.has(name) ? anchor : null]));
+  const noAnchors = new Map([...anchors.keys()].map((name) => [name, null]));
+  const attempts = [anchors, withoutTerminal, withoutSource, terminalOnly, noAnchors];
+  let solved = null;
+  for (const attempt of attempts) {
+    solved = solveWith(attempt);
+    if (solved !== null) {
+      break;
+    }
+  }
+  const { groupOf, relTop, values: groupY } = solved;
+  const cycleFree = groupY !== null;
+  for (const [name, entry] of moduleEntries) {
+    if (cycleFree) {
+      entry.y = groupY.get(groupOf.get(`module:${name}`));
+    }
+  }
+  for (const [name, entry] of variableEntries) {
+    if (cycleFree) {
+      entry.y = groupY.get(groupOf.get(`variable:${name}`)) + relTop.get(`variable:${name}`);
+    }
+  }
+  if (!cycleFree) {
+    // A contradictory ordering (only possible in odd cyclic graphs) falls back
+    // to independent column lanes: no anchors, but still non-overlapping and
+    // fully deterministic.
+    for (const names of chipColumns.values()) {
+      names.forEach((name, row) => {
+        variableEntries.get(name).y = ORIGIN + row * CHIP_SPACING;
+      });
+    }
+    for (const names of moduleColumns.values()) {
+      let y = ORIGIN;
+      for (const name of names) {
+        const entry = moduleEntries.get(name);
+        entry.y = y;
+        y += entry.h + MODULE_ROW_GAP;
+      }
+    }
+  }
+
+  // Normalize so the topmost mark sits at ORIGIN.
+  let minTop = Infinity;
+  for (const entry of moduleEntries.values()) {
+    minTop = Math.min(minTop, entry.y);
+  }
+  for (const entry of variableEntries.values()) {
+    minTop = Math.min(minTop, entry.y);
+  }
+  if (Number.isFinite(minTop) && minTop !== ORIGIN) {
+    const shift = ORIGIN - minTop;
+    for (const entry of moduleEntries.values()) {
+      entry.y += shift;
+    }
+    for (const entry of variableEntries.values()) {
+      entry.y += shift;
+    }
   }
 
   const boxes = [...moduleEntries.values(), ...variableEntries.values()];
@@ -120,8 +470,8 @@ export function layoutScope(doc, path) {
     width,
     height,
     modules: [...moduleEntries.values()],
-    variables: [...variableEntries.values()].map(({ name, x, y, shape }) => ({ name, x, y, shape })),
-    edges: layoutEdges(modules, variables),
+    variables: [...variableEntries.values()].map(({ name, x, y, shape, w, h }) => ({ name, x, y, shape, w, h })),
+    edges: layoutEdges(modules, variableNames),
   };
 }
 
@@ -249,20 +599,6 @@ function scopeVariables(scope, modules) {
 
 // --- graph analysis -------------------------------------------------------
 
-/** Variable -> modules writing it, in module-name order. */
-function writersByVariable(modules) {
-  const writers = new Map();
-  for (const module of modules) {
-    for (const output of module.outputs) {
-      if (!writers.has(output)) {
-        writers.set(output, []);
-      }
-      writers.get(output).push(module.name);
-    }
-  }
-  return writers;
-}
-
 /**
  * Column of every module: `1 + max(depth(writer))`, or `0` with no writer.
  * A back edge on a cycle contributes nothing, so a malformed graph still
@@ -284,7 +620,7 @@ function moduleDepths(modules, writersOf) {
     }
     visiting.add(name);
     let depth = 0;
-    for (const input of byName.get(name).inputs) {
+    for (const input of uniqueInputs(byName.get(name).inputs)) {
       for (const writer of writersOf.get(input) ?? []) {
         if (writer !== name) {
           depth = Math.max(depth, 1 + depthOf(writer));
@@ -300,6 +636,221 @@ function moduleDepths(modules, writersOf) {
     depths.set(module.name, depthOf(module.name));
   }
   return depths;
+}
+
+function uniqueInputs(inputs) {
+  return [...new Set(inputs)];
+}
+
+// --- anchors and rows -----------------------------------------------------
+
+/**
+ * Source-column order: by the earliest reader's column and declared port,
+ * so a source feeding the first input of an early module sits at the top.
+ */
+function sourceKey(name, readersOf, depths) {
+  const readers = readersOf.get(name) ?? [];
+  if (readers.length === 0) {
+    return [1, 0, 0];
+  }
+  let best = null;
+  for (const reader of readers) {
+    const key = [depths.get(reader.module), reader.index];
+    if (best === null || compareTuples(key, best) < 0) {
+      best = key;
+    }
+  }
+  return [0, best[0], best[1]];
+}
+
+/**
+ * Row hint of a module within its column: the topmost row of its inputs.
+ * Writers are already placed in earlier columns; sources use their source
+ * column order; anything else sinks below (ties break by name).
+ */
+function moduleArrivalHint(name, ports, readersOf, writersOf, depths, moduleRows, sourceOrder) {
+  const depth = depths.get(name);
+  let best = Infinity;
+  for (const input of ports.get(name).inputs) {
+    const writers = (writersOf.get(input) ?? []).filter((writer) => depths.get(writer) < depth);
+    if (writers.length > 0) {
+      for (const writer of writers) {
+        const row = moduleRows.get(writer);
+        if (row !== undefined) {
+          best = Math.min(best, row);
+        }
+      }
+    } else if (sourceOrder.has(input)) {
+      best = Math.min(best, 1000 + sourceOrder.get(input));
+    }
+  }
+  return best;
+}
+
+function chipOrderKey(name, readersOf, writerPorts, depths, moduleRows) {
+  const readers = readersOf.get(name) ?? [];
+  if (readers.length > 0) {
+    const keys = readers.map((reader) => [
+      depths.get(reader.module),
+      moduleRows.get(reader.module) ?? 0,
+      reader.index,
+    ]);
+    keys.sort(compareTuples);
+    return [0, ...keys[0]];
+  }
+  const writers = writerPorts.get(name) ?? [];
+  const keys = writers.map((writer) => [
+    depths.get(writer.module),
+    moduleRows.get(writer.module) ?? 0,
+    writer.index,
+  ]);
+  keys.sort(compareTuples);
+  return [1, ...(keys[0] ?? [0, 0, 0])];
+}
+
+/**
+ * Pick at most one anchor variable per (module, chip column). The same
+ * module's ports only sit 16-32px apart, while two chips in one column need
+ * 70px between their centers, so only the first chip in each column can
+ * claim its anchor; later ones take a soft S curve instead.
+ */
+function chooseAnchors(variableNames, chipColumns, readersOf, writerPorts, depths, moduleRows) {
+  const anchors = new Map();
+  const columnNames = [...chipColumns.values()];
+  for (const names of columnNames) {
+    const claimed = new Set();
+    for (const name of names) {
+      const candidate = anchorCandidate(name, readersOf, writerPorts, depths, moduleRows);
+      if (candidate === null || claimed.has(candidate.module)) {
+        anchors.set(name, null);
+        continue;
+      }
+      claimed.add(candidate.module);
+      anchors.set(name, candidate);
+    }
+  }
+  void variableNames;
+  return anchors;
+}
+
+/** Rightmost reader's first port, or the writer's output port for a terminal. */
+function anchorCandidate(name, readersOf, writerPorts, depths, moduleRows) {
+  const readers = readersOf.get(name) ?? [];
+  const pick = (entries, side) => {
+    let best = null;
+    for (const entry of entries) {
+      const key = [depths.get(entry.module), moduleRows.get(entry.module) ?? 0, entry.index];
+      if (best === null || compareTuples(key, best.key) > 0) {
+        best = { ...entry, key, side };
+      }
+    }
+    return best;
+  };
+  if (readers.length > 0) {
+    return pick(readers, "inputs");
+  }
+  const writers = writerPorts.get(name) ?? [];
+  if (writers.length > 0) {
+    return pick(writers, "outputs");
+  }
+  return null;
+}
+
+/** Build anchor groups: each module and every chip anchored to it share a base. */
+function buildGroups(moduleEntries, variableEntries, anchors, ports) {
+  const groupOf = new Map();
+  const relTop = new Map();
+  const groupList = [];
+  for (const [name, entry] of moduleEntries) {
+    const key = `module:${name}`;
+    groupOf.set(key, `group:${name}`);
+    relTop.set(key, 0);
+    groupList.push(`group:${name}`);
+    void entry;
+  }
+  for (const [name, entry] of variableEntries) {
+    const key = `variable:${name}`;
+    relTop.set(key, 0);
+    groupOf.set(key, `group:free:${name}`);
+  }
+  // Anchored variables inherit their module's group and port-relative offset.
+  for (const [name, anchor] of anchors) {
+    if (!anchor) {
+      continue;
+    }
+    const variable = variableEntries.get(name);
+    const moduleEntry = moduleEntries.get(anchor.module);
+    const total = ports.get(anchor.module)[anchor.side].length;
+    const offset = portY(moduleEntry, anchor.index, total) - moduleEntry.y;
+    groupOf.set(`variable:${name}`, `group:${anchor.module}`);
+    relTop.set(`variable:${name}`, offset - variable.h / 2);
+  }
+  // Free variables need their own entry in the group list.
+  for (const name of variableEntries.keys()) {
+    const group = groupOf.get(`variable:${name}`);
+    if (group.startsWith("group:free:") && !groupList.includes(group)) {
+      groupList.push(group);
+    }
+  }
+  return { groupOf, relTop, groupList };
+}
+
+/** Ordering constraints as `to >= from + weight` edges between group bases. */
+function buildConstraints({
+  moduleColumns, chipColumns, moduleEntries, variableEntries, groupOf, relTop, maxDepth,
+}) {
+  const edges = [];
+  const add = (fromKey, toKey, weight) => {
+    const from = groupOf.get(fromKey);
+    const to = groupOf.get(toKey);
+    if (from === undefined || to === undefined || from === to) {
+      return;
+    }
+    edges.push({ from, to, weight });
+  };
+  for (let depth = 0; depth <= maxDepth; depth += 1) {
+    const names = moduleColumns.get(depth) ?? [];
+    for (let index = 1; index < names.length; index += 1) {
+      const previous = moduleEntries.get(names[index - 1]);
+      add(`module:${previous.name}`, `module:${names[index]}`, previous.h + MODULE_ROW_GAP);
+    }
+  }
+  for (const names of chipColumns.values()) {
+    for (let index = 1; index < names.length; index += 1) {
+      const previous = names[index - 1];
+      const current = names[index];
+      const previousTop = relTop.get(`variable:${previous}`);
+      const currentTop = relTop.get(`variable:${current}`);
+      add(
+        `variable:${previous}`,
+        `variable:${current}`,
+        previousTop - currentTop + CHIP_SPACING,
+      );
+    }
+  }
+  void variableEntries;
+  return edges;
+}
+
+/** Longest-path solution of `to >= from + weight`; null when the order cycles. */
+function solveGroups(groupList, edges) {
+  const values = new Map(groupList.map((group) => [group, 0]));
+  const count = groupList.length;
+  let changed = false;
+  for (let pass = 0; pass < count; pass += 1) {
+    changed = false;
+    for (const edge of edges) {
+      const candidate = values.get(edge.from) + edge.weight;
+      if (candidate > values.get(edge.to) + 1e-9) {
+        values.set(edge.to, candidate);
+        changed = true;
+      }
+    }
+    if (!changed) {
+      return values;
+    }
+  }
+  return changed ? null : values;
 }
 
 // --- edges ----------------------------------------------------------------
@@ -336,32 +887,40 @@ function layoutEdges(modules, variables) {
 
 // --- helpers --------------------------------------------------------------
 
-/**
- * Left edge of a column lane: integer columns start at `ORIGIN + d * GAP`.
- * Half columns are the gap after depth `d`; they sit centered between the
- * widest node box (a subgraph) in that column and the next column, so the
- * space on either side of the 24px variable box is the same.
- */
-function laneX(column) {
-  const depth = Math.floor(column);
-  const gapLane = column - depth >= 0.5;
-  const base = ORIGIN + depth * COLUMN_GAP;
-  return gapLane ? base + SUBGRAPH_W + (COLUMN_GAP - SUBGRAPH_W - VARIABLE_W) / 2 : base;
+function dedupe(list) {
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    if (!seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
 }
 
-function addToLane(lanes, column, member) {
-  const key = String(column);
-  if (!lanes.has(key)) {
-    lanes.set(key, { column, members: [] });
+function addToMap(map, key, value) {
+  if (!map.has(key)) {
+    map.set(key, []);
   }
-  lanes.get(key).members.push(member);
+  map.get(key).push(value);
 }
 
 function compareNames(left, right) {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
-function compareMembers(left, right) {
-  const byName = compareNames(left.name, right.name);
-  return byName !== 0 ? byName : compareNames(left.kind, right.kind);
+function compareTuples(left, right) {
+  const length = Math.max(left.length, right.length);
+  for (let index = 0; index < length; index += 1) {
+    const a = left[index];
+    const b = right[index];
+    if (a === b) {
+      continue;
+    }
+    if (a === undefined) return -1;
+    if (b === undefined) return 1;
+    return a < b ? -1 : 1;
+  }
+  return 0;
 }

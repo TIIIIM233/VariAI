@@ -8,19 +8,38 @@ import {
   modulesInRect,
   subgraphBoundary,
 } from "../../src/vari_ai/app/static/layout.mjs";
+import { portY } from "../../src/vari_ai/app/static/routing.mjs";
 
-// Matches layout.mjs VARIABLE_W/VARIABLE_H: variables are drawn as 24px boxes.
-const VARIABLE_SIZE = 24;
+// A chip is 30px high; its width is estimated by layout.mjs from the name and
+// shape so the router and the renderer share exactly one box.
+const CHIP_HEIGHT = 30;
+const MIN_CLEARANCE = 24;
 
-// Every module/subgraph box and variable box must stay disjoint, so the
-// renderer can draw nodes and variable circles without occluding each other.
-function assertNoOverlap(layout) {
-  const boxes = [
+function boxesOf(layout) {
+  return [
     ...layout.modules.map(({ name, x, y, w, h }) => ({ name, x, y, w, h })),
-    ...layout.variables.map(({ name, x, y }) => ({
-      name, x, y, w: VARIABLE_SIZE, h: VARIABLE_SIZE,
-    })),
+    ...layout.variables.map(({ name, x, y, w, h }) => ({ name, x, y, w, h })),
   ];
+}
+
+function clearance(a, b) {
+  const dx = Math.max(a.x - (b.x + b.w), b.x - (a.x + a.w));
+  const dy = Math.max(a.y - (b.y + b.h), b.y - (a.y + a.h));
+  return Math.max(dx, dy);
+}
+
+function assertClearance(layout, min) {
+  const boxes = boxesOf(layout);
+  for (let i = 0; i < boxes.length; i += 1) {
+    for (let j = i + 1; j < boxes.length; j += 1) {
+      const gap = clearance(boxes[i], boxes[j]);
+      assert.ok(gap >= min, `${boxes[i].name} 与 ${boxes[j].name} 间距 ${gap} < ${min}`);
+    }
+  }
+}
+
+function assertNoOverlap(layout) {
+  const boxes = boxesOf(layout);
   for (let i = 0; i < boxes.length; i += 1) {
     for (let j = i + 1; j < boxes.length; j += 1) {
       const a = boxes[i];
@@ -30,6 +49,16 @@ function assertNoOverlap(layout) {
       assert.ok(!intersects, `${a.name} overlaps ${b.name}`);
     }
   }
+}
+
+function cy(variable) {
+  return variable.y + variable.h / 2;
+}
+
+function find(layout, name) {
+  const found = layout.variables.find((v) => v.name === name);
+  assert.ok(found, `variable ${name} missing`);
+  return found;
 }
 
 test("lays a chain left to right", () => {
@@ -76,6 +105,10 @@ test("nested scopes lay out their own nodes without overlap", () => {
   assert.deepEqual(nested.modules.map((m) => m.name), ["inner_sum"]);
   // `x` is read from the parent scope; `y` is written back to it.
   assert.deepEqual(nested.variables.map((v) => v.name).sort(), ["inner", "x", "y"]);
+  for (const variable of nested.variables) {
+    assert.equal(variable.h, CHIP_HEIGHT, `${variable.name} chip height`);
+    assert.ok(variable.w > 0, `${variable.name} chip width`);
+  }
   assertNoOverlap(nested);
 });
 
@@ -88,9 +121,9 @@ test("a written variable clears a subgraph box in the same depth", () => {
   const layout = layoutScope(doc, []);
   const block = layout.modules.find((m) => m.name === "block");
   const y = layout.variables.find((v) => v.name === "y");
-  // Both sit at depth 0, so their boxes share the first row.
-  assert.equal(block.y, y.y);
+  // y is terminal: it lives in the chip column after the writer's module column.
   assert.ok(y.x >= block.x + block.w, "written variable starts inside the subgraph box");
+  assert.ok(y.x >= block.x + block.w + MIN_CLEARANCE - 0.001, "written variable needs label room");
   assertNoOverlap(layout);
 });
 
@@ -109,44 +142,149 @@ test("cyclic graphs still produce non-overlapping boxes", () => {
 const EXAMPLE = JSON.parse(
   readFileSync(new URL("../../examples/model.json", import.meta.url), "utf8"),
 );
-const SCALED_SIZE = 24;
-const MIN_CLEARANCE = 24;
 
-function clearance(a, b) {
-  const dx = Math.max(a.x - (b.x + b.w), b.x - (a.x + a.w));
-  const dy = Math.max(a.y - (b.y + b.h), b.y - (a.y + a.h));
-  return Math.max(dx, dy);
-}
-
-function boxesOf(layout) {
-  return [
-    ...layout.modules,
-    ...layout.variables.map((v) => ({
-      name: v.name, x: v.x, y: v.y, w: SCALED_SIZE, h: SCALED_SIZE,
-    })),
-  ];
-}
-
-function assertClearance(layout, min) {
-  const boxes = boxesOf(layout);
-  for (let i = 0; i < boxes.length; i += 1) {
-    for (let j = i + 1; j < boxes.length; j += 1) {
-      const gap = clearance(boxes[i], boxes[j]);
-      assert.ok(gap >= min, `${boxes[i].name} 与 ${boxes[j].name} 间距 ${gap} < ${min}`);
-    }
-  }
+function exampleLayout() {
+  return layoutScope(EXAMPLE, []);
 }
 
 test("示例图给 scaled 与 join 留出标签空间", () => {
-  const layout = layoutScope(EXAMPLE, []);
+  const layout = exampleLayout();
   const scale = layout.modules.find((m) => m.name === "scale");
   const join = layout.modules.find((m) => m.name === "join");
-  const scaled = layout.variables.find((v) => v.name === "scaled");
+  const scaled = find(layout, "scaled");
   assert.ok(scaled.x - (scale.x + scale.w) >= 40, "scaled 离写入模块太近");
-  assert.ok(join.x - (scaled.x + SCALED_SIZE) >= 40, "scaled 离读取模块太近");
+  assert.ok(join.x - (scaled.x + scaled.w) >= 40, "scaled 离读取模块太近");
   assertClearance(layout, MIN_CLEARANCE);
-  // 示例布局要放进 1280×820 下 #canvas 的可用区（约 960×773）。
-  assert.ok(layout.width <= 840 && layout.height <= 640, "示例图超出画布可用区");
+  // 示例布局要放进 1280×820 下 #canvas 的可用区（约 952×773）。
+  assert.ok(layout.width <= 940 && layout.height <= 640, `示例图超出画布可用区: ${layout.width}×${layout.height}`);
+});
+
+test("example separates variable and module columns left to right", () => {
+  const layout = exampleLayout();
+  const x = find(layout, "x");
+  const gain = find(layout, "gain");
+  const scaled = find(layout, "scaled");
+  const y = find(layout, "y");
+  const scale = layout.modules.find((m) => m.name === "scale");
+  const join = layout.modules.find((m) => m.name === "join");
+
+  for (const variable of layout.variables) {
+    assert.equal(variable.h, CHIP_HEIGHT, `${variable.name} chip height`);
+    assert.ok(variable.w > 0, `${variable.name} chip width`);
+  }
+  for (const variable of layout.variables) {
+    for (const module of layout.modules) {
+      const overlaps = variable.x < module.x + module.w && module.x < variable.x + variable.w;
+      assert.ok(!overlaps, `${variable.name} shares a column with ${module.name}`);
+    }
+  }
+  // Source chips are right-aligned in their own column.
+  assert.equal(x.x + x.w, gain.x + gain.w, "source chips share their right edge");
+  assert.ok(x.x + x.w < scale.x, "source column is left of the first module column");
+  assert.ok(scale.x + scale.w < scaled.x, "scaled chip sits after its writer module");
+  assert.ok(scaled.x + scaled.w < join.x, "scaled chip sits before its reader");
+  assert.ok(scale.x < join.x, "modules run left to right by dependency");
+  assert.ok(join.x + join.w < y.x, "terminal chip sits after its writer");
+  assert.ok(scaled.x - (scale.x + scale.w) >= 40, "scaled clears its writer module");
+  assert.ok(join.x - (scaled.x + scaled.w) >= 40, "scaled clears its reader module");
+  assertClearance(layout, MIN_CLEARANCE);
+  assert.ok(layout.width <= 940 && layout.height <= 640, `示例布局 ${layout.width}×${layout.height} 超出 940×640`);
+});
+
+test("example input variables follow their target port order", () => {
+  const layout = exampleLayout();
+  const x = find(layout, "x");
+  const gain = find(layout, "gain");
+  const scaled = find(layout, "scaled");
+  const y = find(layout, "y");
+  const scale = layout.modules.find((m) => m.name === "scale");
+  const join = layout.modules.find((m) => m.name === "join");
+
+  assert.ok(cy(x) < cy(gain), "x sits above gain in the source column");
+  assert.ok(cy(x) < cy(scaled), "x sits above scaled");
+  assert.ok(Math.abs(cy(x) - portY(join, 0, 2)) <= 0.51, "x anchors join input 0");
+  assert.ok(Math.abs(cy(scaled) - portY(join, 1, 2)) <= 0.51, "scaled anchors join input 1");
+  assert.ok(Math.abs(cy(gain) - portY(scale, 1, 2)) <= 0.51, "gain anchors scale input 1");
+  assert.ok(Math.abs(cy(y) - portY(join, 0, 1)) <= 0.51, "y anchors join output 0");
+
+  // Within every example module, the chips follow the declared input order.
+  for (const module of [scale, join]) {
+    const inputs = EXAMPLE.modules[module.name].inputs;
+    const chips = inputs.map((name) => find(layout, name));
+    for (let i = 0; i + 1 < chips.length; i += 1) {
+      assert.ok(cy(chips[i]) < cy(chips[i + 1]), `${module.name}: ${inputs[i]} should sit above ${inputs[i + 1]}`);
+    }
+  }
+});
+
+test("repeated inputs use the deduplicated first occurrence for order and anchors", () => {
+  const joinDoc = (inputs) => {
+    const doc = emptyDoc();
+    addVariable(doc, [], "x", { dtype: "float32" });
+    addVariable(doc, [], "scaled", { dtype: "float32" });
+    addVariable(doc, [], "y", { dtype: "float32" });
+    addModule(doc, [], "join", "concat", inputs, ["y"], { axis: 0 });
+    return doc;
+  };
+  const first = layoutScope(joinDoc(["x", "scaled", "scaled"]), []);
+  const second = layoutScope(joinDoc(["x", "x", "scaled"]), []);
+  assert.deepEqual(first, second);
+  const join = first.modules.find((m) => m.name === "join");
+  const x = find(first, "x");
+  const scaled = find(first, "scaled");
+  assert.ok(cy(x) < cy(scaled), "source order follows the deduplicated port order");
+  assert.ok(Math.abs(cy(x) - portY(join, 0, 2)) <= 0.51, "the first source chip anchors input 0");
+  // Both chips live in the source column, so only the first can claim the
+  // module's anchor; the second keeps the 70px row rhythm and takes a soft S.
+  assert.ok(Math.abs((cy(scaled) - cy(x)) - 70) <= 0.51, "source chips keep their 70px rhythm");
+});
+
+test("example layout is generic under renaming", () => {
+  const renamed = {
+    version: 2,
+    variables: {
+      a: { dtype: "float32", shape: ["B", "N"] },
+      b: { dtype: "float32" },
+      c: { dtype: "float32" },
+      d: { dtype: "float32" },
+    },
+    modules: {
+      p: { op: "mul", inputs: ["a", "b"], outputs: ["c"] },
+      q: { op: "concat", inputs: ["a", "c"], outputs: ["d"], axis: 1 },
+    },
+  };
+  const layout = layoutScope(renamed, []);
+  const a = find(layout, "a");
+  const b = find(layout, "b");
+  const c = find(layout, "c");
+  const d = find(layout, "d");
+  const p = layout.modules.find((m) => m.name === "p");
+  const q = layout.modules.find((m) => m.name === "q");
+
+  assert.equal(a.x + a.w, b.x + b.w, "sources stay right-aligned");
+  assert.ok(a.x + a.w < p.x);
+  assert.ok(p.x + p.w < c.x);
+  assert.ok(c.x + c.w < q.x);
+  assert.ok(q.x + q.w < d.x);
+  assert.ok(cy(a) < cy(b));
+  assert.ok(cy(a) < cy(c));
+  assert.ok(Math.abs(cy(a) - portY(q, 0, 2)) <= 0.51);
+  assert.ok(Math.abs(cy(c) - portY(q, 1, 2)) <= 0.51);
+  assert.ok(Math.abs(cy(b) - portY(p, 1, 2)) <= 0.51);
+  assert.ok(Math.abs(cy(d) - portY(q, 0, 1)) <= 0.51);
+  assertClearance(layout, MIN_CLEARANCE);
+  assert.ok(layout.width <= 940 && layout.height <= 640, `改名后的布局 ${layout.width}×${layout.height} 超出上限`);
+});
+
+test("chip width follows the displayed shape text and stays bounded", () => {
+  const plain = layoutScope(EXAMPLE, []);
+  const inferred = layoutScope(EXAMPLE, [], { y: ["B", "2 * N"], scaled: ["B", "N"] });
+  assert.equal(find(inferred, "y").h, CHIP_HEIGHT);
+  assert.ok(find(inferred, "y").w >= find(plain, "y").w);
+  assert.ok(find(inferred, "scaled").w >= find(plain, "scaled").w);
+  assert.ok(inferred.width <= 940 && inferred.height <= 640, `推断形状后的布局 ${inferred.width}×${inferred.height} 超出上限`);
+  const longName = layoutScope(EXAMPLE, [], { x: ["B", "2 * N", "C", "D", "E"] });
+  assert.ok(find(longName, "x").w <= 200, "长名称的 chip 宽度有上限");
 });
 
 test("嵌套与环状布局也保持盒间空隙", () => {
@@ -244,6 +382,8 @@ test("subgraph boundaries are derived from internal reads and writes", () => {
   assert.equal(entry.kind, "subgraph");
   assert.deepEqual(entry.inputs, ["x", "gain"]);
   assert.deepEqual(entry.outputs, ["y"]);
+  assert.equal(entry.w, 172);
+  assert.equal(entry.h, 68);
   assert.deepEqual(layout.variables.map((v) => v.name), ["gain", "x", "y"]);
   assert.deepEqual(layout.edges, [
     { from: { kind: "variable", name: "x" }, to: { kind: "module", name: "subgraph", port: "x" } },
@@ -254,6 +394,10 @@ test("subgraph boundaries are derived from internal reads and writes", () => {
   assert.deepEqual(Object.keys(getScope(grouped, []).modules.subgraph).sort(), [
     "modules", "variables",
   ]);
+  for (const variable of layout.variables) {
+    assert.ok(variable.w > 0 && variable.h === CHIP_HEIGHT);
+  }
+  assertClearance(layout, MIN_CLEARANCE);
 });
 
 test("cross-boundary outputs, shared inputs and nested scopes derive parent ports", () => {
