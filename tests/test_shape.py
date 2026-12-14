@@ -24,3 +24,41 @@ class ResolveTests(unittest.TestCase):
             with self.subTest(deep=deep[:8]), self.assertRaises(ShapeError):
                 resolve_dim(deep)
 
+    def test_negative_terms_keep_their_grouping(self):
+        canonical = resolve_dim("2 - N // M")
+        self.assertEqual(canonical, "-(N // M) + 2")
+        self.assertEqual(resolve_dim("2 - N // M", {"N": 3, "M": 2}), 1)
+        self.assertEqual(resolve_dim(canonical, {"N": 3, "M": 2}), 1)
+        self.assertEqual(resolve_dim("2 - N % M", {"N": 5, "M": 3}), 0)
+        self.assertEqual(resolve_dim("2 - 2 * (N // M)"), "-2 * (N // M) + 2")
+        self.assertEqual(resolve_dim("2 + -1 * (N + M)"), "-(N + M) + 2")
+        self.assertEqual(resolve_dim("2 + -1 * (N + M)", {"N": 1, "M": 1}), 0)
+
+    def test_broadcast_and_global_limits(self):
+        self.assertEqual(resolve_dim("broadcast(B, M)"), "broadcast(B, M)")
+        self.assertEqual(resolve_dim("B"), "B")
+        self.assertEqual(resolve_dim("B", {"B": 4}), 4)
+        self.assertEqual(resolve_dim("broadcast(B, 1) + 1", {"B": 2}),
+                         "broadcast(2, 1) + 1")
+        with self.assertRaises(ShapeError):
+            resolve_dim("N # comment")
+        too_long = "N + " * 128 + "N"
+        self.assertEqual(len(too_long), 513)
+        with self.assertRaises(ShapeError):
+            resolve_dim(too_long)
+        with self.assertRaises(ShapeError):
+            resolve_dim("f(N)")
+        with self.assertRaises(TypeError):
+            resolve_dim("N", {"N": "3"})
+
+    def test_canonical_output_is_stable(self):
+        for expression in ["2 * N", "N + M", "(N + M) // 2", "2 - N // M",
+                           "2 - 2 * (N // M)", "broadcast(B, M)"]:
+            with self.subTest(expression=expression):
+                once = resolve_dim(expression)
+                self.assertEqual(resolve_dim(once), once)
+        self.assertEqual(resolve_dim(resolve_dim("N + N"), {"N": 3}),
+                         resolve_dim("N + N", {"N": 3}))
+        self.assertEqual(resolve_dim(resolve_dim("2 - N // M"),
+                                    {"N": 3, "M": 2}),
+                         resolve_dim("2 - N // M", {"N": 3, "M": 2}))

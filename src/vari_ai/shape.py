@@ -251,22 +251,30 @@ def _render_call(expr: _Call) -> str:
 
 def _render_term(coeff: int, body: _Expr) -> str:
     magnitude = abs(coeff)
-    if magnitude == 1:
-        return _render_expression(body)
     text = _render_expression(body)
-    if isinstance(body, (_Sum, _Div, _Mod)):
+    if isinstance(body, _Sum) or (magnitude != 1 and isinstance(body, (_Div, _Mod))):
         text = "(" + text + ")"
+    if magnitude == 1:
+        return text
     return f"{magnitude} * {text}"
 
 
 def _render_sum(expr: _Sum) -> str:
-    pieces: list[tuple[bool, str]] = []
-    for term in expr.terms:
-        pieces.append((term.coeff < 0, _render_term(term.coeff, term.body)))
+    # A leading unary minus binds tighter than ``//``/``%``, so a negative
+    # coefficient-one term whose body is a division or modulo needs parentheses:
+    # ``2 - N // M`` must render as ``-(N // M) + 2``, not ``-N // M + 2``.
+    pieces: list[tuple[bool, str, bool]] = []
+    for index, term in enumerate(expr.terms):
+        group_first = (index == 0 and term.coeff == -1
+                       and isinstance(term.body, (_Div, _Mod)))
+        pieces.append((term.coeff < 0, _render_term(term.coeff, term.body),
+                       group_first))
     if expr.const != 0:
-        pieces.append((expr.const < 0, str(abs(expr.const))))
+        pieces.append((expr.const < 0, str(abs(expr.const)), False))
     text = ""
-    for index, (negative, magnitude) in enumerate(pieces):
+    for index, (negative, magnitude, group_first) in enumerate(pieces):
+        if group_first:
+            magnitude = "(" + magnitude + ")"
         if index == 0:
             text = ("-" if negative else "") + magnitude
         else:
