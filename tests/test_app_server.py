@@ -1145,6 +1145,136 @@ class OpsHttpTests(OpsServerBase):
         self.assertEqual(self._catalog_names().count("ShapeHttpSecurity"), 0)
         self.assertFalse(self.ops_file.exists())
 
+    def test_homepage_navigation_from_another_port_is_allowed_only_for_documents(self) -> None:
+        host = f"127.0.0.1:{self.port}"
+        nav = {"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+
+        # A top-level link click on another local port may open the shell.
+        def get_home(target, headers):
+            self.conn.request("GET", target, None, headers)
+            response = self.conn.getresponse()
+            return response.status, response.read()
+
+        for site in ("cross-site", "same-site"):
+            for target in ("/", "/?from=8010", "/index.html", "/index.html?from=8010"):
+                with self.subTest(site=site, target=target):
+                    status, body = get_home(
+                        target,
+                        {"Host": host, "Sec-Fetch-Site": site, **nav},
+                    )
+                    self.assertEqual(status, 200)
+                    self.assertIn(b"VariAI", body)
+                    self.assertIn(b'id="op-dialog"', body)
+
+        # Host is always checked and a present Origin is never relaxed.
+        for headers in (
+            {"Host": "evil.example", "Sec-Fetch-Site": "cross-site", **nav},
+            {
+                "Host": host,
+                "Origin": "http://evil.example",
+                "Sec-Fetch-Site": "cross-site",
+                **nav,
+            },
+            {
+                "Host": host,
+                "Origin": "null",
+                "Sec-Fetch-Site": "same-site",
+                **nav,
+            },
+        ):
+            with self.subTest(headers=headers):
+                status, payload = self._request("GET", "/", headers=headers)
+                self.assertEqual(status, 403)
+                self.assertEqual(payload["errors"][0]["code"], "forbidden")
+
+        # Only the shell documents are exempt: API, assets and other paths stay closed.
+        for target in (
+            "/api/model",
+            "/api/ops",
+            "/app.mjs",
+            "/style.css",
+            "/index.html/",
+            "/missing",
+        ):
+            with self.subTest(target=target):
+                status, payload = self._request(
+                    "GET",
+                    target,
+                    headers={"Host": host, "Sec-Fetch-Site": "cross-site", **nav},
+                )
+                self.assertEqual(status, 403)
+                self.assertEqual(payload["errors"][0]["code"], "forbidden")
+
+        # Non-navigation requests, subresources, iframe/embed and writes stay closed.
+        blocked = [
+            (
+                "GET",
+                "/",
+                {
+                    "Sec-Fetch-Site": "cross-site",
+                    "Sec-Fetch-Mode": "cors",
+                    "Sec-Fetch-Dest": "empty",
+                },
+            ),
+            (
+                "GET",
+                "/",
+                {
+                    "Sec-Fetch-Site": "cross-site",
+                    "Sec-Fetch-Mode": "no-cors",
+                    "Sec-Fetch-Dest": "script",
+                },
+            ),
+            (
+                "GET",
+                "/",
+                {
+                    "Sec-Fetch-Site": "cross-site",
+                    "Sec-Fetch-Mode": "navigate",
+                    "Sec-Fetch-Dest": "iframe",
+                },
+            ),
+            (
+                "GET",
+                "/",
+                {
+                    "Sec-Fetch-Site": "cross-site",
+                    "Sec-Fetch-Mode": "navigate",
+                    "Sec-Fetch-Dest": "embed",
+                },
+            ),
+            (
+                "GET",
+                "/",
+                {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate"},
+            ),
+            (
+                "GET",
+                "/",
+                {
+                    "Sec-Fetch-Site": "cross-site",
+                    "Origin": "http://evil.example",
+                    **nav,
+                },
+            ),
+            ("POST", "/api/ops", {"Sec-Fetch-Site": "cross-site", **nav}),
+            ("POST", "/api/ops/preview", {"Sec-Fetch-Site": "cross-site", **nav}),
+            ("POST", "/api/model/save", {"Sec-Fetch-Site": "cross-site", **nav}),
+            ("PUT", "/api/model", {"Sec-Fetch-Site": "cross-site", **nav}),
+        ]
+        before = self.path.read_bytes()
+        for method, target, extra in blocked:
+            with self.subTest(method=method, target=target, extra=extra):
+                payload = self.model if method == "PUT" else None
+                status, body = self._request(
+                    method, target, payload, {"Host": host, **extra}
+                )
+                self.assertEqual(status, 403)
+                self.assertEqual(body["errors"][0]["code"], "forbidden")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse(self.ops_file.exists())
+        self.assertNotIn("ShapeHttpNav", registered())
+
     def test_content_type_and_json_request_errors(self) -> None:
         source = _shape_source("ShapeHttpJson")
         headers = {"X-VariAI-Request": "1", "Content-Type": "text/plain"}

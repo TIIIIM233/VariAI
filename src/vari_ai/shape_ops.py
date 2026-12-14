@@ -265,6 +265,17 @@ def _parse_function(node: ast.FunctionDef, source: str) -> ShapeOp:
         raise _node_error("unsupported", "不支持装饰器", node.decorator_list[0])
     if node.returns is not None or getattr(node, "type_comment", None):
         raise _node_error("unsupported", "不支持返回类型注解", node)
+    # PEP 695 generic signatures (def f[T](...)) are not part of the subset.
+    # getattr keeps this module importable and runnable on pre-3.12 Pythons,
+    # where the syntax is already a SyntaxError before this check.
+    type_params = getattr(node, "type_params", ())
+    if type_params:
+        target = type_params[0]
+        if getattr(target, "lineno", None) is None:
+            target = node
+        raise _node_error(
+            "unsupported", "不支持泛型类型参数（PEP 695）", target
+        )
     name = node.name
     if len(name) > MAX_OP_NAME:
         raise _node_error(

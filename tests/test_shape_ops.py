@@ -7,6 +7,7 @@ code and, where the source is at fault, a 1-based line and column.
 
 from __future__ import annotations
 
+import sys
 import unittest
 from pathlib import Path
 
@@ -166,6 +167,21 @@ class ParseRejectTests(ShapeOpTestCase):
         self.assertOpError(
             "def Bad(x):\n    return x\n    return x\n", "unsupported", line=3, column=5,
         )
+
+    def test_pep695_type_parameters_are_rejected(self) -> None:
+        if sys.version_info < (3, 12):
+            # Old Pythons reject the syntax before the subset checker sees it.
+            self.assertOpError("def Generic[T](x):\n    return x\n", "syntax", line=1)
+            return
+        cases = [
+            ("def Generic[T](x):\n    return x\n", 1, 13),
+            ("def Generic[T: int](x):\n    return x\n", 1, 13),
+            ("def Pair[T, U](x, y):\n    return x + y\n", 1, 10),
+            ("def Generic[T](x):\n    return x[:-1]\n", 1, 13),
+        ]
+        for source, line, column in cases:
+            with self.subTest(source=source):
+                self.assertOpError(source, "unsupported", line=line, column=column)
 
     def test_syntax_errors_have_a_location(self) -> None:
         self.assertOpError("", "syntax", line=1, column=1)

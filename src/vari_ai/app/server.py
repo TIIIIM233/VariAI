@@ -415,7 +415,7 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return True
         site = self.headers.get("Sec-Fetch-Site")
-        if not _fetch_site_allowed(site):
+        if not _fetch_site_allowed(site) and not self._is_homepage_navigation():
             if drain:
                 self._drain_small_body()
             self._respond_failure(
@@ -424,6 +424,27 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return True
         return False
+
+    def _is_homepage_navigation(self) -> bool:
+        """Whether this is a top-level browser navigation to the editor shell.
+
+        Opening the editor from a link on another local port sends
+        Sec-Fetch-Site: same-site or cross-site, so only a GET document
+        navigation whose path is / or /index.html is exempt from the
+        Sec-Fetch-Site gate.  Host and Origin are still enforced above; no
+        API, asset, non-navigation or embedded request is exempt.
+        """
+        if self.command != "GET":
+            return False
+        mode = self.headers.get("Sec-Fetch-Mode", "")
+        dest = self.headers.get("Sec-Fetch-Dest", "")
+        if mode.strip().lower() != "navigate" or dest.strip().lower() != "document":
+            return False
+        try:
+            target = urlsplit(self.path).path
+        except ValueError:
+            return False
+        return target in ("/", "/index.html")
 
     def _drain_small_body(self) -> None:
         """Consume a small rejected body so closing the socket does not reset.
