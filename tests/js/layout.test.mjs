@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { emptyDoc, getScope, addVariable, addModule, addSubgraph } from "../../src/vari_ai/app/static/doc.mjs";
 import { layoutScope } from "../../src/vari_ai/app/static/layout.mjs";
 
@@ -98,4 +99,66 @@ test("cyclic graphs still produce non-overlapping boxes", () => {
   assert.equal(layout.modules.length, 2);
   assert.equal(layout.variables.length, 2);
   assertNoOverlap(layout);
+});
+
+const EXAMPLE = JSON.parse(
+  readFileSync(new URL("../../examples/model.json", import.meta.url), "utf8"),
+);
+const SCALED_SIZE = 24;
+const MIN_CLEARANCE = 24;
+
+function clearance(a, b) {
+  const dx = Math.max(a.x - (b.x + b.w), b.x - (a.x + a.w));
+  const dy = Math.max(a.y - (b.y + b.h), b.y - (a.y + a.h));
+  return Math.max(dx, dy);
+}
+
+function boxesOf(layout) {
+  return [
+    ...layout.modules,
+    ...layout.variables.map((v) => ({
+      name: v.name, x: v.x, y: v.y, w: SCALED_SIZE, h: SCALED_SIZE,
+    })),
+  ];
+}
+
+function assertClearance(layout, min) {
+  const boxes = boxesOf(layout);
+  for (let i = 0; i < boxes.length; i += 1) {
+    for (let j = i + 1; j < boxes.length; j += 1) {
+      const gap = clearance(boxes[i], boxes[j]);
+      assert.ok(gap >= min, `${boxes[i].name} 与 ${boxes[j].name} 间距 ${gap} < ${min}`);
+    }
+  }
+}
+
+test("示例图给 scaled 与 join 留出标签空间", () => {
+  const layout = layoutScope(EXAMPLE, []);
+  const scale = layout.modules.find((m) => m.name === "scale");
+  const join = layout.modules.find((m) => m.name === "join");
+  const scaled = layout.variables.find((v) => v.name === "scaled");
+  assert.ok(scaled.x - (scale.x + scale.w) >= 40, "scaled 离写入模块太近");
+  assert.ok(join.x - (scaled.x + SCALED_SIZE) >= 40, "scaled 离读取模块太近");
+  assertClearance(layout, MIN_CLEARANCE);
+  // 示例布局要放进 1280×820 下 #canvas 的可用区（约 960×773）。
+  assert.ok(layout.width <= 840 && layout.height <= 640, "示例图超出画布可用区");
+});
+
+test("嵌套与环状布局也保持盒间空隙", () => {
+  const nested = emptyDoc();
+  addVariable(nested, [], "x", { dtype: "float32" });
+  addVariable(nested, [], "y", { dtype: "float32" });
+  addSubgraph(nested, [], "block");
+  addVariable(nested, ["block"], "inner", { dtype: "float32" });
+  addModule(nested, [], "scale", "scale", ["x", "x"], ["y"], {});
+  addModule(nested, ["block"], "inner_sum", "add", ["inner", "x"], ["y"], {});
+  assertClearance(layoutScope(nested, []), MIN_CLEARANCE);
+  assertClearance(layoutScope(nested, ["block"]), MIN_CLEARANCE);
+
+  const cyclic = emptyDoc();
+  addVariable(cyclic, [], "p", { dtype: "float32" });
+  addVariable(cyclic, [], "q", { dtype: "float32" });
+  addModule(cyclic, [], "m1", "op", ["q"], ["p"], {});
+  addModule(cyclic, [], "m2", "op", ["p"], ["q"], {});
+  assertClearance(layoutScope(cyclic, []), MIN_CLEARANCE);
 });

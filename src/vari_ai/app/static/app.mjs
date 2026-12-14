@@ -18,6 +18,12 @@
  * Right-clicking an existing port circle removes that port. #solve-toggle edits
  * the document's own `solve` switch, so the checkbox is server state, not UI
  * state.
+ *
+ * Graph marks: variable name/shape labels sit under their circle; wires are
+ * cubic paths with horizontal tangents at module ports that route around
+ * labels, unrelated boxes/circles and ports; the SVG is framed symmetrically
+ * around the boxes and labels so the graph is centered while large graphs
+ * still scroll from the top-left.
  */
 
 import {
@@ -53,21 +59,27 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 const FIELD_DEBOUNCE_MS = 200;
 
 // Layout draws every variable in a 24px square. The renderer centers a circle
-// in that square and hangs the name and shape labels underneath, so a label
-// never covers a neighbouring box.
+// in that square and hangs the name and shape labels underneath with a small
+// gap, so a label clears its own circle and never covers a neighbouring box.
 const VARIABLE_RADIUS = 12;
-const VARIABLE_NAME_OFFSET = 38;
-const VARIABLE_SHAPE_OFFSET = 52;
+const VARIABLE_NAME_OFFSET = 41;
+const VARIABLE_SHAPE_OFFSET = 61;
 
 // Port hotspots: existing ports are small circles on the module edge; the
 // dashed "+" circle appends a new port to a freshly created draft node.
 const PORT_RADIUS = 6;
 const PORT_ADD_RADIUS = 7;
 
-// Extra canvas room past the layout bounds for labels under the rightmost
-// and bottom variables.
-const LABEL_PAD_RIGHT = 72;
-const LABEL_PAD_BOTTOM = 32;
+// The graph is framed by its real boxes and label bounds: the frame is
+// centered on the boxes/text union and padded symmetrically on all sides.
+const GRAPH_PADDING = 24;
+// Routing keeps wires clear of text boxes, unrelated boxes/circles and ports.
+const ROUTE_MARGIN = 2;
+const ROUTE_STEP = 1.5;
+const ROUTE_CORNER = 10;
+// Wires spanning more than a few columns take the simple curve unchecked:
+// sampling a hub wire at the normal step would dominate a dense repaint.
+const ROUTE_FAST_LENGTH = 900;
 
 const state = {
   doc: null,
@@ -153,6 +165,10 @@ const svg = document.createElementNS(SVG_NS, "svg");
 svg.setAttribute("class", "graph");
 svg.setAttribute("role", "presentation");
 els.canvas.replaceChildren(svg);
+
+// The last drawn graph, keyed by everything except selection. A click that
+// only moves the selection flips classes in place instead of re-routing.
+const graphCache = { signature: null };
 
 // --- loading --------------------------------------------------------------
 
@@ -600,9 +616,46 @@ function render() {
   renderBusy();
 }
 
-/** Repaint only the graph; field edits and PUT replies use this on success. */
+/**
+ * Repaint only the graph; field edits and PUT replies use this on success.
+ *
+ * Selection is not geometry: when the layout, labels and shapes are unchanged
+ * (the common click-between-items case) only the selected classes are flipped,
+ * so routing a large graph is never repeated for a mere selection.
+ */
 function redrawGraph() {
-  drawGraph(state.doc ? layoutScope(state.doc, state.path) : null);
+  const layout = state.doc ? layoutScope(state.doc, state.path) : null;
+  const signature = graphSignature(layout);
+  if (signature === graphCache.signature) {
+    applyGraphSelection();
+    return;
+  }
+  drawGraph(layout);
+  graphCache.signature = signature;
+}
+
+/** Everything a repaint depends on apart from selection, as one string key. */
+function graphSignature(layout) {
+  if (!layout) {
+    return "none";
+  }
+  const visible = state.doc ? visibleVariables(state.doc, state.path) : {};
+  const shapes = {};
+  const pinned = [];
+  for (const variable of layout.variables) {
+    shapes[variable.name] = displayedShape(variable, visible[variable.name]);
+    if (isPinned(visible[variable.name])) {
+      pinned.push(variable.name);
+    }
+  }
+  return JSON.stringify([state.path, layout.modules, layout.variables, layout.edges, shapes, pinned]);
+}
+
+/** Move the selected outline to the current selection without redrawing. */
+function applyGraphSelection() {
+  for (const group of svg.querySelectorAll(".node, .variable")) {
+    group.classList.toggle("selected", isSelected(group.dataset.kind, group.dataset.name));
+  }
 }
 
 /**
@@ -1180,17 +1233,8 @@ function drawGraph(layout) {
   if (!layout) {
     svg.setAttribute("width", "0");
     svg.setAttribute("height", "0");
+    svg.removeAttribute("viewBox");
     return;
-  }
-  const width = layout.width + LABEL_PAD_RIGHT;
-  const height = layout.height + LABEL_PAD_BOTTOM;
-  svg.setAttribute("width", String(width));
-  svg.setAttribute("height", String(height));
-  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
-
-  // Edges go first so boxes and circles paint over their endpoints.
-  for (const line of edgeLines(layout)) {
-    svg.append(line);
   }
   let nodes = {};
   try {
@@ -1198,12 +1242,31 @@ function drawGraph(layout) {
   } catch {
     nodes = {};
   }
+  const visible = state.doc ? visibleVariables(state.doc, state.path) : {};
+  // Boxes and labels are appended first: edge routing measures their real
+  // bounds, then inserts the wires underneath so endpoints paint over them.
   for (const module of layout.modules) {
     svg.append(moduleNode(module));
   }
-  const visible = state.doc ? visibleVariables(state.doc, state.path) : {};
   for (const variable of layout.variables) {
     svg.append(variableNode(variable, visible[variable.name]));
+  }
+  const anchor = svg.firstChild;
+  const textBoxes = [...svg.querySelectorAll(".node-label, .variable-name, .variable-shape")]
+    .map((label) => {
+      const box = label.getBBox();
+      const group = label.closest(".node, .variable");
+      return {
+        x: box.x,
+        y: box.y,
+        w: box.width,
+        h: box.height,
+        cls: label.getAttribute("class"),
+        owner: group ? group.dataset.name : "",
+      };
+    });
+  for (const edge of edgeLines(layout, nodes, textBoxes)) {
+    svg.insertBefore(edge, anchor);
   }
   // Port hotspots paint last: a variable's name/shape label is wider than its
   // circle and must never swallow a drop aimed at a port underneath it.
@@ -1218,10 +1281,19 @@ function drawGraph(layout) {
     }
   }
   svg.append(ports);
+  frameGraph(layout);
 }
 
-/** Every drawable edge, anchored at module ports and trimmed to circles. */
-function edgeLines(layout) {
+/**
+ * Every drawable edge, anchored at module ports and trimmed to circles.
+ *
+ * Short connections get a gentle curve with a horizontal tangent at the port;
+ * wires whose direct path would cross a label, an unrelated box or a port loop
+ * around the variable or climb over the blocking marks instead. Routing only
+ * uses measured label boxes and the layout geometry, so the result stays
+ * deterministic for a given document.
+ */
+function edgeLines(layout, nodes, textBoxes) {
   const modules = new Map(layout.modules.map((module) => [module.name, module]));
   const variables = new Map(layout.variables.map((variable) => [variable.name, variable]));
   const inputTotals = new Map();
@@ -1235,39 +1307,592 @@ function edgeLines(layout) {
     }
   }
 
+  // A wire lands on the first declared port with its variable name: duplicate
+  // inputs (for example two x inputs) are still two circles, so totals and
+  // indices come from the declared port list rather than the deduplicated
+  // edge list.
   const inputSeen = new Map();
   const outputSeen = new Map();
-  const lines = [];
+  const specs = [];
   for (const edge of layout.edges) {
     if (edge.from.kind === "variable" && edge.to.kind === "module") {
       const variable = variables.get(edge.from.name);
       const module = modules.get(edge.to.name);
-      const index = takePort(inputSeen, edge.to.name);
       if (!variable || !module) {
         continue;
       }
-      const center = variableCenter(variable);
-      const end = {
-        x: module.x,
-        y: portY(module, index, inputTotals.get(module.name) ?? 0),
-      };
-      lines.push(edgeEl(pointOnCircle(center, end, VARIABLE_RADIUS), end));
+      const node = nodes[module.name];
+      const declared = node && Array.isArray(node.inputs) ? node.inputs : [];
+      let index = declared.indexOf(edge.to.port);
+      if (index < 0) {
+        index = takePort(inputSeen, edge.to.name);
+      }
+      const total = Math.max(declared.length, inputTotals.get(module.name) ?? 0);
+      specs.push({
+        fromVariable: true,
+        variable,
+        module,
+        side: "inputs",
+        index,
+        port: { x: module.x, y: portY(module, index, total) },
+      });
     } else if (edge.from.kind === "module" && edge.to.kind === "variable") {
       const module = modules.get(edge.from.name);
       const variable = variables.get(edge.to.name);
-      const index = takePort(outputSeen, edge.from.name);
       if (!module || !variable) {
         continue;
       }
-      const center = variableCenter(variable);
-      const start = {
-        x: module.x + module.w,
-        y: portY(module, index, outputTotals.get(module.name) ?? 0),
-      };
-      lines.push(edgeEl(start, pointOnCircle(center, start, VARIABLE_RADIUS)));
+      const node = nodes[module.name];
+      const declared = node && Array.isArray(node.outputs) ? node.outputs : [];
+      let index = declared.indexOf(edge.from.port);
+      if (index < 0) {
+        index = takePort(outputSeen, edge.from.name);
+      }
+      const total = Math.max(declared.length, outputTotals.get(module.name) ?? 0);
+      specs.push({
+        fromVariable: false,
+        variable,
+        module,
+        side: "outputs",
+        index,
+        port: { x: module.x + module.w, y: portY(module, index, total) },
+      });
     }
   }
-  return lines;
+
+  const obstacles = edgeObstacles(layout, nodes, textBoxes);
+  return specs.map((spec) => edgeEl(routeForEdge(spec, obstacles)));
+}
+
+/** Everything a route must avoid, gathered once per repaint. */
+function edgeObstacles(layout, nodes, textBoxes) {
+  const ports = [];
+  for (const module of layout.modules) {
+    if (module.kind === "subgraph") {
+      continue;
+    }
+    const node = nodes[module.name];
+    if (!node) {
+      continue;
+    }
+    const inputs = Array.isArray(node.inputs) ? node.inputs : [];
+    const outputs = Array.isArray(node.outputs) ? node.outputs : [];
+    inputs.forEach((name, index) => ports.push({
+      module: module.name,
+      kind: "inputs",
+      index,
+      append: false,
+      x: module.x,
+      y: portY(module, index, inputs.length),
+      r: PORT_RADIUS,
+    }));
+    outputs.forEach((name, index) => ports.push({
+      module: module.name,
+      kind: "outputs",
+      index,
+      append: false,
+      x: module.x + module.w,
+      y: portY(module, index, outputs.length),
+      r: PORT_RADIUS,
+    }));
+    ports.push({
+      module: module.name,
+      kind: "inputs",
+      index: inputs.length,
+      append: true,
+      x: module.x,
+      y: appendY(module, inputs.length),
+      r: PORT_ADD_RADIUS,
+    });
+    ports.push({
+      module: module.name,
+      kind: "outputs",
+      index: outputs.length,
+      append: true,
+      x: module.x + module.w,
+      y: appendY(module, outputs.length),
+      r: PORT_ADD_RADIUS,
+    });
+  }
+  return {
+    texts: textBoxes,
+    modules: layout.modules,
+    variables: layout.variables.map((variable) => {
+      const center = variableCenter(variable);
+      return { name: variable.name, x: center.x, y: center.y };
+    }),
+    ports,
+  };
+}
+
+/** Pick the first clean candidate route for one edge; candidates are built lazily. */
+function routeForEdge(spec, obstacles) {
+  const center = variableCenter(spec.variable);
+  const port = spec.port;
+  const dx = port.x - center.x;
+  const blockers = {
+    texts: obstacles.texts,
+    modules: obstacles.modules.filter((module) => module.name !== spec.module.name),
+    variables: obstacles.variables.filter((variable) => variable.name !== spec.variable.name),
+    ports: obstacles.ports.filter((candidate) => !(
+      candidate.module === spec.module.name
+      && candidate.kind === spec.side
+      && candidate.index === spec.index
+      && !candidate.append
+    )),
+  };
+  const clean = (route) => {
+    if (route === null) {
+      return false;
+    }
+    if (routeLength(route) > ROUTE_FAST_LENGTH) {
+      return true;
+    }
+    return !routeBlocked(route, blockers);
+  };
+
+  // 1. Direct curve: horizontal at the port, meeting the variable rim facing it.
+  let direct = null;
+  if (spec.fromVariable && dx > 24) {
+    const rim = pointOnCircle(center, port, VARIABLE_RADIUS);
+    const span = controlSpan(port.x - rim.x);
+    direct = [cubicSeg(rim, { x: rim.x + span, y: rim.y }, { x: port.x - span, y: port.y }, port)];
+  } else if (!spec.fromVariable && dx < -24) {
+    const rim = pointOnCircle(center, port, VARIABLE_RADIUS);
+    const span = controlSpan(rim.x - port.x);
+    direct = [cubicSeg(port, { x: port.x + span, y: port.y }, { x: rim.x - span, y: rim.y }, rim)];
+  }
+  if (clean(direct)) {
+    return direct;
+  }
+
+  // 2. Loops around the left/right rim for ports beside the variable's column
+  // and for labels sitting in the direct path.
+  const ownTexts = obstacles.texts.filter((text) => text.owner === spec.variable.name);
+  const left = leftLoopRoute(spec, center, port, ownTexts);
+  if (clean(left)) {
+    return left;
+  }
+  // A long name reaching far left of the circle gets a squared loop around
+  // the label rather than a curve that cuts across it.
+  const ownLeft = Math.min(...ownTexts.map((text) => text.x), center.x - VARIABLE_RADIUS);
+  if (ownLeft < center.x - VARIABLE_RADIUS - 12) {
+    const rim = { x: center.x - VARIABLE_RADIUS, y: center.y };
+    const channel = ownLeft - 10;
+    const wide = orthoRoute([
+      rim,
+      { x: channel, y: rim.y },
+      { x: channel, y: port.y },
+      port,
+    ]);
+    if (clean(wide)) {
+      return wide;
+    }
+  }
+  const right = rightLoopRoute(spec, center, port);
+  if (clean(right)) {
+    return right;
+  }
+
+  // 3. Back edge: a writer whose output reaches a variable to its left exits
+  // to the right of the module, climbs in a clear channel and comes back to
+  // the variable's right rim.
+  if (!spec.fromVariable && dx > 24) {
+    const rim = { x: center.x + VARIABLE_RADIUS, y: center.y };
+    for (const gap of [18, 34, 50, 66]) {
+      const channel = port.x + gap;
+      if (channel <= rim.x + 8) {
+        continue;
+      }
+      const route = orthoRoute([
+        port,
+        { x: channel, y: port.y },
+        { x: channel, y: center.y },
+        rim,
+      ]);
+      if (clean(route)) {
+        return route;
+      }
+    }
+  }
+
+  // 4. Orthogonal detours over/under the marks blocking a directly-below or
+  // directly-above variable.
+  for (const route of detourRoutes(spec, center, port, obstacles)) {
+    if (clean(route)) {
+      return route;
+    }
+  }
+
+  // 4. Last clean shape: rise in a free channel beside the target and enter
+  // the input port horizontally from outside the module.
+  if (spec.fromVariable && dx > 24) {
+    const rim = { x: center.x + VARIABLE_RADIUS, y: center.y };
+    const channel = port.x - 14;
+    if (channel > rim.x + 10) {
+      const route = orthoRoute([
+        rim,
+        { x: channel, y: center.y },
+        { x: channel, y: port.y },
+        port,
+      ]);
+      if (clean(route)) {
+        return route;
+      }
+    }
+  }
+  return direct ?? left ?? [lineSeg(pointOnCircle(center, port, VARIABLE_RADIUS), port)];
+}
+
+/**
+ * Cubic that leaves the variable's left rim and enters an input port from the
+ * left. A long name can reach past the circle, so the loop widens until it
+ * clears the variable's own labels.
+ */
+function leftLoopRoute(spec, center, port, ownTexts) {
+  const rim = { x: center.x - VARIABLE_RADIUS, y: center.y };
+  let reach = spec.fromVariable ? 28 : 36;
+  for (const text of ownTexts) {
+    reach = Math.max(reach, (rim.x - (text.x - 8)) / 0.75);
+  }
+  if (spec.fromVariable) {
+    return [cubicSeg(rim, { x: rim.x - reach, y: rim.y }, { x: port.x - reach, y: port.y }, port)];
+  }
+  return [cubicSeg(port, { x: port.x + reach, y: port.y }, { x: rim.x - reach, y: rim.y }, rim)];
+}
+
+/** Cubic that leaves the variable's right rim; used when the left side is blocked. */
+function rightLoopRoute(spec, center, port) {
+  const rim = { x: center.x + VARIABLE_RADIUS, y: center.y };
+  const reach = spec.fromVariable ? 28 : 36;
+  if (spec.fromVariable) {
+    return [cubicSeg(rim, { x: rim.x + reach, y: rim.y }, { x: port.x - reach, y: port.y }, port)];
+  }
+  return [cubicSeg(port, { x: port.x + reach, y: port.y }, { x: rim.x + reach, y: rim.y }, rim)];
+}
+
+/**
+ * Detour candidates for a variable well above or below its input port: leave
+ * the rim to the right, climb in a free vertical gap between marks, run across
+ * above (or below) the blocking marks, then drop beside the target module into
+ * the port. Every gap midpoint is tried; the collision check decides.
+ */
+function detourRoutes(spec, center, port, obstacles) {
+  if (!spec.fromVariable || port.x - center.x <= 24) {
+    return [];
+  }
+  const below = center.y > port.y + 40;
+  const above = center.y < port.y - 40;
+  if (!below && !above) {
+    return [];
+  }
+  const rim = { x: center.x + VARIABLE_RADIUS, y: center.y };
+  const approach = port.x - 14;
+  if (approach <= rim.x + 16) {
+    return [];
+  }
+  const boxes = obstacleBoxes(obstacles);
+  const gaps = freeGaps(obstacleIntervals(boxes, 3), rim.x + 8, approach - 6);
+  const routes = [];
+  for (const x1 of gaps) {
+    if (x1 <= rim.x + 8 || x1 >= approach - 6) {
+      continue;
+    }
+    const crossing = boxes.filter((box) => box.x < approach + 2 && box.x + box.w > x1 - 2);
+    if (crossing.length === 0) {
+      continue;
+    }
+    const channel = below
+      ? Math.min(...crossing.map((box) => box.y)) - 8
+      : Math.max(...crossing.map((box) => box.y + box.h)) + 8;
+    if (below && channel >= Math.min(center.y, port.y) - 8) {
+      continue;
+    }
+    if (above && channel <= Math.max(center.y, port.y) + 8) {
+      continue;
+    }
+    routes.push(orthoRoute([
+      rim,
+      { x: x1, y: center.y },
+      { x: x1, y: channel },
+      { x: approach, y: channel },
+      { x: approach, y: port.y },
+      port,
+    ]));
+  }
+  return routes;
+}
+
+/** Axis-aligned boxes for every mark a route should keep clear of. */
+function obstacleBoxes(obstacles) {
+  const boxes = [];
+  for (const text of obstacles.texts) {
+    boxes.push({ x: text.x, y: text.y, w: text.w, h: text.h });
+  }
+  for (const module of obstacles.modules) {
+    boxes.push({ x: module.x, y: module.y, w: module.w, h: module.h });
+  }
+  for (const variable of obstacles.variables) {
+    boxes.push({
+      x: variable.x - VARIABLE_RADIUS,
+      y: variable.y - VARIABLE_RADIUS,
+      w: 2 * VARIABLE_RADIUS,
+      h: 2 * VARIABLE_RADIUS,
+    });
+  }
+  for (const port of obstacles.ports) {
+    boxes.push({ x: port.x - port.r, y: port.y - port.r, w: 2 * port.r, h: 2 * port.r });
+  }
+  return boxes;
+}
+
+/** Merge box x-ranges so free gaps can host a vertical channel. */
+function obstacleIntervals(boxes, margin) {
+  const intervals = boxes
+    .map((box) => [box.x - margin, box.x + box.w + margin])
+    .sort((left, right) => left[0] - right[0]);
+  const merged = [];
+  for (const [start, end] of intervals) {
+    const last = merged[merged.length - 1];
+    if (last && start <= last[1]) {
+      last[1] = Math.max(last[1], end);
+    } else {
+      merged.push([start, end]);
+    }
+  }
+  return merged;
+}
+
+/** Midpoints of gaps at least 16px wide inside [min, max]. */
+function freeGaps(intervals, min, max) {
+  const gaps = [];
+  let cursor = min;
+  for (const [start, end] of intervals) {
+    if (start > cursor + 16) {
+      gaps.push((cursor + start) / 2);
+    }
+    cursor = Math.max(cursor, end);
+  }
+  if (max > cursor + 16) {
+    gaps.push((cursor + max) / 2);
+  }
+  return gaps;
+}
+
+/** A Manhattan path with rounded corners, returned as line/cubic segments. */
+function orthoRoute(points, radius = ROUTE_CORNER) {
+  const clean = [points[0]];
+  for (let index = 1; index < points.length; index += 1) {
+    const previous = clean[clean.length - 1];
+    const point = points[index];
+    if (Math.abs(point.x - previous.x) < 0.01 && Math.abs(point.y - previous.y) < 0.01) {
+      continue;
+    }
+    clean.push(point);
+  }
+  const segments = [];
+  let cursor = clean[0];
+  for (let index = 1; index < clean.length - 1; index += 1) {
+    const corner = clean[index];
+    const previous = clean[index - 1];
+    const next = clean[index + 1];
+    const inLength = Math.hypot(corner.x - previous.x, corner.y - previous.y);
+    const outLength = Math.hypot(next.x - corner.x, next.y - corner.y);
+    const bend = Math.min(radius, inLength / 2, outLength / 2);
+    const inUnit = { x: (corner.x - previous.x) / inLength, y: (corner.y - previous.y) / inLength };
+    const outUnit = { x: (next.x - corner.x) / outLength, y: (next.y - corner.y) / outLength };
+    const start = { x: corner.x - inUnit.x * bend, y: corner.y - inUnit.y * bend };
+    const end = { x: corner.x + outUnit.x * bend, y: corner.y + outUnit.y * bend };
+    if (Math.hypot(start.x - cursor.x, start.y - cursor.y) > 0.01) {
+      segments.push(lineSeg(cursor, start));
+    }
+    segments.push(quadToCubic(start, corner, end));
+    cursor = end;
+  }
+  const last = clean[clean.length - 1];
+  if (Math.hypot(last.x - cursor.x, last.y - cursor.y) > 0.01) {
+    segments.push(lineSeg(cursor, last));
+  }
+  return segments;
+}
+
+/** Approximate length of a route from its control polygons (an upper bound). */
+function routeLength(segments) {
+  let length = 0;
+  for (const segment of segments) {
+    const { p0, p1, p2, p3 } = segment;
+    if (segment.type === "cubic") {
+      length += Math.hypot(p1.x - p0.x, p1.y - p0.y)
+        + Math.hypot(p2.x - p1.x, p2.y - p1.y)
+        + Math.hypot(p3.x - p2.x, p3.y - p2.y);
+    } else {
+      length += Math.hypot(p1.x - p0.x, p1.y - p0.y);
+    }
+  }
+  return length;
+}
+
+/** Bounding box of a route's control polygon, widened by the routing margin. */
+function routeBounds(segments) {
+  let left = Infinity;
+  let top = Infinity;
+  let right = -Infinity;
+  let bottom = -Infinity;
+  const include = (point) => {
+    if (point.x < left) left = point.x;
+    if (point.x > right) right = point.x;
+    if (point.y < top) top = point.y;
+    if (point.y > bottom) bottom = point.y;
+  };
+  for (const segment of segments) {
+    include(segment.p0);
+    if (segment.type === "cubic") {
+      include(segment.p1);
+      include(segment.p2);
+      include(segment.p3);
+    } else {
+      include(segment.p1);
+    }
+  }
+  return {
+    left: left - ROUTE_MARGIN,
+    top: top - ROUTE_MARGIN,
+    right: right + ROUTE_MARGIN,
+    bottom: bottom + ROUTE_MARGIN,
+  };
+}
+
+/**
+ * Whether a route runs into a blocker. Obstacles are first narrowed to the
+ * route's own bounds (most routes only see a handful), then the curve is
+ * walked at a fixed step and stops on the first collision.
+ */
+function routeBlocked(segments, blockers) {
+  const box = routeBounds(segments);
+  const texts = blockers.texts.filter((text) => text.x < box.right && text.x + text.w > box.left
+    && text.y < box.bottom && text.y + text.h > box.top);
+  const modules = blockers.modules.filter((module) => module.x < box.right
+    && module.x + module.w > box.left && module.y < box.bottom
+    && module.y + module.h > box.top);
+  const variableReach = VARIABLE_RADIUS + ROUTE_MARGIN;
+  const variables = blockers.variables.filter((variable) => variable.x + variableReach > box.left
+    && variable.x - variableReach < box.right && variable.y + variableReach > box.top
+    && variable.y - variableReach < box.bottom);
+  const ports = blockers.ports.filter((port) => {
+    const reach = port.r + ROUTE_MARGIN;
+    return port.x + reach > box.left && port.x - reach < box.right
+      && port.y + reach > box.top && port.y - reach < box.bottom;
+  });
+  if (texts.length === 0 && modules.length === 0 && variables.length === 0 && ports.length === 0) {
+    return false;
+  }
+  const blockedAt = (x, y) => {
+    for (const text of texts) {
+      if (x > text.x - ROUTE_MARGIN && x < text.x + text.w + ROUTE_MARGIN
+        && y > text.y - ROUTE_MARGIN && y < text.y + text.h + ROUTE_MARGIN) {
+        return true;
+      }
+    }
+    for (const module of modules) {
+      if (x > module.x - ROUTE_MARGIN && x < module.x + module.w + ROUTE_MARGIN
+        && y > module.y - ROUTE_MARGIN && y < module.y + module.h + ROUTE_MARGIN) {
+        return true;
+      }
+    }
+    for (const variable of variables) {
+      if (Math.hypot(x - variable.x, y - variable.y) < VARIABLE_RADIUS + ROUTE_MARGIN) {
+        return true;
+      }
+    }
+    for (const port of ports) {
+      if (Math.hypot(x - port.x, y - port.y) < port.r + ROUTE_MARGIN) {
+        return true;
+      }
+    }
+    return false;
+  };
+  for (const segment of segments) {
+    if (segment.type === "line") {
+      const length = Math.hypot(segment.p1.x - segment.p0.x, segment.p1.y - segment.p0.y);
+      const steps = Math.max(1, Math.ceil(length / ROUTE_STEP));
+      for (let index = 0; index <= steps; index += 1) {
+        const t = index / steps;
+        if (blockedAt(segment.p0.x + (segment.p1.x - segment.p0.x) * t,
+          segment.p0.y + (segment.p1.y - segment.p0.y) * t)) {
+          return true;
+        }
+      }
+    } else {
+      const { p0, p1, p2, p3 } = segment;
+      const span = Math.hypot(p1.x - p0.x, p1.y - p0.y)
+        + Math.hypot(p2.x - p1.x, p2.y - p1.y)
+        + Math.hypot(p3.x - p2.x, p3.y - p2.y);
+      const steps = Math.max(8, Math.ceil(span / ROUTE_STEP));
+      for (let index = 0; index <= steps; index += 1) {
+        const t = index / steps;
+        const u = 1 - t;
+        const a = u * u * u;
+        const b = 3 * u * u * t;
+        const c = 3 * u * t * t;
+        const d = t * t * t;
+        if (blockedAt(
+          a * p0.x + b * p1.x + c * p2.x + d * p3.x,
+          a * p0.y + b * p1.y + c * p2.y + d * p3.y,
+        )) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/** Frame the SVG symmetrically around the boxes and labels, keeping wires in view. */
+function frameGraph(layout) {
+  let all;
+  let core;
+  try {
+    all = svg.getBBox();
+    core = coreBBox();
+  } catch {
+    all = null;
+    core = null;
+  }
+  if (!all || !core || (all.width === 0 && all.height === 0)) {
+    svg.setAttribute("viewBox", `0 0 ${layout.width} ${layout.height}`);
+    svg.setAttribute("width", String(layout.width));
+    svg.setAttribute("height", String(layout.height));
+    return;
+  }
+  const centerX = core.x + core.width / 2;
+  const centerY = core.y + core.height / 2;
+  const halfWidth = Math.max(centerX - all.x, all.x + all.width - centerX) + GRAPH_PADDING;
+  const halfHeight = Math.max(centerY - all.y, all.y + all.height - centerY) + GRAPH_PADDING;
+  const width = halfWidth * 2;
+  const height = halfHeight * 2;
+  svg.setAttribute("viewBox", `${centerX - halfWidth} ${centerY - halfHeight} ${width} ${height}`);
+  svg.setAttribute("width", String(width));
+  svg.setAttribute("height", String(height));
+}
+
+/** Union of every node box, variable circle and label box currently drawn. */
+function coreBBox() {
+  const marks = svg.querySelectorAll(".node rect, .variable circle, .node-label, .variable-name, .variable-shape");
+  let left = Infinity;
+  let top = Infinity;
+  let right = -Infinity;
+  let bottom = -Infinity;
+  for (const mark of marks) {
+    const box = mark.getBBox();
+    left = Math.min(left, box.x);
+    top = Math.min(top, box.y);
+    right = Math.max(right, box.x + box.width);
+    bottom = Math.max(bottom, box.y + box.height);
+  }
+  if (!Number.isFinite(left)) {
+    return null;
+  }
+  return { x: left, y: top, width: right - left, height: bottom - top };
 }
 
 function moduleNode(module) {
@@ -2597,14 +3222,41 @@ function takePort(seen, name) {
   return index;
 }
 
-function edgeEl(start, end) {
-  return svgEl("line", {
-    class: "edge",
-    x1: round(start.x),
-    y1: round(start.y),
-    x2: round(end.x),
-    y2: round(end.y),
-  });
+/** One drawable edge path from a list of line/cubic segments. */
+function edgeEl(segments) {
+  const start = segments[0].p0;
+  let d = `M ${round(start.x)} ${round(start.y)}`;
+  for (const segment of segments) {
+    if (segment.type === "line") {
+      d += ` L ${round(segment.p1.x)} ${round(segment.p1.y)}`;
+    } else {
+      d += ` C ${round(segment.p1.x)} ${round(segment.p1.y)} ${round(segment.p2.x)} ${round(segment.p2.y)} ${round(segment.p3.x)} ${round(segment.p3.y)}`;
+    }
+  }
+  return svgEl("path", { class: "edge", d });
+}
+
+function lineSeg(p0, p1) {
+  return { type: "line", p0, p1 };
+}
+
+function cubicSeg(p0, p1, p2, p3) {
+  return { type: "cubic", p0, p1, p2, p3 };
+}
+
+/** Exact cubic form of a quadratic corner (start, control, end). */
+function quadToCubic(p0, control, p1) {
+  return cubicSeg(
+    p0,
+    { x: p0.x + (2 / 3) * (control.x - p0.x), y: p0.y + (2 / 3) * (control.y - p0.y) },
+    { x: p1.x + (2 / 3) * (control.x - p1.x), y: p1.y + (2 / 3) * (control.y - p1.y) },
+    p1,
+  );
+}
+
+/** How far a port's horizontal tangent reaches toward its source. */
+function controlSpan(distance) {
+  return Math.max(14, Math.min(36, Math.abs(distance) * 0.38));
 }
 
 function svgEl(tag, attrs = {}) {
@@ -2670,7 +3322,6 @@ els.errorList.addEventListener("click", (event) => {
   jumpToError(jump.dataset.path);
 });
 window.addEventListener("keydown", onGlobalKeydown);
-
 renderOpPicker();
 renderHeader();
 

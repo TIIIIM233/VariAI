@@ -12,10 +12,9 @@
 
 import { getScope, isSubgraph, visibleVariables } from "./doc.mjs";
 
-const ORIGIN = 24;
-const COLUMN_GAP = 220;
+const ORIGIN = 32;
+const COLUMN_GAP = 300;
 const ROW_GAP = 120;
-const VARIABLE_INSET = 8;
 const MODULE_W = 160;
 const MODULE_H = 64;
 const SUBGRAPH_W = 180;
@@ -46,10 +45,10 @@ export function layoutScope(doc, path) {
 
   // One lane per numeric column; modules live on integer columns and
   // variables on half columns so a lane never mixes the two kinds. A lane at
-  // `d + 0.5` is the inter-column gap after depth `d`: it starts
-  // VARIABLE_INSET past the widest node box (SUBGRAPH_W) and the 24px
-  // variable box clears the next column by the same inset, so a written
-  // variable never overlaps its writer or the next layer.
+  // `d + 0.5` is centered in the inter-column gap after depth `d`: the gap is
+  // COLUMN_GAP wide, the widest node box in a column is SUBGRAPH_W, and the
+  // 24px variable box sits at the midpoint of the remaining space, leaving
+  // the same room on both sides for its labels and the wires that reach it.
   const lanes = new Map();
   const moduleEntries = new Map();
   const variableEntries = new Map();
@@ -234,16 +233,15 @@ function layoutEdges(modules, variables) {
 
 /**
  * Left edge of a column lane: integer columns start at `ORIGIN + d * GAP`.
- * Half columns are the gap after depth `d`; they start `VARIABLE_INSET` past
- * the widest node box (a subgraph), leaving the same inset before the next
- * column (`COLUMN_GAP - SUBGRAPH_W - 24 = 2 * VARIABLE_INSET`), so a written
- * variable overlaps neither its writer nor any node in the next layer.
+ * Half columns are the gap after depth `d`; they sit centered between the
+ * widest node box (a subgraph) in that column and the next column, so the
+ * space on either side of the 24px variable box is the same.
  */
 function laneX(column) {
   const depth = Math.floor(column);
   const gapLane = column - depth >= 0.5;
   const base = ORIGIN + depth * COLUMN_GAP;
-  return gapLane ? base + SUBGRAPH_W + VARIABLE_INSET : base;
+  return gapLane ? base + SUBGRAPH_W + (COLUMN_GAP - SUBGRAPH_W - VARIABLE_W) / 2 : base;
 }
 
 function addToLane(lanes, column, member) {

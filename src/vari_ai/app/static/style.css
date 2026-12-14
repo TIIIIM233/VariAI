@@ -26,6 +26,7 @@
   --control-fg: #1f2328;
   --ok: #1a7f37;
   --warning: #9a6700;
+  --grid: #d7dce4;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -51,6 +52,7 @@
     --control-fg: #e6e8eb;
     --ok: #4ade80;
     --warning: #e3b341;
+    --grid: #323943;
   }
 }
 
@@ -75,18 +77,71 @@ body {
   color: var(--text);
 }
 
+/* --- toolbar ------------------------------------------------------------- */
+
 #toolbar {
   display: flex;
+  flex: none;
+  flex-wrap: nowrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 8px 12px;
+  gap: 10px;
+  height: 48px;
+  padding: 0 12px;
   background: var(--panel-bg);
   border-bottom: 1px solid var(--border);
 }
 
+/* Brand mark: four connected points, a small original glyph for the graph editor. */
+.brand {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 7px;
+}
+
+.brand-mark {
+  flex: none;
+  width: 20px;
+  height: 20px;
+}
+
+.brand-name {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+.brand-divider {
+  flex: none;
+  width: 1px;
+  height: 18px;
+  background: var(--border);
+}
+
+.brand-edge {
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0.55;
+}
+
+.brand-dot {
+  fill: var(--accent);
+}
+
+.brand-dot-open {
+  fill: var(--panel-bg);
+  stroke: currentcolor;
+  stroke-width: 1.3;
+}
+
 #breadcrumb {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 2px;
   min-width: 0;
@@ -97,8 +152,9 @@ body {
 
 /* Breadcrumb steps are buttons: every ancestor is one click away. */
 .breadcrumb-step {
-  padding: 2px 6px;
+  padding: 3px 7px;
   overflow: hidden;
+  font-size: 13px;
   font-weight: inherit;
   color: inherit;
   text-overflow: ellipsis;
@@ -123,14 +179,28 @@ body {
   color: var(--muted);
 }
 
+/* Editing controls sit centered between the scope path and the save area. */
 .toolbar-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-inline: auto;
+}
+
+/* Save state and the primary action stay together at the right edge, beside a
+   quiet rule that separates them from the editing controls. */
+.toolbar-primary {
   display: flex;
   flex: none;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
+  padding-left: 12px;
+  border-left: 1px solid var(--border);
 }
 
 .toolbar-divider {
+  flex: none;
   width: 1px;
   height: 20px;
   background: var(--border);
@@ -141,10 +211,23 @@ body {
 .toolbar-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   font-size: 12px;
   color: var(--text);
   white-space: nowrap;
+  cursor: pointer;
+}
+
+.toolbar-toggle:has(input:disabled) {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.toolbar-toggle input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--accent);
 }
 
 .busy {
@@ -183,19 +266,53 @@ body {
   color: var(--muted);
 }
 
+/* --- controls ------------------------------------------------------------ */
+
 button,
 select {
-  padding: 4px 10px;
+  padding: 5px 10px;
   font: inherit;
+  font-size: 13px;
+  line-height: 1.35;
   color: var(--control-fg);
   background: var(--control-bg);
   border: 1px solid var(--border);
   border-radius: 6px;
 }
 
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+
+/* Thin line icons share the button text color and never add weight. */
+.icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 button:not(:disabled),
 select:not(:disabled) {
   cursor: pointer;
+}
+
+button:not(:disabled):hover,
+select:not(:disabled):hover {
+  border-color: var(--muted);
+}
+
+button:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 button:disabled,
@@ -204,6 +321,45 @@ select:disabled {
   opacity: 0.5;
 }
 
+#op-picker {
+  max-width: 150px;
+}
+
+/* The save button is the header's only solid accent action. */
+#save {
+  padding: 5px 14px;
+  font-weight: 600;
+  color: var(--bg);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+#save:not(:disabled):hover {
+  filter: brightness(1.08);
+  border-color: var(--accent);
+}
+
+#save:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Danger actions: outline + text in the existing error hues, never solid. */
+#remove-node,
+#node-delete {
+  color: var(--error-text);
+  background: transparent;
+  border-color: var(--error-border);
+}
+
+#remove-node:not(:disabled):hover,
+#node-delete:not(:disabled):hover {
+  background: var(--error-bg);
+  border-color: var(--error-border);
+}
+
+/* --- shell --------------------------------------------------------------- */
+
 #shell {
   display: flex;
   flex: 1;
@@ -211,25 +367,36 @@ select:disabled {
 }
 
 #canvas {
+  display: flex;
   flex: 1;
   min-width: 0;
-  padding: 8px;
+  padding: 12px;
   overflow: auto;
-  background: var(--canvas-bg);
+  background-color: var(--canvas-bg);
+  /* A quiet dot lattice: enough to read as a canvas, never a table. */
+  background-image: radial-gradient(circle, var(--grid) 1px, transparent 1.35px);
+  background-size: 20px 20px;
+  background-position: 0 0;
+  background-attachment: local;
 }
 
+/* Auto margins center the SVG while there is room, and collapse to zero when
+   the graph is larger than the viewport, so the top-left stays reachable. */
 #canvas .graph {
   display: block;
+  flex: none;
+  margin: auto;
 }
 
 #inspector {
   display: flex;
   flex: none;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
   width: 320px;
   padding: 12px;
-  overflow: auto;
+  overflow-x: hidden;
+  overflow-y: auto;
   background: var(--panel-bg);
   border-left: 1px solid var(--border);
 }
@@ -257,12 +424,13 @@ select:disabled {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
   padding: 8px 10px;
   overflow-wrap: anywhere;
   color: var(--error-text);
   background: var(--error-bg);
   border-left: 3px solid var(--error-border);
-  border-radius: 4px;
+  border-radius: 6px;
 }
 
 .error-path {
@@ -273,6 +441,7 @@ select:disabled {
 
 .error-message {
   font-size: 13px;
+  line-height: 1.45;
 }
 
 /* A located issue is one click target: the whole entry jumps to its node. */
@@ -314,14 +483,40 @@ select:disabled {
   text-decoration: none;
 }
 
-.panel {
-  padding: 12px;
+/* --- inspector groups ---------------------------------------------------- */
+
+/* One quiet panel per group; the forms inside are plain sections, not cards. */
+.inspector-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 10px 12px 12px;
   background: var(--canvas-bg);
   border: 1px solid var(--border);
   border-radius: 8px;
 }
 
+.group-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text);
+}
+
+.panel {
+  min-width: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+}
+
 .panel fieldset {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   min-width: 0;
   margin: 0;
   padding: 0;
@@ -330,37 +525,93 @@ select:disabled {
 
 .panel legend {
   padding: 0;
-  margin-bottom: 8px;
+  margin-bottom: 0;
+  font-size: 12px;
   font-weight: 600;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
+/* Creation rows: the input takes the room, the action sits beside it. */
+.create-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  min-width: 0;
+}
+
+.create-row .field {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.create-row button {
+  flex: none;
+}
+
+/* Name and op sit side by side so the node group stays compact. */
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+/* The selected-variable panel is marked with a quiet accent edge. */
+#variable-form {
+  padding-left: 10px;
+  border-left: 3px solid var(--accent);
+}
+
+#variable-form legend {
+  color: var(--accent);
 }
 
 .form-fields {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
 }
 
 .field {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
 }
 
 .field-label {
   color: var(--muted);
   font-size: 12px;
   font-weight: 600;
+  line-height: 1.35;
 }
 
 .field input,
 .field select {
   width: 100%;
-  padding: 4px 8px;
+  min-width: 0;
+  padding: 5px 8px;
   font: inherit;
+  font-size: 13px;
+  line-height: 1.35;
   color: var(--control-fg);
-  background: var(--control-bg);
+  background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 6px;
+}
+
+@media (prefers-color-scheme: dark) {
+  .field input,
+  .field select {
+    background: var(--control-bg);
+  }
+}
+
+.field input:hover:not(:disabled):not([readonly]),
+.field select:hover:not(:disabled) {
+  border-color: var(--muted);
 }
 
 .field input[readonly] {
@@ -383,12 +634,17 @@ select:disabled {
   display: flex;
   gap: 8px;
   justify-content: flex-end;
-  margin-top: 10px;
+  margin-top: 0;
 }
 
 .form-actions button[type="submit"] {
   color: var(--bg);
   background: var(--accent);
+  border-color: var(--accent);
+}
+
+.form-actions button[type="submit"]:not(:disabled):hover {
+  filter: brightness(1.08);
   border-color: var(--accent);
 }
 
@@ -401,10 +657,11 @@ select:disabled {
 
 .field-bool input {
   width: auto;
+  accent-color: var(--accent);
 }
 
 .field-list {
-  margin-top: 10px;
+  margin-top: 0;
 }
 
 .field-list:empty {
@@ -414,19 +671,42 @@ select:disabled {
 .field-hint {
   color: var(--muted);
   font-size: 12px;
+  line-height: 1.45;
 }
 
-/* Graph marks. */
+/* --- graph marks --------------------------------------------------------- */
+
+.graph {
+  user-select: none;
+}
+
 .graph .edge {
+  fill: none;
   stroke: var(--edge);
   stroke-width: 1.5;
   stroke-linecap: round;
+  pointer-events: none;
 }
 
 .graph .node rect {
   fill: var(--node-fill);
   stroke: var(--node-stroke);
   stroke-width: 1.5;
+  filter: drop-shadow(0 1px 1.5px rgba(16, 24, 40, 0.1));
+}
+
+@media (prefers-color-scheme: dark) {
+  .graph .node rect {
+    filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.45));
+  }
+}
+
+.graph .node {
+  cursor: pointer;
+}
+
+.graph .node:hover rect {
+  stroke: var(--accent);
 }
 
 .graph .node.subgraph rect {
@@ -458,10 +738,18 @@ select:disabled {
   cursor: grab;
 }
 
+.graph .variable:active {
+  cursor: grabbing;
+}
+
+.graph .variable:hover circle {
+  stroke: var(--accent);
+}
+
 .graph .port {
   fill: var(--variable-fill);
-  stroke: var(--variable-stroke);
-  stroke-width: 1;
+  stroke: var(--accent);
+  stroke-width: 1.25;
   cursor: crosshair;
   /* The append hotspot is unfilled, so hit-test the whole circle, not just
      its painted stroke. */
@@ -487,7 +775,13 @@ select:disabled {
   pointer-events: none;
 }
 
+.graph .port:hover .port-plus,
+.graph .port:focus-visible .port-plus {
+  fill: var(--bg);
+}
+
 .graph .drag-edge {
+  fill: none;
   stroke: var(--accent);
   stroke-width: 1.5;
   stroke-dasharray: 4 3;
@@ -502,7 +796,8 @@ select:disabled {
 
 .graph .variable-shape {
   fill: var(--muted);
-  font-size: 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
 }
 
 /* A pinned shape is a declaration, so its label is called out. */
@@ -521,4 +816,27 @@ select:disabled {
 .graph .selected .node-label,
 .graph .selected .variable-name {
   fill: var(--accent);
+}
+
+/* Narrow viewports keep the toolbar on one row: drop the wordmark and rules
+   before any control has to wrap. */
+@media (max-width: 820px) {
+  #toolbar {
+    gap: 8px;
+    padding: 0 8px;
+  }
+
+  .brand-name,
+  .brand-divider,
+  .toolbar-divider {
+    display: none;
+  }
+
+  .toolbar-controls {
+    gap: 6px;
+  }
+
+  .toolbar-primary {
+    padding-left: 8px;
+  }
 }
