@@ -19,6 +19,9 @@ _PORTS = frozenset({"inputs", "outputs"})
 #: Hints the frontend can edit directly; everything else is free-form JSON.
 _SCALARS = {bool: "bool", int: "int", float: "float", str: "str"}
 
+#: Defaults the wire format can carry as-is; anything else degrades to null.
+_JSON_SCALARS = (bool, int, float, str)
+
 
 def catalog() -> list[dict[str, object]]:
     """Describe every registered op and its configuration fields."""
@@ -50,8 +53,12 @@ def _field_schema(
         and field.default_factory is dataclasses.MISSING
     )
     # A factory is never called: the catalog must not run user code, so the
-    # field reports null and is still optional.
-    default = None if field.default is dataclasses.MISSING else field.default
+    # field reports null and is still optional.  A default the wire cannot
+    # carry degrades the same way instead of breaking the whole response.
+    if field.default is dataclasses.MISSING:
+        default = None
+    else:
+        default = _jsonable(field.default)
     payload, nullable = _optional_payload(hint)
     return {
         "name": field.name,
@@ -78,3 +85,20 @@ def _optional_payload(hint: object) -> tuple[object, bool]:
         return payloads[0], True
     return hint, True
 
+
+def _jsonable(value: object) -> object:
+    """Copy a declared default into the JSON the response can carry.
+
+    Only scalars, lists, and scalar-keyed mappings survive; anything else (a
+    ``Path``, an ``Enum``, a frozen dataclass) becomes null, so one exotic
+    default can never cost the editor the whole catalog.
+    """
+    if value is None or isinstance(value, _JSON_SCALARS):
+        return value
+    if isinstance(value, list):
+        return [_jsonable(item) for item in value]
+    if isinstance(value, dict) and all(
+        isinstance(key, _JSON_SCALARS) for key in value
+    ):
+        return {key: _jsonable(item) for key, item in value.items()}
+    return None

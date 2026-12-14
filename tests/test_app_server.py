@@ -227,6 +227,17 @@ class CatalogProbe(Module):
         pass
 
 
+@dataclass
+class CatalogDefaultsProbe(Module):
+    """A custom op whose declared defaults must degrade to JSON-safe values."""
+
+    location: Path = Path("model.json")
+    tags: list[str] = field(default_factory=list)
+
+    def infer(self) -> None:
+        pass
+
+
 class CatalogTests(ServerTestCase):
     def test_ops_include_builtins_and_custom_fields(self) -> None:
         status, body, _ = self.get("/api/ops")
@@ -244,3 +255,39 @@ class CatalogTests(ServerTestCase):
             (probe["kernel"]["type"], probe["kernel"]["default"]), ("int", 3)
         )
         self.assertEqual(probe["tags"]["type"], "json")
+
+    def test_unserialisable_default_degrades_to_null(self) -> None:
+        status, body, _ = self.get("/api/ops")
+        self.assertEqual(status, 200)
+        ops = {item["op"]: item for item in json.loads(body)["ops"]}
+        fields = {
+            item["name"]: item for item in ops["CatalogDefaultsProbe"]["fields"]
+        }
+        # A `Path` default cannot be sent as JSON; the whole catalog still
+        # arrives and only that value degrades, staying optional.
+        self.assertEqual(fields["location"]["default"], None)
+        self.assertFalse(fields["location"]["required"])
+        # A factory is never called, so the value is unknown: null/optional.
+        self.assertEqual(fields["tags"]["default"], None)
+        self.assertFalse(fields["tags"]["required"])
+
+    def test_ops_are_sorted_by_name(self) -> None:
+        status, body, _ = self.get("/api/ops")
+        self.assertEqual(status, 200)
+        names = [item["op"] for item in json.loads(body)["ops"]]
+        self.assertEqual(names, sorted(names))
+
+
+class CatalogFailureTests(ServerTestCase):
+    def test_catalog_failure_is_a_json_500_and_still_serves(self) -> None:
+        with mock.patch(
+            "vari_ai.app.server.catalog", side_effect=RuntimeError("boom")
+        ):
+            status, body, ctype = self.get("/api/ops")
+        self.assertEqual(status, 500)
+        self.assertIn("application/json", ctype)
+        payload = json.loads(body)
+        self.assertFalse(payload["ok"])
+        self.assertTrue(payload["errors"])
+        # The handler thread survived the failure and keeps serving.
+        self.assertEqual(self.get("/api/model")[0], 200)

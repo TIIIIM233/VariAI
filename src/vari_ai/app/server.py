@@ -142,9 +142,30 @@ class _Handler(BaseHTTPRequestHandler):
             self._respond_json(HTTPStatus.OK, self.server.state.payload())
             return
         if target == "/api/ops":
-            self._respond_json(HTTPStatus.OK, {"ops": catalog()})
+            self._respond_ops()
             return
         self._respond_static(target)
+
+    def _respond_ops(self) -> None:
+        """Answer the op catalog; a bug there must not drop the connection."""
+        try:
+            ops = catalog()
+        except Exception as exc:  # any catalog bug becomes a JSON 500
+            self._respond_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {
+                    "ok": False,
+                    "errors": [
+                        {
+                            "path": "/api/ops",
+                            "code": "internal",
+                            "message": f"无法生成算子目录: {exc}",
+                        }
+                    ],
+                },
+            )
+            return
+        self._respond_json(HTTPStatus.OK, {"ops": ops})
 
     def _respond_static(self, target: str) -> None:
         """Map one URL onto `static/`, refusing anything outside it."""
