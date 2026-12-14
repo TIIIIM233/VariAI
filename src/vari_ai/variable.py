@@ -68,8 +68,8 @@ class Variable:
     def to_dict(self) -> dict[str, object]:
         """Serialise the v2 body: names live in the mapping key, not here."""
         data: dict[str, object] = {"dtype": self.dtype}
-        if self.pinned:
-            data["shape"] = list(self.shape)
+        if self.declared is not None:
+            data["shape"] = list(self.declared)
         return data
 
     @classmethod

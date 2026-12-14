@@ -6,7 +6,11 @@ from vari_ai.errors import ShapeConflict, ShapeError, UnknownField
 
 class VariableTests(unittest.TestCase):
     def test_identity_not_equality(self):
-        self.assertIsNot(Variable("x", "float32"), Variable("x", "float32"))
+        one = Variable("x", "float32")
+        twin = Variable("x", "float32")
+        self.assertIsNot(one, twin)
+        self.assertNotEqual(one, twin)
+        self.assertEqual(len({one, twin}), 2)
 
     def test_pinned_shape_is_recorded_as_declaration(self):
         v = Variable("y", "float32", ("B", 3), pinned=True)
@@ -73,6 +77,17 @@ class VariableContractTests(unittest.TestCase):
         self.assertEqual(scalar.to_dict(), {"dtype": "float32", "shape": []})
         self.assertTrue(Variable.from_dict(
             {"name": "s", "dtype": "float32", "shape": []}).pinned)
+
+    def test_conflict_state_round_trip_keeps_declaration(self):
+        v = Variable("y", "float32", ("B", 3), pinned=True)
+        v.set_shape(("B", 4))
+        self.assertEqual(v.conflict(), (("B", 4), ("B", 3)))
+        body = v.to_dict()
+        self.assertEqual(body, {"dtype": "float32", "shape": ["B", 3]})
+        restored = Variable.from_dict({**body, "name": "y"})
+        self.assertEqual((restored.shape, restored.declared),
+                         (("B", 3), ("B", 3)))
+        self.assertEqual(restored.to_dict(), body)
 
     def test_from_dict_requires_name_and_dtype_and_rejects_unknown_fields(self):
         with self.assertRaises(ShapeError):
