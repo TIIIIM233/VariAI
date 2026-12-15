@@ -1019,6 +1019,8 @@ class ValidateDefinitionTests(unittest.TestCase):
             ("scope library field", lambda d: d["snapshot"]["modules"]["body"]["modules"]["sub"].__setitem__("portId", "p_x"), "modules.body.modules.sub.portId", "unknown-field"),
             ("bad version", lambda d: d["snapshot"].__setitem__("version", 1), "version", "version"),
             ("missing body", lambda d: d["snapshot"]["modules"].pop("body"), "modules.body", "missing"),
+            ("null body", lambda d: d["snapshot"]["modules"].__setitem__("body", None), "modules.body", "type"),
+            ("list body", lambda d: d["snapshot"]["modules"].__setitem__("body", []), "modules.body", "type"),
             ("extra snapshot module", lambda d: d["snapshot"]["modules"].__setitem__("other", {"variables": {}, "modules": {}}), "modules.other", "snapshot"),
             ("root var dtype", lambda d: d["snapshot"]["variables"]["in1"].__setitem__("dtype", ""), "variables.in1.dtype", "dtype"),
             ("root var shape axis", lambda d: d["snapshot"]["variables"]["in1"].__setitem__("shape", ["B", []]), "variables.in1.shape[1]", "type"),

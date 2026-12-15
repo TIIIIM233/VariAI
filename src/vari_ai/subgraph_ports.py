@@ -1270,7 +1270,7 @@ def _validate_snapshot(
         if isinstance(root_vars_raw, Mapping)
         else {}
     )
-    body: Any = None
+    body: Any = _MISSING
     modules = snapshot.get("modules")
     if isinstance(modules, Mapping):
         for key in sorted(set(modules) - {SNAPSHOT_BODY}):
@@ -1294,7 +1294,7 @@ def _validate_snapshot(
     elif "modules" in snapshot:
         issues.append(issue("modules", "type", "modules 必须是对象"))
     info: dict[str, Any] | None = None
-    if body is not None:
+    if body is not _MISSING:
         info = _inspect_body(body, f"modules.{SNAPSHOT_BODY}", issues)
     if issues:
         fail(issues)
