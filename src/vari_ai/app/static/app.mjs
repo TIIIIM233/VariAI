@@ -135,6 +135,9 @@ const SUBGRAPH_PORT_RADIUS = 4.6;
 // The graph is framed by its real boxes and label bounds: the frame is
 // centered on the boxes/text union and padded symmetrically on all sides.
 const GRAPH_PADDING = 24;
+// #canvas has 12px padding on each side (24px total) and clientWidth already
+// excludes scrollbars, so the visible content inset is exactly this gutter.
+const CANVAS_GUTTER = 24;
 
 // A blank-canvas press becomes a marquee only after the pointer moves past
 // this many CSS pixels, so a plain click stays a click.
@@ -1475,6 +1478,7 @@ function renderBusy() {
   renderVariableControls();
   renderHeader();
   renderSolveToggle();
+  renderArrangeButton();
   if (!busy && state.pendingJump !== null) {
     // No jump from inside a paint: let this render finish, then replay it.
     window.setTimeout(flushPendingJump, 0);
@@ -1709,13 +1713,24 @@ function deleteSelected() {
 
 // --- selection and inspector ---------------------------------------------
 
-/** The single selection write path: normalize, notify, repaint. */
-function setSelection(items, source = "click") {
+/**
+ * Shared internal selection transition: normalize, remember paint order and
+ * notify the hook. It deliberately never calls `render()`: `reconcileSelection`
+ * runs inside a repaint (the public path there would recurse), and rollback
+ * callers restore all other state before their single explicit repaint.
+ */
+function applySelectionState(items, source) {
   const previous = state.selection;
   const next = normalizeSelection(items);
   state.selection = next;
   rememberFront(next);
   onSelectionChanged(previous, next, source);
+  return { previous, next };
+}
+
+/** The single user-facing selection write path: transition, then repaint. */
+function setSelection(items, source = "click") {
+  const { next } = applySelectionState(items, source);
   render();
   return next;
 }
@@ -1735,17 +1750,13 @@ function onSelectionChanged(previous, next, source) {
 function reconcileSelection() {
   if (!state.doc) {
     if (state.selection.length > 0) {
-      const previous = state.selection;
-      state.selection = [];
-      onSelectionChanged(previous, state.selection, "reconcile");
+      applySelectionState([], "reconcile");
     }
     return;
   }
   const pruned = pruneSelection(state.selection, state.doc, state.path, state.drafts);
   if (pruned.length !== state.selection.length) {
-    const previous = state.selection;
-    state.selection = pruned;
-    onSelectionChanged(previous, pruned, "reconcile");
+    applySelectionState(pruned, "reconcile");
   }
 }
 
@@ -2146,8 +2157,8 @@ function setFrameView(frame) {
  */
 function applyFrame(previous, content) {
   const viewport = {
-    width: Math.max(1, els.canvas.clientWidth - 2 * GRAPH_PADDING),
-    height: Math.max(1, els.canvas.clientHeight - 2 * GRAPH_PADDING),
+    width: Math.max(1, els.canvas.clientWidth - CANVAS_GUTTER),
+    height: Math.max(1, els.canvas.clientHeight - CANVAS_GUTTER),
   };
   const result = stableFrame(previous, content, viewport, GRAPH_PADDING);
   const frame = result.frame;
@@ -3046,18 +3057,28 @@ function hasScopePositions(positions) {
   return false;
 }
 
-/** Enable #arrange only when this scope has manual offsets; explain either way. */
+/** Chinese reason shown on #arrange while a save/write is in flight. */
+function arrangeBusyReason() {
+  return state.saving
+    ? "正在保存模型，暂时不能自动整理"
+    : "正在同步修改，暂时不能自动整理";
+}
+
+/** Enable #arrange only when this scope has manual offsets and nothing is busy. */
 function renderArrangeButton() {
   if (!els.arrange) {
     return;
   }
+  const busy = documentBusy();
   const canArrange = Boolean(state.doc) && hasScopePositions(state.positions);
-  els.arrange.disabled = !canArrange;
+  els.arrange.disabled = !canArrange || busy;
   els.arrange.title = !state.doc
     ? "模型尚未加载"
-    : canArrange
-      ? "清除当前作用域的手动位置，恢复自动整理（不保存到模型）"
-      : "当前作用域没有手动位置，无需整理";
+    : busy
+      ? arrangeBusyReason()
+      : canArrange
+        ? "清除当前作用域的手动位置，恢复自动整理（不保存到模型）"
+        : "当前作用域没有手动位置，无需整理";
 }
 
 /**
@@ -3070,6 +3091,8 @@ function arrangeScope() {
     return;
   }
   if (documentBusy()) {
+    renderErrors([issue("", arrangeBusyReason())]);
+    renderArrangeButton();
     return;
   }
   // editBlocked() adds the locked-view guard for edits; arranging is not an
@@ -3080,6 +3103,8 @@ function arrangeScope() {
   state.positions = clearScopePositions(state.positions, state.path);
   state.frame = null;
   render();
+  els.canvas.scrollLeft = 0;
+  els.canvas.scrollTop = 0;
 }
 
 // --- pointer gestures: move and Ctrl/Cmd copy -----------------------------
@@ -3590,8 +3615,7 @@ async function applyCopyPlan(plan, positions = new Map()) {
     state.docVersion = previous.docVersion;
     state.positions = new Map(previous.positions);
     state.originHints = new Map(previous.originHints);
-    state.selection = normalizeSelection(previous.selection);
-    onSelectionChanged(previous.selection, state.selection, "restore");
+    applySelectionState(previous.selection, "restore");
     renderErrors(issues);
     render();
   };

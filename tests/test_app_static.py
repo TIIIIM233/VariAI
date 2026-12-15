@@ -1337,16 +1337,40 @@ class DirectCanvasTask2ContractTests(StaticTestCase):
         ):
             self.assertIn(fragment, app, fragment)
         set_sel = self._body(app, "setSelection")
-        for fragment in (
-            "normalizeSelection", "state.selection", "onSelectionChanged(previous, next, source)", "render()",
-        ):
+        for fragment in ("applySelectionState(items, source)", "render()", "return next"):
             self.assertIn(fragment, set_sel, fragment)
+        self.assertNotIn("normalizeSelection", set_sel)
+        self.assertIn("function applySelectionState(items, source)", app)
+        transition = self._body(app, "applySelectionState")
+        for fragment in (
+            "normalizeSelection", "state.selection", "rememberFront",
+            "onSelectionChanged(previous, next, source)",
+        ):
+            self.assertIn(fragment, transition, fragment)
+        self.assertNotIn("render()", transition, "shared transition must not repaint inside render")
         self.assertIn("function onSelectionChanged(previous, next, source)", app)
         for name in ("selectedVariable", "selectedModule", "selectedSubgraph"):
             self.assertIn("soleSelection(state.selection", self._body(app, name), name)
         self.assertIn("itemInSelection", self._body(app, "isSelected"))
         self.assertIn("function reconcileSelection", app)
-        self.assertIn("pruneSelection", self._body(app, "reconcileSelection"))
+        reconcile = self._body(app, "reconcileSelection")
+        self.assertIn("pruneSelection", reconcile)
+        self.assertIn('applySelectionState([], "reconcile")', reconcile)
+        self.assertIn('applySelectionState(pruned, "reconcile")', reconcile)
+        self.assertNotIn("state.selection =", reconcile, "reconcile must use the shared selection transition")
+        self.assertNotIn("render()", reconcile, "reconcile runs inside a repaint and must not recurse")
+
+    def test_frame_viewport_subtracts_only_canvas_padding(self):
+        css = self._css()
+        app = self._app()
+        canvas = css_rule(css, r"#canvas")
+        self.assertIn("padding: 12px", canvas)
+        self.assertRegex(app, r"const CANVAS_GUTTER = 24;")
+        apply_frame = self._body(app, "applyFrame")
+        self.assertIn("els.canvas.clientWidth - CANVAS_GUTTER", apply_frame)
+        self.assertIn("els.canvas.clientHeight - CANVAS_GUTTER", apply_frame)
+        self.assertNotIn("2 * GRAPH_PADDING", apply_frame)
+        self.assertIn("Math.max(1", apply_frame)
 
     def test_arrange_button_css_positions_and_frame_contract(self):
         html = self._html()
@@ -1364,14 +1388,28 @@ class DirectCanvasTask2ContractTests(StaticTestCase):
         self.assertIn("pointer-events: none", css_rule(css, r"\.graph \.drag-ghost"))
         self.assertIn("var(--accent)", css_rule(css, r"\.graph \.drag-ghost-box"))
         self.assertRegex(css, r"#arrange:focus-visible\s*\{[^}]*outline: 2px solid var\(--accent\)")
-        for fragment in ("state.positions", "els.arrange.disabled", "title"):
-            self.assertIn(fragment, self._body(app, "renderArrangeButton"), fragment)
+        arrange_button = self._body(app, "renderArrangeButton")
+        for fragment in (
+            "state.positions", "els.arrange.disabled", "title", "documentBusy", "arrangeBusyReason",
+        ):
+            self.assertIn(fragment, arrange_button, fragment)
         arrange = self._body(app, "arrangeScope")
-        for fragment in ("clearScopePositions", "state.frame = null", "state.positions", "render()"):
+        for fragment in (
+            "clearScopePositions", "state.frame = null", "state.positions", "render()",
+            "documentBusy", "arrangeBusyReason", "renderErrors",
+        ):
             self.assertIn(fragment, arrange, fragment)
         self.assertNotIn("putModel", arrange)
         self.assertIn('els.arrange.addEventListener("click", arrangeScope)', app)
         self.assertIn("renderArrangeButton()", self._body(app, "render"))
+        # Busy updates the button without a full repaint; arranging after a drag
+        # resets the canvas scroll only after the fresh auto frame is painted.
+        self.assertIn("renderArrangeButton()", self._body(app, "renderBusy"))
+        self.assertLess(arrange.index("render()"), arrange.index("els.canvas.scrollLeft = 0"))
+        self.assertIn("els.canvas.scrollTop = 0", arrange)
+        busy_reason = self._body(app, "arrangeBusyReason")
+        self.assertIn("正在同步修改，暂时不能自动整理", busy_reason)
+        self.assertIn("正在保存模型，暂时不能自动整理", busy_reason)
         redraw = self._body(app, "redrawGraph")
         for fragment in ("layoutScope", "applyPositions", "state.positions", "state.path", "currentGraphSignature"):
             self.assertIn(fragment, redraw, fragment)
@@ -1480,7 +1518,7 @@ class DirectCanvasTask2ContractTests(StaticTestCase):
         ):
             self.assertIn("function " + name, app, name)
         self.assertIn("front: []", app)
-        self.assertIn("rememberFront", self._body(app, "setSelection"))
+        self.assertIn("rememberFront", self._body(app, "applySelectionState"))
         self.assertIn("orderGraphLayers", self._body(app, "applyGraphSelection"))
         self.assertIn("orderGraphLayers", self._body(app, "drawGraph"))
         self.assertIn("previewMovedGroups", self._body(app, "syncPointerDrag"))
@@ -1527,11 +1565,12 @@ class DirectCanvasTask2ContractTests(StaticTestCase):
             "state.doc = previous.doc", "state.drafts = new Set(previous.drafts)",
             "state.docVersion = previous.docVersion", "state.positions = new Map(previous.positions)",
             "state.originHints = new Map(previous.originHints)",
-            "state.selection = normalizeSelection(previous.selection)", "previous.selection",
+            'applySelectionState(previous.selection, "restore")', "previous.selection",
         ):
             self.assertIn(fragment, apply, fragment)
         self.assertNotIn("withoutDrafts(plan.doc)", app,
                          "copy PUT must strip plan.drafts (old drafts + draft copies)")
+        self.assertNotIn("state.selection =", apply, "rollback must use the shared selection transition")
         for name in ("adoptApplied", "createNode", "addSubgraphFromForm"):
             self.assertIn("pinCurrentScopePositions", self._body(app, name), name)
         dest = self._body(app, "copyDestinationPositions")
