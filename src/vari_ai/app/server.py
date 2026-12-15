@@ -25,7 +25,7 @@ from .. import subgraph_store as store
 from ..document import Document
 from ..errors import DocumentError
 from ..graph import BaseGraph
-from ..shape_ops import ShapeOp, ShapeOpError
+from ..shape_ops import ShapeOp, ShapeOpError, installed_shape_ops
 from . import op_store
 from . import subgraph_service
 from .catalog import catalog
@@ -49,6 +49,21 @@ _INDEX = "index.html"
 _MAX_OP_BODY = 16 * 1024
 _OPS_PATH = "/api/ops"
 _OPS_PREVIEW_PATH = "/api/ops/preview"
+
+
+def _ops_with_origin(ops: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Shallow-copy catalog entries and add the read-only HTTP `origin`.
+
+    Public `catalog()` stays exactly as before; only the two HTTP responses
+    carry the extra field so the palette can split web-registered shape ops
+    from builtin/imported modules without touching model data.
+    """
+    installed = installed_shape_ops()
+    return [
+        {**entry, "origin": "shape" if entry.get("op") in installed else "module"}
+        for entry in ops
+    ]
+
 
 #: Hard cap for versioned subgraph request bodies (64 KiB).
 _MAX_SUBGRAPH_BODY = 64 * 1024
@@ -660,7 +675,8 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
         self._respond_json(
-            HTTPStatus.OK, {"ok": True, "op": op.name, "ops": ops}
+            HTTPStatus.OK,
+            {"ok": True, "op": op.name, "ops": _ops_with_origin(ops)},
         )
 
     def _handle_subgraph_post(self, target: str) -> None:
@@ -737,7 +753,7 @@ class _Handler(BaseHTTPRequestHandler):
                 },
             )
             return
-        self._respond_json(HTTPStatus.OK, {"ops": ops})
+        self._respond_json(HTTPStatus.OK, {"ops": _ops_with_origin(ops)})
 
     def _respond_static(self, target: str) -> None:
         """Map one URL onto `static/`, refusing anything outside it."""

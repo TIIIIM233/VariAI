@@ -513,6 +513,7 @@ select:disabled {
 /* --- shell --------------------------------------------------------------- */
 
 #shell {
+  position: relative;
   display: flex;
   flex: 1;
   min-height: 0;
@@ -1705,6 +1706,281 @@ select:disabled {
   pointer-events: none;
 }
 
+/* --- component palette and drop dialogs (Task 3) -------------------------- */
+
+#palette-toggle {
+  flex: none;
+  height: 32px;
+  padding: 0 9px;
+  color: var(--muted);
+  background: transparent;
+  border-color: transparent;
+}
+
+#palette-toggle[aria-expanded="true"] {
+  color: var(--text);
+  background: var(--control-bg);
+  border-color: var(--control-border);
+}
+
+#palette-toggle:not(:disabled):hover { color: var(--text); }
+#palette-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+#palette {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  width: 244px;
+  min-width: 0;
+  overflow-y: auto;
+  background: var(--panel-bg);
+  border-right: 1px solid var(--border);
+}
+
+.palette-search-row {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  padding: 12px 10px 8px 12px;
+  background: var(--panel-bg);
+}
+
+#palette-search {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 9px;
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--control-fg);
+  background: var(--input-bg);
+  border: 1px solid var(--input-border);
+  border-radius: 8px;
+}
+
+#palette-search::placeholder { color: var(--placeholder); }
+#palette-search:hover { border-color: var(--muted); }
+#palette-search:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+#palette-clear {
+  flex: none;
+  width: 30px;
+  height: 32px;
+  padding: 0;
+  font-size: 17px;
+  line-height: 1;
+  color: var(--muted);
+  background: transparent;
+  border-color: transparent;
+}
+
+#palette-clear:not(:disabled):hover { color: var(--text); background: var(--control-bg); }
+
+.palette-status {
+  flex: none;
+  margin: 0 10px 8px 12px;
+  padding: 7px 9px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--warning);
+  overflow-wrap: anywhere;
+  background: var(--control-bg);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+
+.palette-empty {
+  flex: none;
+  margin: 4px 12px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.palette-groups { display: flex; flex-direction: column; min-width: 0; }
+.palette-group { min-width: 0; border-top: 1px solid var(--border-soft); }
+.palette-group:first-child { border-top: 1px solid var(--border); }
+
+.palette-group-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 34px;
+  height: auto;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+}
+
+.palette-group-toggle::after {
+  flex: none;
+  content: "▾";
+  font-size: 11px;
+  line-height: 1;
+  color: var(--faint);
+  transition: transform 0.12s ease;
+}
+
+.palette-group-toggle[aria-expanded="false"]::after { transform: rotate(-90deg); }
+.palette-group-toggle:not(:disabled):hover { color: var(--text); background: var(--control-bg); }
+.palette-group-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+.palette-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 0 8px 9px;
+  min-width: 0;
+}
+
+.palette-item {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  width: 100%;
+  min-height: 36px;
+  height: auto;
+  padding: 5px 8px 5px 3px;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--text);
+  text-align: left;
+  white-space: normal;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  cursor: grab;
+  user-select: none;
+  touch-action: pan-y;
+}
+
+.palette-item:not(.is-disabled):hover {
+  background: var(--control-bg);
+  border-color: var(--border);
+}
+
+.palette-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+.palette-item.is-disabled { color: var(--faint); cursor: not-allowed; }
+.palette-item.is-disabled:hover { background: transparent; border-color: transparent; }
+
+.palette-grip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  min-height: 26px;
+  font-size: 12px;
+  line-height: 1;
+  letter-spacing: -2px;
+  color: var(--faint);
+  border-radius: 5px;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.palette-item:not(.is-disabled):hover .palette-grip { color: var(--muted); }
+.palette-item:not(.is-disabled):active .palette-grip { cursor: grabbing; }
+.palette-item.is-disabled .palette-grip { cursor: not-allowed; }
+
+.palette-item-body {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+  min-width: 0;
+}
+
+.palette-item-label { min-width: 0; overflow-wrap: anywhere; }
+
+.palette-item-meta {
+  flex: none;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--faint);
+}
+
+.palette-item-reason {
+  flex-basis: 100%;
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.4;
+  color: var(--warning);
+  overflow-wrap: anywhere;
+}
+
+.palette-group-empty {
+  margin: 0;
+  padding: 2px 6px 5px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--faint);
+  overflow-wrap: anywhere;
+}
+
+.palette-ghost {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 100;
+  display: inline-flex;
+  align-items: center;
+  max-width: 220px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--accent-deep);
+  pointer-events: none;
+  overflow-wrap: anywhere;
+  background: var(--accent-softer);
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  box-shadow: 0 8px 20px rgb(0 0 0 / 0.18);
+  opacity: 0.94;
+}
+
+body.palette-dragging { user-select: none; cursor: grabbing; }
+#canvas.drop-ready { box-shadow: inset 0 0 0 2px var(--accent); }
+
+/* Drop dialogs reuse the native op-dialog chrome; keep field hints quiet. */
+.operator-fields:empty { display: none; }
+
+.subgraph-copy-summary {
+  margin: 0;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  background: var(--canvas-bg);
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+}
+
+#operator-dialog .op-dialog-lead code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--accent-deep);
+}
+
 /* --- responsive ---------------------------------------------------------- */
 
 /* Narrow viewports: keep every control label, drop the wordmark and rules,
@@ -1732,5 +2008,21 @@ select:disabled {
   #inspector {
     width: 264px;
     padding: 12px 12px 16px;
+  }
+}
+
+/* Narrow screens: the palette overlays the canvas as a drawer instead of
+   squeezing it; the toggle and search state stay exactly the same. */
+@media (max-width: 900px) {
+  #palette-toggle .palette-toggle-label { display: none; }
+  #palette {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 30;
+    width: min(280px, calc(100vw - 48px));
+    background: var(--panel-bg);
+    box-shadow: 0 12px 32px rgb(0 0 0 / 0.24);
   }
 }

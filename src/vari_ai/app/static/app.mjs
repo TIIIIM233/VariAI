@@ -89,7 +89,6 @@ import {
   boundaryHints,
   resolveBinding,
   nextInstanceName,
-  categoriesOf,
   originKey,
   originHintFrom,
   pruneOriginHints,
@@ -99,7 +98,7 @@ import {
   switchPublishTarget,
   publishMetadataWarning,
 } from "./subgraph.mjs";
-import { captureClipboard, pasteClipboard } from "./clipboard.mjs";
+import { captureClipboard, copyName, pasteClipboard } from "./clipboard.mjs";
 import {
   emptySelection,
   groupSelectionInfo,
@@ -119,6 +118,11 @@ import {
   stableFrame,
   withMovedItems,
 } from "./positions.mjs";
+import {
+  nextNodeName,
+  operatorFieldValues,
+  paletteView,
+} from "./palette.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -208,6 +212,14 @@ const state = {
   bindings: [],
   library: { available: false, modules: [], warning: null },
   originHints: new Map(),
+  // Left component palette and drop-dialog state (page-only, never in the doc).
+  paletteOpen: true,
+  paletteQuery: "",
+  paletteCollapsed: { builtin: false, shape: false, subgraphs: false, library: false },
+  paletteDrag: null,
+  paletteSuppressClick: false,
+  // The one pending drop waiting to be confirmed by its dialog (or cancelled).
+  pendingDrop: null,
 };
 
 const els = {
@@ -264,13 +276,40 @@ const els = {
   varCount: document.getElementById("variable-count"),
   nodeCount: document.getElementById("node-count"),
   publishSubgraph: document.getElementById("publish-subgraph"),
-  libraryPanel: document.getElementById("library-panel"),
-  libraryStatus: document.getElementById("library-status"),
-  libraryCategory: document.getElementById("library-category"),
-  libraryModule: document.getElementById("library-module"),
-  libraryVersion: document.getElementById("library-version"),
-  libraryInsert: document.getElementById("library-insert"),
-  libraryHelp: document.getElementById("library-help"),
+  palette: document.getElementById("palette"),
+  paletteToggle: document.getElementById("palette-toggle"),
+  paletteSearch: document.getElementById("palette-search"),
+  paletteClear: document.getElementById("palette-clear"),
+  paletteStatus: document.getElementById("palette-status"),
+  paletteEmpty: document.getElementById("palette-empty"),
+  builtinToggle: document.getElementById("builtin-toggle"),
+  builtinOpList: document.getElementById("builtin-op-list"),
+  shapeToggle: document.getElementById("shape-toggle"),
+  shapeOpList: document.getElementById("shape-op-list"),
+  subgraphToggle: document.getElementById("subgraph-toggle"),
+  paletteSubgraphList: document.getElementById("palette-subgraph-list"),
+  libraryToggle: document.getElementById("library-toggle"),
+  paletteLibraryList: document.getElementById("palette-library-list"),
+  operatorDialog: document.getElementById("operator-dialog"),
+  operatorDialogTitle: document.getElementById("operator-dialog-title"),
+  operatorForm: document.getElementById("operator-form"),
+  operatorOpName: document.getElementById("operator-op-name"),
+  operatorName: document.getElementById("operator-name"),
+  operatorFields: document.getElementById("operator-fields"),
+  operatorErrors: document.getElementById("operator-errors"),
+  operatorSubmit: document.getElementById("operator-submit"),
+  operatorCancel: document.getElementById("operator-cancel"),
+  operatorClose: document.getElementById("operator-close"),
+  subgraphCopyDialog: document.getElementById("subgraph-copy-dialog"),
+  subgraphCopyTitle: document.getElementById("subgraph-copy-title"),
+  subgraphCopyForm: document.getElementById("subgraph-copy-form"),
+  subgraphCopyName: document.getElementById("subgraph-copy-name"),
+  subgraphCopyContent: document.getElementById("subgraph-copy-content"),
+  subgraphCopySummary: document.getElementById("subgraph-copy-summary"),
+  subgraphCopyErrors: document.getElementById("subgraph-copy-errors"),
+  subgraphCopySubmit: document.getElementById("subgraph-copy-submit"),
+  subgraphCopyCancel: document.getElementById("subgraph-copy-cancel"),
+  subgraphCopyClose: document.getElementById("subgraph-copy-close"),
   publishDialog: document.getElementById("publish-dialog"),
   publishForm: document.getElementById("publish-form"),
   publishName: document.getElementById("publish-name"),
@@ -373,9 +412,11 @@ async function load() {
     const payload = opsResult.value;
     errors.push(...payloadErrors(payload, "无法加载算子目录"));
     if (payload && Array.isArray(payload.ops)) {
-      state.ops = payload.ops.filter(
+      const ops = payload.ops.filter(
         (entry) => entry && typeof entry.op === "string",
       );
+      rememberKnownShapeOps(ops);
+      state.ops = annotateOpOrigins(ops);
     }
   } else {
     errors.push(issue("", `无法加载算子目录: ${messageOf(opsResult.reason)}`));
@@ -732,7 +773,7 @@ function showOpStatus(text) {
 
 /** Open the modal: focus the editor and clear any previous errors. */
 function openOpDialog() {
-  if (opDialogOpen()) {
+  if (anyDialogOpen()) {
     return;
   }
   resetOpDialogTransient();
@@ -847,12 +888,26 @@ async function registerShapeOp(event) {
     showOpErrors(payloadErrors(payload, "无法注册算子"));
     return;
   }
-  const ops = Array.isArray(payload.ops)
+  const name = typeof payload.op === "string" ? payload.op : "";
+  const listed = Array.isArray(payload.ops)
     ? payload.ops.filter((entry) => entry && typeof entry.op === "string")
     : [];
-  state.ops = ops;
+  if (name) {
+    knownShapeOps.add(name);
+  }
+  // An older server omits origin; the page still knows what it registered here,
+  // so a freshly registered op lands in the shape group without a restart.
+  const ops = listed.length > 0
+    ? listed
+    : [
+      ...state.ops,
+      ...(name && !state.ops.some((entry) => entry.op === name)
+        ? [{ op: name, fields: [] }]
+        : []),
+    ];
+  state.ops = annotateOpOrigins(ops);
   renderOpPicker();
-  const name = typeof payload.op === "string" ? payload.op : "";
+  renderPalette();
   closeOpDialog();
   showOpStatus(
     name
@@ -1174,9 +1229,9 @@ function render() {
   redrawGraph();
   renderArrangeButton();
   renderBusy();
-  renderLibrary();
   renderVersionPanel();
   renderOuterVariableSelect();
+  renderPalette();
 }
 
 /**
@@ -1483,6 +1538,7 @@ function renderBusy() {
     // No jump from inside a paint: let this render finish, then replay it.
     window.setTimeout(flushPendingJump, 0);
   }
+  renderPalette();
 }
 
 /** Bind #solve-toggle to the document's own `solve` switch, never to UI state. */
@@ -1619,7 +1675,15 @@ function onGlobalKeydown(event) {
     return;
   }
   // The native modals own Escape, Delete and Ctrl+S while one is open.
-  if (opDialogOpen() || publishDialogOpen() || insertDialogOpen() || upgradeDialogOpen()) {
+  if (opDialogOpen() || publishDialogOpen() || insertDialogOpen() || upgradeDialogOpen()
+      || operatorDialogOpen() || subgraphCopyDialogOpen()) {
+    return;
+  }
+  if (state.paletteDrag) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      cancelPaletteDrag();
+    }
     return;
   }
   if (state.pointerDrag) {
@@ -4864,7 +4928,6 @@ function round(value) {
 
 const publishUI = { busy: false, ctx: null };
 const insertUI = { busy: false, ctx: null };
-let librarySig = null;
 let insertPreviewTimer = null;
 
 function publishDialogOpen() {
@@ -4933,102 +4996,919 @@ function renderPublishButton() {
   els.publishSubgraph.disabled = !canPublish;
 }
 
-function populateVersionOptions(modules) {
-  const moduleId = els.libraryModule.value;
-  const versionSelect = els.libraryVersion;
-  const mod = modules.find((m) => m.moduleId === moduleId);
-  const versions = mod && Array.isArray(mod.versions) ? mod.versions : [];
-  const previous = versionSelect.value;
-  const ordered = [...versions].sort((a, b) => b.version - a.version);
-  versionSelect.replaceChildren(new Option("最新版", ""));
-  for (const v of ordered) {
-    versionSelect.add(new Option("v" + v.version, String(v.version)));
-  }
-  if ([...versionSelect.options].some((o) => o.value === previous)) {
-    versionSelect.value = previous;
-  } else {
-    versionSelect.value = "";
+// --- component palette and drop dialogs (Task 3) ---------------------------
+
+// Shape ops this page registered (or learned from the server). Used only to
+// fill in origins when an older server response omits them; never persisted.
+const knownShapeOps = new Set();
+const operatorUI = { busy: false, ctx: null };
+const subgraphCopyUI = { busy: false, ctx: null };
+let paletteBodyPress = null;
+
+function rememberKnownShapeOps(ops) {
+  knownShapeOps.clear();
+  for (const entry of ops || []) {
+    if (entry && entry.origin === "shape" && typeof entry.op === "string") {
+      knownShapeOps.add(entry.op);
+    }
   }
 }
 
-function populateModuleOptions(modules) {
-  const category = els.libraryCategory.value;
-  const moduleSelect = els.libraryModule;
-  const previousModule = moduleSelect.value;
-  const filtered = modules.filter((m) => !category || m.category === category);
-  moduleSelect.replaceChildren(new Option("选择模块…", ""));
-  for (const m of filtered) {
-    moduleSelect.add(new Option(m.name, m.moduleId));
-  }
-  if (filtered.some((m) => m.moduleId === previousModule)) {
-    moduleSelect.value = previousModule;
-  } else {
-    moduleSelect.value = "";
-  }
-  populateVersionOptions(modules);
+/** Shallow copies of catalog entries with a read-only origin for the palette. */
+function annotateOpOrigins(ops) {
+  return (Array.isArray(ops) ? ops : []).map((entry) => {
+    if (!entry || typeof entry.op !== "string") {
+      return entry;
+    }
+    if (entry.origin === "shape" || entry.origin === "module") {
+      return entry;
+    }
+    return { ...entry, origin: knownShapeOps.has(entry.op) ? "shape" : "module" };
+  });
 }
 
-function populateLibraryOptions(modules) {
-  const categories = categoriesOf(modules);
-  const categorySelect = els.libraryCategory;
-  const previousCategory = categorySelect.value;
-  categorySelect.replaceChildren(new Option("全部分类", ""));
-  for (const c of categories) {
-    categorySelect.add(new Option(c, c));
+/** Module names occupied in the current scope, including local draft nodes. */
+function currentOccupiedModuleNames() {
+  const occupied = new Set();
+  const scope = currentScope();
+  if (scope && scope.modules) {
+    for (const name of Object.keys(scope.modules)) {
+      occupied.add(name);
+    }
   }
-  categorySelect.value = categories.includes(previousCategory) ? previousCategory : "";
-  populateModuleOptions(modules);
+  for (const name of currentScopeDraftNames()) {
+    occupied.add(name);
+  }
+  return occupied;
 }
 
-function renderLibrary() {
-  if (!els.libraryPanel) {
+function setPaletteStatus(text) {
+  const message = typeof text === "string" ? text : "";
+  els.paletteStatus.textContent = message;
+  els.paletteStatus.hidden = message === "";
+}
+
+function paletteViewState() {
+  return paletteView({
+    ops: state.ops,
+    scope: currentScope(),
+    path: state.path,
+    bindings: state.bindings,
+    library: state.library,
+    draftsCount: state.drafts.size,
+    busy: documentBusy(),
+    locked: Boolean(isLockedView()),
+    query: state.paletteQuery,
+  });
+}
+
+function paletteDragGhost(item) {
+  if (!item) {
+    return null;
+  }
+  const ghost = document.createElement("div");
+  ghost.className = "palette-ghost";
+  ghost.setAttribute("aria-hidden", "true");
+  ghost.textContent = item.label;
+  return ghost;
+}
+
+function paletteMoveGhost(clientX, clientY) {
+  const drag = state.paletteDrag;
+  if (!drag || !drag.ghost) {
     return;
   }
-  const modules = libraryModules();
-  const available = Boolean(state.library && state.library.available !== false);
+  drag.ghost.style.transform = `translate(${Math.round(clientX + 12)}px, ${Math.round(clientY + 12)}px)`;
+}
 
-  if (els.libraryStatus) {
-    const warning = state.library && state.library.warning;
-    if (!available && warning) {
-      els.libraryStatus.hidden = false;
-      els.libraryStatus.textContent = "组合模块库不可用：" + (warning.message || "无法读取图库");
-    } else {
-      els.libraryStatus.hidden = true;
-      els.libraryStatus.textContent = "";
+/** Whether a palette entry may start a drag right now; explains refusals. */
+function paletteDragAllowed(item) {
+  if (state.paletteDrag) {
+    return false;
+  }
+  if (!item) {
+    return false;
+  }
+  if (item.disabled) {
+    setPaletteStatus(item.reason);
+    return false;
+  }
+  if (state.pendingDrop || anyDialogOpen() || state.pointerDrag || state.marqueeDrag || state.wireDrag) {
+    return false;
+  }
+  if (editBlocked()) {
+    setPaletteStatus(isLockedView() ? "锁定视图只读，不能添加组件" : "正在同步修改，稍后再添加");
+    return false;
+  }
+  if (!state.doc) {
+    setPaletteStatus("模型尚未加载，稍后再添加");
+    return false;
+  }
+  return true;
+}
+
+function detachPaletteDragListeners() {
+  window.removeEventListener("pointermove", onPaletteDragMove);
+  window.removeEventListener("pointerup", onPaletteDragEnd);
+  window.removeEventListener("pointercancel", onPaletteDragCancel);
+  window.removeEventListener("blur", onPaletteDragCancel);
+  window.removeEventListener("keydown", onPaletteDragKey);
+}
+
+function detachPaletteBodyListeners() {
+  window.removeEventListener("pointermove", onPaletteBodyMove);
+  window.removeEventListener("pointerup", onPaletteBodyEnd);
+  window.removeEventListener("pointercancel", onPaletteBodyCancel);
+  window.removeEventListener("blur", onPaletteBodyCancel);
+}
+
+/** Tear down the drag without opening or writing anything. */
+function finishPaletteDrag() {
+  const drag = state.paletteDrag;
+  detachPaletteDragListeners();
+  detachPaletteBodyListeners();
+  paletteBodyPress = null;
+  state.paletteDrag = null;
+  document.body.classList.remove("palette-dragging");
+  if (drag && drag.ghost) {
+    drag.ghost.remove();
+  }
+  els.canvas.classList.remove("drop-ready");
+}
+
+/** Swallow exactly the click the browser synthesises after a drag. */
+function suppressPaletteClick() {
+  state.paletteSuppressClick = true;
+  window.setTimeout(() => {
+    state.paletteSuppressClick = false;
+  }, 0);
+}
+
+function onPaletteDragMove(event) {
+  if (!state.paletteDrag) {
+    return;
+  }
+  paletteMoveGhost(event.clientX, event.clientY);
+  els.canvas.classList.toggle("drop-ready", insideCanvasClient(event.clientX, event.clientY));
+}
+
+function onPaletteDragKey(event) {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    cancelPaletteDrag();
+  }
+}
+
+/** Drop: only inside the canvas content does the dialog open at the world point. */
+function onPaletteDragEnd(event) {
+  const drag = state.paletteDrag;
+  if (!drag) {
+    return;
+  }
+  const item = drag.item;
+  const point = insideCanvasClient(event.clientX, event.clientY)
+    ? canvasPointFromClient(event.clientX, event.clientY)
+    : null;
+  finishPaletteDrag();
+  suppressPaletteClick();
+  if (point) {
+    openComponentDialog(item, point);
+  }
+}
+
+function onPaletteDragCancel() {
+  if (!state.paletteDrag) {
+    return;
+  }
+  finishPaletteDrag();
+  suppressPaletteClick();
+}
+
+function cancelPaletteDrag() {
+  if (state.paletteDrag || paletteBodyPress) {
+    finishPaletteDrag();
+    suppressPaletteClick();
+  }
+}
+
+/** Start a palette drag for one entry; ignores duplicates and blocked states. */
+function startPaletteDrag(event, item) {
+  if (state.paletteDrag) {
+    return false;
+  }
+  if (!paletteDragAllowed(item)) {
+    return false;
+  }
+  detachPaletteBodyListeners();
+  paletteBodyPress = null;
+  const ghost = paletteDragGhost(item);
+  if (!ghost) {
+    return false;
+  }
+  document.body.append(ghost);
+  state.paletteDrag = {
+    item,
+    ghost,
+    pointerId: event ? event.pointerId : null,
+    startX: event ? event.clientX : 0,
+    startY: event ? event.clientY : 0,
+  };
+  document.body.classList.add("palette-dragging");
+  paletteMoveGhost(event ? event.clientX : 0, event ? event.clientY : 0);
+  if (event) {
+    els.canvas.classList.toggle("drop-ready", insideCanvasClient(event.clientX, event.clientY));
+  }
+  window.addEventListener("pointermove", onPaletteDragMove);
+  window.addEventListener("pointerup", onPaletteDragEnd);
+  window.addEventListener("pointercancel", onPaletteDragCancel);
+  window.addEventListener("blur", onPaletteDragCancel);
+  window.addEventListener("keydown", onPaletteDragKey);
+  return true;
+}
+
+/** A mouse/pen press on the row body becomes a drag only after 5px. */
+function beginPaletteBodyDrag(event, item) {
+  if (!paletteDragAllowed(item)) {
+    return;
+  }
+  paletteBodyPress = {
+    item,
+    startX: event.clientX,
+    startY: event.clientY,
+    pointerId: event.pointerId,
+  };
+  window.addEventListener("pointermove", onPaletteBodyMove);
+  window.addEventListener("pointerup", onPaletteBodyEnd);
+  window.addEventListener("pointercancel", onPaletteBodyCancel);
+  window.addEventListener("blur", onPaletteBodyCancel);
+}
+
+function onPaletteBodyMove(event) {
+  const press = paletteBodyPress;
+  if (!press) {
+    return;
+  }
+  if (Math.hypot(event.clientX - press.startX, event.clientY - press.startY) <= POINTER_DRAG_THRESHOLD) {
+    return;
+  }
+  const item = press.item;
+  detachPaletteBodyListeners();
+  paletteBodyPress = null;
+  if (event.cancelable) {
+    event.preventDefault();
+  }
+  startPaletteDrag(event, item);
+  if (state.paletteDrag) {
+    onPaletteDragMove(event);
+  }
+}
+
+function onPaletteBodyEnd() {
+  detachPaletteBodyListeners();
+  paletteBodyPress = null;
+}
+
+function onPaletteBodyCancel() {
+  detachPaletteBodyListeners();
+  paletteBodyPress = null;
+}
+
+/** The dedicated grip starts dragging immediately and keeps touch scrolling safe. */
+function onPaletteGripPointerDown(event, item) {
+  if (event.button !== 0) {
+    return;
+  }
+  event.stopPropagation();
+  if (!paletteDragAllowed(item)) {
+    return;
+  }
+  event.preventDefault();
+  startPaletteDrag(event, item);
+}
+
+/** Whole-row presses (mouse/pen) start a drag past the threshold; touch scrolls. */
+function onPaletteItemPointerDown(event, item) {
+  if (event.button !== 0) {
+    return;
+  }
+  if (event.target instanceof Element && event.target.closest(".palette-grip")) {
+    return;
+  }
+  if (state.paletteDrag || paletteBodyPress) {
+    return;
+  }
+  if (item.disabled) {
+    return;
+  }
+  if (event.pointerType === "touch") {
+    // Touch scrolls the list; only its grip has touch-action: none for drags.
+    return;
+  }
+  beginPaletteBodyDrag(event, item);
+}
+
+function onPaletteItemClick(event, item) {
+  if (state.paletteSuppressClick) {
+    state.paletteSuppressClick = false;
+    event.preventDefault();
+    return;
+  }
+  if (event.target instanceof Element && event.target.closest(".palette-grip")) {
+    return;
+  }
+  if (state.paletteDrag) {
+    event.preventDefault();
+    return;
+  }
+  if (item.disabled) {
+    event.preventDefault();
+    setPaletteStatus(item.reason);
+    return;
+  }
+  setPaletteStatus("");
+  openComponentDialog(item, defaultDropPoint());
+}
+
+/** One palette entry: full-row click/keyboard, full-row mouse drag, and a grip. */
+function paletteItemElement(item) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "palette-item";
+  button.dataset.key = item.key;
+  button.dataset.kind = item.kind;
+  if (item.kind === "operator") {
+    button.dataset.op = item.op;
+    button.dataset.origin = item.origin;
+  } else if (item.kind === "subgraph-copy") {
+    button.dataset.source = item.source;
+  } else if (item.kind === "library-insert") {
+    button.dataset.moduleId = item.moduleId;
+    button.dataset.version = String(item.version);
+  }
+  const grip = document.createElement("span");
+  grip.className = "palette-grip";
+  grip.setAttribute("aria-hidden", "true");
+  grip.title = "拖到画布";
+  grip.textContent = "⋮⋮";
+  const body = document.createElement("span");
+  body.className = "palette-item-body";
+  const label = document.createElement("span");
+  label.className = "palette-item-label";
+  label.textContent = item.label;
+  body.append(label);
+  let meta = "";
+  if (item.kind === "operator") {
+    meta = item.origin === "shape" ? "形状算子" : "内置算子";
+  } else if (item.kind === "subgraph-copy") {
+    meta = "子图";
+  } else if (item.kind === "library-insert" && item.category) {
+    meta = item.category;
+  }
+  if (meta) {
+    const tag = document.createElement("span");
+    tag.className = "palette-item-meta";
+    tag.textContent = meta;
+    body.append(tag);
+  }
+  if (item.disabled) {
+    button.classList.add("is-disabled");
+    button.setAttribute("aria-disabled", "true");
+    button.title = item.reason;
+    const reason = document.createElement("span");
+    reason.className = "palette-item-reason";
+    reason.textContent = item.reason;
+    body.append(reason);
+  } else {
+    button.title = "点击添加到画布中心，或拖到画布落点";
+  }
+  button.append(grip, body);
+  button.addEventListener("click", (event) => onPaletteItemClick(event, item));
+  button.addEventListener("pointerdown", (event) => onPaletteItemPointerDown(event, item));
+  grip.addEventListener("pointerdown", (event) => onPaletteGripPointerDown(event, item));
+  return button;
+}
+
+/** Repaint only the four lists/empty states; never the search input or focus. */
+function renderPaletteResults() {
+  if (!els.palette) {
+    return;
+  }
+  const view = paletteViewState();
+  const searching = view.query !== "";
+  const entries = [
+    { id: "builtin", list: els.builtinOpList, toggle: els.builtinToggle },
+    { id: "shape", list: els.shapeOpList, toggle: els.shapeToggle },
+    { id: "subgraphs", list: els.paletteSubgraphList, toggle: els.subgraphToggle },
+    { id: "library", list: els.paletteLibraryList, toggle: els.libraryToggle },
+  ];
+  const byId = new Map(view.groups.map((group) => [group.id, group]));
+  for (const entry of entries) {
+    const group = byId.get(entry.id);
+    if (!group || !entry.list || !entry.toggle) {
+      continue;
     }
-  }
-
-  const signature = available
-    ? modules.map((m) => m.moduleId + ":" + (Array.isArray(m.versions) ? m.versions.length : 0)).join("|")
-    : "unavailable";
-  if (signature !== librarySig) {
-    librarySig = signature;
-    populateLibraryOptions(modules);
-  }
-
-  if (els.libraryHelp) {
-    const empty = available && modules.length === 0;
-    els.libraryHelp.hidden = !empty;
-    if (empty) {
-      els.libraryHelp.textContent = "还没有组合模块。选中一个子图，点“保存为组合模块”，即可跨模型复用。";
+    // While a search is active, matching groups open regardless of the saved
+    // collapsed flags; clearing the query restores those flags.
+    const expanded = searching ? group.items.length > 0 : !state.paletteCollapsed[group.id];
+    entry.toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+    entry.list.hidden = !expanded;
+    if (group.items.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "palette-group-empty";
+      empty.textContent = group.emptyText;
+      if (group.id === "library") {
+        const warning = state.library && state.library.warning;
+        if (warning && typeof warning.message === "string") {
+          empty.title = "组合模块库不可用：" + warning.message;
+        }
+      }
+      entry.list.replaceChildren(empty);
+      continue;
     }
+    entry.list.replaceChildren(...group.items.map(paletteItemElement));
   }
+  const query = state.paletteQuery.trim();
+  els.paletteEmpty.hidden = !view.empty;
+  els.paletteEmpty.textContent = view.empty
+    ? (searching ? `没有匹配“${query}”的组件` : "暂无可添加的组件")
+    : "";
+  els.paletteClear.hidden = state.paletteQuery === "";
+}
 
-  const busy = documentBusy();
-  const hasModules = available && modules.length > 0;
-  const moduleId = els.libraryModule.value;
-  const mod = modules.find((m) => m.moduleId === moduleId) || null;
-  const versions = mod && Array.isArray(mod.versions) ? mod.versions : [];
-  const hasDrafts = state.drafts.size > 0;
-  const insertLocked = Boolean(enclosingBinding(state.bindings, state.path));
-
-  els.libraryCategory.disabled = !available || busy;
-  els.libraryModule.disabled = !available || busy;
-  els.libraryVersion.disabled = !available || busy || versions.length === 0;
-  els.libraryInsert.disabled = !hasModules || !moduleId || busy || hasDrafts || insertLocked;
-
+function renderPalette() {
+  if (!els.palette) {
+    return;
+  }
+  els.palette.hidden = !state.paletteOpen;
+  els.paletteToggle.setAttribute("aria-expanded", state.paletteOpen ? "true" : "false");
+  renderPaletteResults();
+  // The palette owns the library entry now, so keep the publish entry in sync
+  // from here as well (selection, library availability, drafts and busy).
   renderPublishButton();
 }
+
+/** Show/hide only the palette container: no canvas repaint and no focus change. */
+function togglePalette() {
+  state.paletteOpen = !state.paletteOpen;
+  els.palette.hidden = !state.paletteOpen;
+  els.paletteToggle.setAttribute("aria-expanded", state.paletteOpen ? "true" : "false");
+}
+
+function onPaletteSearchInput() {
+  state.paletteQuery = els.paletteSearch.value;
+  renderPaletteResults();
+}
+
+function onPaletteSearchKeydown(event) {
+  if (event.key !== "Escape" || els.paletteSearch.value === "") {
+    return;
+  }
+  event.preventDefault();
+  clearPaletteSearch();
+}
+
+function clearPaletteSearch() {
+  state.paletteQuery = "";
+  els.paletteSearch.value = "";
+  renderPaletteResults();
+}
+
+function togglePaletteGroup(group) {
+  if (!Object.hasOwn(state.paletteCollapsed, group)) {
+    return;
+  }
+  state.paletteCollapsed[group] = !state.paletteCollapsed[group];
+  renderPaletteResults();
+}
+
+function clearPendingDrop() {
+  state.pendingDrop = null;
+}
+
+function anyDialogOpen() {
+  return opDialogOpen() || publishDialogOpen() || insertDialogOpen() || upgradeDialogOpen()
+    || operatorDialogOpen() || subgraphCopyDialogOpen();
+}
+
+/**
+ * The single entry from a palette click/drop into its confirm dialog. Any
+ * open modal or a pending drop refuses; a successful open records exactly one
+ * pending world point, cleared when the dialog cancels or commits.
+ */
+function openComponentDialog(item, point) {
+  if (!item || !point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+    return false;
+  }
+  if (opDialogOpen() || publishDialogOpen() || insertDialogOpen() || upgradeDialogOpen()
+      || operatorDialogOpen() || subgraphCopyDialogOpen() || state.pendingDrop || state.paletteDrag) {
+    setPaletteStatus("请先完成当前弹窗或拖动");
+    return false;
+  }
+  if (state.pointerDrag || state.marqueeDrag || state.wireDrag) {
+    return false;
+  }
+  if (item.disabled) {
+    setPaletteStatus(item.reason);
+    return false;
+  }
+  if (editBlocked()) {
+    setPaletteStatus(isLockedView() ? "锁定视图只读，不能添加组件" : "正在同步修改，稍后再添加");
+    return false;
+  }
+  if (!state.doc) {
+    setPaletteStatus("模型尚未加载，稍后再添加");
+    return false;
+  }
+  state.pendingDrop = { item, point: { x: point.x, y: point.y }, token: Symbol() };
+  let opened = false;
+  if (item.kind === "operator") {
+    opened = openOperatorDialog(item.op, state.pendingDrop.point);
+  } else if (item.kind === "subgraph-blank" || item.kind === "subgraph-copy") {
+    opened = openSubgraphCopyDialog(item.source || null, state.pendingDrop.point);
+  } else if (item.kind === "library-insert") {
+    opened = openInsertDialog(item.moduleId, String(item.version), state.pendingDrop.point);
+  }
+  if (!opened) {
+    state.pendingDrop = null;
+  }
+  return opened;
+}
+
+// --- operator drop dialog ---------------------------------------------------
+
+function operatorDialogOpen() {
+  return Boolean(els.operatorDialog && els.operatorDialog.open);
+}
+
+function clearOperatorErrors() {
+  els.operatorErrors.replaceChildren();
+}
+
+function showOperatorErrors(errors) {
+  showDialogErrors(els.operatorErrors, errors);
+}
+
+function closeOperatorDialog(force) {
+  if (!operatorDialogOpen()) {
+    return;
+  }
+  if (!force && operatorUI.busy) {
+    return;
+  }
+  clearPendingDrop();
+  els.operatorDialog.close();
+}
+
+/** A short catalog-type hint under each operator field, e.g. 整数 · 可留空. */
+function operatorFieldHint(field) {
+  const type = fieldType(field);
+  const label = type === "int" ? "整数"
+    : type === "float" ? "小数"
+      : type === "bool" ? "布尔"
+        : type === "str" ? "文本"
+          : "JSON";
+  return field && field.required === true ? label : label + " · 可留空";
+}
+
+function openOperatorDialog(op, point) {
+  if (anyDialogOpen()) {
+    setPaletteStatus("请先完成当前弹窗");
+    return false;
+  }
+  if (!state.doc) {
+    setPaletteStatus("模型尚未加载，稍后再添加");
+    return false;
+  }
+  if (editBlocked()) {
+    setPaletteStatus(isLockedView() ? "锁定视图只读，不能添加组件" : "正在同步修改，稍后再添加");
+    return false;
+  }
+  const entry = catalogEntry(op);
+  if (!entry) {
+    setPaletteStatus("算子不存在或尚未加载");
+    return false;
+  }
+  const fields = catalogFields(op);
+  const pending = state.pendingDrop;
+  operatorUI.ctx = {
+    op,
+    point: point || null,
+    token: pending ? pending.token : null,
+    fields,
+  };
+  operatorUI.busy = false;
+  clearOperatorErrors();
+  els.operatorDialogTitle.textContent = "添加算子 · " + op;
+  els.operatorOpName.textContent = op;
+  els.operatorName.value = nextNodeName(op, currentOccupiedModuleNames());
+  const defaults = catalogDefaults(op);
+  const rows = fields.map((field) => fieldRow(defaults, field));
+  for (let index = 0; index < rows.length; index += 1) {
+    const field = fields[index];
+    if (fieldType(field) === "bool") {
+      continue;
+    }
+    rows[index].append(fieldHint(operatorFieldHint(field)));
+  }
+  if (rows.length === 0) {
+    const hint = document.createElement("p");
+    hint.className = "field-hint";
+    hint.textContent = "此算子没有可配置字段。";
+    els.operatorFields.replaceChildren(hint);
+  } else {
+    els.operatorFields.replaceChildren(...rows);
+  }
+  els.operatorDialog.showModal();
+  els.operatorName.focus();
+  els.operatorName.select();
+  return true;
+}
+
+/** Read the generated inputs as raw strings (bool as a real boolean). */
+function collectOperatorRawFields() {
+  const raw = {};
+  for (const input of els.operatorFields.querySelectorAll("input[data-field]")) {
+    const type = fieldType({ type: input.dataset.type || "json" });
+    let value = input.value;
+    try {
+      const parsed = readFieldValue(input, type);
+      if (type === "bool") {
+        value = Boolean(parsed);
+      }
+    } catch {
+      // operatorFieldValues reports the same located issue for this field.
+    }
+    raw[input.dataset.field] = value;
+  }
+  return raw;
+}
+
+function submitOperatorDialog(event) {
+  if (event) {
+    event.preventDefault();
+  }
+  const ctx = operatorUI.ctx;
+  if (!ctx || !operatorDialogOpen() || operatorUI.busy) {
+    return;
+  }
+  clearOperatorErrors();
+  if (!state.doc) {
+    showOperatorErrors([issue("", "模型尚未加载，不能添加组件")]);
+    return;
+  }
+  if (editBlocked()) {
+    showOperatorErrors([issue("", isLockedView() ? "锁定视图只读，不能添加组件" : "正在同步修改，稍后再添加")]);
+    return;
+  }
+  const name = els.operatorName.value.trim();
+  if (name === "") {
+    showOperatorErrors([issue("name", "名称必填")]);
+    return;
+  }
+  if (currentOccupiedModuleNames().has(name)) {
+    showOperatorErrors([issue("name", `名称 "${name}" 已被占用，请换一个名称`)]);
+    return;
+  }
+  const result = operatorFieldValues(ctx.fields, collectOperatorRawFields());
+  if (!result.ok) {
+    showOperatorErrors(result.issues.map((entry) => issue(entry.field, entry.message)));
+    return;
+  }
+  const draft = cloneDoc(state.doc);
+  try {
+    addModule(draft, state.path, name, ctx.op, [], [], result.values);
+  } catch (error) {
+    showOperatorErrors([issue("", messageOf(error))]);
+    return;
+  }
+  const path = [...state.path];
+  const item = { kind: "module", path, name };
+  state.editBase = null;
+  state.doc = draft;
+  state.drafts.add(draftKey(path, name));
+  const point = ctx.point || defaultDropPoint();
+  placeItemAt(item, point, "center");
+  clearPendingDrop();
+  closeOperatorDialog(true);
+  renderErrors([]);
+  selectAndLocate(item);
+}
+
+// --- ordinary subgraph drop dialog ------------------------------------------
+
+function subgraphCopyDialogOpen() {
+  return Boolean(els.subgraphCopyDialog && els.subgraphCopyDialog.open);
+}
+
+function clearSubgraphCopyErrors() {
+  els.subgraphCopyErrors.replaceChildren();
+}
+
+function showSubgraphCopyErrors(errors) {
+  showDialogErrors(els.subgraphCopyErrors, errors);
+}
+
+function closeSubgraphCopyDialog(force) {
+  if (!subgraphCopyDialogOpen()) {
+    return;
+  }
+  if (!force && subgraphCopyUI.busy) {
+    return;
+  }
+  clearPendingDrop();
+  els.subgraphCopyDialog.close();
+}
+
+/** Pure preview of the names a copy would create; it never writes any state. */
+function refreshSubgraphCopySummary() {
+  const ctx = subgraphCopyUI.ctx;
+  if (!ctx) {
+    return;
+  }
+  if (!ctx.source || !els.subgraphCopyContent.checked) {
+    els.subgraphCopySummary.textContent = "仅创建空白子图";
+    return;
+  }
+  const name = els.subgraphCopyName.value.trim();
+  const plan = buildCopyPlan([{ kind: "subgraph", name: ctx.source }], { modules: { [ctx.source]: name } });
+  if (!plan.ok) {
+    const first = Array.isArray(plan.issues) && plan.issues.length ? plan.issues[0] : null;
+    els.subgraphCopySummary.textContent = "无法复制：" + (first && first.message ? first.message : "请检查名称");
+    return;
+  }
+  const created = plan.created && Array.isArray(plan.created.variables) ? plan.created.variables : [];
+  els.subgraphCopySummary.textContent = "输出变量将新建：" + (created.length ? created.join("、") : "无");
+}
+
+function setSubgraphCopyBusy(busy) {
+  subgraphCopyUI.busy = busy;
+  els.subgraphCopyName.disabled = busy;
+  els.subgraphCopyCancel.disabled = busy;
+  els.subgraphCopyClose.disabled = busy;
+  els.subgraphCopySubmit.disabled = busy;
+  const ctx = subgraphCopyUI.ctx;
+  els.subgraphCopyContent.disabled = busy || !ctx || !ctx.source;
+}
+
+function openSubgraphCopyDialog(source, point) {
+  if (anyDialogOpen()) {
+    setPaletteStatus("请先完成当前弹窗");
+    return false;
+  }
+  if (!state.doc) {
+    setPaletteStatus("模型尚未加载，稍后再添加");
+    return false;
+  }
+  if (editBlocked()) {
+    setPaletteStatus(isLockedView() ? "锁定视图只读，不能添加组件" : "正在同步修改，稍后再添加");
+    return false;
+  }
+  const hasSource = typeof source === "string" && source !== "";
+  if (hasSource) {
+    const scope = currentScope();
+    if (scope === null || !Object.hasOwn(scope.modules, source) || !isSubgraph(scope.modules[source])) {
+      setPaletteStatus("该子图已不存在，请刷新列表");
+      return false;
+    }
+  }
+  const pending = state.pendingDrop;
+  subgraphCopyUI.ctx = {
+    source: hasSource ? source : null,
+    point: point || null,
+    token: pending ? pending.token : null,
+  };
+  subgraphCopyUI.busy = false;
+  clearSubgraphCopyErrors();
+  els.subgraphCopyTitle.textContent = hasSource ? "复制子图" : "新建空白子图";
+  els.subgraphCopyContent.closest(".field-bool").hidden = !hasSource;
+  els.subgraphCopyContent.checked = hasSource;
+  els.subgraphCopyContent.disabled = !hasSource;
+  els.subgraphCopyName.value = hasSource
+    ? copyName(source, currentOccupiedModuleNames())
+    : nextSubgraphName();
+  els.subgraphCopyName.disabled = false;
+  els.subgraphCopySubmit.disabled = false;
+  els.subgraphCopyCancel.disabled = false;
+  els.subgraphCopyClose.disabled = false;
+  refreshSubgraphCopySummary();
+  els.subgraphCopyDialog.showModal();
+  els.subgraphCopyName.focus();
+  els.subgraphCopyName.select();
+  return true;
+}
+
+async function submitSubgraphCopy(event) {
+  if (event) {
+    event.preventDefault();
+  }
+  const ctx = subgraphCopyUI.ctx;
+  if (!ctx || subgraphCopyUI.busy || !subgraphCopyDialogOpen()) {
+    return;
+  }
+  clearSubgraphCopyErrors();
+  if (!state.doc) {
+    showSubgraphCopyErrors([issue("", "模型尚未加载，不能添加组件")]);
+    return;
+  }
+  if (editBlocked()) {
+    showSubgraphCopyErrors([issue("", isLockedView() ? "锁定视图只读，不能添加组件" : "正在同步修改，稍后再添加")]);
+    return;
+  }
+  const name = els.subgraphCopyName.value.trim();
+  if (name === "") {
+    showSubgraphCopyErrors([issue("name", "名称必填")]);
+    return;
+  }
+  const occupied = new Set(currentScope() && currentScope().modules ? Object.keys(currentScope().modules) : []);
+  for (const draftName of currentScopeDraftNames()) {
+    occupied.add(draftName);
+  }
+  if (occupied.has(name)) {
+    showSubgraphCopyErrors([issue("name", `名称 "${name}" 已被占用，请换一个名称`)]);
+    return;
+  }
+  const source = ctx.source;
+  const copy = Boolean(source) && els.subgraphCopyContent.checked;
+  const path = [...state.path];
+  const point = ctx.point || defaultDropPoint();
+  if (!copy) {
+    // Unchecked copy (or the blank entry) creates an empty subgraph via one PUT.
+    try {
+      addSubgraph(cloneDoc(state.doc), state.path, name);
+    } catch (error) {
+      showSubgraphCopyErrors([issue("", messageOf(error))]);
+      return;
+    }
+    subgraphCopyUI.busy = true;
+    setSubgraphCopyBusy(true);
+    const version = state.docVersion;
+    let payload = null;
+    let failure = null;
+    try {
+      payload = await putModel(() => {
+        const body = withoutDrafts(state.doc);
+        addSubgraph(body, path, name);
+        return body;
+      }, "subgraph");
+    } catch (error) {
+      failure = [issue("", "无法新建子图: " + messageOf(error))];
+    }
+    subgraphCopyUI.busy = false;
+    setSubgraphCopyBusy(false);
+    if (failure) {
+      showSubgraphCopyErrors(failure);
+      return;
+    }
+    if (!accepted(payload)) {
+      showSubgraphCopyErrors(payloadErrors(payload, "无法新建子图"));
+      return;
+    }
+    adoptShapes(payload);
+    if (state.docVersion === version) {
+      state.doc = withDrafts(payload.doc, state.doc);
+      state.docVersion += 1;
+    }
+    const item = { kind: "subgraph", path, name };
+    placeItemAt(item, point, "center");
+    clearPendingDrop();
+    closeSubgraphCopyDialog(true);
+    renderErrors([]);
+    selectAndLocate(item);
+    return;
+  }
+
+  // Content copy: one plan, one PUT (through applyCopyPlan), placed at the drop.
+  const plan = buildCopyPlan([{ kind: "subgraph", name: source }], { modules: { [source]: name } });
+  if (!plan.ok) {
+    showSubgraphCopyErrors(appIssues(plan, "无法复制子图"));
+    return;
+  }
+  const nextLayout = layoutScope(plan.doc, path);
+  const entry = (nextLayout.modules || []).find((module) => module.kind === "subgraph" && module.name === name);
+  if (!entry) {
+    showSubgraphCopyErrors([issue("", "无法计算新子图的落点，请重试")]);
+    return;
+  }
+  const positions = new Map([[
+    positionKey(path, "subgraph", name),
+    { x: point.x - entry.w / 2, y: point.y - entry.h / 2 },
+  ]]);
+  subgraphCopyUI.busy = true;
+  setSubgraphCopyBusy(true);
+  const result = await applyCopyPlan(plan, positions);
+  subgraphCopyUI.busy = false;
+  setSubgraphCopyBusy(false);
+  if (!result || result.ok !== true) {
+    showSubgraphCopyErrors(result && Array.isArray(result.issues) ? result.issues : [issue("", "无法复制子图")]);
+    return;
+  }
+  const item = { kind: "subgraph", path, name };
+  clearPendingDrop();
+  closeSubgraphCopyDialog(true);
+  renderErrors([]);
+  selectAndLocate(item);
+}
+
 
 function markPublishDirty() {
   const ctx = publishUI.ctx;
@@ -5314,7 +6194,7 @@ async function requestPublishPreview() {
 }
 
 function openPublishDialog() {
-  if (publishDialogOpen() || insertDialogOpen()) {
+  if (anyDialogOpen() || state.paletteDrag || state.pendingDrop) {
     return;
   }
   const selected = selectedSubgraph();
@@ -5392,11 +6272,10 @@ async function submitPublish(event) {
   }
   if (payload.library && Array.isArray(payload.library.modules)) {
     state.library = { available: true, modules: payload.library.modules, warning: null };
-    librarySig = null;
+    renderPalette();
   }
   state.originHints.delete(originKey(ctx.path, ctx.name));
   closePublishDialog(true);
-  renderLibrary();
   renderErrors([]);
 }
 
@@ -5560,32 +6439,44 @@ async function requestInsertPreview() {
   syncInsertSubmit();
 }
 
-function openInsertDialog() {
-  if (insertDialogOpen() || publishDialogOpen()) {
-    return;
+function openInsertDialog(moduleId, version, drop = null) {
+  if (anyDialogOpen() || state.paletteDrag) {
+    setPaletteStatus("请先完成当前弹窗或拖动");
+    return false;
   }
   const modules = libraryModules();
-  const moduleId = els.libraryModule.value;
-  const mod = modules.find((m) => m.moduleId === moduleId);
-  if (!mod || !state.doc || editBlocked() || state.drafts.size > 0) {
-    return;
+  const moduleIdValue = typeof moduleId === "string" ? moduleId : "";
+  const mod = modules.find((m) => m.moduleId === moduleIdValue);
+  if (!mod || !state.doc) {
+    setPaletteStatus("组合模块已不可用，请刷新后重试");
+    return false;
+  }
+  if (editBlocked()) {
+    setPaletteStatus(isLockedView() ? "锁定视图只读，不能添加组件" : "正在同步修改，稍后再添加");
+    return false;
+  }
+  if (state.drafts.size > 0) {
+    setPaletteStatus("当前有未连线草稿，先完成连线再插入组合模块");
+    return false;
   }
   if (enclosingBinding(state.bindings, state.path)) {
-    return;
+    setPaletteStatus("锁定视图只读，不能添加组件");
+    return false;
   }
   const versions = Array.isArray(mod.versions) ? mod.versions : [];
-  const selectedVersion = els.libraryVersion.value;
+  const selectedVersion = version === null || version === undefined ? "" : String(version);
   let versionRecord = null;
-  let version = null;
-  if (selectedVersion) {
-    version = Number(selectedVersion);
-    versionRecord = versions.find((v) => v.version === version) || null;
+  let resolvedVersion = null;
+  if (selectedVersion !== "") {
+    resolvedVersion = Number(selectedVersion);
+    versionRecord = versions.find((v) => String(v.version) === selectedVersion) || null;
   } else {
     versionRecord = versions.length ? versions[versions.length - 1] : null;
-    version = versionRecord ? versionRecord.version : null;
+    resolvedVersion = versionRecord ? versionRecord.version : null;
   }
   if (!versionRecord) {
-    return;
+    setPaletteStatus("所选版本已不可用，请刷新后重试");
+    return false;
   }
 
   const path = [...state.path];
@@ -5621,17 +6512,19 @@ function openInsertDialog() {
   }
 
   insertUI.ctx = {
-    path, moduleId, version, token: null, body: null, canApply: false,
-    dirty: false, seq: 0, rows,
+    path, moduleId: moduleIdValue, version: resolvedVersion, token: null, body: null,
+    canApply: false, dirty: false, seq: 0, rows, drop: null,
   };
+  insertUI.ctx.drop = drop;
   els.insertModule.textContent = mod.name;
-  els.insertVersion.textContent = "v" + version;
+  els.insertVersion.textContent = "v" + resolvedVersion;
   els.insertName.value = instanceName;
   renderInsertRows(rows, visible);
   clearInsertErrors();
   els.insertSubmit.disabled = true;
   els.insertDialog.showModal();
   requestInsertPreview();
+  return true;
 }
 
 function closeInsertDialog(force) {
@@ -5645,6 +6538,7 @@ function closeInsertDialog(force) {
     clearTimeout(insertPreviewTimer);
     insertPreviewTimer = null;
   }
+  clearPendingDrop();
   els.insertDialog.close();
 }
 
@@ -5681,10 +6575,16 @@ async function submitInsert(event) {
     return;
   }
   const applied = payload.applied || {};
+  const drop = ctx.drop;
+  const dropPath = [...(ctx.path || state.path)];
   adoptApplied(payload);
+  if (drop && applied.name) {
+    placeItemAt({ kind: "subgraph", path: dropPath, name: applied.name }, drop, "center");
+  }
+  clearPendingDrop();
   closeInsertDialog(true);
   if (applied.name) {
-    selectSubgraph(applied.name);
+    selectAndLocate({ kind: "subgraph", path: dropPath, name: applied.name });
   }
 }
 
@@ -5866,7 +6766,7 @@ function closeUpgradeDialog(force) {
 }
 
 function openUpgradeDialog(binding) {
-  if (upgradeDialogOpen() || publishDialogOpen() || insertDialogOpen()) return;
+  if (anyDialogOpen()) return;
   const b = binding || currentVersionBinding();
   if (!b) return;
   upgradeUI.ctx = {
@@ -6288,11 +7188,53 @@ els.canvas.addEventListener("pointerdown", startMarquee);
 els.arrange.addEventListener("click", arrangeScope);
 renderOpPicker();
 renderHeader();
+renderPalette();
+els.paletteToggle.addEventListener("click", togglePalette);
+els.paletteSearch.addEventListener("input", onPaletteSearchInput);
+els.paletteSearch.addEventListener("keydown", onPaletteSearchKeydown);
+els.paletteClear.addEventListener("click", () => {
+  clearPaletteSearch();
+  els.paletteSearch.focus();
+});
+els.builtinToggle.addEventListener("click", () => togglePaletteGroup("builtin"));
+els.shapeToggle.addEventListener("click", () => togglePaletteGroup("shape"));
+els.subgraphToggle.addEventListener("click", () => togglePaletteGroup("subgraphs"));
+els.libraryToggle.addEventListener("click", () => togglePaletteGroup("library"));
+els.operatorForm.addEventListener("submit", submitOperatorDialog);
+els.operatorCancel.addEventListener("click", () => closeOperatorDialog());
+els.operatorClose.addEventListener("click", () => closeOperatorDialog());
+els.operatorDialog.addEventListener("cancel", (event) => {
+  if (operatorUI.busy) {
+    event.preventDefault();
+  } else {
+    clearPendingDrop();
+  }
+});
+els.operatorDialog.addEventListener("close", () => {
+  operatorUI.ctx = null;
+  operatorUI.busy = false;
+  clearOperatorErrors();
+  clearPendingDrop();
+});
+els.subgraphCopyForm.addEventListener("submit", submitSubgraphCopy);
+els.subgraphCopyName.addEventListener("input", refreshSubgraphCopySummary);
+els.subgraphCopyContent.addEventListener("change", refreshSubgraphCopySummary);
+els.subgraphCopyCancel.addEventListener("click", () => closeSubgraphCopyDialog());
+els.subgraphCopyClose.addEventListener("click", () => closeSubgraphCopyDialog());
+els.subgraphCopyDialog.addEventListener("cancel", (event) => {
+  if (subgraphCopyUI.busy) {
+    event.preventDefault();
+  } else {
+    clearPendingDrop();
+  }
+});
+els.subgraphCopyDialog.addEventListener("close", () => {
+  subgraphCopyUI.ctx = null;
+  subgraphCopyUI.busy = false;
+  clearSubgraphCopyErrors();
+  clearPendingDrop();
+});
 els.publishSubgraph.addEventListener("click", openPublishDialog);
-els.libraryCategory.addEventListener("change", () => { populateModuleOptions(libraryModules()); renderLibrary(); });
-els.libraryModule.addEventListener("change", () => { populateVersionOptions(libraryModules()); renderLibrary(); });
-els.libraryVersion.addEventListener("change", renderLibrary);
-els.libraryInsert.addEventListener("click", openInsertDialog);
 els.publishPreview.addEventListener("click", requestPublishPreview);
 els.publishTarget.addEventListener("change", onPublishTargetChange);
 els.publishForm.addEventListener("submit", submitPublish);
@@ -6307,8 +7249,20 @@ els.insertForm.addEventListener("submit", submitInsert);
 els.insertName.addEventListener("input", () => { markInsertDirty(); scheduleInsertPreview(); });
 els.insertCancel.addEventListener("click", () => closeInsertDialog());
 els.insertClose.addEventListener("click", () => closeInsertDialog());
-els.insertDialog.addEventListener("cancel", (event) => { if (insertUI.busy) event.preventDefault(); });
-els.insertDialog.addEventListener("close", () => { insertUI.ctx = null; setInsertBusy(false); els.libraryInsert.focus(); });
+els.insertDialog.addEventListener("cancel", (event) => {
+  if (insertUI.busy) {
+    event.preventDefault();
+  } else {
+    clearPendingDrop();
+  }
+});
+els.insertDialog.addEventListener("close", () => {
+  insertUI.ctx = null;
+  insertUI.busy = false;
+  setInsertBusy(false);
+  clearInsertErrors();
+  clearPendingDrop();
+});
 
 load().catch((error) => {
   renderErrors([issue("", `页面初始化失败: ${messageOf(error)}`)]);

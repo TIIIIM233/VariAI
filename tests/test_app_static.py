@@ -898,11 +898,10 @@ class PythonOpRegistrationContractTests(StaticTestCase):
 
 
 class VersionedSubgraphLibraryContractTests(StaticTestCase):
-    """Task 5: shared library panel, publish/insert dialogs and pure helpers."""
+    """Task 5: publish/insert dialogs and pure helpers; T3 moved the library
+    entries into the left component palette."""
 
     NEW_IDS = (
-        "library-panel", "library-status", "library-category", "library-module",
-        "library-version", "library-insert", "library-help",
         "publish-subgraph", "publish-dialog", "publish-dialog-title",
         "publish-name", "publish-category", "publish-target", "publish-map",
         "publish-preview", "publish-rows", "publish-diff", "publish-errors",
@@ -922,7 +921,7 @@ class VersionedSubgraphLibraryContractTests(StaticTestCase):
     def _subgraph(self):
         return (self.root / "subgraph.mjs").read_text(encoding="utf-8")
 
-    def test_library_panel_and_dialog_ids_exist_without_port_in_any_id(self):
+    def test_publish_entry_and_dialog_ids_exist_without_port_in_any_id(self):
         html = self._html()
         for element_id in self.NEW_IDS:
             self.assertIn('id="' + element_id + '"', html, element_id)
@@ -968,7 +967,7 @@ class VersionedSubgraphLibraryContractTests(StaticTestCase):
         for fragment in ("state.putChain", "state.putInFlight", "state.putKind"):
             self.assertIn(fragment, action)
         for symbol in (
-            "adoptSubgraphs", "adoptApplied", "renderLibrary",
+            "adoptSubgraphs", "adoptApplied", "renderPalette",
             "openInsertDialog", "openPublishDialog",
         ):
             self.assertIn("function " + symbol, app, symbol)
@@ -994,7 +993,7 @@ class Task5RegressionContractTests(StaticTestCase):
         used = set(re.findall(r"\bels\.([A-Za-z0-9_]+)", app))
         missing = used - mapped
         self.assertEqual(missing, set(), f"els used but not mapped: {sorted(missing)}")
-        self.assertIn('libraryPanel: document.getElementById("library-panel")', app)
+        self.assertIn('paletteSearch: document.getElementById("palette-search")', app)
 
     def test_selected_subgraph_returns_current_path(self):
         app = self._app()
@@ -1051,7 +1050,7 @@ class VersionedSubgraphTask6ContractTests(StaticTestCase):
         self.assertIn('id="upgrade-dialog-title"', html)
         # Panel lives in the inspector (not buried after it); dialog with the others.
         self.assertGreater(html.index('id="version-panel"'), html.index('id="error-list"'))
-        self.assertLess(html.index('id="version-panel"'), html.index('id="library-panel"'))
+        self.assertLess(html.index('id="version-panel"'), html.index('id="publish-subgraph"'))
         self.assertGreater(html.index('id="upgrade-dialog"'), html.index('id="inspector"'))
         self.assertLess(html.index('id="upgrade-dialog"'), html.index('src="/app.mjs"'))
 
@@ -1164,7 +1163,7 @@ class VersionedSubgraphTask6ContractTests(StaticTestCase):
         self.assertNotIn("p.keptBinding ||", rows_body)
         self.assertIn('p.status === "kept"', rows_body)
 
-    def test_global_keydown_isolates_all_four_modals(self):
+    def test_global_keydown_isolates_all_modals(self):
         app = self._app()
         keys = function_body(app, "onGlobalKeydown")
         # One unconditional modal guard isolates every native dialog from the
@@ -1172,9 +1171,10 @@ class VersionedSubgraphTask6ContractTests(StaticTestCase):
         for predicate in (
             "opDialogOpen()", "publishDialogOpen()",
             "insertDialogOpen()", "upgradeDialogOpen()",
+            "operatorDialogOpen()", "subgraphCopyDialogOpen()",
         ):
             self.assertIn(predicate, keys, predicate)
-        pos = keys.index("upgradeDialogOpen()")
+        pos = keys.index("subgraphCopyDialogOpen()")
         # The early return precedes every shortcut that could leak to the canvas.
         self.assertLess(pos, keys.index("saveModel"))
         self.assertLess(pos, keys.index("exitScope"))
@@ -1200,7 +1200,7 @@ class VersionedSubgraphTask6ContractTests(StaticTestCase):
 
     def test_help_and_readme_document_versioned_subgraphs(self):
         html = self._html()
-        self.assertIn('id="library-help"', html)
+        self.assertIn('id="palette-library-list"', html)
         readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
         for fragment in (
             "VARI_AI_LIBRARY_DIR", "portOrder", "组合模块", "升级", "副本", "解除关联",
@@ -1626,6 +1626,544 @@ class DirectCanvasTask2ContractTests(StaticTestCase):
         self.assertIn("deleteSelected()", keys)
         self.assertNotIn("clearMarqueeSelection", app)
         self.assertNotIn("applyMarqueeHighlight", app)
+
+
+
+
+class DirectCanvasTask3ContractTests(StaticTestCase):
+    """Task 3: searchable component palette, drop dialogs and HTTP op origin."""
+
+    def _app(self) -> str:
+        return (self.root / "app.mjs").read_text(encoding="utf-8")
+
+    def _html(self) -> str:
+        return (self.root / "index.html").read_text(encoding="utf-8")
+
+    def _css(self) -> str:
+        return (self.root / "style.css").read_text(encoding="utf-8")
+
+    def _palette(self) -> str:
+        return (self.root / "palette.mjs").read_text(encoding="utf-8")
+
+    def _body(self, source: str, name: str, asynchronous: bool = False) -> str:
+        prefix = ("async " if asynchronous else "") + "function " + name + "("
+        start = source.index(prefix)
+        brace = source.index(") {", start)
+        body_start = source.index("\n", brace) + 1
+        end = source.index("\n}\n", body_start)
+        return source[body_start:end]
+
+    def _imported(self, source: str, module: str) -> str:
+        match = re.search(r'import\s*\{(.*?)\}\s*from\s*"' + re.escape(module) + r'"', source, re.S)
+        self.assertIsNotNone(match, f"import from {module} missing")
+        return match.group(1)
+
+    def test_palette_and_dialog_ids_exist_without_port_in_any_id(self):
+        html = self._html()
+        for element_id in (
+            "palette", "palette-toggle", "palette-search", "palette-clear",
+            "palette-status", "palette-empty",
+            "builtin-ops", "builtin-toggle", "builtin-op-list",
+            "shape-ops", "shape-toggle", "shape-op-list",
+            "palette-subgraphs", "subgraph-toggle", "palette-subgraph-list",
+            "palette-library", "library-toggle", "palette-library-list",
+            "operator-dialog", "operator-dialog-title", "operator-name",
+            "operator-fields", "operator-errors", "operator-submit",
+            "operator-cancel", "operator-close",
+            "subgraph-copy-dialog", "subgraph-copy-title", "subgraph-copy-form",
+            "subgraph-copy-name", "subgraph-copy-content", "subgraph-copy-summary",
+            "subgraph-copy-errors", "subgraph-copy-submit", "subgraph-copy-cancel",
+            "subgraph-copy-close",
+        ):
+            self.assertIn('id="' + element_id + '"', html, element_id)
+        for old_id in (
+            "library-panel", "library-status", "library-category", "library-module",
+            "library-version", "library-insert", "library-help",
+        ):
+            self.assertNotIn('id="' + old_id + '"', html, old_id)
+        self.assertNotRegex(html, r'id="[^"]*port[^"]*"')
+        shell = html.index('id="shell"')
+        self.assertLess(shell, html.index('id="palette"'))
+        self.assertLess(html.index('id="palette"'), html.index('id="canvas"'))
+        self.assertLess(html.index('id="toolbar"'), html.index('id="palette-toggle"'))
+        self.assertLess(html.index('id="palette-toggle"'), shell)
+        toggle = re.search(r'<button[^>]*id="palette-toggle"[^>]*>', html)
+        self.assertIsNotNone(toggle)
+        self.assertIn('aria-controls="palette"', toggle.group(0))
+        self.assertIn('aria-expanded="true"', toggle.group(0))
+        search = re.search(r'<input[^>]*id="palette-search"[^>]*>', html)
+        self.assertIsNotNone(search)
+        self.assertIn('type="search"', search.group(0))
+        status = re.search(r'<[^>]*id="palette-status"[^>]*>', html)
+        self.assertIsNotNone(status, "palette-status missing")
+        self.assertIn('aria-live="polite"', status.group(0))
+        for group_id, button_id, list_id in (
+            ("builtin-ops", "builtin-toggle", "builtin-op-list"),
+            ("shape-ops", "shape-toggle", "shape-op-list"),
+            ("palette-subgraphs", "subgraph-toggle", "palette-subgraph-list"),
+            ("palette-library", "library-toggle", "palette-library-list"),
+        ):
+            self.assertIn('id="' + group_id + '"', html)
+            header = re.search(r'<button[^>]*id="' + button_id + r'"[^>]*>', html)
+            self.assertIsNotNone(header, button_id)
+            self.assertIn('aria-controls="' + list_id + '"', header.group(0))
+            self.assertIn('aria-expanded="true"', header.group(0))
+            self.assertLess(html.index('id="' + button_id + '"'), html.index('id="' + list_id + '"'))
+        for dialog_id, title_id, hook_ids in (
+            ("operator-dialog", "operator-dialog-title", (
+                "operator-name", "operator-fields", "operator-errors",
+                "operator-submit", "operator-cancel", "operator-close",
+            )),
+            ("subgraph-copy-dialog", "subgraph-copy-title", (
+                "subgraph-copy-form", "subgraph-copy-name", "subgraph-copy-content",
+                "subgraph-copy-summary", "subgraph-copy-errors",
+                "subgraph-copy-submit", "subgraph-copy-cancel", "subgraph-copy-close",
+            )),
+        ):
+            tag = re.search(r'<dialog[^>]*id="' + dialog_id + r'"[^>]*>', html)
+            self.assertIsNotNone(tag, dialog_id)
+            self.assertTrue(tag.group(0).startswith("<dialog"))
+            self.assertIn('aria-labelledby="' + title_id + '"', tag.group(0))
+            self.assertGreater(html.index('id="' + dialog_id + '"'), html.index('id="inspector"'))
+            self.assertLess(html.index('id="' + dialog_id + '"'), html.index('src="/app.mjs"'))
+            for hook in hook_ids:
+                self.assertIn('id="' + hook + '"', html, hook)
+
+    def test_palette_module_exports_and_shell_imports(self):
+        palette = self._palette()
+        for symbol in ("nextNodeName", "operatorFieldValues", "paletteView"):
+            self.assertRegex(palette, r"export function " + symbol + r"\b", symbol)
+        for fragment in ('from "./doc.mjs"', 'from "./subgraph.mjs"', "isSubgraph", "bindingAt"):
+            self.assertIn(fragment, palette, fragment)
+        self.assertNotIn("document.", palette)
+        self.assertNotIn("window.", palette)
+        app = self._app()
+        imported = self._imported(app, "./palette.mjs")
+        for symbol in ("paletteView", "nextNodeName", "operatorFieldValues"):
+            self.assertIn(symbol, imported, symbol)
+        clipboard_import = self._imported(app, "./clipboard.mjs")
+        for symbol in ("captureClipboard", "pasteClipboard", "copyName"):
+            self.assertIn(symbol, clipboard_import, symbol)
+        view_state = self._body(app, "paletteViewState")
+        for fragment in (
+            "paletteView(", "state.ops", "currentScope()", "state.path", "state.bindings",
+            "state.library", "state.drafts.size", "documentBusy()", "isLockedView()",
+            "state.paletteQuery",
+        ):
+            self.assertIn(fragment, view_state, fragment)
+        open_operator = self._body(app, "openOperatorDialog")
+        for fragment in (
+            "catalogEntry(op)", "catalogFields(op)", "catalogDefaults(op)",
+            "nextNodeName(op, currentOccupiedModuleNames())", "fieldRow(defaults, field)",
+            "els.operatorFields.replaceChildren", "showModal()", "els.operatorName.focus()",
+        ):
+            self.assertIn(fragment, open_operator, fragment)
+        raw_fields = self._body(app, "collectOperatorRawFields")
+        for fragment in (
+            "input[data-field]", "fieldType(", "readFieldValue(input, type)",
+            "Boolean(parsed)", "raw[input.dataset.field]",
+        ):
+            self.assertIn(fragment, raw_fields, fragment)
+        submit_operator = self._body(app, "submitOperatorDialog")
+        for fragment in (
+            "operatorFieldValues(ctx.fields, collectOperatorRawFields())",
+            "currentOccupiedModuleNames().has(name)",
+            "addModule(draft, state.path, name, ctx.op, [], [], result.values)",
+            "state.drafts.add(draftKey(path, name))",
+            'placeItemAt(item, point, "center")',
+            "selectAndLocate(item)",
+            "clearPendingDrop()",
+            "closeOperatorDialog(true)",
+        ):
+            self.assertIn(fragment, submit_operator, fragment)
+        for forbidden in (
+            "putModel", "markServerChanged", "docVersion", "state.selection =",
+            "state.positions =", "openConfirm",
+        ):
+            self.assertNotIn(forbidden, submit_operator, forbidden)
+        self.assertLess(
+            submit_operator.index("state.drafts.add"),
+            submit_operator.index("placeItemAt(item, point"),
+        )
+        self.assertLess(
+            submit_operator.index("placeItemAt(item, point"),
+            submit_operator.index("selectAndLocate(item)"),
+        )
+
+    def test_palette_state_render_and_search_contract(self):
+        app = self._app()
+        for fragment in (
+            "paletteOpen: true", 'paletteQuery: ""',
+            "paletteCollapsed: { builtin: false, shape: false, subgraphs: false, library: false }",
+            "paletteDrag: null", "paletteSuppressClick: false", "pendingDrop: null",
+        ):
+            self.assertIn(fragment, app, fragment)
+        render = self._body(app, "render")
+        self.assertIn("renderPalette()", render)
+        self.assertTrue(render.rstrip().endswith("renderPalette();"), "render must finish with renderPalette()")
+        self.assertNotIn("renderLibrary", app)
+        for dead in (
+            "libraryPanel", "libraryStatus", "libraryCategory", "els.libraryModule",
+            "libraryVersion", "libraryInsert", "libraryHelp", "librarySig",
+            "populateLibraryOptions", "populateModuleOptions", "populateVersionOptions",
+        ):
+            self.assertNotIn(dead, app, dead)
+        render_palette = self._body(app, "renderPalette")
+        for fragment in ("els.palette.hidden", "aria-expanded", "renderPaletteResults()", "renderPublishButton()"):
+            self.assertIn(fragment, render_palette, fragment)
+        for forbidden in ("render()", ".focus()", "replaceChildren"):
+            self.assertNotIn(forbidden, render_palette, forbidden)
+        results = self._body(app, "renderPaletteResults")
+        for fragment in (
+            "paletteViewState()", "els.builtinOpList", "els.shapeOpList",
+            "els.paletteSubgraphList", "els.paletteLibraryList", "els.paletteEmpty",
+            "state.paletteCollapsed", "aria-expanded", "hidden", "paletteItemElement",
+            "els.paletteClear.hidden",
+        ):
+            self.assertIn(fragment, results, fragment)
+        for forbidden in (
+            "render()", ".focus()", "els.paletteSearch.value =",
+            "els.paletteSearch.replaceChildren",
+        ):
+            self.assertNotIn(forbidden, results, forbidden)
+        toggle = self._body(app, "togglePalette")
+        for fragment in ("state.paletteOpen = !state.paletteOpen", "els.palette.hidden", "aria-expanded"):
+            self.assertIn(fragment, toggle, fragment)
+        self.assertNotIn("render()", toggle)
+        self.assertNotIn(".focus()", toggle)
+        search = self._body(app, "onPaletteSearchInput")
+        self.assertIn("state.paletteQuery = els.paletteSearch.value", search)
+        self.assertIn("renderPaletteResults()", search)
+        self.assertNotIn("render()", search)
+        clear = self._body(app, "clearPaletteSearch")
+        for fragment in ('state.paletteQuery = ""', 'els.paletteSearch.value = ""', "renderPaletteResults()"):
+            self.assertIn(fragment, clear, fragment)
+        keydown = self._body(app, "onPaletteSearchKeydown")
+        for fragment in ('"Escape"', "preventDefault()", "clearPaletteSearch()"):
+            self.assertIn(fragment, keydown, fragment)
+        self.assertNotIn("exitScope", keydown)
+        group = self._body(app, "togglePaletteGroup")
+        for fragment in (
+            "Object.hasOwn(state.paletteCollapsed, group)",
+            "state.paletteCollapsed[group] = !state.paletteCollapsed[group]",
+            "renderPaletteResults()",
+        ):
+            self.assertIn(fragment, group, fragment)
+        for fragment in (
+            'els.paletteToggle.addEventListener("click", togglePalette)',
+            'els.paletteSearch.addEventListener("input", onPaletteSearchInput)',
+            'els.paletteSearch.addEventListener("keydown", onPaletteSearchKeydown)',
+            'els.paletteClear.addEventListener("click"',
+            'els.builtinToggle.addEventListener("click", () => togglePaletteGroup("builtin"))',
+            'els.shapeToggle.addEventListener("click", () => togglePaletteGroup("shape"))',
+            'els.subgraphToggle.addEventListener("click", () => togglePaletteGroup("subgraphs"))',
+            'els.libraryToggle.addEventListener("click", () => togglePaletteGroup("library"))',
+            "els.paletteSearch.focus()",
+        ):
+            self.assertIn(fragment, app, fragment)
+        register = self._body(app, "registerShapeOp", asynchronous=True)
+        for fragment in (
+            "knownShapeOps.add(name)", "annotateOpOrigins(ops)", "renderOpPicker()", "renderPalette()",
+        ):
+            self.assertIn(fragment, register, fragment)
+        self.assertLess(register.index("state.ops ="), register.index("renderPalette()"))
+        self.assertLess(register.index("renderOpPicker()"), register.index("renderPalette()"))
+        publish = self._body(app, "submitPublish", asynchronous=True)
+        self.assertIn("renderPalette()", publish)
+        self.assertLess(publish.index("state.library ="), publish.index("renderPalette()"))
+        self.assertNotIn("renderLibrary", publish)
+        self.assertIn("rememberKnownShapeOps(", self._body(app, "load", asynchronous=True))
+        self.assertIn("annotateOpOrigins(", self._body(app, "load", asynchronous=True))
+        self.assertIn("renderPalette()", self._body(app, "renderBusy"))
+
+    def test_palette_click_drag_and_whole_row_drag_contract(self):
+        app = self._app()
+        for name in (
+            "paletteItemElement", "paletteDragGhost", "paletteMoveGhost",
+            "paletteDragAllowed", "startPaletteDrag", "onPaletteDragMove",
+            "onPaletteDragEnd", "onPaletteDragCancel", "onPaletteDragKey",
+            "finishPaletteDrag", "suppressPaletteClick", "cancelPaletteDrag",
+            "detachPaletteDragListeners", "onPaletteGripPointerDown",
+            "onPaletteItemPointerDown", "beginPaletteBodyDrag", "onPaletteBodyMove",
+            "onPaletteBodyEnd", "onPaletteBodyCancel", "detachPaletteBodyListeners",
+            "onPaletteItemClick", "setPaletteStatus",
+        ):
+            self.assertIn("function " + name, app, name)
+        item = self._body(app, "paletteItemElement")
+        for fragment in (
+            'button.className = "palette-item"', 'button.type = "button"',
+            "palette-grip", "拖到画布", 'grip.setAttribute("aria-hidden", "true")',
+            "aria-disabled", "palette-item-reason", "item.reason",
+            "onPaletteItemClick(event, item)", "onPaletteItemPointerDown(event, item)",
+            "onPaletteGripPointerDown(event, item)", "item.label",
+        ):
+            self.assertIn(fragment, item, fragment)
+        click = self._body(app, "onPaletteItemClick")
+        for fragment in (
+            "state.paletteSuppressClick", "state.paletteSuppressClick = false",
+            'closest(".palette-grip")', "item.disabled", "setPaletteStatus(item.reason)",
+            "openComponentDialog(item, defaultDropPoint())",
+        ):
+            self.assertIn(fragment, click, fragment)
+        pointerdown = self._body(app, "onPaletteItemPointerDown")
+        for fragment in (
+            "event.button !== 0", 'closest(".palette-grip")',
+            "state.paletteDrag || paletteBodyPress", "item.disabled",
+            'event.pointerType === "touch"', "beginPaletteBodyDrag(event, item)",
+        ):
+            self.assertIn(fragment, pointerdown, fragment)
+        self.assertLess(
+            pointerdown.index('event.pointerType === "touch"'),
+            pointerdown.index("beginPaletteBodyDrag(event, item)"),
+        )
+        begin = self._body(app, "beginPaletteBodyDrag")
+        for fragment in (
+            "paletteDragAllowed(item)", "paletteBodyPress = {", "startX: event.clientX",
+            "startY: event.clientY", 'addEventListener("pointermove", onPaletteBodyMove)',
+            'addEventListener("pointerup", onPaletteBodyEnd)',
+            'addEventListener("pointercancel", onPaletteBodyCancel)',
+            'addEventListener("blur", onPaletteBodyCancel)',
+        ):
+            self.assertIn(fragment, begin, fragment)
+        move = self._body(app, "onPaletteBodyMove")
+        for fragment in (
+            "POINTER_DRAG_THRESHOLD", "startPaletteDrag(event, item)",
+            "onPaletteDragMove(event)", "event.preventDefault()",
+        ):
+            self.assertIn(fragment, move, fragment)
+        grip = self._body(app, "onPaletteGripPointerDown")
+        for fragment in (
+            "event.button !== 0", "event.stopPropagation()", "paletteDragAllowed(item)",
+            "event.preventDefault()", "startPaletteDrag(event, item)",
+        ):
+            self.assertIn(fragment, grip, fragment)
+        allowed = self._body(app, "paletteDragAllowed")
+        for fragment in (
+            "state.paletteDrag", "item.disabled", "setPaletteStatus(item.reason)",
+            "state.pendingDrop", "anyDialogOpen()", "editBlocked()", "isLockedView()",
+            "正在同步修改，稍后再添加", "锁定视图只读，不能添加组件",
+        ):
+            self.assertIn(fragment, allowed, fragment)
+        start = self._body(app, "startPaletteDrag")
+        for fragment in (
+            "state.paletteDrag", "paletteDragAllowed(item)", "paletteDragGhost(item)",
+            "state.paletteDrag = {", "drop-ready",
+            'addEventListener("pointermove", onPaletteDragMove)',
+            'addEventListener("pointerup", onPaletteDragEnd)',
+            'addEventListener("pointercancel", onPaletteDragCancel)',
+            'addEventListener("blur", onPaletteDragCancel)',
+            'addEventListener("keydown", onPaletteDragKey)',
+        ):
+            self.assertIn(fragment, start, fragment)
+        ghost = self._body(app, "paletteDragGhost")
+        for fragment in ('className = "palette-ghost"', "aria-hidden", "item.label"):
+            self.assertIn(fragment, ghost, fragment)
+        drag_move = self._body(app, "onPaletteDragMove")
+        for fragment in ("paletteMoveGhost", "insideCanvasClient", "drop-ready"):
+            self.assertIn(fragment, drag_move, fragment)
+        drag_end = self._body(app, "onPaletteDragEnd")
+        for fragment in (
+            "insideCanvasClient", "canvasPointFromClient", "finishPaletteDrag()",
+            "suppressPaletteClick()", "openComponentDialog(item, point)",
+        ):
+            self.assertIn(fragment, drag_end, fragment)
+        cancel = self._body(app, "cancelPaletteDrag")
+        for fragment in ("finishPaletteDrag()", "suppressPaletteClick()"):
+            self.assertIn(fragment, cancel, fragment)
+        drag_key = self._body(app, "onPaletteDragKey")
+        for fragment in ('"Escape"', "preventDefault()", "cancelPaletteDrag()"):
+            self.assertIn(fragment, drag_key, fragment)
+        keys = self._body(app, "onGlobalKeydown")
+        self.assertIn("state.paletteDrag", keys)
+        self.assertIn("cancelPaletteDrag()", keys)
+        self.assertLess(keys.index("state.paletteDrag"), keys.index("saveModel"))
+
+    def test_component_dialogs_and_operator_draft_contract(self):
+        app = self._app()
+        comp = self._body(app, "openComponentDialog")
+        for fragment in (
+            "state.pendingDrop", "Symbol()", "editBlocked", "item.disabled",
+            "opDialogOpen()", "publishDialogOpen()", "insertDialogOpen()",
+            "upgradeDialogOpen()", "operatorDialogOpen()", "subgraphCopyDialogOpen()",
+            "state.paletteDrag", 'item.kind === "operator"', "openOperatorDialog(item.op",
+            '"subgraph-blank"', '"subgraph-copy"', "openSubgraphCopyDialog(item.source || null",
+            '"library-insert"', "openInsertDialog(item.moduleId, String(item.version)",
+            "state.pendingDrop = null",
+        ):
+            self.assertIn(fragment, comp, fragment)
+        any_dialog = self._body(app, "anyDialogOpen")
+        for predicate in (
+            "opDialogOpen()", "publishDialogOpen()", "insertDialogOpen()",
+            "upgradeDialogOpen()", "operatorDialogOpen()", "subgraphCopyDialogOpen()",
+        ):
+            self.assertIn(predicate, any_dialog, predicate)
+        keys = self._body(app, "onGlobalKeydown")
+        for predicate in (
+            "opDialogOpen()", "publishDialogOpen()", "insertDialogOpen()",
+            "upgradeDialogOpen()", "operatorDialogOpen()", "subgraphCopyDialogOpen()",
+        ):
+            self.assertIn(predicate, keys, predicate)
+        pos = keys.index("subgraphCopyDialogOpen()")
+        for shortcut in (
+            "saveModel", "exitScope()", "deleteSelected()", "copySelectionKey", "pasteClipboardAt",
+        ):
+            self.assertLess(pos, keys.index(shortcut), shortcut)
+        self.assertIn("els.operatorDialog && els.operatorDialog.open", self._body(app, "operatorDialogOpen"))
+        self.assertIn("els.subgraphCopyDialog && els.subgraphCopyDialog.open", self._body(app, "subgraphCopyDialogOpen"))
+        open_dialog = self._body(app, "openOperatorDialog")
+        for fragment in (
+            "anyDialogOpen()", "editBlocked()", "operatorUI.ctx = {", "token: pending ? pending.token : null",
+            "clearOperatorErrors()", "添加算子", "els.operatorDialog.showModal()",
+            "fieldHint(operatorFieldHint(field))",
+        ):
+            self.assertIn(fragment, open_dialog, fragment)
+        hint = self._body(app, "operatorFieldHint")
+        for fragment in ("fieldType(field)", "整数", "小数", "布尔", "文本", "JSON", "可留空"):
+            self.assertIn(fragment, hint, fragment)
+        html = self._html()
+        self.assertIn("先设置名称和参数", html)
+        self.assertIn("接好输入和输出才能保存", html)
+        self.assertNotIn("连线提升后才会写入模型", html)
+        close_dialog = self._body(app, "closeOperatorDialog")
+        for fragment in ("operatorUI.busy", "els.operatorDialog.close()"):
+            self.assertIn(fragment, close_dialog, fragment)
+        for forbidden in ("state.doc =", "state.positions =", "state.selection =", "state.drafts"):
+            self.assertNotIn(forbidden, close_dialog, forbidden)
+        self.assertIn('els.operatorDialog.addEventListener("cancel"', app)
+        self.assertIn("operatorUI.busy", app)
+        self.assertIn('els.operatorDialog.addEventListener("close"', app)
+        self.assertIn('els.operatorForm.addEventListener("submit", submitOperatorDialog)', app)
+        self.assertIn('els.operatorCancel.addEventListener("click"', app)
+        self.assertIn('els.operatorClose.addEventListener("click"', app)
+
+    def test_subgraph_copy_insert_and_http_origin_contract(self):
+        app = self._app()
+        open_copy = self._body(app, "openSubgraphCopyDialog")
+        for fragment in (
+            "anyDialogOpen()", "editBlocked()", "nextSubgraphName()",
+            "copyName(source, currentOccupiedModuleNames())", '"复制子图"', '"新建空白子图"',
+            "subgraphCopyUI.ctx = {", "refreshSubgraphCopySummary()",
+            "els.subgraphCopyDialog.showModal()", "subgraphCopyContent",
+        ):
+            self.assertIn(fragment, open_copy, fragment)
+        summary = self._body(app, "refreshSubgraphCopySummary")
+        for fragment in (
+            'buildCopyPlan([{ kind: "subgraph", name: ctx.source }], { modules: { [ctx.source]: name } })',
+            "created.variables", "输出变量将新建：", "仅创建空白子图",
+        ):
+            self.assertIn(fragment, summary, fragment)
+        for forbidden in ("applyCopyPlan", "render()", "state.doc =", "state.positions =", "state.selection ="):
+            self.assertNotIn(forbidden, summary, forbidden)
+        busy = self._body(app, "setSubgraphCopyBusy")
+        for fragment in (
+            "subgraphCopyUI.busy", "els.subgraphCopyName.disabled",
+            "els.subgraphCopyContent.disabled", "els.subgraphCopyCancel.disabled",
+            "els.subgraphCopyClose.disabled", "els.subgraphCopySubmit.disabled",
+        ):
+            self.assertIn(fragment, busy, fragment)
+        submit = self._body(app, "submitSubgraphCopy", asynchronous=True)
+        for fragment in (
+            "subgraphCopyUI.busy", "editBlocked()", "els.subgraphCopyContent.checked",
+            "currentScopeDraftNames()", "名称必填", "addSubgraph(cloneDoc(state.doc), state.path, name)",
+            "putModel(() => {", "withoutDrafts(state.doc)", '"subgraph"',
+            "adoptShapes(payload)", "withDrafts(payload.doc, state.doc)", "state.docVersion += 1",
+            'placeItemAt(item, point, "center")', "selectAndLocate(item)",
+            'buildCopyPlan([{ kind: "subgraph", name: source }], { modules: { [source]: name } })',
+            "layoutScope(plan.doc, path)", 'positionKey(path, "subgraph", name)',
+            "point.x - entry.w / 2", "point.y - entry.h / 2",
+            "applyCopyPlan(plan, positions)", "showSubgraphCopyErrors", "clearPendingDrop()",
+        ):
+            self.assertIn(fragment, submit, fragment)
+        self.assertLess(
+            submit.index("buildCopyPlan([{ kind:"),
+            submit.index("applyCopyPlan(plan, positions)"),
+        )
+        self.assertLess(
+            submit.index("applyCopyPlan(plan, positions)"),
+            submit.rindex("selectAndLocate(item)"),
+        )
+        close_copy = self._body(app, "closeSubgraphCopyDialog")
+        for fragment in ("subgraphCopyUI.busy", "els.subgraphCopyDialog.close()"):
+            self.assertIn(fragment, close_copy, fragment)
+        self.assertIn('els.subgraphCopyDialog.addEventListener("cancel"', app)
+        self.assertIn('els.subgraphCopyDialog.addEventListener("close"', app)
+        self.assertIn('els.subgraphCopyForm.addEventListener("submit", submitSubgraphCopy)', app)
+        self.assertIn('els.subgraphCopyName.addEventListener("input", refreshSubgraphCopySummary)', app)
+        self.assertIn('els.subgraphCopyContent.addEventListener("change", refreshSubgraphCopySummary)', app)
+        for element_id in ("subgraphCopyCancel", "subgraphCopyClose"):
+            self.assertIn("els." + element_id + '.addEventListener("click"', app)
+
+        sig = re.search(r"function openInsertDialog\(([^)]*)\)", app)
+        self.assertIsNotNone(sig, "openInsertDialog missing")
+        self.assertEqual(sig.group(1).strip(), "moduleId, version, drop = null")
+        open_insert = self._body(app, "openInsertDialog")
+        for fragment in (
+            "anyDialogOpen()", "libraryModules()", "editBlocked()", "enclosingBinding(",
+            "state.drafts.size > 0", "drop", "els.insertModule.textContent = mod.name",
+            'els.insertVersion.textContent = "v"', "els.insertDialog.showModal()",
+            "requestInsertPreview()",
+        ):
+            self.assertIn(fragment, open_insert, fragment)
+        insert_ctx = re.search(r"insertUI\.ctx = \{(.*?)\n  \};", open_insert, re.S)
+        self.assertIsNotNone(insert_ctx, "insertUI.ctx assignment missing")
+        self.assertIn("drop", insert_ctx.group(1))
+        self.assertIn("insertUI.ctx.drop = drop", open_insert)
+        submit_insert = self._body(app, "submitInsert", asynchronous=True)
+        for fragment in (
+            "const drop = ctx.drop", "adoptApplied(payload)", "placeItemAt(",
+            'drop, "center")', "selectAndLocate(",
+        ):
+            self.assertIn(fragment, submit_insert, fragment)
+        self.assertLess(submit_insert.index("adoptApplied(payload)"), submit_insert.index("placeItemAt("))
+        self.assertLess(submit_insert.index("placeItemAt("), submit_insert.index("selectAndLocate("))
+        self.assertNotIn("libraryInsert", app)
+        self.assertNotIn('els.insertDialog.addEventListener("close", () => { insertUI.ctx = null; setInsertBusy(false); els.libraryInsert', app)
+
+        server = (Path(__file__).parent.parent / "src" / "vari_ai" / "app" / "server.py").read_text(encoding="utf-8")
+        self.assertIn("def _ops_with_origin(", server)
+        self.assertIn("installed_shape_ops", server)
+        respond = server[server.index("def _respond_ops"):server.index("def _respond_static")]
+        self.assertIn("_ops_with_origin(ops)", respond)
+        post = server[server.index("def _handle_ops_post"):server.index("def _handle_subgraph_post")]
+        self.assertIn('"ops": _ops_with_origin(ops)', post)
+
+    def test_palette_and_dialog_styles_contract(self):
+        css = self._css()
+        palette = css_rule(css, r"#palette")
+        width = re.search(r"width:\s*(\d+)px", palette)
+        self.assertIsNotNone(width, "palette must declare a pixel width")
+        self.assertTrue(236 <= int(width.group(1)) <= 248, width.group(0))
+        self.assertIn("var(--panel-bg)", palette)
+        self.assertIn("border-right", palette)
+        self.assertIn("overflow-y: auto", palette)
+        self.assertIn("position: relative", css_rule(css, r"#shell"))
+        toggle = css_rule(css, r"#palette-toggle")
+        self.assertIn("var(", toggle)
+        item = css_rule(css, r"\.palette-item")
+        min_height = re.search(r"min-height:\s*(\d+)px", item)
+        self.assertIsNotNone(min_height, "palette items need a touch-sized minimum height")
+        self.assertGreaterEqual(int(min_height.group(1)), 32)
+        self.assertIn("white-space: normal", item)
+        grip = css_rule(css, r"\.palette-grip")
+        self.assertIn("touch-action: none", grip)
+        self.assertIn("cursor: grab", grip)
+        self.assertRegex(css, r"\.palette-item:focus-visible\s*\{[^}]*outline: 2px solid var\(--accent\)")
+        ghost = css_rule(css, r"\.palette-ghost")
+        self.assertIn("position: fixed", ghost)
+        self.assertIn("pointer-events: none", ghost)
+        self.assertIn("var(--accent", ghost)
+        self.assertRegex(css, r"#canvas\.drop-ready\s*\{[^}]*var\(--accent\)")
+        self.assertIn("palette-item-reason", css)
+        self.assertIn("palette-group-empty", css)
+        self.assertIn("var(--warning)", css_rule(css, r"\.palette-item-reason"))
+        # Narrow screens turn the palette into an overlay drawer instead of squeezing.
+        narrow = css[css.rindex("@media (max-width: 900px)"):]
+        drawer = re.search(r"#palette\s*\{([^}]*)\}", narrow, re.S)
+        self.assertIsNotNone(drawer, "narrow palette drawer rule missing")
+        self.assertIn("position: absolute", drawer.group(1))
+        self.assertIn("z-index", drawer.group(1))
+        self.assertIn("var(--panel-bg)", drawer.group(1))
+        self.assertIn("overflow-x: hidden", css_rule(css, r"#inspector"))
 
 
 

@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 from vari_ai.app.__main__ import _url, import_modules, main
+from vari_ai.app.catalog import catalog
 from vari_ai.app.op_store import load_ops, ops_path, preview_op, register_op
 from vari_ai.app.server import AppState, LoopbackOnlyError, create_server
 from vari_ai.errors import DocumentError
@@ -1086,6 +1087,50 @@ class OpsHttpTests(OpsServerBase):
         self.assertEqual(status, 200)
         self.assertNotIn("ShapeHttpReg", json.dumps(model["doc"]))
         self.assertEqual(model["shapes"], {"x": ["B", "N"]})
+
+    def test_ops_http_marks_web_registered_shape_ops_by_origin(self) -> None:
+        """The HTTP view adds a read-only origin; public catalog() stays unchanged."""
+        before = {entry["op"]: entry for entry in catalog()}
+        self.assertTrue(all("origin" not in entry for entry in before.values()))
+        status, payload = self._request("GET", "/api/ops")
+        self.assertEqual(status, 200)
+        http_before = {entry["op"]: entry for entry in payload["ops"]}
+        self.assertEqual(http_before["add"]["origin"], "module")
+        self.assertEqual(http_before["concat"]["origin"], "module")
+        self.assertEqual(http_before["add"]["fields"], before["add"]["fields"])
+        self.assertNotIn("ShapeHttpOrigin", http_before)
+        for entry in payload["ops"]:
+            self.assertIn(entry["origin"], ("module", "shape"))
+            bare = {key: value for key, value in entry.items() if key != "origin"}
+            self.assertEqual(bare, before[entry["op"]])
+
+        source = _shape_source("ShapeHttpOrigin")
+        status, payload = self._register(source)
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        registered_entry = next(
+            entry for entry in payload["ops"] if entry["op"] == "ShapeHttpOrigin"
+        )
+        self.assertEqual(registered_entry["origin"], "shape")
+        self.assertEqual(registered_entry["fields"], [])
+        after = {entry["op"]: entry for entry in catalog()}
+        self.assertIn("ShapeHttpOrigin", after)
+        self.assertTrue(all("origin" not in entry for entry in after.values()))
+
+        status, payload = self._request("GET", "/api/ops")
+        self.assertEqual(status, 200)
+        http_after = {entry["op"]: entry for entry in payload["ops"]}
+        self.assertEqual(http_after["ShapeHttpOrigin"]["origin"], "shape")
+        self.assertEqual(http_after["add"]["origin"], "module")
+        self.assertEqual(http_after["concat"]["origin"], "module")
+        # origin is the only HTTP delta: ordering and every other field match catalog().
+        self.assertEqual(
+            [entry["op"] for entry in payload["ops"]],
+            [entry["op"] for entry in catalog()],
+        )
+        for entry in payload["ops"]:
+            bare = {key: value for key, value in entry.items() if key != "origin"}
+            self.assertEqual(bare, after[entry["op"]])
 
     def test_register_conflicts_are_409_and_change_nothing(self) -> None:
         source = _shape_source("ShapeHttpDup")
