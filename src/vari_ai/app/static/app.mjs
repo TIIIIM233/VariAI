@@ -228,6 +228,7 @@ const els = {
   varCount: document.getElementById("variable-count"),
   nodeCount: document.getElementById("node-count"),
   publishSubgraph: document.getElementById("publish-subgraph"),
+  libraryPanel: document.getElementById("library-panel"),
   libraryStatus: document.getElementById("library-status"),
   libraryCategory: document.getElementById("library-category"),
   libraryModule: document.getElementById("library-module"),
@@ -1608,7 +1609,7 @@ function selectedSubgraph() {
   if (!node || !isSubgraph(node)) {
     return null;
   }
-  return { name: selection.name, node };
+  return { name: selection.name, node, path: [...state.path] };
 }
 
 /** The selected node, leaf module or subgraph box, as one delete target. */

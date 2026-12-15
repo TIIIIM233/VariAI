@@ -981,5 +981,31 @@ class VersionedSubgraphLibraryContractTests(StaticTestCase):
         self.assertIn("disabled", button.group(0))
 
 
+class Task5RegressionContractTests(StaticTestCase):
+    """T5 acceptance hotfix: els bindings and subgraph selection path."""
+
+    def _app(self) -> str:
+        return (self.root / "app.mjs").read_text(encoding="utf-8")
+
+    def test_every_els_reference_is_mapped(self):
+        app = self._app()
+        mapped = set(re.findall(
+            r"^\s*([A-Za-z0-9_]+):\s*document\.getElementById", app, re.M))
+        used = set(re.findall(r"\bels\.([A-Za-z0-9_]+)", app))
+        missing = used - mapped
+        self.assertEqual(missing, set(), f"els used but not mapped: {sorted(missing)}")
+        self.assertIn('libraryPanel: document.getElementById("library-panel")', app)
+
+    def test_selected_subgraph_returns_current_path(self):
+        app = self._app()
+        body = function_body(app, "selectedSubgraph")
+        self.assertIn("path:", body)
+        self.assertIn("[...state.path]", body)
+        publish_button = function_body(app, "renderPublishButton")
+        self.assertIn("selected.path", publish_button)
+        open_publish = function_body(app, "openPublishDialog")
+        self.assertIn("[...path]", open_publish)
+
+
 if __name__ == "__main__":
     unittest.main()

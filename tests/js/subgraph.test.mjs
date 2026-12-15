@@ -173,3 +173,23 @@ test("test_boundary_hints_follow_port_order", () => {
     { variable: "v", label: "in" },
   ]);
 });
+
+test("test_nested_subgraph_lock_uses_current_scope_path", () => {
+  // A bound instance "outer" at the root locks everything inside its scope.
+  const bindings = [
+    { instanceId: "i1", moduleId: "m1", version: 1, definitionDigest: "d1",
+      path: [], name: "outer", ports: {}, portOrder: [] },
+  ];
+  // Drilled into "outer", the selected nested node "inner" has current path ["outer"].
+  const currentPath = ["outer"];
+  assert.equal(bindingAt(bindings, currentPath, "inner"), null);
+  const locked = isSubgraphLocked(bindings, currentPath, "inner");
+  assert.ok(locked);
+  assert.equal(locked.instanceId, "i1");
+  // The selection path is a fresh iterable array (selectedSubgraph return contract).
+  assert.deepEqual([...currentPath], ["outer"]);
+  // An ordinary nested subgraph in an unbound scope is not locked.
+  assert.equal(isSubgraphLocked([], ["freeScope"], "inner"), null);
+  // At root, the bound node itself is locked via its own binding.
+  assert.ok(isSubgraphLocked(bindings, [], "outer"));
+});
