@@ -1255,3 +1255,63 @@ test("test_inferred_shape_pin_skips_draft_writers_and_accepts_only_valid_nonempt
   assert.deepEqual(blankCap.clipboard.variables.blank, { dtype: "float32", shape: [] });
   assert.deepEqual(plain, plainBefore);
 });
+
+test("test_paste_reports_new_variable_mapping_for_selected_and_implicit_outputs", () => {
+  const source = {
+    version: 2,
+    variables: {
+      x: { dtype: "float32", shape: [2] },
+      shared: { dtype: "float32" },
+      scaled: { dtype: "float32", shape: [2] },
+    },
+    modules: {
+      scale: { op: "scale", inputs: ["x", "shared"], outputs: ["scaled"] },
+    },
+  };
+  const before = clone(source);
+  const capped = captureClipboard(source, [], [{ kind: "module", name: "scale" }]);
+  assert.equal(capped.ok, true);
+  const result = pasteClipboard(source, [], capped.clipboard);
+  assert.equal(result.ok, true);
+  assert.ok(result.variableMap instanceof Map);
+  assert.deepEqual([...result.variableMap.entries()], [["scaled", "scaled_copy"]]);
+  assert.equal(result.variableMap.has("x"), false, "shared inputs are not new variables");
+  assert.equal(result.variableMap.has("shared"), false, "shared inputs are not new variables");
+  assert.deepEqual(source, before);
+
+  const withSelected = captureClipboard(source, [], [
+    { kind: "variable", name: "x" },
+    { kind: "module", name: "scale" },
+  ]);
+  const both = pasteClipboard(source, [], withSelected.clipboard);
+  assert.equal(both.ok, true);
+  assert.deepEqual([...both.variableMap.entries()], [
+    ["x", "x_copy"], ["scaled", "scaled_copy"],
+  ]);
+  assert.equal(Object.hasOwn(both.doc.variables, "x_copy"), true);
+  assert.equal(Object.hasOwn(both.doc.variables, "scaled_copy"), true);
+  assert.equal(Object.hasOwn(both.doc.variables, "shared_copy"), false);
+
+  const again = pasteClipboard(source, [], capped.clipboard);
+  assert.equal(again.ok, true);
+  assert.deepEqual([...again.variableMap.entries()], [["scaled", "scaled_copy"]]);
+  assert.notEqual(again.variableMap, result.variableMap);
+
+  const special = JSON.parse(
+    "{\"version\":2,\"variables\":{\"shared\":{\"dtype\":\"float32\"},\"__proto__\":{\"dtype\":\"float32\"},\"constructor\":{\"dtype\":\"float32\"}},\"modules\":{\"scale\":{\"op\":\"scale\",\"inputs\":[\"shared\"],\"outputs\":[\"__proto__\",\"constructor\"]}}}",
+  );
+  const specialCap = captureClipboard(special, [], [{ kind: "module", name: "scale" }]);
+  assert.equal(specialCap.ok, true);
+  const specialResult = pasteClipboard(special, [], specialCap.clipboard);
+  assert.equal(specialResult.ok, true);
+  assert.ok(specialResult.variableMap instanceof Map);
+  assert.equal(Object.getPrototypeOf(specialResult.variableMap), Map.prototype);
+  assert.deepEqual([...specialResult.variableMap.entries()], [
+    ["__proto__", "__proto___copy"], ["constructor", "constructor_copy"],
+  ]);
+  assert.equal(specialResult.variableMap.get("__proto__"), "__proto___copy");
+  assert.equal(specialResult.variableMap.get("constructor"), "constructor_copy");
+  assert.equal(specialResult.variableMap.has("shared"), false);
+  assert.equal(specialResult.variableMap.has("toString"), false);
+  assert.equal(({}).polluted, undefined);
+});

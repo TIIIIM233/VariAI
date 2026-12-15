@@ -656,6 +656,7 @@ export function pasteClipboard(doc, path, clipboard, drafts = new Set(), names =
       selection: resultSelection,
       origins: resultOrigins,
       created,
+      variableMap: new Map(variableMap),
       needsPut,
     };
   } catch (error) {

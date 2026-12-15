@@ -1306,6 +1306,7 @@ class DirectCanvasTask2ContractTests(StaticTestCase):
             self.assertIn(fragment, selection, fragment)
         for symbol in (
             "positionKey", "applyPositions", "withMovedItems", "clearScopePositions", "stableFrame",
+            "pruneScopePositions", "offsetVariablePositions", "groupCenterPosition",
         ):
             self.assertRegex(positions, r"export function " + symbol + r"\b", symbol)
         for source in (selection, positions):
@@ -1322,7 +1323,10 @@ class DirectCanvasTask2ContractTests(StaticTestCase):
         ):
             self.assertIn(symbol, selection_import, symbol)
         positions_import = self._imported(app, "./positions.mjs")
-        for symbol in ("positionKey", "applyPositions", "withMovedItems", "clearScopePositions", "stableFrame"):
+        for symbol in (
+            "positionKey", "applyPositions", "withMovedItems", "clearScopePositions", "stableFrame",
+            "pruneScopePositions", "offsetVariablePositions", "groupCenterPosition",
+        ):
             self.assertIn(symbol, positions_import, symbol)
         self.assertNotIn("const GROUP_DRAFT_HINT", app)
         self.assertNotIn("框选范围内有草稿节点", app)
@@ -1596,11 +1600,11 @@ class DirectCanvasTask2ContractTests(StaticTestCase):
         select = self._body(app, "selectAndLocate")
         for fragment in ("setSelection([item]", "revealSelection"):
             self.assertIn(fragment, select, fragment)
-        reveal = self._body(app, "revealSelection")
+        reveal = self._body(app, "revealSelectionIfClipped")
         for fragment in ("getBoundingClientRect", "scrollLeft", "scrollTop"):
             self.assertIn(fragment, reveal, fragment)
         self.assertNotIn("scrollIntoView", app)
-        self.assertIn("function revealSelection", app)
+        self.assertNotIn("function revealSelection(", app, "dead center helper was removed")
         self.assertIn('setSelection([], "blank")', app)
         self.assertIn("itemsInRect", self._body(app, "onMarqueeEnd"))
         self.assertIn('setSelection([], "escape")', self._body(app, "onGlobalKeydown"))
@@ -1799,8 +1803,9 @@ class DirectCanvasTask3ContractTests(StaticTestCase):
         ):
             self.assertIn(fragment, app, fragment)
         render = self._body(app, "render")
-        self.assertIn("renderPalette()", render)
-        self.assertTrue(render.rstrip().endswith("renderPalette();"), "render must finish with renderPalette()")
+        self.assertNotIn("renderPalette()", render, "renderBusy already repaints the palette")
+        self.assertTrue(render.rstrip().endswith("renderOuterVariableSelect();"))
+        self.assertIn("renderPalette()", self._body(app, "renderBusy"))
         self.assertNotIn("renderLibrary", app)
         for dead in (
             "libraryPanel", "libraryStatus", "libraryCategory", "els.libraryModule",
@@ -2604,6 +2609,77 @@ class DirectCanvasTask4ContractTests(StaticTestCase):
         self.assertNotIn("右侧错误列表", readme)
         self.assertNotIn("`Esc` 退出作用域（根作用域下取消选择）", readme)
 
+    def test_final_wave_drag_focus_positions_and_cleanup_contract(self):
+        app = self._app()
+        start_item = self._body(app, "startItemDrag")
+        for fragment in ("startSelection", "startDetailsOpen", "selectionChanged"):
+            self.assertIn(fragment, start_item, fragment)
+        start = self._body(app, "startPointerDrag")
+        for fragment in ('setSelection([drag.item], "drag")', "drag.selectionChanged = true"):
+            self.assertIn(fragment, start, fragment)
+        changed = self._body(app, "onSelectionChanged")
+        for fragment in ('source === "drag" && !wasOpen', "state.detailsOpen = false"):
+            self.assertIn(fragment, changed, fragment)
+        end = self._body(app, "onPointerDragEnd")
+        for fragment in (
+            "drag.selectionChanged", "setDetailsOpen(true)",
+            "revealSelectionIfClipped()", "clearMovedPreview(drag)",
+        ):
+            self.assertIn(fragment, end, fragment)
+        cancel = self._body(app, "cancelPointerDrag")
+        for fragment in (
+            "drag.selectionChanged", 'applySelectionState(drag.startSelection, "restore")',
+            "state.detailsOpen = drag.startDetailsOpen === true", "startPositions",
+        ):
+            self.assertIn(fragment, cancel, fragment)
+        dest = self._body(app, "copyDestinationPositions")
+        for fragment in (
+            "offsetVariablePositions", "plan.variableMap", "placed", "new Map(state.positions)",
+        ):
+            self.assertIn(fragment, dest, fragment)
+        copy = self._body(app, "submitSubgraphCopy", asynchronous=True)
+        for fragment in (
+            "sourceLayout", "sourceRoot", "offsetVariablePositions", "plan.variableMap",
+            "targetLeft - sourceRoot.x", "targetTop - sourceRoot.y",
+        ):
+            self.assertIn(fragment, copy, fragment)
+        group_sel = self._body(app, "groupSelection", asynchronous=True)
+        for fragment in (
+            "manualGroup", "groupCenterPosition", "pruneScopePositions",
+            "nextPositions.delete(positionKey(path, \"subgraph\", name))",
+            "state.positions = nextPositions",
+        ):
+            self.assertIn(fragment, group_sel, fragment)
+        save = self._body(app, "saveModel", asynchronous=True)
+        for fragment in (
+            "els.inspector.contains", "inspectorValues", "focusedContext",
+            "currentContext === focusedContext", "entry.control.value = entry.value",
+            "entry.control.checked = entry.checked",
+            "focusedField.focus({ preventScroll: true })",
+        ):
+            self.assertIn(fragment, save, fragment)
+        for name in (
+            "paletteFocusTargetOf", "paletteFocusElement", "restorePaletteFocus",
+            "rememberPaletteReturnFocus", "restorePaletteReturnFocus",
+        ):
+            self.assertIn("function " + name, app, name)
+        results = self._body(app, "renderPaletteResults")
+        for fragment in (
+            "paletteFocusTargetOf(document.activeElement)", "restorePaletteFocus(focusTarget)",
+            "replaceChildren",
+        ):
+            self.assertIn(fragment, results, fragment)
+        restore = self._body(app, "restorePaletteFocus")
+        for fragment in ("anyDialogOpen()", "preventScroll: true", "document.activeElement === element"):
+            self.assertIn(fragment, restore, fragment)
+        comp = self._body(app, "openComponentDialog")
+        for fragment in ("rememberPaletteReturnFocus(item)", "paletteReturnFocus = null"):
+            self.assertIn(fragment, comp, fragment)
+        self.assertGreaterEqual(app.count("restorePaletteReturnFocus();"), 3)
+        controls = self._body(app, "renderModuleControls")
+        self.assertIn('noOps ? "没有可用算子"', controls)
+        self.assertIn("els.opPicker.title", controls)
+        self.assertNotIn("function revealSelection(", app)
 
 if __name__ == "__main__":
     unittest.main()

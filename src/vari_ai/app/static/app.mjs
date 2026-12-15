@@ -114,7 +114,10 @@ import {
 import {
   applyPositions,
   clearScopePositions,
+  groupCenterPosition,
+  offsetVariablePositions,
   positionKey,
+  pruneScopePositions,
   stableFrame,
   withMovedItems,
 } from "./positions.mjs";
@@ -1136,9 +1139,23 @@ async function saveModel() {
   // Disabling a focused field for the save blurs it; remember it so the caret
   // returns after the busy state ends (Ctrl/Cmd+S must not steal typing focus).
   const focusedField = document.activeElement instanceof HTMLElement
-    && els.fieldList.contains(document.activeElement)
+    && (els.fieldList.contains(document.activeElement) || els.inspector.contains(document.activeElement))
     ? document.activeElement
     : null;
+  // Saving repaints the shell and can overwrite variable fields from the doc.
+  // Snapshot every inspector input (value plus checkbox state) so saving never
+  // modifies pending text the user typed, even in sibling fields of the one
+  // that held focus.
+  const inspectorValues = [...els.inspector.querySelectorAll("input, textarea, select")].map((control) => ({
+    control,
+    value: control.value,
+    checked: control instanceof HTMLInputElement
+      && (control.type === "checkbox" || control.type === "radio") ? control.checked : null,
+  }));
+  const focusedContext = JSON.stringify({
+    path: state.path,
+    selection: normalizeSelection(state.selection).map((item) => [item.kind, item.name]),
+  });
   // Claim the busy state synchronously: every mutation entry point checks
   // documentBusy(), so nothing can start while the save is pending.
   state.saving = true;
@@ -1198,7 +1215,24 @@ async function saveModel() {
   } finally {
     state.saving = false;
     renderBusy();
+    const currentContext = JSON.stringify({
+      path: state.path,
+      selection: normalizeSelection(state.selection).map((item) => [item.kind, item.name]),
+    });
+    if (currentContext === focusedContext) {
+      for (const entry of inspectorValues) {
+        if (!entry.control.isConnected) {
+          continue;
+        }
+        if (entry.checked !== null) {
+          entry.control.checked = entry.checked;
+        } else {
+          entry.control.value = entry.value;
+        }
+      }
+    }
     if (focusedField && focusedField.isConnected && !focusedField.disabled
+        && currentContext === focusedContext
         && (document.activeElement === document.body || document.activeElement === null)) {
       focusedField.focus({ preventScroll: true });
     }
@@ -1279,7 +1313,6 @@ function render() {
   renderBusy();
   renderVersionPanel();
   renderOuterVariableSelect();
-  renderPalette();
 }
 
 /**
@@ -1997,6 +2030,11 @@ function onSelectionChanged(previous, next, source) {
   void previous;
   const wasOpen = state.detailsOpen;
   state.detailsOpen = detailsOpenForSelection(next);
+  if (source === "drag" && !wasOpen) {
+    // A drag preview selecting its unselected node must not take over a
+    // closed details panel; pointerup opens it for the selected item.
+    state.detailsOpen = false;
+  }
   if (next.length === 0 && source === "scope" && isLockedView()) {
     // Entering (or navigating inside) a bound read-only scope opens the version
     // protection context; blank click, Escape or the close button may hide it.
@@ -2436,7 +2474,8 @@ function renderModuleControls() {
   els.nodeCreate.title = addReason || "添加节点（本地草稿，接线后提升）";
   els.removeNode.title = deleteReason || (selected ? "删除选中的节点或子图" : "先单选一个节点或子图");
   els.nodeDelete.title = deleteReason || (selected ? "删除选中的节点或子图" : "先单选一个节点或子图");
-  els.opPicker.title = pickReason || "配合「添加节点」选择要创建的算子";
+  els.opPicker.title = pickReason
+    || (noOps ? "没有可用算子" : "配合「添加节点」选择要创建的算子");
   els.nodeOp.title = opReason || "选择要添加或编辑的节点算子";
   els.nodeName.title = nameReason || "新节点名称；选中节点时显示其名称";
   els.addSubgraph.title = locked ? "锁定视图只读，不能新建子图" : blockedReason || "新建一个空白子图并进入（名称留空自动命名）";
@@ -3112,26 +3151,6 @@ function placeItemAt(item, point, anchor = "center") {
   return { x: left, y: top };
 }
 
-/** Center one selected item inside the visible canvas without scrolling the page. */
-function revealSelection(item = state.selection[0] || null) {
-  if (!item || !state.doc) {
-    return false;
-  }
-  const group = [...svg.querySelectorAll(".node, .variable")].find((element) => (
-    element.dataset.kind === item.kind && element.dataset.name === item.name
-  ));
-  if (!group) {
-    return false;
-  }
-  const box = group.getBoundingClientRect();
-  const canvasBox = els.canvas.getBoundingClientRect();
-  const targetLeft = canvasBox.left + (els.canvas.clientWidth - box.width) / 2;
-  const targetTop = canvasBox.top + (els.canvas.clientHeight - box.height) / 2;
-  els.canvas.scrollLeft += box.left - targetLeft;
-  els.canvas.scrollTop += box.top - targetTop;
-  return true;
-}
-
 /** Select one item and bring its box into the middle of the visible canvas. */
 function selectAndLocate(item, source = "action") {
   setSelection([item], source);
@@ -3300,6 +3319,13 @@ async function groupSelection() {
   }
   const name = els.subgraphName.value.trim() || nextSubgraphName();
   const drafts = currentScopeDraftNames();
+  // Pin the new subgraph at the old group's effective centre only when the
+  // grouped modules actually carried manual page positions; untouched automatic
+  // grouping keeps its existing automatic layout behaviour.
+  const manualGroup = names.some((moduleName) => (
+    state.positions.has(positionKey(path, "module", moduleName))
+  ));
+  const groupLayout = manualGroup ? effectiveLayout() : null;
   let next;
   try {
     next = groupModulesIntoSubgraph(state.doc, path, names, name, drafts);
@@ -3318,6 +3344,33 @@ async function groupSelection() {
     if (state.docVersion === version) {
       state.doc = withDrafts(payload.doc, state.doc);
       state.docVersion += 1;
+      // Grouping removes the swallowed modules and moves private variables into
+      // the new subgraph. Drop parent-scope position records for every item that
+      // no longer exists there so same-named re-creations start clean and do not
+      // inherit stale coordinates.
+      let parentScope = null;
+      try {
+        parentScope = getScope(state.doc, path);
+      } catch {
+        parentScope = null;
+      }
+      let nextPositions = parentScope
+        ? pruneScopePositions(state.positions, path, parentScope)
+        : new Map(state.positions);
+      nextPositions.delete(positionKey(path, "subgraph", name));
+      if (manualGroup) {
+        const groupedLayout = layoutScope(
+          state.doc, path, currentScopeShapes(), boundaryHints(state.bindings, path),
+        );
+        const targetEntry = (groupedLayout.modules || []).find((module) => (
+          module.kind === "subgraph" && module.name === name
+        ));
+        const centered = groupCenterPosition(groupLayout, names, targetEntry);
+        if (centered) {
+          nextPositions.set(positionKey(path, "subgraph", name), centered);
+        }
+      }
+      state.positions = nextPositions;
     }
     els.subgraphName.value = "";
     renderErrors([]);
@@ -3591,6 +3644,9 @@ function startItemDrag(event, item) {
     startPoint,
     currentPoint: startPoint,
     startPositions: new Map(state.positions),
+    startSelection: normalizeSelection(state.selection),
+    startDetailsOpen: state.detailsOpen === true,
+    selectionChanged: false,
     startLayout: null,
     items: [],
     ghost: null,
@@ -3634,7 +3690,10 @@ function startPointerDrag(event, drag) {
     return startCopyGesture(drag, event);
   }
   if (!itemInSelection(state.selection, drag.item)) {
-    setSelection([drag.item], "click");
+    drag.selectionChanged = true;
+    // Select for the preview, but keep an originally closed details panel
+    // closed until pointerup so its 304px never clips the dragged node mid-drag.
+    setSelection([drag.item], "drag");
   }
   drag.kind = "move";
   drag.items = normalizeSelection(state.selection);
@@ -3833,6 +3892,13 @@ function onPointerDragEnd(event) {
     );
     clearMovedPreview(drag);
     render();
+    // Opening the previously closed panel (and its busy area) waits until the
+    // preview is gone; reveal then scrolls minimally if the node is clipped.
+    if (drag.selectionChanged && !state.detailsOpen && state.selection.length > 0) {
+      setDetailsOpen(true);
+    } else {
+      revealSelectionIfClipped();
+    }
   }
 }
 
@@ -3870,6 +3936,10 @@ function cancelPointerDrag() {
         els.canvas.scrollLeft = drag.startScroll.left;
         els.canvas.scrollTop = drag.startScroll.top;
       }
+    }
+    if (drag.selectionChanged) {
+      applySelectionState(drag.startSelection, "restore");
+      state.detailsOpen = drag.startDetailsOpen === true;
     }
     render();
   }
@@ -3970,7 +4040,7 @@ function buildCopyPlan(items, names = {}) {
  * during clipboard paste) stay on the automatic layout.
  */
 function copyDestinationPositions(sourceItems, plan, dx, dy, baseLayout = null) {
-  const next = new Map(state.positions);
+  let next = new Map(state.positions);
   if (!plan || !plan.ok) {
     return next;
   }
@@ -3981,17 +4051,27 @@ function copyDestinationPositions(sourceItems, plan, dx, dy, baseLayout = null) 
   const sources = normalizeSelection(sourceItems);
   const targets = Array.isArray(plan.selection) ? plan.selection : [];
   const count = Math.min(sources.length, targets.length);
+  const placed = new Set();
   for (let index = 0; index < count; index += 1) {
     const target = targets[index];
     const entry = layoutEntryFor(layout, sources[index]);
     if (!target || !entry || typeof target.name !== "string") {
       continue;
     }
-    next.set(positionKey(state.path, target.kind, target.name), {
+    const key = positionKey(state.path, target.kind, target.name);
+    next.set(key, {
       x: entry.x + dx,
       y: entry.y + dy,
     });
+    placed.add(key);
   }
+  // Implicitly copied output variables (and any other new variable declared
+  // by this plan) follow the same world delta from their source variable's
+  // effective position. Shared inputs and old variables are not in the map,
+  // and targets placed above are skipped so nothing moves twice.
+  next = offsetVariablePositions(
+    next, state.path, layout, plan.variableMap, dx, dy, placed,
+  );
   return next;
 }
 
@@ -5453,6 +5533,106 @@ const knownShapeOps = new Set();
 const operatorUI = { busy: false, ctx: null };
 const subgraphCopyUI = { busy: false, ctx: null };
 let paletteBodyPress = null;
+let paletteReturnFocus = null;
+
+/** The palette item or group toggle represented by one focused element. */
+function paletteFocusTargetOf(element) {
+  if (!(element instanceof Element) || !els.palette || !els.palette.contains(element)) {
+    return null;
+  }
+  const item = element.closest(".palette-item");
+  if (item instanceof HTMLElement) {
+    const section = item.closest("[data-palette-group]");
+    return {
+      key: typeof item.dataset.key === "string" && item.dataset.key !== "" ? item.dataset.key : null,
+      group: section instanceof HTMLElement ? section.dataset.paletteGroup : null,
+    };
+  }
+  const toggle = element.closest(".palette-group-toggle");
+  if (toggle instanceof HTMLElement) {
+    const section = toggle.closest("[data-palette-group]");
+    return {
+      key: null,
+      group: section instanceof HTMLElement ? section.dataset.paletteGroup : null,
+    };
+  }
+  return null;
+}
+
+function paletteFocusElement(target) {
+  if (!target || !els.palette) {
+    return null;
+  }
+  if (target.key !== null) {
+    const item = [...els.palette.querySelectorAll(".palette-item")].find((entry) => (
+      entry instanceof HTMLElement && entry.dataset.key === target.key
+    ));
+    if (item instanceof HTMLElement) {
+      return item;
+    }
+  }
+  if (target.group) {
+    const toggles = {
+      builtin: els.builtinToggle,
+      shape: els.shapeToggle,
+      subgraphs: els.subgraphToggle,
+      library: els.libraryToggle,
+    };
+    const toggle = toggles[target.group];
+    if (toggle instanceof HTMLElement) {
+      return toggle;
+    }
+  }
+  return null;
+}
+
+/**
+ * Return focus to a palette target only when focus was lost to body/null:
+ * never steal from a dialog, another control or a newer action. preventScroll
+ * keeps the list position stable, and the fallback toggle is not a form
+ * control, so Ctrl+C/V and Delete keep working after a palette rebuild.
+ */
+function restorePaletteFocus(target) {
+  if (!target || anyDialogOpen()) {
+    return false;
+  }
+  const active = document.activeElement;
+  if (active !== null && active !== document.body && active.isConnected) {
+    return false;
+  }
+  const element = paletteFocusElement(target);
+  if (!(element instanceof HTMLElement) || !element.isConnected) {
+    return false;
+  }
+  element.focus({ preventScroll: true });
+  return document.activeElement === element;
+}
+
+/** Remember the palette source of a component dialog so cancel/confirm return there. */
+function rememberPaletteReturnFocus(item) {
+  const activeTarget = paletteFocusTargetOf(document.activeElement);
+  const key = item && typeof item.key === "string" && item.key !== "" ? item.key : null;
+  if (activeTarget && (key === null || activeTarget.key === key)) {
+    paletteReturnFocus = activeTarget;
+    return;
+  }
+  paletteReturnFocus = key === null ? null : { key, group: null };
+}
+
+function restorePaletteReturnFocus() {
+  const target = paletteReturnFocus;
+  paletteReturnFocus = null;
+  if (!target) {
+    return false;
+  }
+  if (restorePaletteFocus(target)) {
+    return true;
+  }
+  // Native dialog focus restoration can run just after the close event; retry
+  // once on the next task, still only when focus has nowhere else to be.
+  window.setTimeout(() => { restorePaletteFocus(target); }, 0);
+  return false;
+}
 
 function rememberKnownShapeOps(ops) {
   knownShapeOps.clear();
@@ -5880,6 +6060,10 @@ function renderPaletteResults() {
   if (!els.palette) {
     return;
   }
+  // Keyed focus capture: replacing the list buttons drops focus to body. Keep
+  // the affected item/toggle key so a rebuilt list can restore it with
+  // preventScroll, without touching the search value or stealing new focus.
+  const focusTarget = paletteFocusTargetOf(document.activeElement);
   const view = paletteViewState();
   const searching = view.query !== "";
   const entries = [
@@ -5924,6 +6108,9 @@ function renderPaletteResults() {
     : "";
   els.paletteClear.hidden = state.paletteQuery === "";
   clearStalePaletteStatus(view);
+  if (focusTarget) {
+    restorePaletteFocus(focusTarget);
+  }
 }
 
 function renderPalette() {
@@ -6037,6 +6224,7 @@ function openComponentDialog(item, point) {
     return false;
   }
   setPaletteStatus("");
+  rememberPaletteReturnFocus(item);
   state.pendingDrop = { item, point: { x: point.x, y: point.y }, token: Symbol() };
   let opened = false;
   if (item.kind === "operator") {
@@ -6048,6 +6236,7 @@ function openComponentDialog(item, point) {
   }
   if (!opened) {
     state.pendingDrop = null;
+    paletteReturnFocus = null;
   }
   return opened;
 }
@@ -6407,10 +6596,23 @@ async function submitSubgraphCopy(event) {
     showSubgraphCopyErrors([issue("", "无法计算新子图的落点，请重试")]);
     return;
   }
-  const positions = new Map([[
+  const targetLeft = point.x - entry.w / 2;
+  const targetTop = point.y - entry.h / 2;
+  let positions = new Map([[
     positionKey(path, "subgraph", name),
-    { x: point.x - entry.w / 2, y: point.y - entry.h / 2 },
+    { x: targetLeft, y: targetTop },
   ]]);
+  // The new subgraph root lands at the drop centre: shift its derived output
+  // variables by the same source-root -> target-root world delta so the
+  // copied graph keeps its geometry relative to the moved root.
+  const sourceLayout = effectiveLayout();
+  const sourceRoot = layoutEntryFor(sourceLayout, { kind: "subgraph", name: source });
+  if (sourceRoot) {
+    positions = offsetVariablePositions(
+      positions, path, sourceLayout, plan.variableMap,
+      targetLeft - sourceRoot.x, targetTop - sourceRoot.y,
+    );
+  }
   subgraphCopyUI.busy = true;
   setSubgraphCopyBusy(true);
   const result = await applyCopyPlan(plan, positions);
@@ -7736,6 +7938,7 @@ els.operatorDialog.addEventListener("close", () => {
   operatorUI.busy = false;
   clearOperatorErrors();
   clearPendingDrop();
+  restorePaletteReturnFocus();
 });
 els.subgraphCopyForm.addEventListener("submit", submitSubgraphCopy);
 els.subgraphCopyName.addEventListener("input", refreshSubgraphCopySummary);
@@ -7754,6 +7957,7 @@ els.subgraphCopyDialog.addEventListener("close", () => {
   subgraphCopyUI.busy = false;
   clearSubgraphCopyErrors();
   clearPendingDrop();
+  restorePaletteReturnFocus();
 });
 els.publishSubgraph.addEventListener("click", openPublishDialog);
 els.publishPreview.addEventListener("click", requestPublishPreview);
@@ -7783,6 +7987,7 @@ els.insertDialog.addEventListener("close", () => {
   setInsertBusy(false);
   clearInsertErrors();
   clearPendingDrop();
+  restorePaletteReturnFocus();
 });
 
 load().catch((error) => {

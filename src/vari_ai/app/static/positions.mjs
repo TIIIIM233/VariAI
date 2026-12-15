@@ -157,6 +157,151 @@ export function clearScopePositions(positions, path) {
   return next;
 }
 
+function isSubgraphNode(node) {
+  return Boolean(node) && typeof node === "object" && !Array.isArray(node)
+    && !Object.hasOwn(node, "op")
+    && Boolean(node.variables) && typeof node.variables === "object"
+    && !Array.isArray(node.variables)
+    && Boolean(node.modules) && typeof node.modules === "object"
+    && !Array.isArray(node.modules);
+}
+
+function scopeItemExists(scope, kind, name) {
+  if (!scope || typeof scope !== "object") {
+    return false;
+  }
+  if (kind === "variable") {
+    return Boolean(scope.variables) && typeof scope.variables === "object"
+      && Object.hasOwn(scope.variables, name);
+  }
+  if (!scope.modules || typeof scope.modules !== "object" || !Object.hasOwn(scope.modules, name)) {
+    return false;
+  }
+  const node = scope.modules[name];
+  if (kind === "subgraph") {
+    return isSubgraphNode(node);
+  }
+  if (kind === "module") {
+    return Boolean(node) && typeof node === "object" && !Array.isArray(node) && !isSubgraphNode(node);
+  }
+  return false;
+}
+
+/**
+ * Drop page-only positions whose item no longer exists in `scope` at `path`.
+ * Only overrides owned by that exact parent scope are considered: grouping it
+ * removes swallowed modules and moved private variables, so later items with
+ * the same names must not inherit those old coordinates. Other scopes and
+ * malformed keys are left untouched, and the input map is never mutated.
+ */
+export function pruneScopePositions(positions, path, scope) {
+  const next = new Map(positions instanceof Map ? positions : []);
+  const scopePath = scopePathOf(path);
+  for (const key of [...next.keys()]) {
+    const parsed = parsePositionKey(key);
+    if (parsed === null || !samePath(parsed.path, scopePath)) {
+      continue;
+    }
+    if (!scopeItemExists(scope, parsed.kind, parsed.name)) {
+      next.delete(key);
+    }
+  }
+  return next;
+}
+
+/**
+ * Move every newly declared variable from its old source-layout coordinate by
+ * the same world delta as the copied roots. `variableMap` is old name -> new
+ * name (a Map so prototype-like names stay ordinary keys); shared inputs and
+ * untouched existing variables are never in it. Missing sources stay on the
+ * automatic layout. Keys in `skipKeys` (targets the caller already positioned)
+ * are left alone so no item is shifted twice.
+ */
+export function offsetVariablePositions(
+  positions,
+  path,
+  sourceLayout,
+  variableMap,
+  dx,
+  dy,
+  skipKeys = new Set(),
+) {
+  const next = new Map(positions instanceof Map ? positions : []);
+  if (!sourceLayout || !(variableMap instanceof Map)) {
+    return next;
+  }
+  const skip = skipKeys instanceof Set
+    ? skipKeys
+    : new Set(Array.isArray(skipKeys) ? skipKeys : []);
+  const deltaX = Number.isFinite(dx) ? dx : 0;
+  const deltaY = Number.isFinite(dy) ? dy : 0;
+  const scopePath = scopePathOf(path);
+  const sources = new Map();
+  for (const variable of sourceLayout.variables || []) {
+    if (variable && typeof variable.name === "string"
+      && Number.isFinite(variable.x) && Number.isFinite(variable.y)) {
+      sources.set(variable.name, variable);
+    }
+  }
+  for (const [oldName, newName] of variableMap) {
+    if (typeof oldName !== "string" || typeof newName !== "string") {
+      continue;
+    }
+    const key = positionKey(scopePath, "variable", newName);
+    if (skip.has(key)) {
+      continue;
+    }
+    const source = sources.get(oldName);
+    if (!source) {
+      continue;
+    }
+    next.set(key, { x: source.x + deltaX, y: source.y + deltaY });
+  }
+  return next;
+}
+
+/**
+ * Top-left for a new subgraph that should keep the old group's centre. The
+ * group box is the union of the named leaf-module boxes in `layout`; a missing
+ * or unusable target box returns null so callers can keep automatic layout.
+ */
+export function groupCenterPosition(layout, names, targetBox) {
+  if (!layout || !Array.isArray(layout.modules) || !Array.isArray(names)) {
+    return null;
+  }
+  if (!targetBox || !Number.isFinite(targetBox.w) || !Number.isFinite(targetBox.h)
+    || targetBox.w <= 0 || targetBox.h <= 0) {
+    return null;
+  }
+  const wanted = new Set(names.filter((name) => typeof name === "string"));
+  if (wanted.size === 0) {
+    return null;
+  }
+  let left = Infinity;
+  let top = Infinity;
+  let right = -Infinity;
+  let bottom = -Infinity;
+  for (const module of layout.modules) {
+    if (!module || module.kind !== "module" || !wanted.has(module.name)) {
+      continue;
+    }
+    if (![module.x, module.y, module.w, module.h].every(Number.isFinite)) {
+      continue;
+    }
+    left = Math.min(left, module.x);
+    top = Math.min(top, module.y);
+    right = Math.max(right, module.x + module.w);
+    bottom = Math.max(bottom, module.y + module.h);
+  }
+  if (!Number.isFinite(left) || !Number.isFinite(top)) {
+    return null;
+  }
+  return {
+    x: (left + right) / 2 - targetBox.w / 2,
+    y: (top + bottom) / 2 - targetBox.h / 2,
+  };
+}
+
 /**
  * Compute the SVG world frame for `content` inside `viewport`.
  *

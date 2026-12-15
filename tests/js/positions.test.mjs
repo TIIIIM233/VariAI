@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import {
   applyPositions,
   clearScopePositions,
+  groupCenterPosition,
+  offsetVariablePositions,
   positionKey,
+  pruneScopePositions,
   stableFrame,
   withMovedItems,
 } from "../../src/vari_ai/app/static/positions.mjs";
@@ -304,4 +307,113 @@ test("test_stable_frame_centers_first_expansion_compensates_and_never_recenters"
   assert.deepEqual(empty.frame, { x: -400, y: -300, w: 800, h: 600 });
   assert.deepEqual(stableFrame(left.frame, null, viewport, padding), { frame: left.frame, shiftX: 0, shiftY: 0 });
   assert.deepEqual(stableFrame(null, content, viewport), first);
+});
+
+test("test_offset_variable_positions_uses_the_same_delta_for_new_outputs_only", () => {
+  const layout = frozen({
+    modules: [
+      { name: "scale", kind: "module", x: 300, y: 120, w: 120, h: 56 },
+    ],
+    variables: [
+      { name: "scaled", x: 430, y: 130, w: 80, h: 24 },
+      { name: "x", x: 180, y: 130, w: 50, h: 24 },
+      { name: "shared", x: 180, y: 180, w: 70, h: 24 },
+    ],
+    edges: [],
+  });
+  const positions = frozen(new Map([
+    [positionKey([], "module", "scale"), frozen({ x: 300, y: 120 })],
+    [positionKey([], "variable", "x"), frozen({ x: 180, y: 130 })],
+    [positionKey(["nested"], "variable", "scaled"), frozen({ x: 7, y: 8 })],
+  ]));
+  const mapping = new Map([
+    ["scaled", "scaled_copy"],
+    ["__proto__", "__proto___copy"],
+  ]);
+  const moved = offsetVariablePositions(positions, [], layout, mapping, 15, -193);
+  assert.notStrictEqual(moved, positions);
+  assert.equal(moved.size, positions.size + 1, "only existing sources get new entries");
+  assert.deepEqual(moved.get(positionKey([], "variable", "scaled_copy")), { x: 445, y: -63 });
+  assert.deepEqual(moved.get(positionKey([], "variable", "x")), { x: 180, y: 130 });
+  assert.equal(moved.has(positionKey([], "variable", "x_copy")), false);
+  assert.equal(moved.has(positionKey([], "variable", "shared_copy")), false);
+  assert.equal(moved.has(positionKey([], "variable", "__proto___copy")), false, "missing sources stay automatic");
+  assert.deepEqual(moved.get(positionKey(["nested"], "variable", "scaled")), { x: 7, y: 8 });
+  assert.deepEqual(positions.get(positionKey([], "variable", "x")), { x: 180, y: 130 });
+  assert.deepEqual(layout.variables[0], { name: "scaled", x: 430, y: 130, w: 80, h: 24 });
+
+  // A target the caller already positioned (for example a selected variable)
+  // is skipped so the same delta is never applied twice.
+  const skipKey = positionKey([], "variable", "scaled_copy");
+  const skipped = offsetVariablePositions(positions, [], layout, mapping, 15, -193, new Set([skipKey]));
+  assert.equal(skipped.has(skipKey), false);
+
+  // Stable names work for prototype-like old names when the layout carries them.
+  const specialLayout = { modules: [], variables: [{ name: "__proto__", x: 20, y: 30, w: 40, h: 20 }] };
+  const special = offsetVariablePositions(new Map(), [], specialLayout, mapping, 5, 6);
+  assert.deepEqual(special.get(positionKey([], "variable", "__proto___copy")), { x: 25, y: 36 });
+});
+
+test("test_prune_scope_positions_drops_only_missing_items_in_that_parent_scope", () => {
+  const positions = frozen(new Map([
+    [positionKey([], "module", "m"), frozen({ x: 1, y: 1 })],
+    [positionKey([], "module", "swallowed"), frozen({ x: 2, y: 2 })],
+    [positionKey([], "subgraph", "group"), frozen({ x: 3, y: 3 })],
+    [positionKey([], "variable", "keep"), frozen({ x: 4, y: 4 })],
+    [positionKey([], "variable", "movedPrivate"), frozen({ x: 5, y: 5 })],
+    [positionKey([], "subgraph", "m"), frozen({ x: 6, y: 6 })],
+    [positionKey(["nested"], "module", "inner"), frozen({ x: 7, y: 7 })],
+    [positionKey([], "variable", "ghost"), frozen({ x: 8, y: 8 })],
+    ["not-json", frozen({ x: 9, y: 9 })],
+  ]));
+  const scope = {
+    variables: { keep: { dtype: "float32" } },
+    modules: {
+      m: { op: "add", inputs: [], outputs: [] },
+      group: { variables: {}, modules: {} },
+    },
+  };
+  const pruned = pruneScopePositions(positions, [], scope);
+  assert.notStrictEqual(pruned, positions);
+  assert.deepEqual([...pruned.keys()], [
+    positionKey([], "module", "m"),
+    positionKey([], "subgraph", "group"),
+    positionKey([], "variable", "keep"),
+    positionKey(["nested"], "module", "inner"),
+    "not-json",
+  ]);
+  assert.equal(pruned.has(positionKey([], "subgraph", "m")), false, "kind must match the real item");
+  assert.equal(pruned.has(positionKey([], "module", "swallowed")), false);
+  assert.equal(pruned.has(positionKey([], "variable", "movedPrivate")), false);
+  assert.equal(pruned.has(positionKey([], "variable", "ghost")), false);
+  assert.deepEqual(positions.get(positionKey([], "module", "swallowed")), { x: 2, y: 2 });
+  assert.equal(positions.size, 9);
+
+  // The same item names in another scope are untouched.
+  const nested = pruneScopePositions(pruned, ["nested"], { variables: {}, modules: {} });
+  assert.equal(nested.has(positionKey(["nested"], "module", "inner")), false);
+  assert.equal(nested.has(positionKey([], "module", "m")), true);
+});
+
+test("test_group_center_position_centers_new_subgraph_on_the_original_group_box", () => {
+  const layout = frozen({
+    modules: [
+      { name: "a", kind: "module", x: 100, y: 50, w: 100, h: 40 },
+      { name: "scale", kind: "module", x: 400, y: 250, w: 120, h: 60 },
+      { name: "b", kind: "module", x: 300, y: 100, w: 80, h: 40 },
+      { name: "other", kind: "module", x: -500, y: -500, w: 50, h: 50 },
+      { name: "sink", kind: "subgraph", x: 900, y: 900, w: 200, h: 80 },
+    ],
+    variables: [],
+    edges: [],
+  });
+  // The grouped boxes span (300,100)..(520,310): center (410,205).
+  const placed = groupCenterPosition(layout, ["scale", "b"], { w: 180, h: 90 });
+  assert.deepEqual(placed, { x: 320, y: 160 });
+  assert.equal(placed.x + 180 / 2, 410);
+  assert.equal(placed.y + 90 / 2, 205);
+  assert.deepEqual(groupCenterPosition(layout, ["missing"], { w: 180, h: 90 }), null);
+  assert.equal(groupCenterPosition(layout, [], { w: 180, h: 90 }), null);
+  assert.equal(groupCenterPosition(layout, ["scale", "b"], null), null);
+  assert.equal(groupCenterPosition(layout, ["scale", "b"], { w: 0, h: 90 }), null);
 });
