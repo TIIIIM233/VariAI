@@ -570,3 +570,61 @@ test("cross-boundary outputs, shared inputs and nested scopes derive parent port
   assert.deepEqual(outerEntry.inputs, ["x"]);
   assert.deepEqual(outerEntry.outputs, ["y"]);
 });
+
+test("bound subgraph uses portHints order and labels only when consistent", () => {
+  const grouped = groupModulesIntoSubgraph(EXAMPLE, [], ["scale", "join"], "subgraph");
+  // Derived boundary is inputs [x, gain], output [y] (existing contract).
+  const before = layoutScope(grouped, []).modules.find((m) => m.name === "subgraph");
+  assert.deepEqual(before.inputs, ["x", "gain"]);
+  assert.equal(before.inputLabels, undefined);
+
+  // A consistent hint reorders ports and supplies display labels.
+  const hints = {
+    subgraph: {
+      inputs: [
+        { variable: "gain", label: "增益" },
+        { variable: "x", label: "输入 X" },
+      ],
+      outputs: [{ variable: "y", label: "输出 Y" }],
+    },
+  };
+  const hinted = layoutScope(grouped, [], {}, hints);
+  const sub = hinted.modules.find((m) => m.name === "subgraph");
+  assert.deepEqual(sub.inputs, ["gain", "x"]);
+  assert.deepEqual(sub.inputLabels, ["增益", "输入 X"]);
+  assert.deepEqual(sub.outputs, ["y"]);
+  assert.deepEqual(sub.outputLabels, ["输出 Y"]);
+  // Reordered input ports move the chip anchors: gain (index 0) is above x (index 1).
+  const gainChip = hinted.variables.find((v) => v.name === "gain");
+  const xChip = hinted.variables.find((v) => v.name === "x");
+  assert.ok(gainChip.y < xChip.y, "reordered hint puts gain on the first/top port");
+
+  // Missing one input variable: the whole hint is ignored, no labels, derived order.
+  const missing = { subgraph: { inputs: [{ variable: "x", label: "X" }], outputs: [{ variable: "y", label: "Y" }] } };
+  const fb = layoutScope(grouped, [], {}, missing).modules.find((m) => m.name === "subgraph");
+  assert.deepEqual(fb.inputs, ["x", "gain"]);
+  assert.equal(fb.inputLabels, undefined);
+  assert.equal(fb.outputLabels, undefined);
+
+  // An extra / wrong-direction variable (output y listed as input) invalidates it.
+  const wrong = {
+    subgraph: {
+      inputs: [
+        { variable: "x", label: "X" },
+        { variable: "gain", label: "G" },
+        { variable: "y", label: "Y" },
+      ],
+      outputs: [],
+    },
+  };
+  const wsub = layoutScope(grouped, [], {}, wrong).modules.find((m) => m.name === "subgraph");
+  assert.deepEqual(wsub.inputs, ["x", "gain"]);
+  assert.equal(wsub.inputLabels, undefined);
+
+  // A hint for an unknown subgraph name is simply unused; three-arg calls are unchanged.
+  const unknown = layoutScope(grouped, [], {}, { nope: hints.subgraph }).modules.find((m) => m.name === "subgraph");
+  assert.deepEqual(unknown.inputs, ["x", "gain"]);
+  assert.equal(unknown.inputLabels, undefined);
+  const threeArg = layoutScope(grouped, [], {}).modules.find((m) => m.name === "subgraph");
+  assert.deepEqual(threeArg.inputs, ["x", "gain"]);
+});

@@ -84,6 +84,10 @@ import {
 import {
   isSubgraphLocked,
   enclosingBinding,
+  bindingAt,
+  bindingBadge,
+  boundaryHints,
+  resolveBinding,
   nextInstanceName,
   categoriesOf,
   originKey,
@@ -258,6 +262,29 @@ const els = {
   insertSubmit: document.getElementById("insert-submit"),
   insertCancel: document.getElementById("insert-cancel"),
   insertClose: document.getElementById("insert-close"),
+  versionPanel: document.getElementById("version-panel"),
+  versionName: document.getElementById("version-name"),
+  versionStatus: document.getElementById("version-status"),
+  versionSource: document.getElementById("version-source"),
+  versionBoundary: document.getElementById("version-boundary"),
+  versionDeps: document.getElementById("version-deps"),
+  versionUpgrade: document.getElementById("version-upgrade"),
+  versionCopy: document.getElementById("version-copy"),
+  versionDetach: document.getElementById("version-detach"),
+  upgradeDialog: document.getElementById("upgrade-dialog"),
+  upgradeTitle: document.getElementById("upgrade-dialog-title"),
+  upgradeDiff: document.getElementById("upgrade-diff"),
+  upgradeImpacts: document.getElementById("upgrade-impacts"),
+  upgradeBindings: document.getElementById("upgrade-bindings"),
+  upgradeRows: document.getElementById("upgrade-rows"),
+  upgradePreview: document.getElementById("upgrade-preview"),
+  upgradeSubmit: document.getElementById("upgrade-submit"),
+  upgradeCancel: document.getElementById("upgrade-cancel"),
+  upgradeClose: document.getElementById("upgrade-close"),
+  upgradeErrors: document.getElementById("upgrade-errors"),
+  outerVariableWrap: document.getElementById("outer-variable-wrap"),
+  outerVariable: document.getElementById("outer-variable"),
+  outerVariableHint: document.getElementById("outer-variable-hint"),
 };
 
 const svg = document.createElementNS(SVG_NS, "svg");
@@ -1040,6 +1067,11 @@ async function toggleSolve() {
     renderSolveToggle();
     return;
   }
+  // A locked bound-instance view only offers version actions; solve is a scope edit.
+  if (editBlocked()) {
+    renderSolveToggle();
+    return;
+  }
   const enabled = els.solveToggle.checked;
   const previous = snapshotLocal();
   const draft = cloneDoc(state.doc);
@@ -1095,6 +1127,8 @@ function render() {
   redrawGraph();
   renderBusy();
   renderLibrary();
+  renderVersionPanel();
+  renderOuterVariableSelect();
 }
 
 /**
@@ -1106,7 +1140,9 @@ function render() {
  */
 function redrawGraph() {
   reconcileMarquee();
-  const layout = state.doc ? layoutScope(state.doc, state.path, currentScopeShapes()) : null;
+  const layout = state.doc
+    ? layoutScope(state.doc, state.path, currentScopeShapes(), boundaryHints(state.bindings, state.path))
+    : null;
   const signature = currentGraphSignature(layout);
   if (signature === graphCache.signature) {
     applyGraphSelection();
@@ -1147,7 +1183,7 @@ function currentGraphSignature(layout) {
     shapes,
     pinned,
     ports: orderedPorts(layout, nodes),
-  });
+  }) + "|" + markerSignature();
 }
 
 /** Move the selected outline to the current selection without redrawing. */
@@ -1217,6 +1253,51 @@ function documentBusy() {
     || state.editBase !== null
     || state.varSaving
     || state.saving;
+}
+
+/**
+ * The binding whose locked instance scope contains the current drilled-in
+ * view. At the root or inside an ordinary (unbound) subgraph this is null.
+ */
+function isLockedView() {
+  return enclosingBinding(state.bindings, state.path);
+}
+
+/**
+ * Edits are blocked while a mutation is busy OR the current view is inside a
+ * locked bound instance. Version-panel actions (copy/detach/upgrade) and save
+ * deliberately use documentBusy() only, so a locked view still offers them.
+ */
+function editBlocked() {
+  return documentBusy() || Boolean(isLockedView());
+}
+
+/**
+ * Version markers that affect the canvas badge, upgrade hint and port labels
+ * but not the derived layout geometry. Appended to the graph cache signature so
+ * binding/portOrder/lock changes always repaint even when boxes are unchanged.
+ */
+function markerSignature() {
+  const lock = isLockedView();
+  const parts = ["lock:" + (lock ? lock.instanceId : "0")];
+  for (const binding of state.bindings || []) {
+    if (!binding || !samePath(binding.path || [], state.path)) {
+      continue;
+    }
+    let status = "bound";
+    try {
+      status = resolveBinding(binding, libraryModules()).status;
+    } catch {
+      status = "bound";
+    }
+    const order = Array.isArray(binding.portOrder)
+      ? binding.portOrder.map((p) => p.portId + ":" + (p.name || "")).join(",")
+      : "";
+    parts.push([
+      binding.instanceId, binding.version, binding.definitionDigest, status, order,
+    ].join("|"));
+  }
+  return parts.join(";");
 }
 
 function busyMessage() {
@@ -1297,7 +1378,7 @@ function renderBusy() {
 function renderSolveToggle() {
   const hasDoc = Boolean(state.doc);
   els.solveToggle.checked = hasDoc && state.doc.solve === true;
-  els.solveToggle.disabled = !hasDoc || documentBusy();
+  els.solveToggle.disabled = !hasDoc || editBlocked();
   els.solveToggle.title = hasDoc
     ? "打开后，声明与推导的差交给 z3 当方程解"
     : "模型尚未加载";
@@ -1306,7 +1387,7 @@ function renderSolveToggle() {
 function renderVariableControls() {
   const selected = selectedVariable();
   const editable = selected !== null && isLocalVariable(selected.name);
-  const busy = documentBusy();
+  const busy = editBlocked();
   els.varApply.disabled = state.varSaving || busy || !editable;
   els.addVar.disabled = !state.doc || busy;
   els.newVarName.disabled = !state.doc || busy;
@@ -1482,7 +1563,7 @@ function onGlobalKeydown(event) {
  * both surface a located error instead of a bad PUT.
  */
 function deleteSelected() {
-  if (state.wireDrag || documentBusy()) {
+  if (state.wireDrag || editBlocked()) {
     return;
   }
   if (selectedNode() !== null) {
@@ -1696,7 +1777,7 @@ function renderModuleControls() {
   const hasDoc = Boolean(state.doc);
   const selected = selectedNode();
   const noOps = state.ops.length === 0;
-  const busy = documentBusy();
+  const busy = editBlocked();
   els.opPicker.disabled = noOps;
   els.nodeOp.disabled = noOps;
   els.addNode.disabled = !hasDoc || busy;
@@ -1900,10 +1981,15 @@ function moduleNode(module, node) {
       && state.marqueeNames.includes(module.name)) {
     classes.push("group-selected");
   }
+  const boundBinding = isSubgraph ? bindingAt(state.bindings, state.path, module.name) : null;
+  const boundResolve = boundBinding ? resolveBinding(boundBinding, libraryModules()) : null;
+  const isOutdated = Boolean(boundResolve && boundResolve.status === "outdated");
   const group = svgEl("g", {
     class: classes.join(" "),
     "data-kind": module.kind,
     "data-name": module.name,
+    "data-bound": boundBinding ? "true" : null,
+    "data-instance": boundBinding ? boundBinding.instanceId : null,
   });
   const title = svgEl("title");
   title.textContent = isSubgraph ? `${module.name}（子图，单击选中，双击进入）` : label;
@@ -1940,12 +2026,14 @@ function moduleNode(module, node) {
     ry: radius,
   }));
   if (isSubgraph) {
+    const eyebrowText = boundBinding ? bindingBadge(boundBinding) : "子图";
     group.append(
-      svgText("子图", {
-        class: "node-eyebrow",
+      svgText(eyebrowText, {
+        class: "node-eyebrow" + (boundBinding ? " node-eyebrow-bound" : ""),
         x: centerX,
         y: round(midY - 9),
         "text-anchor": "middle",
+        "data-subgraph-kind": "子图",
       }),
       svgText(module.name, {
         class: "node-name",
@@ -1954,6 +2042,23 @@ function moduleNode(module, node) {
         "text-anchor": "middle",
       }),
     );
+    if (isOutdated && boundResolve && boundResolve.latestVersion) {
+      const hint = svgText("↑ v" + boundResolve.latestVersion, {
+        class: "node-upgrade-hint",
+        x: round(module.x + module.w - 2),
+        y: round(module.y - 7),
+        "text-anchor": "end",
+        "data-upgrade": boundBinding.instanceId || module.name,
+        role: "button",
+        tabindex: "-1",
+      });
+      hint.addEventListener("click", (event) => {
+        event.stopPropagation();
+        selectSubgraph(module.name);
+        openUpgradeDialog(boundBinding);
+      });
+      group.append(hint);
+    }
     for (const hotspot of subgraphPorts(module)) {
       group.append(hotspot);
     }
@@ -2201,6 +2306,8 @@ function subgraphPorts(module) {
 }
 
 function subgraphPort(module, x, y, kind, index, name) {
+  const labels = kind === "inputs" ? module.inputLabels : module.outputLabels;
+  const label = Array.isArray(labels) && labels[index] ? labels[index] : name;
   const circle = svgEl("circle", {
     class: "subgraph-port",
     cx: round(x),
@@ -2211,9 +2318,11 @@ function subgraphPort(module, x, y, kind, index, name) {
     "data-port-index": index,
     "data-port-append": "false",
     "data-port-derived": "true",
+    "data-port-label": label,
+    "aria-label": (kind === "inputs" ? "输入 " : "输出 ") + label,
   });
   const title = svgEl("title");
-  title.textContent = `边界${kind === "inputs" ? "输入" : "输出"} ${name}（只读，双击子图进入）`;
+  title.textContent = `边界${kind === "inputs" ? "输入" : "输出"} ${label}（只读，双击子图进入）`;
   circle.append(title);
   return circle;
 }
@@ -2243,7 +2352,7 @@ function svgPoint(event) {
 
 /** Start dragging a wire from one variable circle toward a port. */
 function startWireDrag(name, center, event) {
-  if (!state.doc || documentBusy()) {
+  if (!state.doc || editBlocked()) {
     return;
   }
   cancelWireDrag();
@@ -2410,7 +2519,7 @@ function renderGroupControls() {
   els.groupCount.textContent = names.length === 0 ? "" : `已选 ${names.length} 个模块`;
   els.groupHint.hidden = !hint;
   els.groupHint.textContent = hint || "";
-  els.groupSelection.disabled = !state.doc || documentBusy() || names.length === 0;
+  els.groupSelection.disabled = !state.doc || editBlocked() || names.length === 0;
 }
 
 /**
@@ -2422,6 +2531,10 @@ function renderGroupControls() {
  */
 async function groupSelection() {
   if (!state.doc || documentBusy()) {
+    return;
+  }
+  // Locked bound-instance view: grouping is an edit; version actions stay available.
+  if (editBlocked()) {
     return;
   }
   const path = [...state.path];
@@ -2483,7 +2596,7 @@ function startMarquee(event) {
   if (event.button !== 0 || event.defaultPrevented) {
     return;
   }
-  if (!state.doc || documentBusy() || state.wireDrag || state.marqueeDrag) {
+  if (!state.doc || editBlocked() || state.wireDrag || state.marqueeDrag) {
     return;
   }
   if (!isBlankCanvasTarget(event.target)) {
@@ -2572,7 +2685,7 @@ function onMarqueeEnd(event) {
   const rect = normalizedRect(drag.start, drag.current);
   let layout;
   try {
-    layout = layoutScope(state.doc, state.path, currentScopeShapes());
+    layout = layoutScope(state.doc, state.path, currentScopeShapes(), boundaryHints(state.bindings, state.path));
   } catch {
     clearMarqueeSelection();
     return;
@@ -3049,7 +3162,7 @@ function fieldMutationBlocked(selected) {
  * local draft (R6/R7): it stays out of PUT payloads and appears immediately.
  */
 async function createNode() {
-  if (!state.doc || documentBusy()) {
+  if (!state.doc || editBlocked()) {
     return;
   }
   const flushed = await flushFieldEdits();
@@ -3099,7 +3212,7 @@ async function addSubgraphFromForm(event) {
   if (event) {
     event.preventDefault();
   }
-  if (!state.doc || documentBusy()) {
+  if (!state.doc || editBlocked()) {
     return;
   }
   const path = [...state.path];
@@ -3151,7 +3264,7 @@ async function addSubgraphFromForm(event) {
  */
 async function deleteSelectedModule() {
   const initial = selectedNode();
-  if (!initial || !state.doc || documentBusy()) {
+  if (!initial || !state.doc || editBlocked()) {
     return;
   }
   const flushed = await flushFieldEdits();
@@ -3237,7 +3350,7 @@ function restoreAfterFailedDelete(previous, selected, deleteVersion) {
  */
 async function deleteSelectedVariable() {
   const initial = selectedVariable();
-  if (!initial || !state.doc || documentBusy()) {
+  if (!initial || !state.doc || editBlocked()) {
     return;
   }
   if (!isLocalVariable(initial.name)) {
@@ -3307,7 +3420,7 @@ function restoreAfterFailedVariableDelete(previous, selected, deleteVersion) {
  */
 async function applyVariableEdit(event) {
   event.preventDefault();
-  if (documentBusy()) {
+  if (editBlocked()) {
     return;
   }
   const selected = selectedVariable();
@@ -3361,7 +3474,7 @@ async function applyVariableEdit(event) {
  * state, and the PUT body is built at send time.
  */
 async function wireVariable(variableName, target) {
-  if (!state.doc || documentBusy()) {
+  if (!state.doc || editBlocked()) {
     renderBusy();
     return;
   }
@@ -3418,7 +3531,7 @@ function restoreAfterFailedWire(previous, failedVersion, errors) {
  * rejects the shorter port list (for example an op that requires two inputs).
  */
 async function removePortAt(target) {
-  if (!state.doc || documentBusy()) {
+  if (!state.doc || editBlocked()) {
     renderBusy();
     return;
   }
@@ -3512,7 +3625,7 @@ async function addVariableFromForm(event) {
   if (event) {
     event.preventDefault();
   }
-  if (!state.doc || documentBusy()) {
+  if (!state.doc || editBlocked()) {
     return;
   }
   const name = els.newVarName.value.trim();
@@ -3540,7 +3653,7 @@ async function renameSelectedVariable(event) {
   if (event) {
     event.preventDefault();
   }
-  if (!state.doc || documentBusy()) {
+  if (!state.doc || editBlocked()) {
     return;
   }
   const selected = selectedVariable();
@@ -3941,28 +4054,80 @@ function setPublishBusy(busy) {
   }
 }
 
+function movePublishRow(index, delta) {
+  const ctx = publishUI.ctx;
+  if (!ctx || !Array.isArray(ctx.rows)) {
+    return;
+  }
+  const rows = ctx.rows;
+  const row = rows[index];
+  if (!row) {
+    return;
+  }
+  const sameDir = rows.map((r, i) => (r && r.direction === row.direction ? i : -1)).filter((i) => i >= 0);
+  const posInDir = sameDir.indexOf(index);
+  const targetPos = posInDir + delta;
+  if (posInDir < 0 || targetPos < 0 || targetPos >= sameDir.length) {
+    return; // already at the same-direction boundary: no wrap, no move
+  }
+  const swapIndex = sameDir[targetPos];
+  const tmp = rows[index];
+  rows[index] = rows[swapIndex];
+  rows[swapIndex] = tmp;
+  // The request order changed: drop the stale preview token and repaint.
+  markPublishDirty();
+  renderPublishRows(rows);
+}
+
 function renderPublishRows(rows) {
   const container = els.publishRows;
   container.replaceChildren();
-  for (const row of rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  list.forEach((row, index) => {
     const el = document.createElement("div");
-    el.className = "subgraph-row";
+    el.className = "subgraph-row subgraph-port-row";
+    el.setAttribute("data-direction", row.direction === "output" ? "output" : "input");
+    el.setAttribute("data-key", row.key);
+
+    const sameDir = list
+      .map((r, i) => (r && r.direction === row.direction ? i : -1))
+      .filter((i) => i >= 0);
+    const isFirst = index === sameDir[0];
+    const isLast = index === sameDir[sameDir.length - 1];
+    const dirLabel = row.direction === "output" ? "输出" : "输入";
 
     const head = document.createElement("div");
     head.className = "row-head";
+
+    const upBtn = document.createElement("button");
+    upBtn.type = "button";
+    upBtn.className = "row-order row-up";
+    upBtn.textContent = "↑";
+    upBtn.setAttribute("aria-label", dirLabel + " " + row.key + " 上移");
+    upBtn.disabled = isFirst || publishUI.busy;
+    upBtn.addEventListener("click", () => movePublishRow(index, -1));
+
+    const downBtn = document.createElement("button");
+    downBtn.type = "button";
+    downBtn.className = "row-order row-down";
+    downBtn.textContent = "↓";
+    downBtn.setAttribute("aria-label", dirLabel + " " + row.key + " 下移");
+    downBtn.disabled = isLast || publishUI.busy;
+    downBtn.addEventListener("click", () => movePublishRow(index, 1));
+
     const dir = document.createElement("span");
     dir.className = "row-dir";
-    dir.textContent = row.direction === "output" ? "输出" : "输入";
+    dir.textContent = dirLabel;
     const title = document.createElement("span");
     title.className = "row-title";
     title.textContent = row.key;
-    head.append(dir, title);
+    head.append(upBtn, downBtn, dir, title);
     el.append(head);
 
     const nameInput = document.createElement("input");
     nameInput.className = "row-control";
     nameInput.value = row.name;
-    nameInput.setAttribute("aria-label", (row.direction === "output" ? "输出 " : "输入 ") + row.key + " 显示名");
+    nameInput.setAttribute("aria-label", dirLabel + " " + row.key + " 显示名");
     nameInput.addEventListener("input", () => {
       row.name = nameInput.value;
       markPublishDirty();
@@ -3985,7 +4150,7 @@ function renderPublishRows(rows) {
     }
 
     container.append(el);
-  }
+  });
 }
 
 function renderPublishDiff(preview) {
@@ -4063,6 +4228,16 @@ async function requestPublishPreview() {
       row.inherit = old.inherit;
     }
   }
+  // Keep the user's chosen display order (and inherited ports) after preview:
+  // server candidate order must not snap the rows back to the initial order.
+  if (Array.isArray(previousRows) && previousRows.length) {
+    const order = new Map(previousRows.map((r, i) => [r.key, i]));
+    rows.sort((left, right) => {
+      const il = order.has(left.key) ? order.get(left.key) : Number.MAX_SAFE_INTEGER;
+      const ir = order.has(right.key) ? order.get(right.key) : Number.MAX_SAFE_INTEGER;
+      return il - ir;
+    });
+  }
   ctx.rows = rows;
   ctx.body = body;
   ctx.token = preview.token || null;
@@ -4084,7 +4259,7 @@ function openPublishDialog() {
     return;
   }
   const selected = selectedSubgraph();
-  if (!selected || !state.doc || documentBusy() || state.drafts.size > 0) {
+  if (!selected || !state.doc || editBlocked() || state.drafts.size > 0) {
     return;
   }
   if (isSubgraphLocked(state.bindings, selected.path, selected.name)) {
@@ -4207,6 +4382,7 @@ function renderInsertRows(rows, visible) {
   for (const row of rows) {
     const el = document.createElement("div");
     el.className = "subgraph-row";
+    el.setAttribute("data-port", row.name || row.portId);
 
     const head = document.createElement("div");
     head.className = "row-head";
@@ -4333,7 +4509,7 @@ function openInsertDialog() {
   const modules = libraryModules();
   const moduleId = els.libraryModule.value;
   const mod = modules.find((m) => m.moduleId === moduleId);
-  if (!mod || !state.doc || documentBusy() || state.drafts.size > 0) {
+  if (!mod || !state.doc || editBlocked() || state.drafts.size > 0) {
     return;
   }
   if (enclosingBinding(state.bindings, state.path)) {
@@ -4455,6 +4631,495 @@ async function submitInsert(event) {
 }
 
 // --- startup --------------------------------------------------------------
+
+// --- version panel, locked actions, upgrade dialog, outer variable (Task 6) ---
+
+const upgradeUI = { busy: false, ctx: null };
+let upgradePreviewTimer = null;
+
+function currentVersionBinding() {
+  const lock = isLockedView();
+  const selected = selectedSubgraph();
+  return lock || (selected ? bindingAt(state.bindings, selected.path, selected.name) : null);
+}
+
+function renderVersionPanel() {
+  if (!els.versionPanel) return;
+  const binding = currentVersionBinding();
+  if (!binding) {
+    els.versionPanel.hidden = true;
+    return;
+  }
+  els.versionPanel.hidden = false;
+  const resolved = resolveBinding(binding, libraryModules());
+  const lockedMode = Boolean(isLockedView());
+  const busy = documentBusy();
+  els.versionName.textContent = bindingBadge(binding);
+  if (resolved.status === "outdated" && resolved.latestVersion) {
+    els.versionStatus.textContent = "可升级到 v" + resolved.latestVersion;
+  } else if (resolved.status === "source-missing") {
+    els.versionStatus.textContent = "来源缺失";
+  } else {
+    els.versionStatus.textContent = "已是最新";
+  }
+  const category = resolved.category ? "（" + resolved.category + "）" : "";
+  els.versionSource.textContent = "来源：" + resolved.displayName + category + " · 钉住 v" + binding.version;
+  const ports = binding.ports || {};
+  const order = Array.isArray(binding.portOrder) ? binding.portOrder : [];
+  const lines = order.map((p) => {
+    const variable = ports[p.portId];
+    return (p.name || p.portId) + " ← " + (typeof variable === "string" ? variable : "?");
+  });
+  if (lines.length) {
+    els.versionBoundary.hidden = false;
+    els.versionBoundary.textContent = lines.join("　");
+  } else {
+    els.versionBoundary.hidden = true;
+    els.versionBoundary.textContent = "";
+  }
+  const deps = resolved.dependencies || [];
+  if (deps.length) {
+    els.versionDeps.hidden = false;
+    els.versionDeps.textContent = "依赖：" + deps.map((d) => d.moduleId + " v" + d.version).join("，");
+  } else {
+    els.versionDeps.hidden = true;
+    els.versionDeps.textContent = "";
+  }
+  // Copy/detach exist only in the locked read-only view; upgrade only when outdated.
+  // They are NOT disabled by the lock itself: they are the sanctioned locked-view
+  // actions and stay clickable, gated only by the global busy state.
+  els.versionCopy.hidden = !lockedMode;
+  els.versionDetach.hidden = !lockedMode;
+  els.versionCopy.disabled = busy;
+  els.versionDetach.disabled = busy;
+  const outdated = resolved.status === "outdated";
+  els.versionUpgrade.hidden = !outdated;
+  els.versionUpgrade.disabled = !outdated || busy;
+}
+
+async function editCopy() {
+  const binding = currentVersionBinding();
+  if (!binding || documentBusy()) return;
+  const body = { path: binding.path || [], name: binding.name, instanceId: binding.instanceId, version: binding.version };
+  let payload = null;
+  let failure = null;
+  try {
+    payload = await postAction("/api/subgraphs/edit-copy", body, "copy");
+  } catch (error) {
+    failure = [issue("", "创建副本失败: " + messageOf(error))];
+  }
+  if (failure) { renderErrors(failure); return; }
+  if (!payload || payload.ok !== true) {
+    renderErrors(payloadErrors(payload, "创建副本失败"));
+    return;
+  }
+  const copy = payload.copy || {};
+  adoptApplied(payload);
+  if (copy.origin) {
+    state.originHints.set(originKey(copy.path || [], copy.name), {
+      moduleId: copy.origin.moduleId,
+      moduleName: binding.moduleName,
+      version: copy.origin.version,
+      definitionDigest: copy.origin.definitionDigest,
+    });
+  }
+  state.selected = null;
+  if (copy.name) {
+    state.path = [...(copy.path || []), copy.name];
+    state.selected = null;
+  }
+  renderErrors([]);
+  render();
+}
+
+async function detachBinding() {
+  const binding = currentVersionBinding();
+  if (!binding || documentBusy()) return;
+  const body = { path: binding.path || [], name: binding.name, instanceId: binding.instanceId, version: binding.version };
+  let payload = null;
+  let failure = null;
+  try {
+    payload = await postAction("/api/subgraphs/detach", body, "detach");
+  } catch (error) {
+    failure = [issue("", "解除关联失败: " + messageOf(error))];
+  }
+  if (failure) { renderErrors(failure); return; }
+  if (!payload || payload.ok !== true) {
+    renderErrors(payloadErrors(payload, "解除关联失败"));
+    return;
+  }
+  adoptApplied(payload);
+  // Stay on the current path: the node is now an ordinary, editable subgraph.
+  renderErrors([]);
+  render();
+}
+
+function upgradeDialogOpen() {
+  return Boolean(els.upgradeDialog && els.upgradeDialog.open);
+}
+
+function clearUpgradeErrors() { els.upgradeErrors.replaceChildren(); }
+function showUpgradeErrors(errors) { showDialogErrors(els.upgradeErrors, errors); }
+
+function setUpgradeBusy(busy) {
+  upgradeUI.busy = busy;
+  for (const el of [els.upgradePreview, els.upgradeCancel, els.upgradeClose]) {
+    if (el) el.disabled = busy;
+  }
+  for (const control of els.upgradeRows.querySelectorAll("input,select,button")) {
+    control.disabled = busy;
+  }
+  if (busy) els.upgradeSubmit.disabled = true;
+  else syncUpgradeSubmit();
+}
+
+function markUpgradeDirty() {
+  const ctx = upgradeUI.ctx;
+  if (!ctx) return;
+  ctx.dirty = true;
+  ctx.token = null;
+  syncUpgradeSubmit();
+}
+
+function syncUpgradeSubmit() {
+  const ctx = upgradeUI.ctx;
+  const can = !upgradeUI.busy && Boolean(ctx && ctx.token && ctx.canApply === true && !ctx.dirty);
+  els.upgradeSubmit.disabled = !can;
+}
+
+function scheduleUpgradePreview() {
+  if (upgradePreviewTimer !== null) clearTimeout(upgradePreviewTimer);
+  upgradePreviewTimer = setTimeout(() => {
+    upgradePreviewTimer = null;
+    requestUpgradePreview();
+  }, 350);
+}
+
+function closeUpgradeDialog(force) {
+  if (!upgradeDialogOpen()) return;
+  if (!force && upgradeUI.busy) return;
+  if (upgradePreviewTimer !== null) {
+    clearTimeout(upgradePreviewTimer);
+    upgradePreviewTimer = null;
+  }
+  els.upgradeDialog.close();
+}
+
+function openUpgradeDialog(binding) {
+  if (upgradeDialogOpen() || publishDialogOpen() || insertDialogOpen()) return;
+  const b = binding || currentVersionBinding();
+  if (!b) return;
+  upgradeUI.ctx = {
+    binding: b, path: [...(b.path || [])], name: b.name,
+    token: null, canApply: false, dirty: false, seq: 0,
+    ports: [], bindings: {}, body: null,
+  };
+  clearUpgradeErrors();
+  els.upgradeDiff.hidden = true;
+  els.upgradeDiff.textContent = "";
+  els.upgradeImpacts.hidden = true;
+  els.upgradeImpacts.textContent = "";
+  els.upgradeRows.replaceChildren();
+  els.upgradeSubmit.disabled = true;
+  els.upgradeDialog.showModal();
+  requestUpgradePreview();
+}
+
+function collectOpPaths(snapshot) {
+  const leaves = [];
+  const seen = new Set();
+  const walk = (value, path) => {
+    if (!value || typeof value !== "object") return;
+    if (typeof value.op === "string" && Array.isArray(value.inputs)) {
+      const key = path + "|" + value.op + "|" + value.inputs.join(",") + "|" + (value.outputs || []).join(",");
+      if (!seen.has(key)) {
+        seen.add(key);
+        leaves.push({ path: path || "(root)", op: value.op, inputs: [...value.inputs], outputs: [...(value.outputs || [])] });
+      }
+      return;
+    }
+    if (Array.isArray(value)) { value.forEach((v) => walk(v, path)); return; }
+    for (const [k, v] of Object.entries(value)) {
+      if (k === "snapshot" || k === "interface" || k === "dependencies" || k === "ops" || k === "portOrder" || k === "ports") continue;
+      const nextPath = (k === "modules" || k === "body" || k === "variables") ? path : (path ? path + "." + k : k);
+      walk(v, nextPath);
+    }
+  };
+  walk(snapshot, "");
+  return leaves;
+}
+
+function structureDiff(oldSnap, newSnap) {
+  const oldLeaves = collectOpPaths(oldSnap);
+  const newLeaves = collectOpPaths(newSnap);
+  const oldMap = new Map(oldLeaves.map((l) => [l.path, l]));
+  const newMap = new Map(newLeaves.map((l) => [l.path, l]));
+  const added = [];
+  const removed = [];
+  const changed = [];
+  for (const [p, l] of newMap) {
+    if (!oldMap.has(p)) {
+      added.push(p + "（" + l.op + "）");
+    } else {
+      const o = oldMap.get(p);
+      if (o.op !== l.op || o.inputs.join(",") !== l.inputs.join(",") || o.outputs.join(",") !== l.outputs.join(",")) {
+        changed.push(p + "：" + o.inputs.join("/") + " → " + l.inputs.join("/"));
+      }
+    }
+  }
+  for (const [p, l] of oldMap) {
+    if (!newMap.has(p)) removed.push(p + "（" + l.op + "）");
+  }
+  return { added, removed, changed };
+}
+
+function portDisplayName(p) { return p.name || p.oldName || p.portId || "端口"; }
+
+function renderUpgradeDiff(preview, binding) {
+  const diff = preview.diff || {};
+  const parts = [];
+  const added = diff.added || [];
+  const removed = diff.removed || [];
+  const renamed = diff.renamed || [];
+  const reordered = diff.reordered || [];
+  if (added.length) parts.push("新增端口：" + added.map(portDisplayName).join("、"));
+  if (removed.length) parts.push("移除端口：" + removed.map(portDisplayName).join("、"));
+  if (renamed.length) {
+    parts.push("改名：" + renamed.map((r) => (r.oldName || r.oldPortId || "?") + " → " + (r.name || r.newName || "?")).join("、"));
+  }
+  if (reordered.length) parts.push("显示次序调整：" + reordered.length + " 个端口");
+  let struct = null;
+  try {
+    const resolved = resolveBinding(binding, libraryModules());
+    if (resolved.pinned && resolved.latest) {
+      struct = structureDiff(resolved.pinned.snapshot, resolved.latest.snapshot);
+    }
+  } catch { struct = null; }
+  if (struct) {
+    if (struct.added.length) parts.push("内部新增节点：" + struct.added.join("；"));
+    if (struct.removed.length) parts.push("内部删除节点：" + struct.removed.join("；"));
+    if (struct.changed.length) parts.push("内部结构修改：" + struct.changed.join("；"));
+  }
+  if (!parts.length) parts.push("接口与内部结构无实质变化（可能仅显示名、次序或版本元数据）。");
+  els.upgradeDiff.hidden = false;
+  els.upgradeDiff.textContent = parts.join("\n");
+
+  const impacts = [];
+  const outputImpacts = preview.outputImpacts || [];
+  if (outputImpacts.length) {
+    impacts.push("读者影响：" + outputImpacts.map((x) => (x && (x.message || x.path)) || String(x)).join("；"));
+  }
+  const ports = preview.ports || [];
+  const kept = ports.filter((p) => p.keptBinding || p.status === "kept");
+  const need = ports.filter((p) => p.needsBinding || p.status === "new" || p.status === "removed" || p.status === "changed");
+  if (kept.length) {
+    impacts.push("保持/重连端口：" + kept.map((p) => portDisplayName(p) + "→" + (p.keptBinding || (p.binding && p.binding.name) || "")).join("、"));
+  }
+  if (need.length) {
+    impacts.push("需处理端口：" + need.map((p) => portDisplayName(p) + "（" + (p.status || "待绑定") + "）").join("、"));
+  }
+  els.upgradeImpacts.hidden = impacts.length === 0;
+  els.upgradeImpacts.textContent = impacts.join("\n");
+}
+
+function renderUpgradeRows(preview, names) {
+  const container = els.upgradeRows;
+  container.replaceChildren();
+  const ports = Array.isArray(preview.ports) ? preview.ports : [];
+  const visible = Array.isArray(names) ? names : [];
+  for (const p of ports) {
+    const row = document.createElement("div");
+    row.className = "subgraph-row upgrade-port-row";
+    row.setAttribute("data-port", p.name || p.portId);
+    const head = document.createElement("div");
+    head.className = "row-head";
+    const dir = document.createElement("span");
+    dir.className = "row-dir";
+    dir.textContent = p.direction === "output" ? "输出" : "输入";
+    const title = document.createElement("span");
+    title.className = "row-title";
+    title.textContent = portDisplayName(p) + (p.status ? "（" + p.status + "）" : "");
+    head.append(dir, title);
+    row.append(head);
+
+    const keptVar = p.keptBinding || (p.binding && p.binding.name) || "";
+    if (p.direction === "input") {
+      if (p.keptBinding && !p.needsBinding) {
+        const span = document.createElement("span");
+        span.className = "row-kept";
+        span.textContent = "保留绑定：" + keptVar;
+        row.append(span);
+      } else {
+        const sel = document.createElement("select");
+        sel.className = "row-control";
+        sel.add(new Option("未绑定（请选择变量）", ""));
+        for (const n of visible) sel.add(new Option(n, n));
+        sel.value = (p.binding && p.binding.name) || "";
+        sel.addEventListener("change", () => {
+          const ctx = upgradeUI.ctx;
+          if (!ctx) return;
+          if (sel.value) ctx.bindings[p.portId] = { name: sel.value };
+          else delete ctx.bindings[p.portId];
+          markUpgradeDirty();
+          scheduleUpgradePreview();
+        });
+        row.append(sel);
+      }
+    } else if (p.status === "removed" || p.needsBinding) {
+      const inp = document.createElement("input");
+      inp.className = "row-control";
+      inp.value = (p.binding && p.binding.name) || "";
+      inp.placeholder = "新输出变量名或已有变量";
+      inp.addEventListener("input", () => {
+        const ctx = upgradeUI.ctx;
+        if (!ctx) return;
+        const v = inp.value.trim();
+        if (v) ctx.bindings[p.portId] = { name: v, create: true };
+        else delete ctx.bindings[p.portId];
+        markUpgradeDirty();
+        scheduleUpgradePreview();
+      });
+      row.append(inp);
+    } else {
+      const span = document.createElement("span");
+      span.className = "row-kept";
+      span.textContent = "保留输出：" + (keptVar || portDisplayName(p));
+      row.append(span);
+    }
+    container.append(row);
+  }
+}
+
+async function requestUpgradePreview() {
+  const ctx = upgradeUI.ctx;
+  if (!ctx || !upgradeDialogOpen() || upgradeUI.busy) return;
+  const seq = ++ctx.seq;
+  setUpgradeBusy(true);
+  clearUpgradeErrors();
+  const body = { path: ctx.path, name: ctx.name, bindings: ctx.bindings || {} };
+  let payload = null;
+  let failure = null;
+  try {
+    payload = await postAction("/api/subgraphs/upgrade/preview", body, "upgrade");
+  } catch (error) {
+    failure = [issue("", "无法预览升级: " + messageOf(error))];
+  }
+  setUpgradeBusy(false);
+  if (seq !== ctx.seq || !upgradeDialogOpen()) return;
+  if (failure) {
+    showUpgradeErrors(failure);
+    ctx.token = null; ctx.canApply = false; syncUpgradeSubmit();
+    return;
+  }
+  if (!payload || payload.ok !== true) {
+    showUpgradeErrors(payloadErrors(payload, "无法预览升级"));
+    ctx.token = null; ctx.canApply = false; syncUpgradeSubmit();
+    return;
+  }
+  const preview = payload.preview || {};
+  ctx.body = body;
+  ctx.token = preview.token || null;
+  ctx.canApply = preview.canApply === true;
+  ctx.dirty = false;
+  ctx.ports = Array.isArray(preview.ports) ? preview.ports : [];
+  const visible = state.doc ? visibleVariables(state.doc, ctx.path) : {};
+  const names = Object.keys(visible || {}).sort();
+  renderUpgradeDiff(preview, ctx.binding);
+  renderUpgradeRows(preview, names);
+  const errs = Array.isArray(preview.errors) ? preview.errors : [];
+  if (preview.canApply === false || errs.length) {
+    showUpgradeErrors(errs.length ? errs : [issue("", "当前绑定无法升级")]);
+  } else {
+    clearUpgradeErrors();
+  }
+  syncUpgradeSubmit();
+}
+
+async function submitUpgrade() {
+  const ctx = upgradeUI.ctx;
+  if (!ctx || upgradeUI.busy || !ctx.token || ctx.dirty || ctx.canApply !== true) return;
+  upgradeUI.busy = true;
+  setUpgradeBusy(true);
+  clearUpgradeErrors();
+  const base = ctx.body || { path: ctx.path, name: ctx.name, bindings: ctx.bindings || {} };
+  const body = Object.assign({}, base, { expected: ctx.token });
+  let payload = null;
+  let failure = null;
+  try {
+    payload = await postAction("/api/subgraphs/upgrade", body, "upgrade");
+  } catch (error) {
+    failure = [issue("", "升级失败: " + messageOf(error))];
+  }
+  upgradeUI.busy = false;
+  setUpgradeBusy(false);
+  if (failure) { showUpgradeErrors(failure); return; }
+  if (!payload || payload.ok !== true) {
+    showUpgradeErrors(payloadErrors(payload, "升级失败"));
+    ctx.token = null;
+    ctx.dirty = true;
+    syncUpgradeSubmit();
+    return;
+  }
+  adoptApplied(payload);
+  closeUpgradeDialog(true);
+  renderErrors([]);
+  render();
+}
+
+function renderOuterVariableSelect() {
+  if (!els.outerVariableWrap) return;
+  const locked = isLockedView();
+  const inNested = Boolean(state.doc) && state.path.length > 0 && !locked;
+  if (!inNested) {
+    els.outerVariableWrap.hidden = true;
+    return;
+  }
+  let outerNames = [];
+  try {
+    const scope = getScope(state.doc, state.path);
+    const own = new Set(Object.keys((scope && scope.variables) || {}));
+    const visible = visibleVariables(state.doc, state.path);
+    outerNames = Object.keys(visible || {}).filter((n) => !own.has(n)).sort();
+  } catch {
+    outerNames = [];
+  }
+  if (!outerNames.length) {
+    els.outerVariableWrap.hidden = true;
+    return;
+  }
+  els.outerVariableWrap.hidden = false;
+  const previous = els.outerVariable.value;
+  els.outerVariable.replaceChildren(new Option("选择外层变量…", ""));
+  for (const n of outerNames) els.outerVariable.add(new Option(n, n));
+  els.outerVariable.value = outerNames.includes(previous) ? previous : "";
+  els.outerVariable.disabled = documentBusy();
+  if (els.outerVariableHint) {
+    els.outerVariableHint.hidden = true;
+    els.outerVariableHint.textContent = "";
+  }
+}
+
+function onOuterVariableChange() {
+  const name = els.outerVariable.value;
+  if (!name) return;
+  selectVariable(name);
+  if (els.outerVariableHint) {
+    els.outerVariableHint.hidden = false;
+    els.outerVariableHint.textContent = "已选择外层变量 " + name + "，点击子图内目标端口完成连线；Esc 取消选择。";
+  }
+  els.outerVariable.value = "";
+}
+
+els.versionCopy.addEventListener("click", editCopy);
+els.versionDetach.addEventListener("click", detachBinding);
+els.versionUpgrade.addEventListener("click", () => openUpgradeDialog(currentVersionBinding()));
+els.upgradePreview.addEventListener("click", requestUpgradePreview);
+els.upgradeSubmit.addEventListener("click", submitUpgrade);
+els.upgradeCancel.addEventListener("click", () => closeUpgradeDialog());
+els.upgradeClose.addEventListener("click", () => closeUpgradeDialog(true));
+els.upgradeDialog.addEventListener("cancel", (event) => { if (upgradeUI.busy) event.preventDefault(); });
+els.upgradeDialog.addEventListener("close", () => { upgradeUI.ctx = null; setUpgradeBusy(false); });
+els.outerVariable.addEventListener("change", onOuterVariableChange);
 
 els.variableForm.addEventListener("submit", applyVariableEdit);
 els.moduleForm.addEventListener("submit", (event) => event.preventDefault());

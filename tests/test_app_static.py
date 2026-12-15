@@ -489,7 +489,7 @@ class GraphPolishContractTests(StaticTestCase):
             "export function chipLabels",
             "w: chipWidth(name, shapeText)",
             "h: CHIP_H",
-            "export function layoutScope(doc, path, shapes = {})",
+            "export function layoutScope(doc, path, shapes = {}, portHints = {})",
         ):
             self.assertIn(symbol, layout)
         for symbol in (
@@ -1005,6 +1005,168 @@ class Task5RegressionContractTests(StaticTestCase):
         self.assertIn("selected.path", publish_button)
         open_publish = function_body(app, "openPublishDialog")
         self.assertIn("[...path]", open_publish)
+
+
+class VersionedSubgraphTask6ContractTests(StaticTestCase):
+    """Task 6: version hints, locked read-only view, upgrade diff/rebind, copy/detach,
+    publish row reorder, and the outer-variable wiring dropdown."""
+
+    VERSION_IDS = (
+        "version-panel", "version-name", "version-status", "version-source",
+        "version-boundary", "version-deps", "version-upgrade", "version-copy",
+        "version-detach",
+    )
+    UPGRADE_IDS = (
+        "upgrade-dialog", "upgrade-dialog-title", "upgrade-diff", "upgrade-impacts",
+        "upgrade-bindings", "upgrade-rows", "upgrade-preview", "upgrade-submit",
+        "upgrade-cancel", "upgrade-close", "upgrade-errors",
+    )
+
+    def _html(self) -> str:
+        return (self.root / "index.html").read_text(encoding="utf-8")
+
+    def _app(self) -> str:
+        return (self.root / "app.mjs").read_text(encoding="utf-8")
+
+    def _css(self) -> str:
+        return (self.root / "style.css").read_text(encoding="utf-8")
+
+    def test_version_panel_upgrade_dialog_and_outer_variable_ids(self):
+        html = self._html()
+        for element_id in self.VERSION_IDS + self.UPGRADE_IDS + ("outer-variable",):
+            self.assertIn('id="' + element_id + '"', html, element_id)
+        # The global no-port-id rule still holds for every new control.
+        self.assertNotRegex(html, r'id="[^"]*port[^"]*"')
+        panel = re.search(r'<section[^>]*id="version-panel"[^>]*>', html)
+        self.assertIsNotNone(panel, "version-panel must be a section")
+        self.assertIn("hidden", panel.group(0))
+        for element_id in ("version-copy", "version-detach"):
+            tag = re.search(r'<button[^>]*id="' + element_id + r'"[^>]*>', html)
+            self.assertIsNotNone(tag, element_id)
+            self.assertIn("hidden", tag.group(0), element_id + " hidden by default")
+        dialog = re.search(r'<dialog[^>]*id="upgrade-dialog"[^>]*>', html)
+        self.assertIsNotNone(dialog, "upgrade-dialog must be a native modal")
+        self.assertIn("<dialog", dialog.group(0))
+        self.assertIn('aria-labelledby="upgrade-dialog-title"', dialog.group(0))
+        self.assertIn('id="upgrade-dialog-title"', html)
+        # Panel lives in the inspector (not buried after it); dialog with the others.
+        self.assertGreater(html.index('id="version-panel"'), html.index('id="error-list"'))
+        self.assertLess(html.index('id="version-panel"'), html.index('id="library-panel"'))
+        self.assertGreater(html.index('id="upgrade-dialog"'), html.index('id="inspector"'))
+        self.assertLess(html.index('id="upgrade-dialog"'), html.index('src="/app.mjs"'))
+
+    def test_lock_predicate_and_version_render_wiring(self):
+        app = self._app()
+        self.assertIn("function isLockedView", app)
+        self.assertIn("function editBlocked", app)
+        blocked = function_body(app, "editBlocked")
+        self.assertIn("documentBusy()", blocked)
+        self.assertIn("isLockedView()", blocked)
+        for symbol in (
+            "renderVersionPanel", "node-upgrade-hint", "markerSignature",
+            "boundaryHints", "bindingBadge", "data-port-label", "enclosingBinding",
+            "renderOuterVariableSelect",
+        ):
+            self.assertIn(symbol, app, symbol)
+        # The version panel buttons stay on documentBusy only: a locked view must
+        # still allow copy / detach / upgrade (they are the locked-view actions).
+        panel = function_body(app, "renderVersionPanel")
+        self.assertIn("documentBusy()", panel)
+
+    def test_edit_entries_use_the_lock_aware_block_predicate(self):
+        app = self._app()
+        for name in (
+            "deleteSelected", "startWireDrag", "startMarquee", "createNode",
+            "addSubgraphFromForm", "deleteSelectedModule", "deleteSelectedVariable",
+            "applyVariableEdit", "wireVariable", "removePortAt",
+            "addVariableFromForm", "renameSelectedVariable", "renderSolveToggle",
+            "renderVariableControls", "renderModuleControls", "renderGroupControls",
+            "openPublishDialog", "openInsertDialog",
+        ):
+            body = function_body(app, name)
+            self.assertIn("editBlocked", body, name + " must gate edits with editBlocked")
+        # toggleSolve / groupSelection keep their serialized documentBusy guard
+        # (existing contract assertions) and additionally refuse a locked view.
+        for name in ("toggleSolve", "groupSelection"):
+            body = function_body(app, name)
+            self.assertIn("documentBusy", body, name)
+            self.assertIn("editBlocked", body, name)
+        # Escape stays ahead of the busy guard and Ctrl+S / selection are preserved.
+        keys = function_body(app, "onGlobalKeydown")
+        self.assertLess(keys.index('"Escape"'), keys.index("documentBusy()"))
+        self.assertIn("saveModel", keys)
+
+    def test_canvas_badge_upgrade_hint_and_port_labels(self):
+        app = self._app()
+        module = function_body(app, "moduleNode")
+        for fragment in ("node-name", "node-eyebrow", "子图", "bindingBadge", "node-upgrade-hint"):
+            self.assertIn(fragment, module, fragment)
+        # Bound nodes carry the data-bound marker and keep a <title>.
+        self.assertIn("data-bound", module)
+        port = function_body(app, "subgraphPort")
+        self.assertIn("data-port-label", port)
+        self.assertIn("inputLabels", port)
+        # Derived ports stay display-only: no new listener on the port circle.
+        self.assertNotIn("addEventListener", port)
+        redraw = function_body(app, "redrawGraph")
+        self.assertIn("boundaryHints", redraw)
+        self.assertIn("layoutScope", redraw)
+        signature = function_body(app, "currentGraphSignature")
+        self.assertIn("markerSignature", signature)
+
+    def test_copy_detach_upgrade_and_outer_variable_actions(self):
+        app = self._app()
+        for symbol in (
+            "editCopy", "detachBinding", "openUpgradeDialog", "submitUpgrade",
+            "renderUpgradeDiff", "renderOuterVariableSelect",
+        ):
+            self.assertIn("function " + symbol, app, symbol)
+        copy_body = function_body(app, "editCopy")
+        self.assertIn("/api/subgraphs/edit-copy", copy_body)
+        self.assertIn("adoptApplied", copy_body)
+        self.assertIn("originHints", copy_body)
+        detach_body = function_body(app, "detachBinding")
+        self.assertIn("/api/subgraphs/detach", detach_body)
+        self.assertIn("adoptApplied", detach_body)
+        upgrade_body = function_body(app, "submitUpgrade")
+        self.assertIn("/api/subgraphs/upgrade", upgrade_body)
+        self.assertIn("expected", upgrade_body)
+        # Outer-variable dropdown lists visible-but-not-local names and reuses
+        # the existing selectVariable click-to-connect mode (no direct doc edit).
+        outer = function_body(app, "renderOuterVariableSelect")
+        self.assertIn("visibleVariables", outer)
+        self.assertIn("isLockedView", outer)
+        self.assertIn("state.path.length", outer)
+        self.assertIn("selectVariable", app)
+        # Publish rows carry key/direction and compact same-direction reorder controls.
+        rows = function_body(app, "renderPublishRows")
+        self.assertIn("上移", rows)
+        self.assertIn("下移", rows)
+        self.assertIn("data-direction", rows)
+        self.assertIn("data-key", rows)
+        self.assertIn("row-up", rows)
+        self.assertIn("row-down", rows)
+
+    def test_outer_variable_control_is_hidden_by_default_with_help(self):
+        html = self._html()
+        wrap = re.search(r'<div[^>]*id="outer-variable-wrap"[^>]*>', html)
+        self.assertIsNotNone(wrap, "outer-variable-wrap missing")
+        self.assertIn("hidden", wrap.group(0))
+        select = re.search(r'<select[^>]*id="outer-variable"[^>]*>', html)
+        self.assertIsNotNone(select)
+        self.assertIn("disabled", select.group(0))
+        # One short help sentence exists in the panel.
+        self.assertIn("外层变量", html)
+
+    def test_help_and_readme_document_versioned_subgraphs(self):
+        html = self._html()
+        self.assertIn('id="library-help"', html)
+        readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+        for fragment in (
+            "VARI_AI_LIBRARY_DIR", "portOrder", "组合模块", "升级", "副本", "解除关联",
+            "外层变量",
+        ):
+            self.assertIn(fragment, readme, fragment)
 
 
 if __name__ == "__main__":

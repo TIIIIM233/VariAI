@@ -221,7 +221,7 @@ export function chipLabels(name, shapeText, width) {
  * modules and subgraphs declared in this scope are drawn; a variable is drawn
  * when this scope declares it or one of its modules uses it as a port.
  */
-export function layoutScope(doc, path, shapes = {}) {
+export function layoutScope(doc, path, shapes = {}, portHints = {}) {
   const scope = getScope(doc, path);
   const visible = visibleVariables(doc, path);
   // Derive each subgraph's read-only boundary from its subtree before laying
@@ -234,6 +234,7 @@ export function layoutScope(doc, path, shapes = {}) {
     }
   }
   const modules = scopeModules(scope, boundaries);
+  applyPortHints(modules, boundaries, portHints);
   const variableNames = scopeVariables(scope, modules);
 
   // Logical ports: duplicates only count at their first declared position for
@@ -286,6 +287,12 @@ export function layoutScope(doc, path, shapes = {}) {
     if (module.subgraph) {
       entry.inputs = [...module.inputs];
       entry.outputs = [...module.outputs];
+      if (Array.isArray(module.inputLabels)) {
+        entry.inputLabels = [...module.inputLabels];
+      }
+      if (Array.isArray(module.outputLabels)) {
+        entry.outputLabels = [...module.outputLabels];
+      }
     }
     moduleEntries.set(module.name, entry);
   }
@@ -640,6 +647,69 @@ function scopeModules(scope, boundaries) {
         outputs: Array.isArray(node.outputs) ? node.outputs : [],
       };
     });
+}
+
+/**
+ * Apply cached display order/labels for bound subgraph instances.
+ *
+ * A hint is keyed by subgraph name and carries, per direction, the ordered
+ * bound variables with their display labels. It is used only when its variable
+ * set exactly matches the derived read-only boundary for that subgraph, each
+ * variable appears once, and both directions are consistent. Any mismatch
+ * (missing/extra/wrong-direction variable, duplicate, unknown name) ignores the
+ * whole hint for that subgraph: layout falls back to derived boundary order
+ * with no labels, so a stale or tampered cache can never rewire or rename ports.
+ */
+function applyPortHints(modules, boundaries, portHints) {
+  if (!portHints || typeof portHints !== "object") {
+    return;
+  }
+  for (const module of modules) {
+    if (!module || !module.subgraph) {
+      continue;
+    }
+    const hint = portHints[module.name];
+    if (!hint) {
+      continue;
+    }
+    const boundary = boundaries.get(module.name);
+    if (!boundary) {
+      continue;
+    }
+    const resolveSide = (derived, rows) => {
+      const list = Array.isArray(rows) ? rows : [];
+      const variables = list.map((row) => (row && typeof row.variable === "string" ? row.variable : null));
+      if (variables.some((value) => value === null)) {
+        return null;
+      }
+      if (variables.length !== derived.length) {
+        return null;
+      }
+      if (new Set(variables).size !== variables.length) {
+        return null;
+      }
+      const derivedSet = new Set(derived);
+      if (variables.some((value) => !derivedSet.has(value))) {
+        return null;
+      }
+      const labels = list.map((row, index) => {
+        const label = row && typeof row.label === "string" ? row.label : "";
+        return label || variables[index];
+      });
+      return { variables, labels };
+    };
+    const inputs = resolveSide(boundary.inputs, hint.inputs);
+    const outputs = resolveSide(boundary.outputs, hint.outputs);
+    // Both directions must validate; an absent/empty side still matches an
+    // empty derived boundary. Any invalid side drops the entire hint.
+    if (!inputs || !outputs) {
+      continue;
+    }
+    module.inputs = inputs.variables;
+    module.inputLabels = inputs.labels;
+    module.outputs = outputs.variables;
+    module.outputLabels = outputs.labels;
+  }
 }
 
 /** Name of every variable the layout draws, in stable order. */

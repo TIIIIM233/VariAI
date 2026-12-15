@@ -193,3 +193,19 @@ test("test_nested_subgraph_lock_uses_current_scope_path", () => {
   // At root, the bound node itself is locked via its own binding.
   assert.ok(isSubgraphLocked(bindings, [], "outer"));
 });
+
+test("boundaryHints omits portOrder entries that have no bound variable", () => {
+  const bindings = [{
+    instanceId: "i1", path: [], name: "b",
+    ports: { p_x: "x" }, // p_gain / p_y are cached in portOrder but absent from ports
+    portOrder: [
+      { portId: "p_x", direction: "input", name: "x" },
+      { portId: "p_gain", direction: "input", name: "gain" },
+      { portId: "p_y", direction: "output", name: "y" },
+    ],
+  }];
+  const hints = boundaryHints(bindings, []);
+  assert.deepEqual(hints.b.inputs, [{ variable: "x", label: "x" }]);
+  // The unbound output is omitted rather than producing an undefined variable row.
+  assert.deepEqual(hints.b.outputs, []);
+});

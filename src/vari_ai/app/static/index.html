@@ -45,6 +45,30 @@
       <div id="error-list" class="error-list">
         <ul id="errors" class="errors" aria-live="polite"></ul>
       </div>
+      <section id="version-panel" class="inspector-group version-panel" aria-labelledby="version-name" hidden>
+        <h2 class="group-title">
+          <svg class="group-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2 13 4.6v6.8L8 13.8 3 11.4V4.6L8 2.2Z"></path><path d="M3 4.6 8 7l5-2.4M8 7v6.8"></path></svg>
+          <span id="version-name">组合模块</span>
+          <span id="version-status" class="version-status" aria-live="polite"></span>
+        </h2>
+        <div class="panel version-body">
+          <p id="version-source" class="version-line"></p>
+          <p id="version-boundary" class="version-line version-boundary" hidden></p>
+          <p id="version-deps" class="version-line" hidden></p>
+          <div class="form-actions version-actions">
+            <button id="version-upgrade" type="button" hidden>升级</button>
+            <button id="version-copy" type="button" hidden>编辑副本</button>
+            <button id="version-detach" type="button" hidden>解除关联</button>
+          </div>
+        </div>
+      </section>
+      <div id="outer-variable-wrap" class="outer-variable" hidden>
+        <label class="field">
+          <span class="field-label">选择外层变量</span>
+          <select id="outer-variable" disabled></select>
+        </label>
+        <p id="outer-variable-hint" class="field-hint" role="status" aria-live="polite" hidden></p>
+      </div>
       <section class="inspector-group" data-group="variables">
         <h2 class="group-title"><svg class="group-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="4.6"></circle><circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"></circle></svg><span>变量</span><span class="group-count" id="variable-count"></span></h2>
         <form id="variable-create" class="panel">
@@ -298,6 +322,31 @@
             <button id="insert-submit" type="submit" disabled>插入</button>
           </div>
         </form>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="upgrade-dialog" class="op-dialog subgraph-dialog" aria-labelledby="upgrade-dialog-title">
+    <div class="op-dialog-inner">
+      <header class="op-dialog-head">
+        <h2 id="upgrade-dialog-title">升级组合模块</h2>
+        <button id="upgrade-close" type="button" class="op-close" aria-label="关闭对话框">×</button>
+      </header>
+      <div class="op-dialog-body">
+        <p class="op-dialog-lead">预览新版本的内部变化与端口绑定：同 ID 同方向的端口保留绑定，新增或改向的端口需手工绑定，确认后才会升级这一个实例。</p>
+        <div id="upgrade-diff" class="subgraph-diff upgrade-diff" aria-live="polite" hidden></div>
+        <div id="upgrade-impacts" class="subgraph-impacts" aria-live="polite" hidden></div>
+        <div id="upgrade-bindings" class="subgraph-map">
+          <div class="subgraph-map-head">
+            <span class="field-label">端口绑定</span>
+            <button id="upgrade-preview" type="button">重新预览</button>
+          </div>
+          <div id="upgrade-rows" class="subgraph-rows"></div>
+        </div>
+        <ul id="upgrade-errors" class="errors op-errors" role="alert"></ul>
+        <div class="op-actions form-actions">
+          <button id="upgrade-cancel" type="button">取消</button>
+          <button id="upgrade-submit" type="button" disabled>确认升级</button>
+        </div>
       </div>
     </div>
   </dialog>
