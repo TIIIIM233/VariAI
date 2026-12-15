@@ -897,5 +897,89 @@ class PythonOpRegistrationContractTests(StaticTestCase):
         self.assertNotIn("没有上传或执行 Python 的入口", readme)
 
 
+class VersionedSubgraphLibraryContractTests(StaticTestCase):
+    """Task 5: shared library panel, publish/insert dialogs and pure helpers."""
+
+    NEW_IDS = (
+        "library-panel", "library-status", "library-category", "library-module",
+        "library-version", "library-insert", "library-help",
+        "publish-subgraph", "publish-dialog", "publish-dialog-title",
+        "publish-name", "publish-category", "publish-target", "publish-map",
+        "publish-preview", "publish-rows", "publish-diff", "publish-errors",
+        "publish-submit", "publish-cancel", "publish-close",
+        "insert-dialog", "insert-dialog-title", "insert-name", "insert-module",
+        "insert-version", "insert-map", "insert-preview", "insert-rows",
+        "insert-diff", "insert-errors", "insert-submit", "insert-cancel",
+        "insert-close",
+    )
+
+    def _html(self):
+        return (self.root / "index.html").read_text(encoding="utf-8")
+
+    def _app(self):
+        return (self.root / "app.mjs").read_text(encoding="utf-8")
+
+    def _subgraph(self):
+        return (self.root / "subgraph.mjs").read_text(encoding="utf-8")
+
+    def test_library_panel_and_dialog_ids_exist_without_port_in_any_id(self):
+        html = self._html()
+        for element_id in self.NEW_IDS:
+            self.assertIn('id="' + element_id + '"', html, element_id)
+        self.assertNotRegex(html, r'id="[^"]*port[^"]*"')
+        button = re.search(r'<button[^>]*id="publish-subgraph"[^>]*>', html)
+        self.assertIsNotNone(button)
+        self.assertIn("disabled", button.group(0))
+        for dialog_id, title_id in (
+            ("publish-dialog", "publish-dialog-title"),
+            ("insert-dialog", "insert-dialog-title"),
+        ):
+            tag = re.search(r'<dialog[^>]*id="' + dialog_id + r'"[^>]*>', html)
+            self.assertIsNotNone(tag, dialog_id)
+            self.assertIn("<dialog", tag.group(0))
+            self.assertIn('aria-labelledby="' + title_id + '"', tag.group(0))
+            self.assertIn('id="' + title_id + '"', html)
+        self.assertGreater(html.index('id="publish-dialog"'), html.index('id="inspector"'))
+        self.assertLess(html.index('id="publish-dialog"'), html.index('src="/app.mjs"'))
+
+    def test_pure_module_exports_the_full_helper_api(self):
+        subgraph = self._subgraph()
+        for symbol in (
+            "bindingAt", "enclosingBinding", "isSubgraphLocked", "bindingBadge",
+            "nextInstanceName", "categoriesOf", "originKey", "defaultPortRows",
+            "portsRequest", "boundaryHints", "resolveBinding",
+        ):
+            self.assertRegex(subgraph, r"export function " + symbol + r"\b", symbol)
+        self.assertIn('from "./subgraph.mjs"', self._app())
+
+    def test_endpoint_calls_and_post_action_contract(self):
+        app = self._app()
+        for fragment in (
+            '"/api/library"',
+            '"/api/subgraphs/publish/preview"',
+            '"/api/subgraphs/publish"',
+            '"/api/subgraphs/insert/preview"',
+            '"/api/subgraphs/insert"',
+        ):
+            self.assertIn(fragment, app, fragment)
+        action = function_body(app, "postAction")
+        self.assertIn("X-VariAI-Request", action)
+        self.assertIn("Content-Type", action)
+        for fragment in ("state.putChain", "state.putInFlight", "state.putKind"):
+            self.assertIn(fragment, action)
+        for symbol in (
+            "adoptSubgraphs", "adoptApplied", "renderLibrary",
+            "openInsertDialog", "openPublishDialog",
+        ):
+            self.assertIn("function " + symbol, app, symbol)
+        self.assertIn("payload.subgraphs.bindings", function_body(app, "adoptSubgraphs"))
+
+    def test_publish_entry_is_disabled_by_default(self):
+        html = self._html()
+        button = re.search(r'<button[^>]*id="publish-subgraph"[^>]*>', html)
+        self.assertIsNotNone(button)
+        self.assertIn("disabled", button.group(0))
+
+
 if __name__ == "__main__":
     unittest.main()

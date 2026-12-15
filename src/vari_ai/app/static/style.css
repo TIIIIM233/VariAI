@@ -1216,6 +1216,65 @@ select:disabled {
   border-color: var(--accent);
 }
 
+/* Versioned subgraph library panel and publish/insert dialogs (Task 5). */
+.publish-entry {
+  width: 100%;
+  height: 32px;
+  margin-top: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  background: var(--button-bg);
+  border: 1px solid var(--button-border);
+  border-radius: 8px;
+}
+.publish-entry:not(:disabled):hover { color: var(--accent); border-color: var(--accent); }
+.publish-entry:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.publish-entry:disabled {
+  color: var(--faint);
+  background: var(--control-bg);
+  border-color: transparent;
+  cursor: not-allowed;
+}
+.library-controls { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.library-controls .form-actions { margin-top: 2px; }
+#library-insert { width: 100%; }
+#library-help { margin: 0; }
+.insert-meta { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; margin-bottom: 8px; min-width: 0; }
+.insert-module-name { font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.insert-version { font-size: 12px; color: var(--muted); }
+.subgraph-map { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; min-width: 0; }
+.subgraph-map-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.subgraph-map-head .field-label { margin: 0; }
+.subgraph-rows { display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow-y: auto; min-width: 0; }
+.subgraph-row {
+  display: flex; flex-direction: column; gap: 6px; min-width: 0;
+  padding: 7px 9px; background: var(--canvas-bg);
+  border: 1px solid var(--border-soft); border-radius: 8px;
+}
+.subgraph-row .row-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.subgraph-row .row-dir {
+  flex: none; font-size: 10px; font-weight: 700; letter-spacing: 0.05em;
+  color: var(--subgraph-eyebrow); text-transform: uppercase;
+}
+.subgraph-row .row-title {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12px; color: var(--text);
+}
+.subgraph-row .row-control {
+  width: 100%; min-width: 0; height: 30px; padding: 0 8px; font: inherit; font-size: 12px;
+  color: var(--control-fg); background: var(--input-bg);
+  border: 1px solid var(--input-border); border-radius: 7px;
+}
+.subgraph-row .row-control:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.subgraph-diff { font-size: 12px; color: var(--muted); line-height: 1.5; overflow-wrap: anywhere; }
+.subgraph-diff:empty, .subgraph-diff[hidden] { display: none; }
+.subgraph-dialog { width: min(560px, calc(100vw - 32px)); }
+@media (max-width: 840px) {
+  .subgraph-dialog { width: calc(100vw - 24px); }
+  .subgraph-rows { max-height: 40vh; }
+}
+
 .field-bool {
   flex-direction: row;
   align-items: center;

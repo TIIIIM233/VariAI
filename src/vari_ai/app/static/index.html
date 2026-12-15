@@ -134,6 +134,29 @@
             <p id="group-hint" class="field-hint" aria-live="polite" hidden></p>
           </fieldset>
         </form>
+        <button id="publish-subgraph" class="publish-entry" type="button" disabled aria-haspopup="dialog" aria-controls="publish-dialog">保存为组合模块</button>
+      </section>
+      <section id="library-panel" class="inspector-group" aria-labelledby="library-title">
+        <h2 class="group-title"><svg class="group-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="3" width="4" height="4" rx="1"></rect><rect x="9" y="3" width="4" height="4" rx="1"></rect><rect x="3" y="9" width="4" height="4" rx="1"></rect><rect x="9" y="9" width="4" height="4" rx="1"></rect></svg><span id="library-title">组合模块库</span></h2>
+        <p id="library-status" class="op-status" role="status" aria-live="polite" hidden></p>
+        <div class="panel library-controls">
+          <label class="field">
+            <span class="field-label">分类</span>
+            <select id="library-category" disabled><option value="">全部分类</option></select>
+          </label>
+          <label class="field">
+            <span class="field-label">模块</span>
+            <select id="library-module" disabled><option value="">选择模块…</option></select>
+          </label>
+          <label class="field">
+            <span class="field-label">版本</span>
+            <select id="library-version" disabled><option value="">最新版</option></select>
+          </label>
+          <p id="library-help" class="field-hint">还没有组合模块。选中一个子图，点“保存为组合模块”，即可跨模型复用。</p>
+          <div class="form-actions">
+            <button id="library-insert" type="button" disabled aria-haspopup="dialog" aria-controls="insert-dialog">插入到当前作用域</button>
+          </div>
+        </div>
       </section>
     </aside>
   </main>
@@ -199,6 +222,80 @@
           <div class="op-actions form-actions">
             <button id="op-cancel" type="button">取消</button>
             <button id="op-submit" type="submit">注册</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="publish-dialog" class="op-dialog subgraph-dialog" aria-labelledby="publish-dialog-title">
+    <div class="op-dialog-inner">
+      <header class="op-dialog-head">
+        <h2 id="publish-dialog-title">保存为组合模块</h2>
+        <button id="publish-close" type="button" class="op-close" aria-label="关闭对话框">×</button>
+      </header>
+      <div class="op-dialog-body">
+        <p class="op-dialog-lead">把选中的子图发布到本机组合模块库；原图与连线不变，也不会自动转成库实例。</p>
+        <form id="publish-form" class="op-form" novalidate>
+          <div class="form-grid">
+            <label class="field" for="publish-name">
+              <span class="field-label">模块名称</span>
+              <input id="publish-name" type="text" autocomplete="off" spellcheck="false" maxlength="80">
+            </label>
+            <label class="field" for="publish-category">
+              <span class="field-label">分类</span>
+              <input id="publish-category" type="text" autocomplete="off" spellcheck="false" maxlength="40" placeholder="例如 视觉">
+            </label>
+          </div>
+          <label class="field" for="publish-target">
+            <span class="field-label">发布目标</span>
+            <select id="publish-target"></select>
+          </label>
+          <div id="publish-map" class="subgraph-map">
+            <div class="subgraph-map-head">
+              <span class="field-label">端口显示名与旧端口继承</span>
+              <button id="publish-preview" type="button">预览</button>
+            </div>
+            <div id="publish-rows" class="subgraph-rows"></div>
+          </div>
+          <div id="publish-diff" class="subgraph-diff" aria-live="polite" hidden></div>
+          <ul id="publish-errors" class="errors op-errors" role="alert"></ul>
+          <div class="op-actions form-actions">
+            <button id="publish-cancel" type="button">取消</button>
+            <button id="publish-submit" type="submit" disabled>发布</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="insert-dialog" class="op-dialog subgraph-dialog" aria-labelledby="insert-dialog-title">
+    <div class="op-dialog-inner">
+      <header class="op-dialog-head">
+        <h2 id="insert-dialog-title">插入组合模块</h2>
+        <button id="insert-close" type="button" class="op-close" aria-label="关闭对话框">×</button>
+      </header>
+      <div class="op-dialog-body">
+        <p class="op-dialog-lead" id="insert-lead">确认实例名称与端口绑定，预览通过后插入到当前作用域。</p>
+        <form id="insert-form" class="op-form" novalidate>
+          <div class="insert-meta">
+            <span id="insert-module" class="insert-module-name"></span>
+            <span id="insert-version" class="insert-version"></span>
+          </div>
+          <label class="field" for="insert-name">
+            <span class="field-label">实例名称</span>
+            <input id="insert-name" type="text" autocomplete="off" spellcheck="false" maxlength="64">
+          </label>
+          <div id="insert-map" class="subgraph-map">
+            <div class="subgraph-map-head">
+              <span class="field-label">端口绑定</span>
+              <button id="insert-preview" type="button">重新预览</button>
+            </div>
+            <div id="insert-rows" class="subgraph-rows"></div>
+          </div>
+          <div id="insert-diff" class="subgraph-diff" aria-live="polite" hidden></div>
+          <ul id="insert-errors" class="errors op-errors" role="alert"></ul>
+          <div class="op-actions form-actions">
+            <button id="insert-cancel" type="button">取消</button>
+            <button id="insert-submit" type="submit" disabled>插入</button>
           </div>
         </form>
       </div>

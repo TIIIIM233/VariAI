@@ -81,6 +81,9 @@ class ServerShellTests(ServerTestCase):
         status, body, ctype = self.get("/style.css")
         self.assertEqual(status, 200)
         self.assertIn("text/css", ctype)
+        status, body, ctype = self.get("/subgraph.mjs")
+        self.assertEqual(status, 200)
+        self.assertIn("javascript", ctype)
         status, body, ctype = self.get("/missing.mjs")
         self.assertEqual(status, 404)
 

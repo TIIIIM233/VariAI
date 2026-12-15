@@ -81,6 +81,15 @@ import {
   portY,
   variableCenter,
 } from "./routing.mjs";
+import {
+  isSubgraphLocked,
+  enclosingBinding,
+  nextInstanceName,
+  categoriesOf,
+  originKey,
+  defaultPortRows,
+  portsRequest,
+} from "./subgraph.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -159,6 +168,11 @@ const state = {
   marqueePath: [],
   marqueeHint: null,
   marqueeDrag: null,
+  // Versioned shared subgraphs: bindings adopted from model payloads, the
+  // shared library catalog, and per-node publish-origin hints (Task 5).
+  bindings: [],
+  library: { available: false, modules: [], warning: null },
+  originHints: new Map(),
 };
 
 const els = {
@@ -213,6 +227,36 @@ const els = {
   opSubmit: document.getElementById("op-submit"),
   varCount: document.getElementById("variable-count"),
   nodeCount: document.getElementById("node-count"),
+  publishSubgraph: document.getElementById("publish-subgraph"),
+  libraryStatus: document.getElementById("library-status"),
+  libraryCategory: document.getElementById("library-category"),
+  libraryModule: document.getElementById("library-module"),
+  libraryVersion: document.getElementById("library-version"),
+  libraryInsert: document.getElementById("library-insert"),
+  libraryHelp: document.getElementById("library-help"),
+  publishDialog: document.getElementById("publish-dialog"),
+  publishForm: document.getElementById("publish-form"),
+  publishName: document.getElementById("publish-name"),
+  publishCategory: document.getElementById("publish-category"),
+  publishTarget: document.getElementById("publish-target"),
+  publishRows: document.getElementById("publish-rows"),
+  publishPreview: document.getElementById("publish-preview"),
+  publishDiff: document.getElementById("publish-diff"),
+  publishErrors: document.getElementById("publish-errors"),
+  publishSubmit: document.getElementById("publish-submit"),
+  publishCancel: document.getElementById("publish-cancel"),
+  publishClose: document.getElementById("publish-close"),
+  insertDialog: document.getElementById("insert-dialog"),
+  insertForm: document.getElementById("insert-form"),
+  insertModule: document.getElementById("insert-module"),
+  insertVersion: document.getElementById("insert-version"),
+  insertName: document.getElementById("insert-name"),
+  insertRows: document.getElementById("insert-rows"),
+  insertPreview: document.getElementById("insert-preview"),
+  insertErrors: document.getElementById("insert-errors"),
+  insertSubmit: document.getElementById("insert-submit"),
+  insertCancel: document.getElementById("insert-cancel"),
+  insertClose: document.getElementById("insert-close"),
 };
 
 const svg = document.createElementNS(SVG_NS, "svg");
@@ -231,9 +275,10 @@ const graphCache = { signature: null };
  * its failure is reported but never stops the graph from rendering.
  */
 async function load() {
-  const [modelResult, opsResult] = await Promise.allSettled([
+  const [modelResult, opsResult, libraryResult] = await Promise.allSettled([
     fetchJson("/api/model"),
     fetchJson("/api/ops"),
+    fetchJson("/api/library"),
   ]);
   const errors = [];
 
@@ -243,6 +288,16 @@ async function load() {
     if (payload && payload.ok && payload.doc) {
       state.doc = payload.doc;
       adoptShapes(payload);
+      const subWarnings = payload && payload.subgraphs && payload.subgraphs.warnings;
+      if (Array.isArray(subWarnings)) {
+        for (const warning of subWarnings) {
+          if (warning && typeof warning.message === "string") {
+            errors.push(warning);
+          } else {
+            errors.push(issue("", "组合模块绑定索引已忽略"));
+          }
+        }
+      }
     }
   } else {
     errors.push(issue("", `无法加载模型: ${messageOf(modelResult.reason)}`));
@@ -258,6 +313,25 @@ async function load() {
     }
   } else {
     errors.push(issue("", `无法加载算子目录: ${messageOf(opsResult.reason)}`));
+  }
+
+  if (libraryResult.status === "fulfilled") {
+    const libraryPayload = libraryResult.value;
+    if (libraryPayload && libraryPayload.ok === true) {
+      state.library = {
+        available: libraryPayload.available !== false,
+        modules: Array.isArray(libraryPayload.modules) ? libraryPayload.modules : [],
+        warning: libraryPayload.warning || null,
+      };
+    } else {
+      state.library = { available: false, modules: [], warning: { message: "组合模块库不可用" } };
+    }
+  } else {
+    state.library = {
+      available: false,
+      modules: [],
+      warning: { message: "无法加载组合模块库: " + messageOf(libraryResult.reason) },
+    };
   }
 
   if (!state.ops.some((entry) => entry.op === state.pendingOp)) {
@@ -1019,6 +1093,7 @@ function render() {
   renderInspector();
   redrawGraph();
   renderBusy();
+  renderLibrary();
 }
 
 /**
@@ -1167,6 +1242,12 @@ function busyMessage() {
   }
   if (state.putKind === "solve") {
     return "正在切换 solve…";
+  }
+  if (state.putKind === "publish") {
+    return "正在发布组合模块…";
+  }
+  if (state.putKind === "insert") {
+    return "正在插入组合模块…";
   }
   if (state.putKind === "field" || state.editBase !== null) {
     return "正在保存模块参数…";
@@ -1347,8 +1428,8 @@ function onGlobalKeydown(event) {
   if (event.defaultPrevented || state.wireDrag) {
     return;
   }
-  // The native modal owns Escape, Delete and Ctrl+S while it is open.
-  if (opDialogOpen()) {
+  // The native modals own Escape, Delete and Ctrl+S while one is open.
+  if (opDialogOpen() || publishDialogOpen() || insertDialogOpen()) {
     return;
   }
   if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey
@@ -2617,6 +2698,34 @@ function putModel(makeBody, kind) {
 }
 
 /**
+ * Serialised JSON POST for versioned subgraph actions. Shares the mutation
+ * chain and in-flight/kind state with putModel so document mutations never
+ * cross, and always sends the bounded JSON body plus the request header.
+ */
+function postAction(url, body, kind) {
+  const run = state.putChain.then(async () => {
+    state.putInFlight += 1;
+    state.putKind = kind;
+    renderBusy();
+    try {
+      return await fetchJson(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-VariAI-Request": "1" },
+        body: JSON.stringify(body || {}),
+      });
+    } finally {
+      state.putInFlight -= 1;
+      if (state.putInFlight === 0) {
+        state.putKind = null;
+      }
+      renderBusy();
+    }
+  });
+  state.putChain = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+/**
  * Drop any materialised null factory field (R8) so the server applies the
  * class's real factory default instead of validating a null this editor
  * invented. Returns true when anything changed so the caller can retry once.
@@ -3557,10 +3666,30 @@ function scopeTable(value) {
   return table;
 }
 
+/** Adopt versioned-subgraph bindings and index warnings from a model payload. */
+function adoptSubgraphs(payload) {
+  if (!payload || !payload.subgraphs || typeof payload.subgraphs !== "object") {
+    return [];
+  }
+  state.bindings = Array.isArray(payload.subgraphs.bindings) ? payload.subgraphs.bindings : [];
+  return Array.isArray(payload.subgraphs.warnings) ? payload.subgraphs.warnings : [];
+}
+
 /** Adopt both shape views from an accepted reply: root-only and per-scope. */
 function adoptShapes(payload) {
   state.shapes = shapeTable(payload.shapes);
   state.scopeShapes = scopeTable(payload.scope_shapes);
+  adoptSubgraphs(payload);
+}
+
+/** Adopt a model payload returned by an applied insert/upgrade action. */
+function adoptApplied(payload) {
+  adoptShapes(payload);
+  state.doc = withDrafts(payload.doc, state.doc);
+  state.docVersion += 1;
+  markServerChanged();
+  renderErrors([]);
+  render();
 }
 
 /** One drawable edge path from a list of line/cubic segments. */
@@ -3607,6 +3736,721 @@ function svgText(text, attrs) {
 
 function round(value) {
   return Math.round(value * 10) / 10;
+}
+
+// --- versioned subgraph library, publish and insert (Task 5) -------------
+
+const publishUI = { busy: false, ctx: null };
+const insertUI = { busy: false, ctx: null };
+let librarySig = null;
+let insertPreviewTimer = null;
+
+function publishDialogOpen() {
+  return Boolean(els.publishDialog && els.publishDialog.open);
+}
+
+function insertDialogOpen() {
+  return Boolean(els.insertDialog && els.insertDialog.open);
+}
+
+function libraryModules() {
+  const lib = state.library;
+  return lib && lib.available !== false && Array.isArray(lib.modules) ? lib.modules : [];
+}
+
+function showDialogErrors(ul, errors) {
+  ul.replaceChildren();
+  for (const error of errors || []) {
+    const li = document.createElement("li");
+    li.className = "error";
+    const path = error && typeof error.path === "string" ? error.path : "";
+    const message = error && typeof error.message === "string" ? error.message : "操作失败";
+    if (path) {
+      const location = document.createElement("span");
+      location.className = "error-path";
+      location.textContent = path;
+      li.append(location);
+    }
+    const text = document.createElement("span");
+    text.className = "error-message";
+    text.textContent = message;
+    li.append(text);
+    ul.append(li);
+  }
+}
+
+function clearPublishErrors() {
+  els.publishErrors.replaceChildren();
+}
+
+function showPublishErrors(errors) {
+  showDialogErrors(els.publishErrors, errors);
+}
+
+function clearInsertErrors() {
+  els.insertErrors.replaceChildren();
+}
+
+function showInsertErrors(errors) {
+  showDialogErrors(els.insertErrors, errors);
+}
+
+function renderPublishButton() {
+  if (!els.publishSubgraph) {
+    return;
+  }
+  const selected = selectedSubgraph();
+  const available = Boolean(state.library && state.library.available !== false);
+  const busy = documentBusy();
+  const hasDrafts = state.drafts.size > 0;
+  const locked = selected
+    ? isSubgraphLocked(state.bindings, selected.path, selected.name)
+    : null;
+  const canPublish = Boolean(selected && available && !busy && !hasDrafts && !locked);
+  els.publishSubgraph.disabled = !canPublish;
+}
+
+function populateVersionOptions(modules) {
+  const moduleId = els.libraryModule.value;
+  const versionSelect = els.libraryVersion;
+  const mod = modules.find((m) => m.moduleId === moduleId);
+  const versions = mod && Array.isArray(mod.versions) ? mod.versions : [];
+  const previous = versionSelect.value;
+  const ordered = [...versions].sort((a, b) => b.version - a.version);
+  versionSelect.replaceChildren(new Option("最新版", ""));
+  for (const v of ordered) {
+    versionSelect.add(new Option("v" + v.version, String(v.version)));
+  }
+  if ([...versionSelect.options].some((o) => o.value === previous)) {
+    versionSelect.value = previous;
+  } else {
+    versionSelect.value = "";
+  }
+}
+
+function populateModuleOptions(modules) {
+  const category = els.libraryCategory.value;
+  const moduleSelect = els.libraryModule;
+  const previousModule = moduleSelect.value;
+  const filtered = modules.filter((m) => !category || m.category === category);
+  moduleSelect.replaceChildren(new Option("选择模块…", ""));
+  for (const m of filtered) {
+    moduleSelect.add(new Option(m.name, m.moduleId));
+  }
+  if (filtered.some((m) => m.moduleId === previousModule)) {
+    moduleSelect.value = previousModule;
+  } else {
+    moduleSelect.value = "";
+  }
+  populateVersionOptions(modules);
+}
+
+function populateLibraryOptions(modules) {
+  const categories = categoriesOf(modules);
+  const categorySelect = els.libraryCategory;
+  const previousCategory = categorySelect.value;
+  categorySelect.replaceChildren(new Option("全部分类", ""));
+  for (const c of categories) {
+    categorySelect.add(new Option(c, c));
+  }
+  categorySelect.value = categories.includes(previousCategory) ? previousCategory : "";
+  populateModuleOptions(modules);
+}
+
+function renderLibrary() {
+  if (!els.libraryPanel) {
+    return;
+  }
+  const modules = libraryModules();
+  const available = Boolean(state.library && state.library.available !== false);
+
+  if (els.libraryStatus) {
+    const warning = state.library && state.library.warning;
+    if (!available && warning) {
+      els.libraryStatus.hidden = false;
+      els.libraryStatus.textContent = "组合模块库不可用：" + (warning.message || "无法读取图库");
+    } else {
+      els.libraryStatus.hidden = true;
+      els.libraryStatus.textContent = "";
+    }
+  }
+
+  const signature = available
+    ? modules.map((m) => m.moduleId + ":" + (Array.isArray(m.versions) ? m.versions.length : 0)).join("|")
+    : "unavailable";
+  if (signature !== librarySig) {
+    librarySig = signature;
+    populateLibraryOptions(modules);
+  }
+
+  if (els.libraryHelp) {
+    const empty = available && modules.length === 0;
+    els.libraryHelp.hidden = !empty;
+    if (empty) {
+      els.libraryHelp.textContent = "还没有组合模块。选中一个子图，点“保存为组合模块”，即可跨模型复用。";
+    }
+  }
+
+  const busy = documentBusy();
+  const hasModules = available && modules.length > 0;
+  const moduleId = els.libraryModule.value;
+  const mod = modules.find((m) => m.moduleId === moduleId) || null;
+  const versions = mod && Array.isArray(mod.versions) ? mod.versions : [];
+  const hasDrafts = state.drafts.size > 0;
+  const insertLocked = Boolean(enclosingBinding(state.bindings, state.path));
+
+  els.libraryCategory.disabled = !available || busy;
+  els.libraryModule.disabled = !available || busy;
+  els.libraryVersion.disabled = !available || busy || versions.length === 0;
+  els.libraryInsert.disabled = !hasModules || !moduleId || busy || hasDrafts || insertLocked;
+
+  renderPublishButton();
+}
+
+function markPublishDirty() {
+  const ctx = publishUI.ctx;
+  if (!ctx) {
+    return;
+  }
+  ctx.dirty = true;
+  ctx.token = null;
+  els.publishSubmit.disabled = true;
+}
+
+function syncPublishSubmit() {
+  const ctx = publishUI.ctx;
+  const can = !publishUI.busy && Boolean(ctx && ctx.token && ctx.canApply === true && !ctx.dirty);
+  els.publishSubmit.disabled = !can;
+}
+
+function setPublishBusy(busy) {
+  publishUI.busy = busy;
+  for (const el of [els.publishName, els.publishCategory, els.publishTarget, els.publishPreview, els.publishCancel, els.publishClose]) {
+    if (el) {
+      el.disabled = busy;
+    }
+  }
+  for (const control of els.publishRows.querySelectorAll("input,select,button")) {
+    control.disabled = busy;
+  }
+  if (busy) {
+    els.publishSubmit.disabled = true;
+  } else {
+    syncPublishSubmit();
+  }
+}
+
+function renderPublishRows(rows) {
+  const container = els.publishRows;
+  container.replaceChildren();
+  for (const row of rows) {
+    const el = document.createElement("div");
+    el.className = "subgraph-row";
+
+    const head = document.createElement("div");
+    head.className = "row-head";
+    const dir = document.createElement("span");
+    dir.className = "row-dir";
+    dir.textContent = row.direction === "output" ? "输出" : "输入";
+    const title = document.createElement("span");
+    title.className = "row-title";
+    title.textContent = row.key;
+    head.append(dir, title);
+    el.append(head);
+
+    const nameInput = document.createElement("input");
+    nameInput.className = "row-control";
+    nameInput.value = row.name;
+    nameInput.setAttribute("aria-label", (row.direction === "output" ? "输出 " : "输入 ") + row.key + " 显示名");
+    nameInput.addEventListener("input", () => {
+      row.name = nameInput.value;
+      markPublishDirty();
+    });
+    el.append(nameInput);
+
+    if (Array.isArray(row.options) && row.options.length) {
+      const inherit = document.createElement("select");
+      inherit.className = "row-control";
+      inherit.add(new Option("新建端口（不继承）", ""));
+      for (const opt of row.options) {
+        inherit.add(new Option("继承 " + opt.name, opt.portId));
+      }
+      inherit.value = row.inherit || "";
+      inherit.addEventListener("change", () => {
+        row.inherit = inherit.value;
+        markPublishDirty();
+      });
+      el.append(inherit);
+    }
+
+    container.append(el);
+  }
+}
+
+function renderPublishDiff(preview) {
+  const el = els.publishDiff;
+  const parts = [];
+  if (preview.duplicate) {
+    parts.push("内容与已有版本 v" + (preview.existingVersion != null ? preview.existingVersion : "") + " 相同，将幂等返回该版本，不新增版本。");
+  } else if (preview.nextVersion) {
+    const tail = preview.existingVersion ? "（当前最新 v" + preview.existingVersion + "）" : "（首个版本）";
+    parts.push("将发布为 v" + preview.nextVersion + tail + "。");
+  }
+  el.textContent = parts.join(" ");
+  el.hidden = parts.length === 0;
+}
+
+function publishRequestBody() {
+  const ctx = publishUI.ctx;
+  const targetId = els.publishTarget.value;
+  const body = {
+    path: ctx.path,
+    name: ctx.name,
+    moduleName: els.publishName.value.trim(),
+    category: els.publishCategory.value.trim(),
+    target: { moduleId: targetId || null },
+  };
+  if (ctx.rows.length > 0) {
+    const request = portsRequest(ctx.rows);
+    body.ports = request.ports;
+    body.portMap = request.portMap;
+  }
+  return body;
+}
+
+async function requestPublishPreview() {
+  const ctx = publishUI.ctx;
+  if (!ctx || !publishDialogOpen() || publishUI.busy) {
+    return;
+  }
+  const seq = ++ctx.seq;
+  setPublishBusy(true);
+  clearPublishErrors();
+  const body = publishRequestBody();
+  let payload = null;
+  let failure = null;
+  try {
+    payload = await postAction("/api/subgraphs/publish/preview", body, "publish");
+  } catch (error) {
+    failure = [issue("", "无法预览发布: " + messageOf(error))];
+  }
+  setPublishBusy(false);
+  if (seq !== ctx.seq || !publishDialogOpen()) {
+    return;
+  }
+  if (failure) {
+    showPublishErrors(failure);
+    ctx.token = null;
+    ctx.canApply = false;
+    syncPublishSubmit();
+    return;
+  }
+  if (!payload || payload.ok !== true) {
+    showPublishErrors(payloadErrors(payload, "无法预览发布"));
+    ctx.token = null;
+    ctx.canApply = false;
+    syncPublishSubmit();
+    return;
+  }
+  const preview = payload.preview || {};
+  const previousRows = ctx.rows;
+  const rows = defaultPortRows(preview.candidates || [], preview.previousPorts || null);
+  for (const row of rows) {
+    const old = previousRows.find((r) => r.key === row.key);
+    if (old) {
+      row.name = old.name;
+      row.inherit = old.inherit;
+    }
+  }
+  ctx.rows = rows;
+  ctx.body = body;
+  ctx.token = preview.token || null;
+  ctx.canApply = preview.canApply === true;
+  ctx.dirty = false;
+  renderPublishRows(rows);
+  renderPublishDiff(preview);
+  const previewErrors = Array.isArray(preview.errors) ? preview.errors : [];
+  if (preview.canApply === false || previewErrors.length) {
+    showPublishErrors(previewErrors.length ? previewErrors : [issue("", "当前子图无法发布")]);
+  } else {
+    clearPublishErrors();
+  }
+  syncPublishSubmit();
+}
+
+function openPublishDialog() {
+  if (publishDialogOpen() || insertDialogOpen()) {
+    return;
+  }
+  const selected = selectedSubgraph();
+  if (!selected || !state.doc || documentBusy() || state.drafts.size > 0) {
+    return;
+  }
+  if (isSubgraphLocked(state.bindings, selected.path, selected.name)) {
+    return;
+  }
+  if (!state.library || state.library.available === false) {
+    return;
+  }
+  const { path, name } = selected;
+  publishUI.ctx = {
+    path: [...path], name, token: null, body: null, canApply: false,
+    dirty: false, rows: [], seq: 0,
+  };
+  els.publishName.value = name;
+  els.publishCategory.value = "";
+  const target = els.publishTarget;
+  target.replaceChildren(new Option("发布为新模块", ""));
+  const hint = state.originHints.get(originKey(path, name));
+  if (hint && hint.moduleId) {
+    target.add(new Option("作为 " + (hint.moduleName || "来源模块") + " 的下一版", hint.moduleId));
+  }
+  target.value = "";
+  els.publishDiff.hidden = true;
+  els.publishDiff.textContent = "";
+  clearPublishErrors();
+  els.publishSubmit.disabled = true;
+  els.publishDialog.showModal();
+  requestPublishPreview();
+}
+
+function closePublishDialog(force) {
+  if (!publishDialogOpen()) {
+    return;
+  }
+  if (!force && publishUI.busy) {
+    return;
+  }
+  els.publishDialog.close();
+}
+
+async function submitPublish(event) {
+  if (event) {
+    event.preventDefault();
+  }
+  const ctx = publishUI.ctx;
+  if (!ctx || publishUI.busy || !ctx.token || ctx.dirty || ctx.canApply !== true) {
+    return;
+  }
+  publishUI.busy = true;
+  setPublishBusy(true);
+  clearPublishErrors();
+  const body = { ...ctx.body, expected: ctx.token };
+  let payload = null;
+  let failure = null;
+  try {
+    payload = await postAction("/api/subgraphs/publish", body, "publish");
+  } catch (error) {
+    failure = [issue("", "发布失败: " + messageOf(error))];
+  }
+  publishUI.busy = false;
+  setPublishBusy(false);
+  if (failure) {
+    showPublishErrors(failure);
+    return;
+  }
+  if (!payload || payload.ok !== true) {
+    showPublishErrors(payloadErrors(payload, "发布失败"));
+    ctx.token = null;
+    ctx.dirty = true;
+    syncPublishSubmit();
+    return;
+  }
+  if (payload.library && Array.isArray(payload.library.modules)) {
+    state.library = { available: true, modules: payload.library.modules, warning: null };
+    librarySig = null;
+  }
+  state.originHints.delete(originKey(ctx.path, ctx.name));
+  closePublishDialog(true);
+  renderLibrary();
+  renderErrors([]);
+}
+
+function markInsertDirty() {
+  const ctx = insertUI.ctx;
+  if (!ctx) {
+    return;
+  }
+  ctx.dirty = true;
+  ctx.token = null;
+  syncInsertSubmit();
+}
+
+function syncInsertSubmit() {
+  const ctx = insertUI.ctx;
+  const can = !insertUI.busy && Boolean(ctx && ctx.token && ctx.canApply === true && !ctx.dirty);
+  els.insertSubmit.disabled = !can;
+}
+
+function setInsertBusy(busy) {
+  insertUI.busy = busy;
+  for (const el of [els.insertName, els.insertPreview, els.insertCancel, els.insertClose]) {
+    if (el) {
+      el.disabled = busy;
+    }
+  }
+  for (const control of els.insertRows.querySelectorAll("input,select,button")) {
+    control.disabled = busy;
+  }
+  if (busy) {
+    els.insertSubmit.disabled = true;
+  } else {
+    syncInsertSubmit();
+  }
+}
+
+function renderInsertRows(rows, visible) {
+  const container = els.insertRows;
+  container.replaceChildren();
+  const names = Object.keys(visible || {}).sort();
+  for (const row of rows) {
+    const el = document.createElement("div");
+    el.className = "subgraph-row";
+
+    const head = document.createElement("div");
+    head.className = "row-head";
+    const dir = document.createElement("span");
+    dir.className = "row-dir";
+    dir.textContent = row.direction === "output" ? "输出" : "输入";
+    const title = document.createElement("span");
+    title.className = "row-title";
+    title.textContent = row.name;
+    head.append(dir, title);
+    el.append(head);
+
+    if (row.direction === "input") {
+      const select = document.createElement("select");
+      select.className = "row-control";
+      select.add(new Option("未绑定（请选择变量）", ""));
+      for (const n of names) {
+        select.add(new Option(n, n));
+      }
+      select.value = row.binding && row.binding.name ? row.binding.name : "";
+      select.addEventListener("change", () => {
+        row.binding = select.value ? { name: select.value } : null;
+        markInsertDirty();
+        scheduleInsertPreview();
+      });
+      el.append(select);
+    } else {
+      const input = document.createElement("input");
+      input.className = "row-control";
+      input.value = row.binding && row.binding.name ? row.binding.name : "";
+      input.setAttribute("aria-label", "输出 " + row.name + " 的新变量名");
+      input.addEventListener("input", () => {
+        const value = input.value.trim();
+        row.binding = value ? { name: value, create: true } : null;
+        markInsertDirty();
+        scheduleInsertPreview();
+      });
+      el.append(input);
+    }
+
+    container.append(el);
+  }
+}
+
+function insertRequestBody() {
+  const ctx = insertUI.ctx;
+  const bindings = {};
+  for (const row of ctx.rows) {
+    if (row.binding && row.binding.name) {
+      bindings[row.portId] = row.binding;
+    }
+  }
+  return {
+    path: ctx.path,
+    moduleId: ctx.moduleId,
+    version: ctx.version,
+    name: els.insertName.value.trim(),
+    bindings,
+  };
+}
+
+function scheduleInsertPreview() {
+  if (insertPreviewTimer !== null) {
+    clearTimeout(insertPreviewTimer);
+  }
+  insertPreviewTimer = setTimeout(() => {
+    insertPreviewTimer = null;
+    requestInsertPreview();
+  }, 350);
+}
+
+async function requestInsertPreview() {
+  const ctx = insertUI.ctx;
+  if (!ctx || !insertDialogOpen() || insertUI.busy) {
+    return;
+  }
+  const seq = ++ctx.seq;
+  setInsertBusy(true);
+  clearInsertErrors();
+  const body = insertRequestBody();
+  let payload = null;
+  let failure = null;
+  try {
+    payload = await postAction("/api/subgraphs/insert/preview", body, "insert");
+  } catch (error) {
+    failure = [issue("", "无法预览插入: " + messageOf(error))];
+  }
+  setInsertBusy(false);
+  if (seq !== ctx.seq || !insertDialogOpen()) {
+    return;
+  }
+  if (failure) {
+    showInsertErrors(failure);
+    ctx.token = null;
+    ctx.canApply = false;
+    syncInsertSubmit();
+    return;
+  }
+  if (!payload || payload.ok !== true) {
+    showInsertErrors(payloadErrors(payload, "无法预览插入"));
+    ctx.token = null;
+    ctx.canApply = false;
+    syncInsertSubmit();
+    return;
+  }
+  const preview = payload.preview || {};
+  ctx.body = body;
+  ctx.token = preview.token || null;
+  ctx.canApply = preview.canApply === true;
+  ctx.dirty = false;
+  const previewErrors = Array.isArray(preview.errors) ? preview.errors : [];
+  if (preview.canApply === false || previewErrors.length) {
+    showInsertErrors(previewErrors.length ? previewErrors : [issue("", "当前绑定无法插入")]);
+  } else {
+    clearInsertErrors();
+  }
+  syncInsertSubmit();
+}
+
+function openInsertDialog() {
+  if (insertDialogOpen() || publishDialogOpen()) {
+    return;
+  }
+  const modules = libraryModules();
+  const moduleId = els.libraryModule.value;
+  const mod = modules.find((m) => m.moduleId === moduleId);
+  if (!mod || !state.doc || documentBusy() || state.drafts.size > 0) {
+    return;
+  }
+  if (enclosingBinding(state.bindings, state.path)) {
+    return;
+  }
+  const versions = Array.isArray(mod.versions) ? mod.versions : [];
+  const selectedVersion = els.libraryVersion.value;
+  let versionRecord = null;
+  let version = null;
+  if (selectedVersion) {
+    version = Number(selectedVersion);
+    versionRecord = versions.find((v) => v.version === version) || null;
+  } else {
+    versionRecord = versions.length ? versions[versions.length - 1] : null;
+    version = versionRecord ? versionRecord.version : null;
+  }
+  if (!versionRecord) {
+    return;
+  }
+
+  const path = [...state.path];
+  const scope = currentScope();
+  const scopeModules = scope && scope.modules ? scope.modules : {};
+  const visible = visibleVariables(state.doc, state.path);
+  const usedNames = new Set([...Object.keys(visible || {}), ...Object.keys(scopeModules)]);
+  const instanceName = nextInstanceName(Object.keys(scopeModules), mod.name);
+
+  const rows = [];
+  const iface = versionRecord.interface || { inputs: [], outputs: [] };
+  for (const port of iface.inputs || []) {
+    const preselect = Object.hasOwn(visible || {}, port.name) ? port.name : "";
+    rows.push({
+      portId: port.portId, direction: "input", name: port.name,
+      dtype: port.dtype, shape: port.shape,
+      binding: preselect ? { name: preselect } : null,
+    });
+  }
+  for (const port of iface.outputs || []) {
+    let varName = port.name;
+    let counter = 2;
+    while (usedNames.has(varName)) {
+      varName = port.name + "_" + counter;
+      counter += 1;
+    }
+    usedNames.add(varName);
+    rows.push({
+      portId: port.portId, direction: "output", name: port.name,
+      dtype: port.dtype, shape: port.shape,
+      binding: { name: varName, create: true },
+    });
+  }
+
+  insertUI.ctx = {
+    path, moduleId, version, token: null, body: null, canApply: false,
+    dirty: false, seq: 0, rows,
+  };
+  els.insertModule.textContent = mod.name;
+  els.insertVersion.textContent = "v" + version;
+  els.insertName.value = instanceName;
+  renderInsertRows(rows, visible);
+  clearInsertErrors();
+  els.insertSubmit.disabled = true;
+  els.insertDialog.showModal();
+  requestInsertPreview();
+}
+
+function closeInsertDialog(force) {
+  if (!insertDialogOpen()) {
+    return;
+  }
+  if (!force && insertUI.busy) {
+    return;
+  }
+  if (insertPreviewTimer !== null) {
+    clearTimeout(insertPreviewTimer);
+    insertPreviewTimer = null;
+  }
+  els.insertDialog.close();
+}
+
+async function submitInsert(event) {
+  if (event) {
+    event.preventDefault();
+  }
+  const ctx = insertUI.ctx;
+  if (!ctx || insertUI.busy || !ctx.token || ctx.dirty || ctx.canApply !== true) {
+    return;
+  }
+  insertUI.busy = true;
+  setInsertBusy(true);
+  clearInsertErrors();
+  const body = { ...ctx.body, expected: ctx.token };
+  let payload = null;
+  let failure = null;
+  try {
+    payload = await postAction("/api/subgraphs/insert", body, "insert");
+  } catch (error) {
+    failure = [issue("", "插入失败: " + messageOf(error))];
+  }
+  insertUI.busy = false;
+  setInsertBusy(false);
+  if (failure) {
+    showInsertErrors(failure);
+    return;
+  }
+  if (!payload || payload.ok !== true) {
+    showInsertErrors(payloadErrors(payload, "插入失败"));
+    ctx.token = null;
+    ctx.dirty = true;
+    syncInsertSubmit();
+    return;
+  }
+  const applied = payload.applied || {};
+  adoptApplied(payload);
+  closeInsertDialog(true);
+  if (applied.name) {
+    selectSubgraph(applied.name);
+  }
 }
 
 // --- startup --------------------------------------------------------------
@@ -3703,6 +4547,26 @@ window.addEventListener("keydown", onGlobalKeydown);
 els.canvas.addEventListener("pointerdown", startMarquee);
 renderOpPicker();
 renderHeader();
+els.publishSubgraph.addEventListener("click", openPublishDialog);
+els.libraryCategory.addEventListener("change", () => { populateModuleOptions(libraryModules()); renderLibrary(); });
+els.libraryModule.addEventListener("change", () => { populateVersionOptions(libraryModules()); renderLibrary(); });
+els.libraryVersion.addEventListener("change", renderLibrary);
+els.libraryInsert.addEventListener("click", openInsertDialog);
+els.publishPreview.addEventListener("click", requestPublishPreview);
+els.publishForm.addEventListener("submit", submitPublish);
+els.publishForm.addEventListener("input", markPublishDirty);
+els.publishForm.addEventListener("change", markPublishDirty);
+els.publishCancel.addEventListener("click", () => closePublishDialog());
+els.publishClose.addEventListener("click", () => closePublishDialog());
+els.publishDialog.addEventListener("cancel", (event) => { if (publishUI.busy) event.preventDefault(); });
+els.publishDialog.addEventListener("close", () => { publishUI.ctx = null; setPublishBusy(false); els.publishSubgraph.focus(); });
+els.insertPreview.addEventListener("click", requestInsertPreview);
+els.insertForm.addEventListener("submit", submitInsert);
+els.insertName.addEventListener("input", () => { markInsertDirty(); scheduleInsertPreview(); });
+els.insertCancel.addEventListener("click", () => closeInsertDialog());
+els.insertClose.addEventListener("click", () => closeInsertDialog());
+els.insertDialog.addEventListener("cancel", (event) => { if (insertUI.busy) event.preventDefault(); });
+els.insertDialog.addEventListener("close", () => { insertUI.ctx = null; setInsertBusy(false); els.libraryInsert.focus(); });
 
 load().catch((error) => {
   renderErrors([issue("", `页面初始化失败: ${messageOf(error)}`)]);
