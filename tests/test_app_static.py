@@ -371,13 +371,14 @@ class GraphFlowContractTests(StaticTestCase):
         self.assertIn("export function modulesInRect", layout)
         for fragment in (
             "groupModulesIntoSubgraph",
-            "modulesInRect",
+            "itemsInRect",
             "function groupSelection",
-            "group-selected",
+            "groupSelectionInfo",
             "marquee",
             "state.wireDrag",
             "isDraft",
             'state.putKind === "group"',
+            "setSelection",
         ):
             self.assertIn(fragment, app)
         body = function_body(app, "groupSelection")
@@ -399,7 +400,7 @@ class GraphFlowContractTests(StaticTestCase):
         marquee = css_rule(css, r"\.graph \.marquee")
         self.assertIn("pointer-events: none", marquee)
         self.assertIn("stroke: var(--accent)", marquee)
-        self.assertIn("var(--accent)", css_rule(css, r"\.graph \.node\.group-selected rect"))
+        self.assertIn("var(--accent)", css_rule(css, r"\.graph \.node\.selected \.node-box"))
         self.assertRegex(css, r"#op-register-open\s*\{")
         self.assertRegex(css, r"#group-selection\s*\{")
         button = re.search(r'<button[^>]*id="group-selection"[^>]*>', html)
@@ -476,10 +477,9 @@ class GraphPolishContractTests(StaticTestCase):
         subgraph = function_body(app, "moduleNode")
         self.assertNotIn("stroke-dasharray", subgraph)
         self.assertIn("node-eyebrow", subgraph)
-        # Selected, marquee-selected and drag feedback keep the accent.
+        # Selected and drag feedback keep the accent.
         self.assertIn("var(--accent)", css_rule(css, r"\.graph \.variable\.selected \.chip"))
         self.assertIn("var(--accent)", css_rule(css, r"\.graph \.node\.selected \.node-box"))
-        self.assertIn("var(--accent)", css_rule(css, r"\.graph \.node\.group-selected rect"))
         self.assertIn("var(--accent)", css_rule(css, r"\.graph \.drag-edge"))
         self.assertIn("outline: 2px solid var(--accent)", css)
         self.assertRegex(css, r":focus-visible")
@@ -767,7 +767,7 @@ class PythonOpRegistrationContractTests(StaticTestCase):
         # Registering must never reload the document or throw away local edits.
         for fragment in (
             "putModel", "/api/model", "adoptShapes", "state.doc",
-            "state.drafts", "state.selected", "state.pendingOp", "render()",
+            "state.drafts", "state.selection", "setSelection", "state.pendingOp", "render()",
         ):
             self.assertNotIn(fragment, register)
         self.assertIn("state.pendingOp", function_body(app, "renderOpPicker"))
@@ -1254,6 +1254,340 @@ class VersionedSubgraphFinalFixContractTests(StaticTestCase):
         self.assertIn("renderPublishDiff(preview, body)", preview_body)
         diff_body = function_body(app, "renderPublishDiff")
         self.assertIn("publishMetadataWarning", diff_body)
+
+
+
+class DirectCanvasTask2ContractTests(StaticTestCase):
+    """Task 2: multi-selection, gestures, position overrides, copy and PUT."""
+
+    def _app(self) -> str:
+        return (self.root / "app.mjs").read_text(encoding="utf-8")
+
+    def _html(self) -> str:
+        return (self.root / "index.html").read_text(encoding="utf-8")
+
+    def _css(self) -> str:
+        return (self.root / "style.css").read_text(encoding="utf-8")
+
+    def _selection(self) -> str:
+        return (self.root / "selection.mjs").read_text(encoding="utf-8")
+
+    def _positions(self) -> str:
+        return (self.root / "positions.mjs").read_text(encoding="utf-8")
+
+    def _body(self, source: str, name: str, asynchronous: bool = False) -> str:
+        prefix = ("async " if asynchronous else "") + "function " + name + "("
+        start = source.index(prefix)
+        brace = source.index(") {", start)
+        body_start = source.index("\n", brace) + 1
+        end = source.index("\n}\n", body_start)
+        return source[body_start:end]
+
+    def _imported(self, source: str, module: str) -> str:
+        match = re.search(r'import\s*\{(.*?)\}\s*from\s*"' + re.escape(module) + r'"', source, re.S)
+        self.assertIsNotNone(match, f"import from {module} missing")
+        return match.group(1)
+
+    def test_pure_modules_export_the_task2_api(self):
+        selection = self._selection()
+        positions = self._positions()
+        app = self._app()
+        for symbol in (
+            "emptySelection", "selectionKey", "normalizeSelection", "itemInSelection",
+            "toggleSelection", "singleSelection", "soleSelection", "pruneSelection",
+            "itemsInRect", "groupSelectionInfo", "selectionSummary",
+        ):
+            self.assertRegex(selection, r"export function " + symbol + r"\b", symbol)
+        self.assertIn(
+            'export const GROUP_DRAFT_HINT = "框选范围内有草稿节点，请先完成连线后再建子图";',
+            selection,
+        )
+        for fragment in ('from "./doc.mjs"', "visibleVariables", "getScope", "isSubgraph"):
+            self.assertIn(fragment, selection, fragment)
+        for symbol in (
+            "positionKey", "applyPositions", "withMovedItems", "clearScopePositions", "stableFrame",
+        ):
+            self.assertRegex(positions, r"export function " + symbol + r"\b", symbol)
+        for source in (selection, positions):
+            self.assertNotIn("document.", source)
+            self.assertNotIn("window.", source)
+        clipboard_import = self._imported(app, "./clipboard.mjs")
+        for symbol in ("captureClipboard", "pasteClipboard"):
+            self.assertIn(symbol, clipboard_import, symbol)
+        selection_import = self._imported(app, "./selection.mjs")
+        for symbol in (
+            "emptySelection", "normalizeSelection", "itemInSelection", "toggleSelection",
+            "singleSelection", "soleSelection", "pruneSelection", "itemsInRect",
+            "groupSelectionInfo",
+        ):
+            self.assertIn(symbol, selection_import, symbol)
+        positions_import = self._imported(app, "./positions.mjs")
+        for symbol in ("positionKey", "applyPositions", "withMovedItems", "clearScopePositions", "stableFrame"):
+            self.assertIn(symbol, positions_import, symbol)
+        self.assertNotIn("const GROUP_DRAFT_HINT", app)
+        self.assertNotIn("框选范围内有草稿节点", app)
+
+    def test_state_uses_unified_selection_and_page_only_maps(self):
+        app = self._app()
+        for dead in ("state.selected", "state.marqueeNames", "state.marqueePath", "state.marqueeHint"):
+            self.assertNotIn(dead, app, dead)
+        for fragment in (
+            "selection: []", "positions: new Map()", "frame: null", "clipboard: null",
+            "pointerDrag: null", "ignoreClick: false", "state.marqueeDrag",
+        ):
+            self.assertIn(fragment, app, fragment)
+        set_sel = self._body(app, "setSelection")
+        for fragment in (
+            "normalizeSelection", "state.selection", "onSelectionChanged(previous, next, source)", "render()",
+        ):
+            self.assertIn(fragment, set_sel, fragment)
+        self.assertIn("function onSelectionChanged(previous, next, source)", app)
+        for name in ("selectedVariable", "selectedModule", "selectedSubgraph"):
+            self.assertIn("soleSelection(state.selection", self._body(app, name), name)
+        self.assertIn("itemInSelection", self._body(app, "isSelected"))
+        self.assertIn("function reconcileSelection", app)
+        self.assertIn("pruneSelection", self._body(app, "reconcileSelection"))
+
+    def test_arrange_button_css_positions_and_frame_contract(self):
+        html = self._html()
+        css = self._css()
+        app = self._app()
+        button = (
+            '<button id="arrange" type="button" disabled title="清除当前作用域的手动位置，恢复自动整理（不保存到模型）">'
+            "自动整理</button>"
+        )
+        self.assertIn(button, html)
+        self.assertEqual(html.count('id="arrange"'), 1)
+        rule = css_rule(css, r"#canvas \.graph")
+        self.assertIn("margin: 0", rule)
+        self.assertNotIn("margin: auto", rule)
+        self.assertIn("pointer-events: none", css_rule(css, r"\.graph \.drag-ghost"))
+        self.assertIn("var(--accent)", css_rule(css, r"\.graph \.drag-ghost-box"))
+        self.assertRegex(css, r"#arrange:focus-visible\s*\{[^}]*outline: 2px solid var\(--accent\)")
+        for fragment in ("state.positions", "els.arrange.disabled", "title"):
+            self.assertIn(fragment, self._body(app, "renderArrangeButton"), fragment)
+        arrange = self._body(app, "arrangeScope")
+        for fragment in ("clearScopePositions", "state.frame = null", "state.positions", "render()"):
+            self.assertIn(fragment, arrange, fragment)
+        self.assertNotIn("putModel", arrange)
+        self.assertIn('els.arrange.addEventListener("click", arrangeScope)', app)
+        self.assertIn("renderArrangeButton()", self._body(app, "render"))
+        redraw = self._body(app, "redrawGraph")
+        for fragment in ("layoutScope", "applyPositions", "state.positions", "state.path", "currentGraphSignature"):
+            self.assertIn(fragment, redraw, fragment)
+        frame = self._body(app, "frameGraph")
+        for fragment in ("applyFrame", "graphContentBox", "state.frame"):
+            self.assertIn(fragment, frame, fragment)
+        apply_frame = self._body(app, "applyFrame")
+        for fragment in (
+            "stableFrame", "state.frame", "shiftX", "scrollLeft", "scrollTop",
+        ):
+            self.assertIn(fragment, apply_frame, fragment)
+        self.assertIn("viewBox", self._body(app, "setFrameView"))
+        self.assertIn("unionBBox", self._body(app, "graphContentBox"))
+        self.assertNotIn("state.selection", self._body(app, "currentGraphSignature"))
+        for name in ("load", "enterSubgraph", "exitScope", "goToDepth"):
+            self.assertIn("state.frame = null", self._body(app, name), name)
+
+    def test_selection_entrypoints_and_render_callbacks(self):
+        app = self._app()
+        for name in ("renderInspector", "renderGroupControls", "renderPublishButton"):
+            self.assertIn("state.selection", self._body(app, name), name)
+        self.assertIn("soleSelection(state.selection", self._body(app, "renderInspector"))
+        self.assertIn("soleSelection(state.selection", self._body(app, "renderPublishButton"))
+        group = self._body(app, "renderGroupControls")
+        for fragment in (
+            "groupSelectionInfo(state.selection", "info.names", "info.count", "info.hint",
+            "els.groupSelection.disabled", "editBlocked",
+        ):
+            self.assertIn(fragment, group, fragment)
+        group_sel = self._body(app, "groupSelection")
+        for fragment in ("groupSelectionInfo", "setSelection(", 'kind: "subgraph"', "names"):
+            self.assertIn(fragment, group_sel, fragment)
+        self.assertIn("setSelection(", self._body(app, "applyErrorJump"))
+        self.assertIn("setSelection(", self._body(app, "enterSubgraph"))
+        self.assertIn("setSelection(", self._body(app, "exitScope"))
+
+    def test_gesture_and_copy_entrypoints_gate_on_edit_blocked(self):
+        app = self._app()
+        for name in (
+            "startPointerDrag", "startCopyGesture", "pasteClipboardAt", "copySelectionKey",
+            "arrangeScope", "startMarquee", "deleteSelected", "applyCopyPlan",
+        ):
+            body = self._body(app, name, asynchronous=(name == "applyCopyPlan"))
+            self.assertIn("editBlocked", body, name)
+        delete = self._body(app, "deleteSelected")
+        for fragment in (
+            "editBlocked", "state.selection.length > 1", "多选", "deleteSelectedModule",
+            "deleteSelectedVariable", "selectedNode()", "selectedVariable()",
+        ):
+            self.assertIn(fragment, delete, fragment)
+
+    def test_pointer_gesture_symbols_and_drag_ghost(self):
+        app = self._app()
+        for symbol in (
+            "startItemDrag", "startPointerDrag", "startCopyGesture", "copyDragGhost",
+            "syncPointerDrag", "cancelPointerDrag", "onPointerDragMove", "onPointerDragEnd",
+            "onPointerDragCancel",
+        ):
+            self.assertIn("function " + symbol, app, symbol)
+        for fragment in (
+            'addEventListener("pointermove"', 'addEventListener("pointerup"',
+            'addEventListener("pointercancel"', 'addEventListener("blur"',
+            "state.ignoreClick", "withMovedItems", "copyDestinationPositions",
+            "drag-ghost-box", "drag-ghost",
+        ):
+            self.assertIn(fragment, app, fragment)
+        variable = self._body(app, "variableNode")
+        for fragment in (
+            'addEventListener("click"', 'addEventListener("pointerdown"',
+            "startWireDrag(variable.name, center, event)", "ctrlKey", "metaKey",
+            "startItemDrag", "ignoreClick",
+        ):
+            self.assertIn(fragment, variable, fragment)
+        module = self._body(app, "moduleNode")
+        for fragment in (
+            'addEventListener("click"', 'addEventListener("pointerdown"',
+            "startItemDrag", "ignoreClick", "dblclick",
+        ):
+            self.assertIn(fragment, module, fragment)
+        sync = self._body(app, "syncPointerDrag")
+        for fragment in (
+            "withMovedItems", "startPositions", "startLayout", "state.positions",
+            "previewMovedGroups", "ghost", "transform",
+        ):
+            self.assertIn(fragment, sync, fragment)
+        self.assertNotIn("render()", sync, "a move drag must not rebuild the SVG before pointerup")
+        self.assertNotIn("render()", self._body(app, "onPointerDragMove"))
+        cancel = self._body(app, "cancelPointerDrag")
+        for fragment in ("state.pointerDrag = null", "startPositions", ".remove()", "render()"):
+            self.assertIn(fragment, cancel, fragment)
+        self.assertIn("clearMovedPreview", cancel)
+        start = self._body(app, "startPointerDrag")
+        for fragment in ("editBlocked", "startCopyGesture", "setSelection", "startLayout"):
+            self.assertIn(fragment, start, fragment)
+        copy_g = self._body(app, "startCopyGesture")
+        for fragment in ("editBlocked", "copyDragGhost", '"copy"'):
+            self.assertIn(fragment, copy_g, fragment)
+        ghost = self._body(app, "copyDragGhost")
+        for fragment in ("drag-ghost", "startLayout", "drag-ghost-box"):
+            self.assertIn(fragment, ghost, fragment)
+        # Layering: moved/placed items are raised in paint order without any
+        # inner SVG rebuild; selection stays on top and the remembered front
+        # order survives the next full repaint.
+        for name in (
+            "previewMovedGroups", "clearMovedPreview", "orderGraphLayers", "rememberFront", "findGraphGroup",
+        ):
+            self.assertIn("function " + name, app, name)
+        self.assertIn("front: []", app)
+        self.assertIn("rememberFront", self._body(app, "setSelection"))
+        self.assertIn("orderGraphLayers", self._body(app, "applyGraphSelection"))
+        self.assertIn("orderGraphLayers", self._body(app, "drawGraph"))
+        self.assertIn("previewMovedGroups", self._body(app, "syncPointerDrag"))
+        self.assertIn("movedContentBox", self._body(app, "syncPointerDrag"))
+        self.assertIn("applyFrame", self._body(app, "syncPointerDrag"))
+        self.assertIn("clearMovedPreview", self._body(app, "onPointerDragEnd"))
+        self.assertIn("startFrame", self._body(app, "startPointerDrag"))
+        self.assertIn("setFrameView", self._body(app, "cancelPointerDrag"))
+        self.assertIn("function movedContentBox", app)
+
+    def test_clipboard_keyboard_and_copy_transaction_contract(self):
+        app = self._app()
+        build = self._body(app, "buildCopyPlan")
+        for fragment in (
+            "captureClipboard(state.doc, state.path", "normalizeSelection(items)", "state.drafts",
+            "state.bindings", "currentScopeShapes()", "pasteClipboard(state.doc, state.path", "names",
+        ):
+            self.assertIn(fragment, build, fragment)
+        paste_plan = self._body(app, "pasteFromClipboardPlan")
+        for fragment in (
+            "state.clipboard", ".snapshot", "pasteClipboard(state.doc, state.path", "state.drafts", "names",
+        ):
+            self.assertIn(fragment, paste_plan, fragment)
+        copy_key = self._body(app, "copySelectionKey")
+        for fragment in (
+            "editBlocked", "state.selection", "captureClipboard(", "currentScopeShapes()",
+            "state.clipboard = { snapshot", "step: 0", "renderErrors",
+        ):
+            self.assertIn(fragment, copy_key, fragment)
+        paste_at = self._body(app, "pasteClipboardAt")
+        for fragment in (
+            "editBlocked", "pasteFromClipboardPlan", "copyDestinationPositions", "applyCopyPlan",
+            "state.clipboard", "24", "step", "renderErrors",
+        ):
+            self.assertIn(fragment, paste_at, fragment)
+        apply = self._body(app, "applyCopyPlan", asynchronous=True)
+        for fragment in (
+            "editBlocked", "plan.ok !== true", "plan.needsPut",
+            'putModel(() => withoutDrafts(plan.doc, plan.drafts), "copy")',
+            "adoptShapes(payload)", "state.drafts = new Set(plan.drafts)",
+            "withDrafts(payload.doc, plan.doc)", "state.docVersion += 1", "originHints",
+            "state.positions", 'setSelection(plan.selection, "action")', "renderErrors",
+            "pinCurrentScopePositions", "pinnedPositions",
+            "state.doc = previous.doc", "state.drafts = new Set(previous.drafts)",
+            "state.docVersion = previous.docVersion", "state.positions = new Map(previous.positions)",
+            "state.originHints = new Map(previous.originHints)",
+            "state.selection = normalizeSelection(previous.selection)", "previous.selection",
+        ):
+            self.assertIn(fragment, apply, fragment)
+        self.assertNotIn("withoutDrafts(plan.doc)", app,
+                         "copy PUT must strip plan.drafts (old drafts + draft copies)")
+        for name in ("adoptApplied", "createNode", "addSubgraphFromForm"):
+            self.assertIn("pinCurrentScopePositions", self._body(app, name), name)
+        dest = self._body(app, "copyDestinationPositions")
+        for fragment in ("normalizeSelection", "plan.selection", "positionKey", "new Map(state.positions)"):
+            self.assertIn(fragment, dest, fragment)
+        self.assertIn("function snapshotSelection", app)
+        self.assertIn("snapshotSelection()", app)
+
+    def test_drop_point_placement_and_reveal_contract(self):
+        app = self._app()
+        point = self._body(app, "canvasPointFromClient")
+        for fragment in ("getScreenCTM()", "DOMPoint", "matrixTransform", ".inverse()", "clientX", "clientY"):
+            self.assertIn(fragment, point, fragment)
+        inside = self._body(app, "insideCanvasClient")
+        for fragment in ("getBoundingClientRect()", "clientWidth", "clientHeight", "clientX", "clientY"):
+            self.assertIn(fragment, inside, fragment)
+        drop = self._body(app, "defaultDropPoint")
+        for fragment in ("clientWidth", "clientHeight", "canvasPointFromClient"):
+            self.assertIn(fragment, drop, fragment)
+        place = self._body(app, "placeItemAt")
+        for fragment in ("state.positions", "positionKey", '"center"', '"topLeft"', "state.path"):
+            self.assertIn(fragment, place, fragment)
+        select = self._body(app, "selectAndLocate")
+        for fragment in ("setSelection([item]", "revealSelection"):
+            self.assertIn(fragment, select, fragment)
+        reveal = self._body(app, "revealSelection")
+        for fragment in ("getBoundingClientRect", "scrollLeft", "scrollTop"):
+            self.assertIn(fragment, reveal, fragment)
+        self.assertNotIn("scrollIntoView", app)
+        self.assertIn("function revealSelection", app)
+        self.assertIn('setSelection([], "blank")', app)
+        self.assertIn("itemsInRect", self._body(app, "onMarqueeEnd"))
+        self.assertIn('setSelection([], "escape")', self._body(app, "onGlobalKeydown"))
+
+    def test_keyboard_clipboard_and_escape_guards(self):
+        app = self._app()
+        keys = self._body(app, "onGlobalKeydown")
+        self.assertLess(keys.index("opDialogOpen()"), keys.index("copySelectionKey"))
+        self.assertLess(keys.index("upgradeDialogOpen()"), keys.index("copySelectionKey"))
+        self.assertIn("state.pointerDrag", keys)
+        self.assertLess(keys.index("state.pointerDrag"), keys.index("saveModel"))
+        self.assertLess(keys.index("state.pointerDrag"), keys.index("copySelectionKey"))
+        self.assertIn("cancelPointerDrag", keys)
+        self.assertIn("isFormControl", keys)
+        self.assertLess(keys.index("isFormControl"), keys.index("copySelectionKey"))
+        self.assertLess(keys.index("isFormControl"), keys.index("pasteClipboardAt"))
+        main_escape = keys.rfind('"Escape"')
+        self.assertGreater(main_escape, keys.index("pasteClipboardAt"))
+        self.assertLess(main_escape, keys.index("documentBusy()"))
+        self.assertLess(keys.index("cancelMarqueeDrag"), keys.index('setSelection([], "escape")'))
+        self.assertLess(keys.index('setSelection([], "escape")'), keys.index("exitScope()"))
+        self.assertLess(keys.index("cancelPointerDrag"), keys.index('setSelection([], "escape")'))
+        self.assertIn("deleteSelected()", keys)
+        self.assertNotIn("clearMarqueeSelection", app)
+        self.assertNotIn("applyMarqueeHighlight", app)
+
 
 
 if __name__ == "__main__":

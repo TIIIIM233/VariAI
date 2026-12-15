@@ -67,7 +67,7 @@ import {
   withModules,
   withoutModules,
 } from "./doc.mjs";
-import { chipLabels, layoutScope, modulesInRect } from "./layout.mjs";
+import { chipLabels, layoutScope } from "./layout.mjs";
 import { resolveErrorPath } from "./paths.mjs";
 import {
   PORT_ADD_RADIUS,
@@ -99,6 +99,26 @@ import {
   switchPublishTarget,
   publishMetadataWarning,
 } from "./subgraph.mjs";
+import { captureClipboard, pasteClipboard } from "./clipboard.mjs";
+import {
+  emptySelection,
+  groupSelectionInfo,
+  itemInSelection,
+  itemsInRect,
+  normalizeSelection,
+  pruneSelection,
+  selectionKey,
+  soleSelection,
+  singleSelection,
+  toggleSelection,
+} from "./selection.mjs";
+import {
+  applyPositions,
+  clearScopePositions,
+  positionKey,
+  stableFrame,
+  withMovedItems,
+} from "./positions.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -119,13 +139,11 @@ const GRAPH_PADDING = 24;
 // A blank-canvas press becomes a marquee only after the pointer moves past
 // this many CSS pixels, so a plain click stays a click.
 const MARQUEE_THRESHOLD = 5;
+// Node/variable presses become move or copy drags after the same threshold.
+const POINTER_DRAG_THRESHOLD = 5;
 
 // The registration dialog manages 1..8 ordered input-shape rows.
 const MAX_OP_CASES = 8;
-
-// Shown when the rectangle fully contains a local draft node: drafts have no
-// stable ports yet, so they cannot be grouped until they are wired.
-const GROUP_DRAFT_HINT = "框选范围内有草稿节点，请先完成连线后再建子图";
 
 const state = {
   doc: null,
@@ -135,7 +153,7 @@ const state = {
   scopeShapes: {},
   ops: [],
   path: [],
-  selected: null,
+  selection: [],
   pendingOp: "",
   // Server-relevant local edits since the last accepted PUT. Draft-only
   // changes (create/edit/delete of a local draft) do not bump this because
@@ -171,12 +189,17 @@ const state = {
   // Drag-from-variable wiring state: {name, line} while a pointer is down.
   wireDrag: null,
   ignorePortClick: false,
-  // Blank-canvas marquee selection: module names, the scope they belong to,
-  // the draft hint (or null) and the in-progress drag gesture.
-  marqueeNames: [],
-  marqueePath: [],
-  marqueeHint: null,
+  // Blank-canvas marquee gesture.
   marqueeDrag: null,
+  // Page-only interaction state: multi-selection, manual positions (never
+  // written to the model), stable frame, in-page clipboard and active drag.
+  positions: new Map(),
+  frame: null,
+  // Items raised above overlapping marks (last moved/placed/copied), in paint order.
+  front: [],
+  clipboard: null,
+  pointerDrag: null,
+  ignoreClick: false,
   // Versioned shared subgraphs: bindings adopted from model payloads, the
   // shared library catalog, and per-node publish-origin hints (Task 5).
   bindings: [],
@@ -192,6 +215,7 @@ const els = {
   busy: document.getElementById("busy"),
   dirty: document.getElementById("dirty"),
   save: document.getElementById("save"),
+  arrange: document.getElementById("arrange"),
   solveToggle: document.getElementById("solve-toggle"),
   opPicker: document.getElementById("op-picker"),
   addNode: document.getElementById("add-node"),
@@ -300,6 +324,9 @@ els.canvas.replaceChildren(svg);
 // The last drawn graph, keyed by everything except selection. A click that
 // only moves the selection flips classes in place instead of re-routing.
 const graphCache = { signature: null };
+// The last effective layout of the visible scope; placement uses it to pin
+// existing items at their on-screen coordinates before adding a new one.
+let lastScopeLayout = null;
 
 // --- loading --------------------------------------------------------------
 
@@ -374,8 +401,11 @@ async function load() {
     state.pendingOp = "";
   }
   renderOpPicker();
-  clearMarqueeSelection();
-  render();
+  state.positions = new Map();
+  state.frame = null;
+  state.front = [];
+  state.clipboard = null;
+  setSelection(emptySelection(), "load");
   renderErrors(errors);
 }
 
@@ -919,9 +949,12 @@ function applyErrorJump(target) {
     if (selectionIs("variable", target.scope, target.name)) {
       return true;
     }
-    clearMarqueeSelection();
-    state.path = [...target.scope];
-    state.selected = { kind: "variable", path: [...target.scope], name: target.name };
+    if (!samePath(state.path, target.scope)) {
+      state.path = [...target.scope];
+      state.frame = null;
+    }
+    setSelection([{ kind: "variable", path: [...target.scope], name: target.name }], "error");
+    return true;
   } else {
     let scope;
     try {
@@ -935,31 +968,34 @@ function applyErrorJump(target) {
     if (isSubgraph(scope.modules[target.name])) {
       // An issue about a subgraph scope itself: show the scope it describes.
       const path = [...target.scope, target.name];
-      if (state.selected === null && samePath(state.path, path)) {
+      if (state.selection.length === 0 && samePath(state.path, path)) {
         return true;
       }
       state.path = path;
-      state.selected = null;
+      state.frame = null;
+      setSelection(emptySelection(), "error");
+      return true;
     } else {
       if (selectionIs("module", target.scope, target.name)) {
         return true;
       }
-      clearMarqueeSelection();
-      state.path = [...target.scope];
-      state.selected = { kind: "module", path: [...target.scope], name: target.name };
+      if (!samePath(state.path, target.scope)) {
+        state.path = [...target.scope];
+        state.frame = null;
+      }
       setPendingOp(typeof scope.modules[target.name].op === "string" ? scope.modules[target.name].op : "");
+      setSelection([{ kind: "module", path: [...target.scope], name: target.name }], "error");
+      return true;
     }
   }
-  render();
-  return true;
 }
 
 /** Whether the current selection is exactly this node at this scope. */
 function selectionIs(kind, path, name) {
-  return state.selected !== null
-    && state.selected.kind === kind
-    && state.selected.name === name
-    && samePath(state.selected.path, path)
+  const item = soleSelection(state.selection, kind);
+  return item !== null
+    && item.name === name
+    && samePath(item.path, path)
     && samePath(state.path, path);
 }
 
@@ -1133,6 +1169,7 @@ function render() {
   renderBreadcrumb();
   renderInspector();
   redrawGraph();
+  renderArrangeButton();
   renderBusy();
   renderLibrary();
   renderVersionPanel();
@@ -1147,10 +1184,12 @@ function render() {
  * so routing a large graph is never repeated for a mere selection.
  */
 function redrawGraph() {
-  reconcileMarquee();
-  const layout = state.doc
+  reconcileSelection();
+  const base = state.doc
     ? layoutScope(state.doc, state.path, currentScopeShapes(), boundaryHints(state.bindings, state.path))
     : null;
+  const layout = base ? applyPositions(base, state.positions, state.path) : null;
+  lastScopeLayout = layout ? { path: [...state.path], layout } : null;
   const signature = currentGraphSignature(layout);
   if (signature === graphCache.signature) {
     applyGraphSelection();
@@ -1199,7 +1238,67 @@ function applyGraphSelection() {
   for (const group of svg.querySelectorAll(".node, .variable")) {
     group.classList.toggle("selected", isSelected(group.dataset.kind, group.dataset.name));
   }
-  applyMarqueeHighlight();
+  orderGraphLayers();
+}
+
+/** The drawn group for one current-scope item, or null. */
+function findGraphGroup(item) {
+  if (!item || typeof item !== "object") {
+    return null;
+  }
+  return [...svg.querySelectorAll(".node, .variable")].find((group) => (
+    group.dataset.kind === item.kind && group.dataset.name === item.name
+  )) || null;
+}
+
+/** Remember items as raised: later selections pick from the top, then persist. */
+function rememberFront(items) {
+  const picked = normalizeSelection(items);
+  if (picked.length === 0) {
+    return;
+  }
+  const keys = picked.map((item) => selectionKey(item));
+  const rest = state.front.filter((key) => !keys.includes(key));
+  state.front = [...rest, ...keys];
+}
+
+/**
+ * Paint order for overlapping marks without rebuilding any group: the base
+ * nodes-first-then-variables order stays, then remembered placed/moved items
+ * are raised, then the current selection sits on top (selection order).
+ */
+function orderGraphLayers() {
+  const layers = [...svg.children].filter((element) => (
+    element.classList.contains("node") || element.classList.contains("variable")
+  ));
+  if (layers.length === 0) {
+    return;
+  }
+  const byKey = new Map();
+  for (const group of layers) {
+    byKey.set(selectionKey({
+      kind: group.dataset.kind,
+      path: state.path,
+      name: group.dataset.name,
+    }), group);
+  }
+  const raised = [];
+  const seen = new Set();
+  const push = (group) => {
+    if (group && !seen.has(group)) {
+      seen.add(group);
+      raised.push(group);
+    }
+  };
+  for (const key of state.front) {
+    push(byKey.get(key));
+  }
+  for (const item of state.selection) {
+    push(byKey.get(selectionKey(item)));
+  }
+  for (const group of raised) {
+    svg.append(group);
+  }
 }
 
 /**
@@ -1468,10 +1567,9 @@ function enterSubgraph(name) {
   if (!isSubgraph(scope.modules[name])) {
     return;
   }
-  clearMarqueeSelection();
   state.path = [...state.path, name];
-  state.selected = null;
-  render();
+  state.frame = null;
+  setSelection(emptySelection(), "scope");
 }
 
 /** Leave the current scope for its parent; the root scope stays put. */
@@ -1479,10 +1577,9 @@ function exitScope() {
   if (state.path.length === 0) {
     return;
   }
-  clearMarqueeSelection();
   state.path = state.path.slice(0, -1);
-  state.selected = null;
-  render();
+  state.frame = null;
+  setSelection(emptySelection(), "scope");
 }
 
 /** Jump to a breadcrumb depth (0 is the root scope). */
@@ -1490,10 +1587,9 @@ function goToDepth(depth) {
   if (!Number.isInteger(depth) || depth < 0 || depth >= state.path.length) {
     return;
   }
-  clearMarqueeSelection();
   state.path = state.path.slice(0, depth);
-  state.selected = null;
-  render();
+  state.frame = null;
+  setSelection(emptySelection(), "scope");
 }
 
 /** Whether a key event started inside a text-entry or form control. */
@@ -1507,12 +1603,12 @@ function isFormControl(target) {
 }
 
 /**
- * Global shortcuts. Escape steps out one scope regardless of which control
- * has focus (R11) or cancels the selection at the root. Ctrl/Cmd+S saves even
- * while typing. Delete removes the selected item only when focus is not in a
- * form control, so typing Delete into a field never deletes a node. A control
- * that needs a key for itself calls preventDefault first, which makes this
- * handler stand down; an in-progress wire drag owns the key while it is active.
+ * Global shortcuts. Native dialogs own their keys; an active pointer drag
+ * only listens to Escape (cancel); form controls keep Ctrl/Cmd+C/V to the
+ * browser. Non-form Ctrl/Cmd+C/V operate on the in-page clipboard, Ctrl/Cmd+S
+ * saves even while typing, Escape first cancels a marquee, then clears the
+ * selection when not busy, then leaves the scope; Delete handles only a single
+ * selection (multi-select explains why it does nothing).
  */
 function onGlobalKeydown(event) {
   if (event.defaultPrevented || state.wireDrag) {
@@ -1520,6 +1616,13 @@ function onGlobalKeydown(event) {
   }
   // The native modals own Escape, Delete and Ctrl+S while one is open.
   if (opDialogOpen() || publishDialogOpen() || insertDialogOpen() || upgradeDialogOpen()) {
+    return;
+  }
+  if (state.pointerDrag) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      cancelPointerDrag();
+    }
     return;
   }
   if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey
@@ -1530,15 +1633,38 @@ function onGlobalKeydown(event) {
     }
     return;
   }
+  const command = (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey;
+  const keyName = typeof event.key === "string" ? event.key.toLowerCase() : "";
+  if (command && (keyName === "c" || keyName === "v")) {
+    if (isFormControl(event.target)) {
+      return;
+    }
+    const run = keyName === "c" ? copySelectionKey : pasteClipboardAt;
+    if (editBlocked()) {
+      if (!event.repeat) {
+        run();
+      }
+      return;
+    }
+    event.preventDefault();
+    if (!event.repeat) {
+      run();
+    }
+    return;
+  }
   if (event.key === "Escape") {
     if (state.marqueeDrag) {
       event.preventDefault();
       cancelMarqueeDrag();
       return;
     }
-    if (state.marqueeNames.length > 0 || state.marqueeHint !== null) {
+    if (state.selection.length > 0) {
+      // R13: never drop a selection while its field edit is still pending.
+      if (documentBusy()) {
+        return;
+      }
       event.preventDefault();
-      clearMarqueeSelection();
+      setSelection([], "escape");
       return;
     }
     if (state.path.length > 0) {
@@ -1546,16 +1672,6 @@ function onGlobalKeydown(event) {
       exitScope();
       return;
     }
-    if (state.selected === null) {
-      return;
-    }
-    // R13: never drop a selection while its field edit is still pending.
-    if (documentBusy()) {
-      return;
-    }
-    event.preventDefault();
-    state.selected = null;
-    render();
     return;
   }
   if (event.key !== "Delete" || event.repeat || isFormControl(event.target)) {
@@ -1571,7 +1687,15 @@ function onGlobalKeydown(event) {
  * both surface a located error instead of a bad PUT.
  */
 function deleteSelected() {
-  if (state.wireDrag || editBlocked()) {
+  if (state.wireDrag || state.pointerDrag) {
+    return;
+  }
+  if (editBlocked()) {
+    renderErrors([issue("", isLockedView() ? "锁定视图只读，不能删除" : busyMessage())]);
+    return;
+  }
+  if (state.selection.length > 1) {
+    renderErrors([issue("", "多选时暂不支持批量删除，请先取消多选或成组")]);
     return;
   }
   if (selectedNode() !== null) {
@@ -1585,21 +1709,62 @@ function deleteSelected() {
 
 // --- selection and inspector ---------------------------------------------
 
-function selectVariable(name) {
+/** The single selection write path: normalize, notify, repaint. */
+function setSelection(items, source = "click") {
+  const previous = state.selection;
+  const next = normalizeSelection(items);
+  state.selection = next;
+  rememberFront(next);
+  onSelectionChanged(previous, next, source);
+  render();
+  return next;
+}
+
+/**
+ * Selection change hook. T2 only clears the rename draft; T4 extends this for
+ * the on-demand details state without adding another selection write path.
+ */
+function onSelectionChanged(previous, next, source) {
+  void previous;
+  void next;
+  void source;
+  els.varNewName.value = "";
+}
+
+/** Drop selection items that no longer exist in the current scope or kind. */
+function reconcileSelection() {
+  if (!state.doc) {
+    if (state.selection.length > 0) {
+      const previous = state.selection;
+      state.selection = [];
+      onSelectionChanged(previous, state.selection, "reconcile");
+    }
+    return;
+  }
+  const pruned = pruneSelection(state.selection, state.doc, state.path, state.drafts);
+  if (pruned.length !== state.selection.length) {
+    const previous = state.selection;
+    state.selection = pruned;
+    onSelectionChanged(previous, pruned, "reconcile");
+  }
+}
+
+function selectVariable(name, event) {
   if (!state.doc) {
     return;
   }
   if (!Object.hasOwn(visibleVariables(state.doc, state.path), name)) {
     return;
   }
-  clearMarqueeSelection();
-  state.selected = { kind: "variable", path: [...state.path], name };
-  els.varNewName.value = "";
-  render();
+  const item = { kind: "variable", path: [...state.path], name };
+  const next = event && (event.ctrlKey || event.metaKey)
+    ? toggleSelection(state.selection, item)
+    : singleSelection(item);
+  setSelection(next, "click");
 }
 
 /** Click a module box: select it and show its catalog fields. */
-function selectModule(name) {
+function selectModule(name, event) {
   if (!state.doc) {
     return;
   }
@@ -1613,14 +1778,18 @@ function selectModule(name) {
   if (!node || isSubgraph(node)) {
     return;
   }
-  clearMarqueeSelection();
-  state.selected = { kind: "module", path: [...state.path], name };
-  setPendingOp(typeof node.op === "string" ? node.op : "");
-  render();
+  const item = { kind: "module", path: [...state.path], name };
+  const next = event && (event.ctrlKey || event.metaKey)
+    ? toggleSelection(state.selection, item)
+    : singleSelection(item);
+  if (itemInSelection(next, item)) {
+    setPendingOp(typeof node.op === "string" ? node.op : "");
+  }
+  setSelection(next, "click");
 }
 
 /** Click a subgraph box: select it so Delete / #remove-node can remove it. */
-function selectSubgraph(name) {
+function selectSubgraph(name, event) {
   if (!state.doc) {
     return;
   }
@@ -1634,30 +1803,32 @@ function selectSubgraph(name) {
   if (!node || !isSubgraph(node)) {
     return;
   }
-  clearMarqueeSelection();
-  state.selected = { kind: "subgraph", path: [...state.path], name };
-  render();
+  const item = { kind: "subgraph", path: [...state.path], name };
+  const next = event && (event.ctrlKey || event.metaKey)
+    ? toggleSelection(state.selection, item)
+    : singleSelection(item);
+  setSelection(next, "click");
 }
 
 function selectedVariable() {
-  const selection = state.selected;
-  if (!selection || selection.kind !== "variable" || !state.doc) {
+  const item = soleSelection(state.selection, "variable");
+  if (!item || !state.doc) {
     return null;
   }
-  if (!samePath(selection.path, state.path)) {
+  if (!samePath(item.path, state.path)) {
     return null;
   }
-  const body = visibleVariables(state.doc, state.path)[selection.name];
-  return body === undefined ? null : { name: selection.name, body };
+  const body = visibleVariables(state.doc, state.path)[item.name];
+  return body === undefined ? null : { name: item.name, body };
 }
 
 /** The selected leaf module in the current scope, or null. */
 function selectedModule() {
-  const selection = state.selected;
-  if (!selection || selection.kind !== "module" || !state.doc) {
+  const item = soleSelection(state.selection, "module");
+  if (!item || !state.doc) {
     return null;
   }
-  if (!samePath(selection.path, state.path)) {
+  if (!samePath(item.path, state.path)) {
     return null;
   }
   let scope;
@@ -1666,23 +1837,23 @@ function selectedModule() {
   } catch {
     return null;
   }
-  if (!Object.hasOwn(scope.modules, selection.name)) {
+  if (!Object.hasOwn(scope.modules, item.name)) {
     return null;
   }
-  const node = scope.modules[selection.name];
+  const node = scope.modules[item.name];
   if (!node || isSubgraph(node)) {
     return null;
   }
-  return { name: selection.name, node };
+  return { name: item.name, node };
 }
 
 /** The selected subgraph box in the current scope, or null. */
 function selectedSubgraph() {
-  const selection = state.selected;
-  if (!selection || selection.kind !== "subgraph" || !state.doc) {
+  const item = soleSelection(state.selection, "subgraph");
+  if (!item || !state.doc) {
     return null;
   }
-  if (!samePath(selection.path, state.path)) {
+  if (!samePath(item.path, state.path)) {
     return null;
   }
   let scope;
@@ -1691,14 +1862,14 @@ function selectedSubgraph() {
   } catch {
     return null;
   }
-  if (!Object.hasOwn(scope.modules, selection.name)) {
+  if (!Object.hasOwn(scope.modules, item.name)) {
     return null;
   }
-  const node = scope.modules[selection.name];
+  const node = scope.modules[item.name];
   if (!node || !isSubgraph(node)) {
     return null;
   }
-  return { name: selection.name, node, path: [...state.path] };
+  return { name: item.name, node, path: [...state.path] };
 }
 
 /** The selected node, leaf module or subgraph box, as one delete target. */
@@ -1720,10 +1891,58 @@ function samePath(left, right) {
     && left.every((segment, index) => segment === right[index]);
 }
 
+/** The automatic layout with this page's manual positions applied. */
+function effectiveLayout() {
+  if (!state.doc) {
+    return null;
+  }
+  const base = layoutScope(
+    state.doc,
+    state.path,
+    currentScopeShapes(),
+    boundaryHints(state.bindings, state.path),
+  );
+  return applyPositions(base, state.positions, state.path);
+}
+
+/** The start-layout entry for one selection item, or null. */
+function layoutEntryFor(layout, item) {
+  if (!layout || !item || typeof item !== "object") {
+    return null;
+  }
+  if (item.kind === "variable") {
+    return (layout.variables || []).find((variable) => variable.name === item.name) || null;
+  }
+  return (layout.modules || []).find((module) => (
+    module.name === item.name && module.kind === item.kind
+  )) || null;
+}
+
+/**
+ * Pin every item currently visible in this scope at its effective position.
+ * Copy/paste and insertion add nodes without asking existing nodes to reflow:
+ * their current (manual or automatic) coordinates become page-only overrides
+ * before the document grows. The overlay keeps source nodes exactly in place.
+ */
+function pinCurrentScopePositions() {
+  const pinned = new Map(state.positions);
+  const layout = effectiveLayout();
+  if (!layout) {
+    return pinned;
+  }
+  for (const module of layout.modules || []) {
+    pinned.set(positionKey(state.path, module.kind, module.name), { x: module.x, y: module.y });
+  }
+  for (const variable of layout.variables || []) {
+    pinned.set(positionKey(state.path, "variable", variable.name), { x: variable.x, y: variable.y });
+  }
+  return pinned;
+}
+
 /** Show the selected variable and module forms; hide the variable form. */
 function renderInspector() {
   renderScopeCounts();
-  const variable = selectedVariable();
+  const variable = soleSelection(state.selection, "variable") ? selectedVariable() : null;
   if (!variable) {
     els.variableForm.hidden = true;
     els.varHint.hidden = true;
@@ -1865,7 +2084,6 @@ function formatFieldValue(value, type) {
 }
 
 function drawGraph(layout) {
-  reconcileMarquee();
   svg.replaceChildren();
   svg.classList.remove("wiring");
   if (!layout) {
@@ -1911,43 +2129,63 @@ function drawGraph(layout) {
     }
   }
   frameGraph(layout);
+  orderGraphLayers();
 }
 
-/** Frame the SVG symmetrically around the boxes and labels, keeping wires in view. */
-function frameGraph(layout) {
-  let all;
-  let core;
+/** Write one world frame to the SVG without touching any drawn marks. */
+function setFrameView(frame) {
+  svg.setAttribute("viewBox", `${frame.x} ${frame.y} ${frame.w} ${frame.h}`);
+  svg.setAttribute("width", String(frame.w));
+  svg.setAttribute("height", String(frame.h));
+}
+
+/**
+ * Apply `stableFrame` to the SVG. A left/top expansion is compensated in the
+ * canvas scroll so already-drawn items and the mark under the pointer do not
+ * jump; helpers below also call this during a drag without rebuilding marks.
+ */
+function applyFrame(previous, content) {
+  const viewport = {
+    width: Math.max(1, els.canvas.clientWidth - 2 * GRAPH_PADDING),
+    height: Math.max(1, els.canvas.clientHeight - 2 * GRAPH_PADDING),
+  };
+  const result = stableFrame(previous, content, viewport, GRAPH_PADDING);
+  const frame = result.frame;
+  state.frame = { x: frame.x, y: frame.y, w: frame.w, h: frame.h };
+  setFrameView(state.frame);
+  if (result.shiftX !== 0 || result.shiftY !== 0) {
+    const matrix = svg.getScreenCTM();
+    const scaleX = matrix && Number.isFinite(matrix.a) && matrix.a !== 0 ? matrix.a : 1;
+    const scaleY = matrix && Number.isFinite(matrix.d) && matrix.d !== 0 ? matrix.d : 1;
+    els.canvas.scrollLeft += result.shiftX * scaleX;
+    els.canvas.scrollTop += result.shiftY * scaleY;
+  }
+  return result;
+}
+
+/** Current drawn content bounds, in world units, including edges and labels. */
+function graphContentBox() {
+  let all = null;
   try {
-    core = coreBBox();
     all = unionBBox(svg.querySelectorAll(
       ".node-box, .chip, .node-name, .node-op, .node-eyebrow, .variable-name, .variable-shape, .edge, .edge-arrow",
     ));
   } catch {
     all = null;
-    core = null;
   }
-  if (!all || !core || (all.width === 0 && all.height === 0)) {
-    svg.setAttribute("viewBox", `0 0 ${layout.width} ${layout.height}`);
-    svg.setAttribute("width", String(layout.width));
-    svg.setAttribute("height", String(layout.height));
-    return;
-  }
-  const centerX = core.x + core.width / 2;
-  const centerY = core.y + core.height / 2;
-  const halfWidth = Math.max(centerX - all.x, all.x + all.width - centerX) + GRAPH_PADDING;
-  const halfHeight = Math.max(centerY - all.y, all.y + all.height - centerY) + GRAPH_PADDING;
-  const width = halfWidth * 2;
-  const height = halfHeight * 2;
-  svg.setAttribute("viewBox", `${centerX - halfWidth} ${centerY - halfHeight} ${width} ${height}`);
-  svg.setAttribute("width", String(width));
-  svg.setAttribute("height", String(height));
+  return all
+    ? { left: all.x, top: all.y, right: all.x + all.width, bottom: all.y + all.height }
+    : null;
 }
 
-/** Union of every node box, variable chip and label box currently drawn. */
-function coreBBox() {
-  return unionBBox(svg.querySelectorAll(
-    ".node-box, .chip, .node-name, .node-op, .node-eyebrow, .variable-name, .variable-shape",
-  ));
+/**
+ * Frame the SVG around the drawn marks with the stable page frame: the first
+ * frame is at least the visible canvas and centers the content; afterwards it
+ * only expands outward.
+ */
+function frameGraph(layout) {
+  void layout;
+  applyFrame(state.frame, graphContentBox());
 }
 
 /**
@@ -1984,11 +2222,6 @@ function moduleNode(module, node) {
   if (isSelected(module.kind, module.name)) {
     classes.push("selected");
   }
-  if (module.kind === "module"
-      && samePath(state.marqueePath, state.path)
-      && state.marqueeNames.includes(module.name)) {
-    classes.push("group-selected");
-  }
   const boundBinding = isSubgraph ? bindingAt(state.bindings, state.path, module.name) : null;
   const boundResolve = boundBinding ? resolveBinding(boundBinding, libraryModules()) : null;
   const isOutdated = Boolean(boundResolve && boundResolve.status === "outdated");
@@ -2001,10 +2234,23 @@ function moduleNode(module, node) {
   });
   const title = svgEl("title");
   title.textContent = isSubgraph ? `${module.name}（子图，单击选中，双击进入）` : label;
-  if (!isSubgraph) {
-    group.addEventListener("click", () => selectModule(module.name));
-  } else {
-    group.addEventListener("click", () => selectSubgraph(module.name));
+  group.addEventListener("click", (event) => {
+    if (state.ignoreClick) {
+      return;
+    }
+    if (isSubgraph) {
+      selectSubgraph(module.name, event);
+    } else {
+      selectModule(module.name, event);
+    }
+  });
+  group.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || isPointerDragExcluded(event.target)) {
+      return;
+    }
+    startItemDrag(event, { kind: module.kind, path: [...state.path], name: module.name });
+  });
+  if (isSubgraph) {
     group.addEventListener("dblclick", () => enterSubgraph(module.name));
   }
   const radius = isSubgraph ? 14 : 11;
@@ -2131,9 +2377,18 @@ function variableNode(variable, body) {
     "data-name": variable.name,
     "data-pinned": pinned ? "true" : null,
   });
-  group.addEventListener("click", () => selectVariable(variable.name));
+  group.addEventListener("click", (event) => {
+    if (state.ignoreClick) {
+      return;
+    }
+    selectVariable(variable.name, event);
+  });
   group.addEventListener("pointerdown", (event) => {
     if (event.button !== 0) {
+      return;
+    }
+    if (event.ctrlKey || event.metaKey) {
+      startItemDrag(event, { kind: "variable", path: [...state.path], name: variable.name });
       return;
     }
     startWireDrag(variable.name, center, event);
@@ -2349,17 +2604,115 @@ function connectSelectedVariable(target) {
   wireVariable(source.name, target);
 }
 
-/** Map a pointer event into SVG user units (the graph may scroll or scale). */
-function svgPoint(event) {
+/** Map viewport client coordinates into SVG world units (scroll/scale aware). */
+function canvasPointFromClient(clientX, clientY) {
+  if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) {
+    return null;
+  }
   const matrix = svg.getScreenCTM();
   if (!matrix) {
-    return { x: event.clientX, y: event.clientY };
+    return null;
   }
-  return new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse());
+  try {
+    const point = new DOMPoint(clientX, clientY).matrixTransform(matrix.inverse());
+    return Number.isFinite(point.x) && Number.isFinite(point.y)
+      ? { x: point.x, y: point.y }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether the pointer is inside the canvas content area (not its scrollbars). */
+function insideCanvasClient(clientX, clientY) {
+  if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) {
+    return false;
+  }
+  const box = els.canvas.getBoundingClientRect();
+  return clientX >= box.left && clientY >= box.top
+    && clientX < box.left + els.canvas.clientWidth
+    && clientY < box.top + els.canvas.clientHeight;
+}
+
+/** The world point at the centre of the currently visible canvas. */
+function defaultDropPoint() {
+  const box = els.canvas.getBoundingClientRect();
+  const clientX = box.left + els.canvas.clientWidth / 2;
+  const clientY = box.top + els.canvas.clientHeight / 2;
+  return canvasPointFromClient(clientX, clientY) ?? { x: 0, y: 0 };
+}
+
+/** Map a pointer event into SVG user units, falling back to raw client values. */
+function svgPoint(event) {
+  return canvasPointFromClient(event.clientX, event.clientY)
+    ?? { x: event.clientX, y: event.clientY };
+}
+
+/**
+ * Place an existing item so its box lands at `point` (world units). `center`
+ * puts the box centre on the point; `topLeft` puts its top-left corner there.
+ * Returns the written top-left or null when the item is not in this scope.
+ */
+function placeItemAt(item, point, anchor = "center") {
+  if (!state.doc || !item || !point) {
+    return null;
+  }
+  const path = Array.isArray(item.path) ? item.path : state.path;
+  if (!samePath(path, state.path)) {
+    return null;
+  }
+  const entry = layoutEntryFor(effectiveLayout(), item);
+  if (!entry) {
+    return null;
+  }
+  const mode = anchor === "topLeft" ? "topLeft" : "center";
+  const left = mode === "center" ? point.x - entry.w / 2 : point.x;
+  const top = mode === "center" ? point.y - entry.h / 2 : point.y;
+  const next = new Map(state.positions);
+  // Pin the items already drawn before the caller's document growth, so the
+  // new placement never makes an existing node or variable jump.
+  if (lastScopeLayout && samePath(lastScopeLayout.path, state.path)) {
+    for (const module of lastScopeLayout.layout.modules || []) {
+      next.set(positionKey(state.path, module.kind, module.name), { x: module.x, y: module.y });
+    }
+    for (const variable of lastScopeLayout.layout.variables || []) {
+      next.set(positionKey(state.path, "variable", variable.name), { x: variable.x, y: variable.y });
+    }
+  }
+  next.set(positionKey(state.path, item.kind, item.name), { x: left, y: top });
+  state.positions = next;
+  return { x: left, y: top };
+}
+
+/** Center one selected item inside the visible canvas without scrolling the page. */
+function revealSelection(item = state.selection[0] || null) {
+  if (!item || !state.doc) {
+    return false;
+  }
+  const group = [...svg.querySelectorAll(".node, .variable")].find((element) => (
+    element.dataset.kind === item.kind && element.dataset.name === item.name
+  ));
+  if (!group) {
+    return false;
+  }
+  const box = group.getBoundingClientRect();
+  const canvasBox = els.canvas.getBoundingClientRect();
+  const targetLeft = canvasBox.left + (els.canvas.clientWidth - box.width) / 2;
+  const targetTop = canvasBox.top + (els.canvas.clientHeight - box.height) / 2;
+  els.canvas.scrollLeft += box.left - targetLeft;
+  els.canvas.scrollTop += box.top - targetTop;
+  return true;
+}
+
+/** Select one item and bring its box into the middle of the visible canvas. */
+function selectAndLocate(item, source = "action") {
+  setSelection([item], source);
+  return revealSelection(item);
 }
 
 /** Start dragging a wire from one variable circle toward a port. */
 function startWireDrag(name, center, event) {
+  state.ignoreClick = false;
   if (!state.doc || editBlocked()) {
     return;
   }
@@ -2458,76 +2811,14 @@ function currentScopeDraftNames() {
   return names;
 }
 
-/** Paint the marquee highlight from state onto the drawn node boxes. */
-function applyMarqueeHighlight() {
-  for (const group of svg.querySelectorAll(".node")) {
-    const highlighted = group.dataset.kind === "module"
-      && samePath(state.marqueePath, state.path)
-      && state.marqueeNames.includes(group.dataset.name);
-    group.classList.toggle("group-selected", highlighted);
-  }
-}
-
-/** Drop the marquee selection, draft hint and count, keeping the selection itself. */
-function clearMarqueeSelection() {
-  state.marqueeNames = [];
-  state.marqueePath = [];
-  state.marqueeHint = null;
-  applyMarqueeHighlight();
-  renderGroupControls();
-}
-
-/**
- * Keep the marquee selection attached to the current scope and layout: a
- * scope change clears it, and any layout change prunes names that are gone,
- * became drafts or are no longer leaf modules in this scope.
- */
-function reconcileMarquee() {
-  const hasSelection = state.marqueeNames.length > 0
-    || state.marqueeHint !== null
-    || state.marqueePath.length > 0;
-  if (!hasSelection) {
-    return;
-  }
-  if (!state.doc || !samePath(state.marqueePath, state.path)) {
-    clearMarqueeSelection();
-    return;
-  }
-  let scope = null;
-  try {
-    scope = getScope(state.doc, state.path);
-  } catch {
-    scope = null;
-  }
-  const drafts = new Set(currentScopeDraftNames());
-  const names = state.marqueeNames.filter((name) => {
-    if (drafts.has(name) || scope === null || !Object.hasOwn(scope.modules, name)) {
-      return false;
-    }
-    return !isSubgraph(scope.modules[name]);
-  });
-  let hint = state.marqueeHint;
-  if (hint !== null && drafts.size === 0) {
-    hint = null;
-  }
-  const changed = names.length !== state.marqueeNames.length || hint !== state.marqueeHint;
-  state.marqueeNames = names;
-  state.marqueeHint = hint;
-  if (changed) {
-    applyMarqueeHighlight();
-  }
-  renderGroupControls();
-}
-
 /** Selection count, draft hint and the group button, derived from state. */
 function renderGroupControls() {
-  const names = state.marqueeNames;
-  const hint = state.marqueeHint;
-  els.groupCount.hidden = names.length === 0;
-  els.groupCount.textContent = names.length === 0 ? "" : `已选 ${names.length} 个模块`;
-  els.groupHint.hidden = !hint;
-  els.groupHint.textContent = hint || "";
-  els.groupSelection.disabled = !state.doc || editBlocked() || names.length === 0;
+  const info = groupSelectionInfo(state.selection, state.doc, state.path, state.drafts);
+  els.groupCount.hidden = info.count === 0;
+  els.groupCount.textContent = info.count === 0 ? "" : `已选 ${info.count} 个模块`;
+  els.groupHint.hidden = !info.hint;
+  els.groupHint.textContent = info.hint;
+  els.groupSelection.disabled = !state.doc || editBlocked() || info.names.length === 0;
 }
 
 /**
@@ -2546,7 +2837,12 @@ async function groupSelection() {
     return;
   }
   const path = [...state.path];
-  const names = [...state.marqueeNames];
+  const info = groupSelectionInfo(state.selection, state.doc, path, state.drafts);
+  const names = [...info.names];
+  if (names.length === 0) {
+    renderGroupControls();
+    return;
+  }
   const name = els.subgraphName.value.trim() || nextSubgraphName();
   const drafts = currentScopeDraftNames();
   let next;
@@ -2569,10 +2865,12 @@ async function groupSelection() {
       state.docVersion += 1;
     }
     els.subgraphName.value = "";
-    clearMarqueeSelection();
-    state.selected = null;
     renderErrors([]);
-    render();
+    if (samePath(state.path, path)) {
+      setSelection([{ kind: "subgraph", path: [...path], name }], "action");
+    } else {
+      render();
+    }
   } catch (error) {
     renderErrors([issue("", "无法由选区建子图: " + messageOf(error))]);
   }
@@ -2604,19 +2902,16 @@ function startMarquee(event) {
   if (event.button !== 0 || event.defaultPrevented) {
     return;
   }
-  if (!state.doc || editBlocked() || state.wireDrag || state.marqueeDrag) {
+  if (!state.doc || editBlocked() || state.wireDrag || state.pointerDrag || state.marqueeDrag) {
     return;
   }
   if (!isBlankCanvasTarget(event.target)) {
     return;
   }
-  // Scrollbar drags belong to #canvas, not to the marquee: the content area
-  // ends at clientWidth/clientHeight, the scrollbar sits beyond it.
-  const canvasBox = els.canvas.getBoundingClientRect();
-  if (event.clientX >= canvasBox.left + els.canvas.clientWidth
-      || event.clientY >= canvasBox.top + els.canvas.clientHeight) {
+  if (!insideCanvasClient(event.clientX, event.clientY)) {
     return;
   }
+  state.ignoreClick = false;
   const start = svgPoint(event);
   state.marqueeDrag = {
     startClient: { x: event.clientX, y: event.clientY },
@@ -2654,10 +2949,7 @@ function onMarqueeMove(event) {
       return;
     }
     drag.active = true;
-    clearMarqueeSelection();
-    state.selected = null;
-    applyGraphSelection();
-    renderInspector();
+    setSelection(emptySelection(), "marquee");
     drag.rect = svgEl("rect", { class: "marquee", x: 0, y: 0, width: 0, height: 0 });
     svg.append(drag.rect);
   }
@@ -2679,34 +2971,27 @@ function onMarqueeEnd(event) {
     // A press that never moved is a plain blank click; a busy mutation is
     // never interrupted by it.
     if (event.type === "pointerup" && !documentBusy() && isBlankCanvasTarget(event.target)) {
-      clearMarqueeSelection();
-      state.selected = null;
-      render();
+      setSelection([], "blank");
     }
     return;
   }
   if (!state.doc) {
-    clearMarqueeSelection();
+    setSelection([], "marquee");
     return;
   }
   drag.current = svgPoint(event);
   const rect = normalizedRect(drag.start, drag.current);
-  let layout;
+  let layout = null;
   try {
-    layout = layoutScope(state.doc, state.path, currentScopeShapes(), boundaryHints(state.bindings, state.path));
+    layout = effectiveLayout();
   } catch {
-    clearMarqueeSelection();
+    layout = null;
+  }
+  if (!layout) {
+    setSelection([], "marquee");
     return;
   }
-  const all = modulesInRect(layout, rect);
-  const draftNames = currentScopeDraftNames();
-  const names = modulesInRect(layout, rect, draftNames);
-  const containedDrafts = all.filter((name) => draftNames.includes(name));
-  state.marqueePath = [...state.path];
-  state.marqueeNames = names;
-  state.marqueeHint = containedDrafts.length > 0 ? GROUP_DRAFT_HINT : null;
-  applyMarqueeHighlight();
-  renderGroupControls();
+  setSelection(itemsInRect(layout, rect, state.path), "marquee");
 }
 
 function onMarqueeCancel() {
@@ -2731,8 +3016,629 @@ function cancelMarqueeDrag() {
   if (drag.rect) {
     drag.rect.remove();
   }
+}
+
+// --- view-only arrange ----------------------------------------------------
+
+/** Whether any manual position belongs to the current scope. */
+function hasScopePositions(positions) {
+  if (!(positions instanceof Map)) {
+    return false;
+  }
+  for (const key of positions.keys()) {
+    let segments;
+    try {
+      segments = JSON.parse(key);
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(segments) || segments.length < 2) {
+      continue;
+    }
+    const kind = segments[segments.length - 2];
+    if (kind !== "module" && kind !== "subgraph" && kind !== "variable") {
+      continue;
+    }
+    if (samePath(segments.slice(0, -2), state.path)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Enable #arrange only when this scope has manual offsets; explain either way. */
+function renderArrangeButton() {
+  if (!els.arrange) {
+    return;
+  }
+  const canArrange = Boolean(state.doc) && hasScopePositions(state.positions);
+  els.arrange.disabled = !canArrange;
+  els.arrange.title = !state.doc
+    ? "模型尚未加载"
+    : canArrange
+      ? "清除当前作用域的手动位置，恢复自动整理（不保存到模型）"
+      : "当前作用域没有手动位置，无需整理";
+}
+
+/**
+ * Clear only this scope's manual positions and reset the frame. This is a
+ * view-only action: no document change, no PUT, selection kept, and a locked
+ * read-only view still allows arranging (only busy blocks it).
+ */
+function arrangeScope() {
+  if (!state.doc || state.pointerDrag) {
+    return;
+  }
+  if (documentBusy()) {
+    return;
+  }
+  // editBlocked() adds the locked-view guard for edits; arranging is not an
+  // edit, so only its non-lock part may stop us here.
+  if (editBlocked() && !isLockedView()) {
+    return;
+  }
+  state.positions = clearScopePositions(state.positions, state.path);
+  state.frame = null;
+  render();
+}
+
+// --- pointer gestures: move and Ctrl/Cmd copy -----------------------------
+
+/** Port hotspots, derived subgraph ports and upgrade hints keep their own clicks. */
+function isPointerDragExcluded(target) {
+  return target instanceof Element && target.closest(
+    ".port-group, .port, .port-hit, .port-add, .node-upgrade-hint, .subgraph-port",
+  ) !== null;
+}
+
+/** Record a node / Ctrl-variable press; it becomes a drag only past the threshold. */
+function startItemDrag(event, item) {
+  state.ignoreClick = false;
+  if (!state.doc || state.wireDrag || state.pointerDrag || state.marqueeDrag) {
+    return;
+  }
+  const startPoint = canvasPointFromClient(event.clientX, event.clientY);
+  if (!startPoint || !item || typeof item.name !== "string") {
+    return;
+  }
+  state.pointerDrag = {
+    kind: null,
+    active: false,
+    copy: Boolean(event.ctrlKey || event.metaKey),
+    item: { kind: item.kind, path: [...state.path], name: item.name },
+    startClient: { x: event.clientX, y: event.clientY },
+    startPoint,
+    currentPoint: startPoint,
+    startPositions: new Map(state.positions),
+    startLayout: null,
+    items: [],
+    ghost: null,
+  };
+  window.addEventListener("pointermove", onPointerDragMove);
+  window.addEventListener("pointerup", onPointerDragEnd);
+  window.addEventListener("pointercancel", onPointerDragCancel);
+  window.addEventListener("blur", onPointerDragCancel);
+}
+
+/**
+ * The press crossed the 5px threshold. Blocked edits get a visible Chinese
+ * reason; otherwise a plain drag selects (when needed) and moves the whole
+ * selection, while Ctrl/Cmd starts a copy ghost without touching the document.
+ */
+function startPointerDrag(event, drag) {
+  if (editBlocked()) {
+    renderErrors([issue("", isLockedView() ? "锁定视图只读，不能移动或复制节点" : busyMessage())]);
+    cancelPointerDrag();
+    return false;
+  }
+  if (!state.doc) {
+    cancelPointerDrag();
+    return false;
+  }
+  drag.copy = Boolean(drag.copy || event.ctrlKey || event.metaKey);
+  drag.startLayout = effectiveLayout();
+  if (!drag.startLayout) {
+    cancelPointerDrag();
+    return false;
+  }
+  drag.startPoint = canvasPointFromClient(drag.startClient.x, drag.startClient.y) || drag.startPoint;
+  drag.currentPoint = drag.startPoint;
+  drag.startContent = graphContentBox();
+  drag.startFrame = state.frame ? { ...state.frame } : null;
+  drag.startScroll = { left: els.canvas.scrollLeft, top: els.canvas.scrollTop };
+  if (drag.copy) {
+    drag.items = itemInSelection(state.selection, drag.item)
+      ? normalizeSelection(state.selection)
+      : singleSelection(drag.item);
+    return startCopyGesture(drag, event);
+  }
+  if (!itemInSelection(state.selection, drag.item)) {
+    setSelection([drag.item], "click");
+  }
+  drag.kind = "move";
+  drag.items = normalizeSelection(state.selection);
+  rememberFront(drag.items);
+  orderGraphLayers();
+  svg.classList.add("moving");
+  return true;
+}
+
+/** Start the copy shadow: the plan/PUT only happen on pointerup. */
+function startCopyGesture(drag, event) {
+  void event;
+  if (editBlocked()) {
+    renderErrors([issue("", isLockedView() ? "锁定视图只读，不能复制节点" : busyMessage())]);
+    cancelPointerDrag();
+    return false;
+  }
+  drag.kind = "copy";
+  if (!Array.isArray(drag.items) || drag.items.length === 0) {
+    cancelPointerDrag();
+    return false;
+  }
+  const ghost = copyDragGhost(drag);
+  if (!ghost) {
+    cancelPointerDrag();
+    return false;
+  }
+  drag.ghost = ghost;
+  svg.classList.add("copying");
+  return true;
+}
+
+/** Build the translucent outlines that follow the pointer during a copy drag. */
+function copyDragGhost(drag) {
+  if (!drag || !drag.startLayout) {
+    return null;
+  }
+  const ghost = svgEl("g", { class: "drag-ghost", "aria-hidden": "true" });
+  for (const item of drag.items || []) {
+    const entry = layoutEntryFor(drag.startLayout, item);
+    if (!entry) {
+      continue;
+    }
+    const radius = item.kind === "variable" ? 15 : item.kind === "subgraph" ? 14 : 11;
+    ghost.append(svgEl("rect", {
+      class: "drag-ghost-box",
+      x: round(entry.x),
+      y: round(entry.y),
+      width: round(entry.w),
+      height: round(entry.h),
+      rx: radius,
+      ry: radius,
+    }));
+    ghost.append(svgText(item.name, {
+      class: "drag-ghost-label",
+      x: round(entry.x + entry.w / 2),
+      y: round(entry.y + entry.h / 2 + 4),
+      "text-anchor": "middle",
+    }));
+  }
+  if (ghost.childElementCount === 0) {
+    return null;
+  }
+  svg.append(ghost);
+  return ghost;
+}
+
+/** Translate the dragged groups in place; never rebuild the SVG between pointerdown/up. */
+function previewMovedGroups(drag, dx, dy) {
+  for (const item of drag.items || []) {
+    const group = findGraphGroup(item);
+    if (group) {
+      group.setAttribute("transform", `translate(${round(dx)} ${round(dy)})`);
+    }
+  }
+}
+
+/** Remove the temporary move preview transform from the dragged groups. */
+function clearMovedPreview(drag) {
+  for (const item of drag.items || []) {
+    const group = findGraphGroup(item);
+    if (group) {
+      group.removeAttribute("transform");
+    }
+  }
+}
+
+/** Approximate content bounds with the dragged boxes moved by dx/dy. */
+function movedContentBox(drag, dx, dy) {
+  const start = drag.startContent;
+  let box = start ? { ...start } : null;
+  for (const item of drag.items || []) {
+    const entry = layoutEntryFor(drag.startLayout, item);
+    if (!entry) {
+      continue;
+    }
+    const left = entry.x + dx;
+    const top = entry.y + dy;
+    const right = left + entry.w;
+    const bottom = top + entry.h;
+    if (!box) {
+      box = { left, top, right, bottom };
+    } else {
+      box.left = Math.min(box.left, left);
+      box.top = Math.min(box.top, top);
+      box.right = Math.max(box.right, right);
+      box.bottom = Math.max(box.bottom, bottom);
+    }
+  }
+  return box;
+}
+
+/** Move the ghost or recompute the selection's manual positions on every move. */
+function syncPointerDrag(event) {
+  const drag = state.pointerDrag;
+  if (!drag || !drag.active) {
+    return;
+  }
+  const point = canvasPointFromClient(event.clientX, event.clientY);
+  if (point) {
+    drag.currentPoint = point;
+  }
+  const dx = drag.currentPoint.x - drag.startPoint.x;
+  const dy = drag.currentPoint.y - drag.startPoint.y;
+  if (drag.kind === "copy") {
+    if (drag.ghost) {
+      drag.ghost.setAttribute("transform", `translate(${round(dx)} ${round(dy)})`);
+    }
+    return;
+  }
+  if (drag.kind === "move") {
+    state.positions = withMovedItems(
+      drag.startPositions,
+      state.path,
+      drag.items,
+      drag.startLayout,
+      dx,
+      dy,
+    );
+    previewMovedGroups(drag, dx, dy);
+    applyFrame(state.frame, movedContentBox(drag, dx, dy));
+  }
+}
+
+function onPointerDragMove(event) {
+  const drag = state.pointerDrag;
+  if (!drag) {
+    return;
+  }
+  if (!drag.active) {
+    const dx = event.clientX - drag.startClient.x;
+    const dy = event.clientY - drag.startClient.y;
+    if (Math.hypot(dx, dy) <= POINTER_DRAG_THRESHOLD) {
+      return;
+    }
+    drag.active = true;
+    if (!startPointerDrag(event, drag)) {
+      return;
+    }
+  }
+  syncPointerDrag(event);
+}
+
+function onPointerDragEnd(event) {
+  const drag = state.pointerDrag;
+  if (!drag) {
+    return;
+  }
+  detachPointerListeners();
+  state.pointerDrag = null;
+  if (drag.ghost) {
+    drag.ghost.remove();
+  }
+  svg.classList.remove("moving", "copying");
+  if (!drag.active) {
+    // A press that never moved is an ordinary click; let the click handler decide.
+    return;
+  }
+  state.ignoreClick = true;
+  const point = canvasPointFromClient(event.clientX, event.clientY) || drag.currentPoint;
+  if (drag.kind === "copy") {
+    finishCopyDrag(drag, point);
+    return;
+  }
+  if (drag.kind === "move" && point) {
+    drag.currentPoint = point;
+    const dx = point.x - drag.startPoint.x;
+    const dy = point.y - drag.startPoint.y;
+    state.positions = withMovedItems(
+      drag.startPositions,
+      state.path,
+      drag.items,
+      drag.startLayout,
+      dx,
+      dy,
+    );
+    clearMovedPreview(drag);
+    render();
+  }
+}
+
+function onPointerDragCancel() {
+  cancelPointerDrag();
+}
+
+function detachPointerListeners() {
+  window.removeEventListener("pointermove", onPointerDragMove);
+  window.removeEventListener("pointerup", onPointerDragEnd);
+  window.removeEventListener("pointercancel", onPointerDragCancel);
+  window.removeEventListener("blur", onPointerDragCancel);
+}
+
+/** Abort a pending or active drag: restore start positions and write nothing. */
+function cancelPointerDrag() {
+  const drag = state.pointerDrag;
+  detachPointerListeners();
+  state.pointerDrag = null;
+  svg.classList.remove("moving", "copying");
+  if (!drag) {
+    return;
+  }
+  if (drag.ghost) {
+    drag.ghost.remove();
+  }
+  state.ignoreClick = true;
   if (drag.active) {
-    clearMarqueeSelection();
+    state.positions = new Map(drag.startPositions);
+    clearMovedPreview(drag);
+    if (drag.kind === "move" && drag.startFrame) {
+      state.frame = { ...drag.startFrame };
+      setFrameView(state.frame);
+      if (drag.startScroll) {
+        els.canvas.scrollLeft = drag.startScroll.left;
+        els.canvas.scrollTop = drag.startScroll.top;
+      }
+    }
+    render();
+  }
+}
+
+/** Compute the copy plan on pointerup and apply it at the real world drop delta. */
+async function finishCopyDrag(drag, point) {
+  const dx = point ? point.x - drag.startPoint.x : 0;
+  const dy = point ? point.y - drag.startPoint.y : 0;
+  const items = normalizeSelection(drag.items);
+  const plan = buildCopyPlan(items);
+  if (!plan.ok) {
+    renderErrors(appIssues(plan, "无法复制选中项"));
+    return;
+  }
+  const positions = copyDestinationPositions(items, plan, dx, dy, drag.startLayout);
+  const result = await applyCopyPlan(plan, positions);
+  if (result.ok) {
+    renderErrors([]);
+  }
+}
+
+// --- in-page clipboard actions and copy plans -----------------------------
+
+/** Turn pure-module issues into the shell's located `{path, message}` errors. */
+function appIssues(result, fallback) {
+  const raw = result && Array.isArray(result.issues) ? result.issues : [];
+  if (raw.length === 0) {
+    return [issue("", fallback)];
+  }
+  return raw.map((entry) => issue(
+    entry && typeof entry.path === "string" ? entry.path : "",
+    entry && typeof entry.message === "string" ? entry.message : fallback,
+  ));
+}
+
+/** Ctrl/Cmd+C: snapshot the current selection into the page-only clipboard. */
+function copySelectionKey() {
+  if (!state.doc || state.pointerDrag) {
+    return { ok: false, issues: [issue("", "当前状态不能复制")] };
+  }
+  if (editBlocked()) {
+    const errors = [issue("", isLockedView() ? "锁定视图只读，不能复制" : "正在同步修改，暂时不能复制")];
+    renderErrors(errors);
+    return { ok: false, issues: errors };
+  }
+  if (state.selection.length === 0) {
+    const errors = [issue("", "没有可复制的选中项")];
+    renderErrors(errors);
+    return { ok: false, issues: errors };
+  }
+  const result = captureClipboard(
+    state.doc,
+    state.path,
+    normalizeSelection(state.selection),
+    state.drafts,
+    state.bindings,
+    currentScopeShapes(),
+  );
+  if (!result.ok) {
+    const errors = appIssues(result, "无法复制选中项");
+    renderErrors(errors);
+    return { ok: false, issues: errors };
+  }
+  state.clipboard = { snapshot: result.clipboard, step: 0 };
+  renderErrors([]);
+  return { ok: true, issues: [] };
+}
+
+/** Ctrl/Cmd+V plan from the stored snapshot (the original items may be gone). */
+function pasteFromClipboardPlan(names = {}) {
+  if (!state.doc || !state.clipboard || !state.clipboard.snapshot) {
+    return {
+      ok: false,
+      issues: [{ code: "copy-empty", message: "页面剪贴板为空：先选中项目并按 Ctrl+C 复制" }],
+    };
+  }
+  return pasteClipboard(state.doc, state.path, state.clipboard.snapshot, state.drafts, names);
+}
+
+/** Capture the current selection and immediately plan a paste from that snapshot. */
+function buildCopyPlan(items, names = {}) {
+  if (!state.doc) {
+    return { ok: false, issues: [{ code: "copy-invalid", message: "模型尚未加载，不能复制" }] };
+  }
+  const selected = normalizeSelection(items);
+  const captured = captureClipboard(state.doc, state.path, selected, state.drafts, state.bindings, currentScopeShapes());
+  if (!captured.ok) {
+    return captured;
+  }
+  return pasteClipboard(state.doc, state.path, captured.clipboard, state.drafts, names);
+}
+
+/**
+ * New-item absolute positions: match the source selection to the plan's new
+ * selection in order, take each source's current (override-applied) start
+ * position and add `dx`/`dy`. Missing sources (for example a deleted original
+ * during clipboard paste) stay on the automatic layout.
+ */
+function copyDestinationPositions(sourceItems, plan, dx, dy, baseLayout = null) {
+  const next = new Map(state.positions);
+  if (!plan || !plan.ok) {
+    return next;
+  }
+  const layout = baseLayout || effectiveLayout();
+  if (!layout) {
+    return next;
+  }
+  const sources = normalizeSelection(sourceItems);
+  const targets = Array.isArray(plan.selection) ? plan.selection : [];
+  const count = Math.min(sources.length, targets.length);
+  for (let index = 0; index < count; index += 1) {
+    const target = targets[index];
+    const entry = layoutEntryFor(layout, sources[index]);
+    if (!target || !entry || typeof target.name !== "string") {
+      continue;
+    }
+    next.set(positionKey(state.path, target.kind, target.name), {
+      x: entry.x + dx,
+      y: entry.y + dy,
+    });
+  }
+  return next;
+}
+
+/** Ctrl/Cmd+V: paste the stored snapshot with a 24px cascade per success. */
+function pasteClipboardAt(names = {}) {
+  if (!state.doc || state.pointerDrag) {
+    return Promise.resolve({ ok: false, issues: [issue("", "当前状态不能粘贴")] });
+  }
+  if (editBlocked()) {
+    const errors = [issue("", isLockedView() ? "锁定视图只读，不能粘贴" : "正在同步修改，暂时不能粘贴")];
+    renderErrors(errors);
+    return Promise.resolve({ ok: false, issues: errors });
+  }
+  const clipboard = state.clipboard;
+  if (!clipboard || !clipboard.snapshot) {
+    const errors = [issue("", "页面剪贴板为空：先选中项目并按 Ctrl+C 复制")];
+    renderErrors(errors);
+    return Promise.resolve({ ok: false, issues: errors });
+  }
+  const sourceItems = clipboard.snapshot.selection.map((item) => ({
+    kind: item.kind,
+    path: [...state.path],
+    name: item.name,
+  }));
+  const plan = pasteFromClipboardPlan(names);
+  if (!plan.ok) {
+    const errors = appIssues(plan, "无法粘贴");
+    renderErrors(errors);
+    return Promise.resolve({ ok: false, issues: errors });
+  }
+  const nextStep = clipboard.step + 1;
+  const offset = 24 * nextStep;
+  const positions = copyDestinationPositions(sourceItems, plan, offset, offset);
+  return applyCopyPlan(plan, positions).then((result) => {
+    if (result.ok) {
+      clipboard.step = nextStep;
+      if (state.clipboard === clipboard) {
+        state.clipboard.step = nextStep;
+      }
+    }
+    return result;
+  });
+}
+
+/**
+ * Apply a copy plan as one transaction. A server-needed plan sends exactly one
+ * whole-document PUT (drafts stripped) and adopts the reply plus local draft
+ * copies, origins, positions and the new selection; a draft-only plan adopts
+ * locally without a PUT or dirty marker. Any rejection, throw or stale reply
+ * restores doc, drafts, docVersion, positions, originHints and selection.
+ */
+async function applyCopyPlan(plan, positions = new Map()) {
+  if (!plan || plan.ok !== true) {
+    const issues = appIssues(plan, "无法复制选中项");
+    renderErrors(issues);
+    return { ok: false, issues };
+  }
+  if (editBlocked() || state.pointerDrag) {
+    const issues = [issue("", isLockedView() ? "锁定视图只读，不能复制或粘贴" : "正在同步修改，暂时不能复制或粘贴")];
+    renderErrors(issues);
+    return { ok: false, issues };
+  }
+  const previous = {
+    doc: state.doc,
+    drafts: new Set(state.drafts),
+    docVersion: state.docVersion,
+    positions: new Map(state.positions),
+    originHints: new Map(state.originHints),
+    selection: normalizeSelection(state.selection),
+  };
+  // Snapshot existing coordinates before the document grows, so adding the
+  // copies never makes existing nodes (or a user-placed source) jump.
+  const pinnedPositions = pinCurrentScopePositions();
+  const restore = (issues) => {
+    state.doc = previous.doc;
+    state.drafts = new Set(previous.drafts);
+    state.docVersion = previous.docVersion;
+    state.positions = new Map(previous.positions);
+    state.originHints = new Map(previous.originHints);
+    state.selection = normalizeSelection(previous.selection);
+    onSelectionChanged(previous.selection, state.selection, "restore");
+    renderErrors(issues);
+    render();
+  };
+  const version = state.docVersion;
+  try {
+    let payload = null;
+    if (plan.needsPut) {
+      payload = await putModel(() => withoutDrafts(plan.doc, plan.drafts), "copy");
+      if (!accepted(payload)) {
+        const issues = payloadErrors(payload, "无法复制选中项");
+        restore(issues);
+        return { ok: false, issues };
+      }
+      if (state.docVersion !== version) {
+        const issues = [issue("", "复制期间文档已被其他操作修改，本次复制已取消")];
+        restore(issues);
+        return { ok: false, payload, issues };
+      }
+      adoptShapes(payload);
+      state.drafts = new Set(plan.drafts);
+      state.doc = withDrafts(payload.doc, plan.doc);
+      state.docVersion += 1;
+    } else {
+      state.drafts = new Set(plan.drafts);
+      state.doc = plan.doc;
+    }
+    for (const origin of plan.origins || []) {
+      const hint = originHintFrom(origin, libraryModules(), origin.moduleName || origin.name || "来源模块");
+      if (hint) {
+        state.originHints.set(originKey(origin.path || [], origin.name), hint);
+      }
+    }
+    const merged = new Map(state.positions);
+    for (const [key, value] of pinnedPositions) {
+      merged.set(key, value);
+    }
+    for (const [key, value] of positions instanceof Map ? positions : []) {
+      merged.set(key, value);
+    }
+    state.positions = merged;
+    setSelection(plan.selection, "action");
+    renderErrors([]);
+    return { ok: true, payload, issues: [] };
+  } catch (error) {
+    const issues = [issue("", `无法复制选中项: ${messageOf(error)}`)];
+    restore(issues);
+    return { ok: false, issues };
   }
 }
 
@@ -2749,6 +3655,42 @@ function draftKey(path, name) {
 
 function isDraft(path, name) {
   return state.drafts.has(draftKey(path, name));
+}
+
+/**
+ * Drop the manual positions owned by a deleted item: a variable's own key,
+ * or a module/subgraph's box and every nested scope below it (a same-named
+ * variable at the same scope is a separate item and keeps its entry).
+ */
+function forgetPositionsForDelete(path, name, kind) {
+  if (!(state.positions instanceof Map) || state.positions.size === 0) {
+    return;
+  }
+  const next = new Map(state.positions);
+  if (kind === "variable") {
+    next.delete(positionKey(path, "variable", name));
+  } else {
+    next.delete(positionKey(path, "module", name));
+    next.delete(positionKey(path, "subgraph", name));
+    const root = [...path, name];
+    for (const key of [...next.keys()]) {
+      let segments;
+      try {
+        segments = JSON.parse(key);
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(segments) || segments.length < 4) {
+        continue;
+      }
+      const scopePart = segments.slice(0, -2);
+      if (scopePart.length >= root.length
+        && root.every((segment, index) => scopePart[index] === segment)) {
+        next.delete(key);
+      }
+    }
+  }
+  state.positions = next;
 }
 
 function draftRefsFrom(keys) {
@@ -2778,8 +3720,8 @@ function restoreLocal(snapshot, local) {
 }
 
 /** The PUT body: the local document without draft nodes (R7). */
-function withoutDrafts(doc) {
-  return withoutModules(doc, draftRefsFrom(state.drafts));
+function withoutDrafts(doc, drafts = state.drafts) {
+  return withoutModules(doc, draftRefsFrom(drafts));
 }
 
 /** Whether the server accepted a PUT reply and returned a document. */
@@ -3187,13 +4129,19 @@ async function createNode() {
     renderErrors([issue("", messageOf(error))]);
     return;
   }
+  // Adding a draft must not move the nodes already on the canvas.
+  const pinnedPositions = pinCurrentScopePositions();
   state.editBase = null;
   state.doc = draft;
   state.drafts.add(draftKey(state.path, name));
-  state.selected = { kind: "module", path: [...state.path], name };
+  const merged = new Map(state.positions);
+  for (const [key, value] of pinnedPositions) {
+    merged.set(key, value);
+  }
+  state.positions = merged;
   setPendingOp(op);
   renderErrors([]);
-  render();
+  setSelection([{ kind: "module", path: [...state.path], name }], "action");
 }
 
 /** A subgraph name unused in the current scope: subgraph, subgraph2, ... */
@@ -3232,6 +4180,7 @@ async function addSubgraphFromForm(event) {
     return;
   }
   const version = state.docVersion;
+  const pinnedPositions = pinCurrentScopePositions();
   try {
     const payload = await putModel(() => {
       const body = withoutDrafts(state.doc);
@@ -3247,17 +4196,25 @@ async function addSubgraphFromForm(event) {
       state.doc = withDrafts(payload.doc, state.doc);
       state.docVersion += 1;
     }
+    const merged = new Map(state.positions);
+    for (const [key, value] of pinnedPositions) {
+      merged.set(key, value);
+    }
+    state.positions = merged;
     els.subgraphName.value = "";
     els.subgraphName.blur();
-    renderErrors([]);
     // Enter the new scope unless the user navigated away while saving.
     if (samePath(state.path, path)) {
       const scope = currentScope();
       if (scope !== null && isSubgraph(scope.modules[name])) {
         state.path = [...path, name];
-        state.selected = null;
+        state.frame = null;
+        renderErrors([]);
+        setSelection(emptySelection(), "scope");
+        return;
       }
     }
+    renderErrors([]);
     render();
   } catch (error) {
     renderErrors([issue("", "无法新建子图: " + messageOf(error))]);
@@ -3290,6 +4247,7 @@ async function deleteSelectedModule() {
   const deletedPath = [...state.path, selected.name];
   const previous = snapshotLocal();
   const previousVersion = state.docVersion;
+  const previousPositions = new Map(state.positions);
   let draft;
   try {
     draft = cloneDoc(previous.doc);
@@ -3299,23 +4257,24 @@ async function deleteSelectedModule() {
     return;
   }
   state.editBase = null;
-  state.selected = null;
   renderErrors([]);
   if (isDraft(state.path, selected.name)) {
     state.drafts.delete(draftKey(state.path, selected.name));
     pruneOriginHints(state.originHints, deletedPath);
+    forgetPositionsForDelete(state.path, selected.name, selected.kind);
     state.doc = draft;
-    render();
+    setSelection(emptySelection(), "delete");
     return;
   }
   state.doc = draft;
   state.docVersion = previousVersion + 1;
-  render();
+  forgetPositionsForDelete(state.path, selected.name, selected.kind);
+  setSelection(emptySelection(), "delete");
   const deleteVersion = state.docVersion;
   try {
     const payload = await putModel(() => withoutDrafts(state.doc), "delete");
     if (!accepted(payload)) {
-      restoreAfterFailedDelete(previous, selected, deleteVersion);
+      restoreAfterFailedDelete(previous, selected, deleteVersion, previousPositions);
       renderErrors(payloadErrors(payload, "无法删除节点"));
       return;
     }
@@ -3327,7 +4286,7 @@ async function deleteSelectedModule() {
     }
     render();
   } catch (error) {
-    restoreAfterFailedDelete(previous, selected, deleteVersion);
+    restoreAfterFailedDelete(previous, selected, deleteVersion, previousPositions);
     renderErrors([issue("", `无法删除节点: ${messageOf(error)}`)]);
   }
 }
@@ -3337,18 +4296,22 @@ async function deleteSelectedModule() {
  * while the PUT was in flight; otherwise keep the newer state and selection.
  * Drafts created during the flight are preserved either way.
  */
-function restoreAfterFailedDelete(previous, selected, deleteVersion) {
+function restoreAfterFailedDelete(previous, selected, deleteVersion, previousPositions = null) {
   if (state.docVersion !== deleteVersion) {
     return;
   }
   state.doc = restoreLocal(previous, state.doc);
   state.docVersion += 1;
-  if (state.selected === null) {
-    state.selected = {
+  if (previousPositions instanceof Map) {
+    state.positions = new Map(previousPositions);
+  }
+  if (state.selection.length === 0) {
+    setSelection([{
       kind: selected.kind,
       path: [...state.path],
       name: selected.name,
-    };
+    }], "restore");
+    return;
   }
   render();
 }
@@ -3378,6 +4341,7 @@ async function deleteSelectedVariable() {
   }
   const previous = snapshotLocal();
   const previousVersion = state.docVersion;
+  const previousPositions = new Map(state.positions);
   let draft;
   try {
     draft = cloneDoc(previous.doc);
@@ -3387,16 +4351,16 @@ async function deleteSelectedVariable() {
     return;
   }
   state.editBase = null;
-  state.selected = null;
   state.doc = draft;
   state.docVersion = previousVersion + 1;
+  forgetPositionsForDelete(state.path, selected.name, "variable");
   renderErrors([]);
-  render();
+  setSelection(emptySelection(), "delete");
   const deleteVersion = state.docVersion;
   try {
     const payload = await putModel(() => withoutDrafts(state.doc), "delete");
     if (!accepted(payload)) {
-      restoreAfterFailedVariableDelete(previous, selected, deleteVersion);
+      restoreAfterFailedVariableDelete(previous, selected, deleteVersion, previousPositions);
       renderErrors(payloadErrors(payload, "无法删除变量"));
       return;
     }
@@ -3407,19 +4371,23 @@ async function deleteSelectedVariable() {
     }
     render();
   } catch (error) {
-    restoreAfterFailedVariableDelete(previous, selected, deleteVersion);
+    restoreAfterFailedVariableDelete(previous, selected, deleteVersion, previousPositions);
     renderErrors([issue("", `无法删除变量: ${messageOf(error)}`)]);
   }
 }
 
-function restoreAfterFailedVariableDelete(previous, selected, deleteVersion) {
+function restoreAfterFailedVariableDelete(previous, selected, deleteVersion, previousPositions = null) {
   if (state.docVersion !== deleteVersion) {
     return;
   }
   state.doc = restoreLocal(previous, state.doc);
   state.docVersion += 1;
-  if (state.selected === null) {
-    state.selected = { kind: "variable", path: [...state.path], name: selected.name };
+  if (previousPositions instanceof Map) {
+    state.positions = new Map(previousPositions);
+  }
+  if (state.selection.length === 0) {
+    setSelection([{ kind: "variable", path: [...state.path], name: selected.name }], "restore");
+    return;
   }
   render();
 }
@@ -3649,13 +4617,12 @@ async function addVariableFromForm(event) {
     return;
   }
   const previous = snapshotLocal();
-  const previousSelection = copySelection();
+  const previousSelection = snapshotSelection();
   state.doc = draft;
   state.docVersion += 1;
-  state.selected = { kind: "variable", path: [...state.path], name };
   els.newVarName.value = "";
   renderErrors([]);
-  render();
+  setSelection([{ kind: "variable", path: [...state.path], name }], "action");
   await pushVariableChange(previous, previousSelection, state.docVersion, "无法新建变量");
 }
 
@@ -3685,22 +4652,30 @@ async function renameSelectedVariable(event) {
     return;
   }
   const previous = snapshotLocal();
-  const previousSelection = copySelection();
+  const previousSelection = snapshotSelection();
+  const previousPositions = new Map(state.positions);
+  const oldPositionKey = positionKey(state.path, "variable", selected.name);
+  if (state.positions.has(oldPositionKey)) {
+    const nextPositions = new Map(state.positions);
+    const point = nextPositions.get(oldPositionKey);
+    nextPositions.delete(oldPositionKey);
+    nextPositions.set(positionKey(state.path, "variable", newName), point);
+    state.positions = nextPositions;
+  }
   state.doc = draft;
   state.docVersion += 1;
-  state.selected = { kind: "variable", path: [...state.path], name: newName };
   els.varNewName.value = "";
   renderErrors([]);
-  render();
-  await pushVariableChange(previous, previousSelection, state.docVersion, "无法重命名变量");
+  setSelection([{ kind: "variable", path: [...state.path], name: newName }], "action");
+  await pushVariableChange(previous, previousSelection, state.docVersion, "无法重命名变量", previousPositions);
 }
 
 /** Send the local variable declaration change and adopt or revert the reply. */
-async function pushVariableChange(previous, previousSelection, version, fallback) {
+async function pushVariableChange(previous, previousSelection, version, fallback, previousPositions = null) {
   try {
     const payload = await putModel(() => withoutDrafts(state.doc), "variable");
     if (!accepted(payload)) {
-      failVariableChange(previous, previousSelection, version, payloadErrors(payload, fallback));
+      failVariableChange(previous, previousSelection, version, payloadErrors(payload, fallback), previousPositions);
       return;
     }
     adoptShapes(payload);
@@ -3712,38 +4687,30 @@ async function pushVariableChange(previous, previousSelection, version, fallback
   } catch (error) {
     failVariableChange(previous, previousSelection, version, [
       issue("", `${fallback}: ${messageOf(error)}`),
-    ]);
+    ], previousPositions);
   }
 }
 
-function failVariableChange(previous, previousSelection, version, errors) {
+function failVariableChange(previous, previousSelection, version, errors, previousPositions = null) {
   renderErrors(errors);
   if (state.docVersion === version) {
     state.doc = restoreLocal(previous, state.doc);
     state.docVersion += 1;
-    state.selected = previousSelection;
-    render();
+    if (previousPositions instanceof Map) {
+      state.positions = new Map(previousPositions);
+    }
+    setSelection(previousSelection, "restore");
   }
 }
 
-function copySelection() {
-  if (!state.selected) {
-    return null;
-  }
-  return {
-    kind: state.selected.kind,
-    path: [...state.selected.path],
-    name: state.selected.name,
-  };
+function snapshotSelection() {
+  return normalizeSelection(state.selection);
 }
 
 // --- helpers --------------------------------------------------------------
 
 function isSelected(kind, name) {
-  return state.selected !== null
-    && state.selected.kind === kind
-    && state.selected.name === name
-    && samePath(state.selected.path, state.path);
+  return itemInSelection(state.selection, { kind, path: state.path, name });
 }
 
 /** Shape text for one variable: the server-derived shape first, then the pin. */
@@ -3809,9 +4776,15 @@ function adoptShapes(payload) {
 
 /** Adopt a model payload returned by an applied insert/upgrade action. */
 function adoptApplied(payload) {
+  const pinnedPositions = pinCurrentScopePositions();
   adoptShapes(payload);
   state.doc = withDrafts(payload.doc, state.doc);
   state.docVersion += 1;
+  const merged = new Map(state.positions);
+  for (const [key, value] of pinnedPositions) {
+    merged.set(key, value);
+  }
+  state.positions = merged;
   markServerChanged();
   renderErrors([]);
   render();
@@ -3924,7 +4897,8 @@ function renderPublishButton() {
   if (!els.publishSubgraph) {
     return;
   }
-  const selected = selectedSubgraph();
+  const picked = soleSelection(state.selection, "subgraph");
+  const selected = picked && samePath(picked.path, state.path) ? selectedSubgraph() : null;
   const available = Boolean(state.library && state.library.available !== false);
   const busy = documentBusy();
   const hasDrafts = state.drafts.size > 0;
@@ -4779,13 +5753,14 @@ async function editCopy() {
   if (copyHint) {
     state.originHints.set(originKey(copy.path || [], copy.name), copyHint);
   }
-  state.selected = null;
+  renderErrors([]);
   if (copy.name) {
     state.path = [...(copy.path || []), copy.name];
-    state.selected = null;
+    state.frame = null;
+    setSelection(emptySelection(), "scope");
+  } else {
+    setSelection(emptySelection(), "action");
   }
-  renderErrors([]);
-  render();
 }
 
 async function detachBinding() {
@@ -5286,6 +6261,7 @@ els.errorList.addEventListener("click", (event) => {
 });
 window.addEventListener("keydown", onGlobalKeydown);
 els.canvas.addEventListener("pointerdown", startMarquee);
+els.arrange.addEventListener("click", arrangeScope);
 renderOpPicker();
 renderHeader();
 els.publishSubgraph.addEventListener("click", openPublishDialog);
