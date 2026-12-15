@@ -435,6 +435,50 @@ class VersionedSubgraphE2E(unittest.TestCase):
         self.save()
         self.assertTrue(sidx.index_path(self.path).exists())
 
+    def test_upgrade_preview_diff_and_port_contract_shapes(self):
+        # Locks the real T1 diff_interfaces / T2 plan_upgrade / T4 enriched port fields
+        # so the upgrade dialog renders service data instead of guessed names.
+        self.insert_instance("residual_a", outputs={"y": "y_a", "z": "z_a"})
+        body, st, prev = self.upgrade_preview("residual_a", bindings={})
+        self.assertEqual(st, 200, prev)
+        preview = prev["preview"]
+        diff = preview["diff"]
+        for key in ("added", "removed", "renamed", "reordered"):
+            self.assertIn(key, diff)
+        self.assertIsInstance(diff["reordered"], bool)
+        self.assertIsInstance(diff["added"], list)
+        self.assertIsInstance(diff["removed"], list)
+        self.assertIsInstance(diff["renamed"], list)
+        for renamed in diff["renamed"]:
+            self.assertIn("from", renamed)
+            self.assertIn("to", renamed)
+            self.assertNotIn("oldName", renamed)
+        self.assertIsInstance(preview.get("outputImpacts"), list)
+
+        ports = preview["ports"]
+        by_name = {p["name"]: p for p in ports}
+        for nm in ("x", "a", "y", "z"):
+            p = by_name.get(nm)
+            self.assertIsNotNone(p, nm)
+            self.assertEqual(p["status"], "kept", nm)
+            self.assertIsInstance(p["keptBinding"], bool)
+            self.assertFalse(p["needsBinding"], nm)
+            self.assertTrue(p["binding"] and p["binding"]["name"], nm)
+        gain = by_name.get("gain")
+        self.assertIsNotNone(gain)
+        self.assertEqual(gain["status"], "new")
+        self.assertTrue(gain["needsBinding"])
+        self.assertIsNone(gain["binding"])
+
+        gid = gain["portId"]
+        body["bindings"] = {gid: {"name": "gain_a"}}
+        st, prev2 = self.post("/api/subgraphs/upgrade/preview", body)
+        self.assertEqual(st, 200, prev2)
+        self.assertTrue(prev2["preview"]["canApply"], prev2)
+        gain2 = next(p for p in prev2["preview"]["ports"] if p["portId"] == gid)
+        self.assertEqual(gain2["binding"]["name"], "gain_a")
+        self.assertFalse(gain2["needsBinding"])
+
 
 if __name__ == "__main__":
     unittest.main()

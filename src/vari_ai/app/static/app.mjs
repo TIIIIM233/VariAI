@@ -4878,16 +4878,16 @@ function portDisplayName(p) { return p.name || p.oldName || p.portId || "端口"
 function renderUpgradeDiff(preview, binding) {
   const diff = preview.diff || {};
   const parts = [];
-  const added = diff.added || [];
-  const removed = diff.removed || [];
-  const renamed = diff.renamed || [];
-  const reordered = diff.reordered || [];
+  const added = Array.isArray(diff.added) ? diff.added : [];
+  const removed = Array.isArray(diff.removed) ? diff.removed : [];
+  const renamed = Array.isArray(diff.renamed) ? diff.renamed : [];
+  const reordered = diff.reordered === true;
   if (added.length) parts.push("新增端口：" + added.map(portDisplayName).join("、"));
   if (removed.length) parts.push("移除端口：" + removed.map(portDisplayName).join("、"));
   if (renamed.length) {
-    parts.push("改名：" + renamed.map((r) => (r.oldName || r.oldPortId || "?") + " → " + (r.name || r.newName || "?")).join("、"));
+    parts.push("改名：" + renamed.map((r) => (r.from || "?") + " → " + (r.to || "?")).join("、"));
   }
-  if (reordered.length) parts.push("显示次序调整：" + reordered.length + " 个端口");
+  if (reordered) parts.push("端口显示次序有调整");
   let struct = null;
   try {
     const resolved = resolveBinding(binding, libraryModules());
@@ -4905,18 +4905,25 @@ function renderUpgradeDiff(preview, binding) {
   els.upgradeDiff.textContent = parts.join("\n");
 
   const impacts = [];
-  const outputImpacts = preview.outputImpacts || [];
+  const outputImpacts = Array.isArray(preview.outputImpacts) ? preview.outputImpacts : [];
   if (outputImpacts.length) {
-    impacts.push("读者影响：" + outputImpacts.map((x) => (x && (x.message || x.path)) || String(x)).join("；"));
+    impacts.push("读者影响：" + outputImpacts.map((x) => {
+      const readers = Array.isArray(x.readers)
+        ? x.readers.map((r) => (r && r.path) || "").filter(Boolean).join("、")
+        : "";
+      return (x.variable || x.name || "输出") + (readers ? " 仍被外部读取：" + readers : " 仍有外部读者");
+    }).join("；"));
   }
-  const ports = preview.ports || [];
-  const kept = ports.filter((p) => p.keptBinding || p.status === "kept");
-  const need = ports.filter((p) => p.needsBinding || p.status === "new" || p.status === "removed" || p.status === "changed");
+  const ports = Array.isArray(preview.ports) ? preview.ports : [];
+  const boundName = (p) => (p && p.binding && typeof p.binding.name === "string") ? p.binding.name : "";
+  const statusZh = { kept: "保留", new: "新增", removed: "移除" };
+  const kept = ports.filter((p) => p.status === "kept" && boundName(p));
+  const need = ports.filter((p) => p.status !== "removed" && p.status !== "kept" && (p.needsBinding || !boundName(p)));
   if (kept.length) {
-    impacts.push("保持/重连端口：" + kept.map((p) => portDisplayName(p) + "→" + (p.keptBinding || (p.binding && p.binding.name) || "")).join("、"));
+    impacts.push("保持绑定端口：" + kept.map((p) => portDisplayName(p) + " → " + boundName(p)).join("、"));
   }
   if (need.length) {
-    impacts.push("需处理端口：" + need.map((p) => portDisplayName(p) + "（" + (p.status || "待绑定") + "）").join("、"));
+    impacts.push("需绑定端口：" + need.map((p) => portDisplayName(p) + "（" + (statusZh[p.status] || "待绑定") + "）").join("、"));
   }
   els.upgradeImpacts.hidden = impacts.length === 0;
   els.upgradeImpacts.textContent = impacts.join("\n");
@@ -4938,23 +4945,30 @@ function renderUpgradeRows(preview, names) {
     dir.textContent = p.direction === "output" ? "输出" : "输入";
     const title = document.createElement("span");
     title.className = "row-title";
-    title.textContent = portDisplayName(p) + (p.status ? "（" + p.status + "）" : "");
+    title.textContent = portDisplayName(p) + (p.status ? "（" + ({ kept: "保留", new: "新增", removed: "移除" }[p.status] || p.status) + "）" : "");
     head.append(dir, title);
     row.append(head);
 
-    const keptVar = p.keptBinding || (p.binding && p.binding.name) || "";
-    if (p.direction === "input") {
-      if (p.keptBinding && !p.needsBinding) {
+    const boundName = (p.binding && typeof p.binding.name === "string") ? p.binding.name : "";
+    const isKept = p.status === "kept" && Boolean(boundName);
+    const isRemoved = p.status === "removed";
+    if (isRemoved) {
+      const removed = document.createElement("span");
+      removed.className = "row-kept";
+      removed.textContent = "已移除" + (p.direction === "output" && boundName ? "（原输出 " + boundName + "）" : "");
+      row.append(removed);
+    } else if (p.direction === "input") {
+      if (isKept) {
         const span = document.createElement("span");
         span.className = "row-kept";
-        span.textContent = "保留绑定：" + keptVar;
+        span.textContent = "保留绑定：" + boundName;
         row.append(span);
       } else {
         const sel = document.createElement("select");
         sel.className = "row-control";
         sel.add(new Option("未绑定（请选择变量）", ""));
         for (const n of visible) sel.add(new Option(n, n));
-        sel.value = (p.binding && p.binding.name) || "";
+        sel.value = boundName;
         sel.addEventListener("change", () => {
           const ctx = upgradeUI.ctx;
           if (!ctx) return;
@@ -4965,10 +4979,10 @@ function renderUpgradeRows(preview, names) {
         });
         row.append(sel);
       }
-    } else if (p.status === "removed" || p.needsBinding) {
+    } else if (!isKept) {
       const inp = document.createElement("input");
       inp.className = "row-control";
-      inp.value = (p.binding && p.binding.name) || "";
+      inp.value = boundName;
       inp.placeholder = "新输出变量名或已有变量";
       inp.addEventListener("input", () => {
         const ctx = upgradeUI.ctx;
@@ -4983,7 +4997,7 @@ function renderUpgradeRows(preview, names) {
     } else {
       const span = document.createElement("span");
       span.className = "row-kept";
-      span.textContent = "保留输出：" + (keptVar || portDisplayName(p));
+      span.textContent = "保留输出：" + boundName;
       row.append(span);
     }
     container.append(row);

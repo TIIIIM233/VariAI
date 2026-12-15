@@ -1147,6 +1147,23 @@ class VersionedSubgraphTask6ContractTests(StaticTestCase):
         self.assertIn("row-up", rows)
         self.assertIn("row-down", rows)
 
+    def test_upgrade_render_uses_real_diff_and_binding_shapes(self):
+        app = self._app()
+        diff_body = function_body(app, "renderUpgradeDiff")
+        # diff_interfaces renamed entries are {from,to}; reordered is a boolean.
+        self.assertIn(".from", diff_body)
+        self.assertIn(".to", diff_body)
+        self.assertNotIn("r.oldName", diff_body)
+        self.assertIn("reordered === true", diff_body)
+        # outputImpacts readers are objects carrying a path.
+        self.assertIn("x.readers", diff_body)
+        self.assertIn(".path", diff_body)
+        rows_body = function_body(app, "renderUpgradeRows")
+        # The bound variable is binding.name; keptBinding is a boolean flag, never a name.
+        self.assertIn("binding.name", rows_body)
+        self.assertNotIn("p.keptBinding ||", rows_body)
+        self.assertIn('p.status === "kept"', rows_body)
+
     def test_outer_variable_control_is_hidden_by_default_with_help(self):
         html = self._html()
         wrap = re.search(r'<div[^>]*id="outer-variable-wrap"[^>]*>', html)
