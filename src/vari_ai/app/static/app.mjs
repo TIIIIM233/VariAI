@@ -216,6 +216,9 @@ const state = {
   paletteOpen: true,
   paletteQuery: "",
   paletteCollapsed: { builtin: false, shape: false, subgraphs: false, library: false },
+  // Collapse decisions made while a search query is active; kept apart so the
+  // pre-search paletteCollapsed flags are restored untouched when the query clears.
+  paletteSearchCollapsed: { builtin: false, shape: false, subgraphs: false, library: false },
   paletteDrag: null,
   paletteSuppressClick: false,
   // The one pending drop waiting to be confirmed by its dialog (or cancelled).
@@ -5048,6 +5051,23 @@ function setPaletteStatus(text) {
   els.paletteStatus.hidden = message === "";
 }
 
+/** Drop a status message once no visible item still carries that reason. */
+function clearStalePaletteStatus(view) {
+  if (!els.paletteStatus || els.paletteStatus.hidden) {
+    return;
+  }
+  const text = els.paletteStatus.textContent;
+  if (text === "") {
+    return;
+  }
+  const active = view.groups.some((group) => group.items.some((item) => (
+    item.disabled && item.reason === text
+  )));
+  if (!active) {
+    setPaletteStatus("");
+  }
+}
+
 function paletteViewState() {
   return paletteView({
     ops: state.ops,
@@ -5136,12 +5156,11 @@ function finishPaletteDrag() {
   els.canvas.classList.remove("drop-ready");
 }
 
-/** Swallow exactly the click the browser synthesises after a drag. */
+/** Swallow the one compatibility click a drag's pointer press may synthesise.
+ * It stays armed until that click arrives, a fresh pointerdown starts, or a
+ * keyboard activation (detail 0) opens an entry; a timer must not disarm it. */
 function suppressPaletteClick() {
   state.paletteSuppressClick = true;
-  window.setTimeout(() => {
-    state.paletteSuppressClick = false;
-  }, 0);
 }
 
 function onPaletteDragMove(event) {
@@ -5199,6 +5218,7 @@ function startPaletteDrag(event, item) {
   if (!paletteDragAllowed(item)) {
     return false;
   }
+  setPaletteStatus("");
   detachPaletteBodyListeners();
   paletteBodyPress = null;
   const ghost = paletteDragGhost(item);
@@ -5278,9 +5298,19 @@ function onPaletteGripPointerDown(event, item) {
   if (event.button !== 0) {
     return;
   }
+  // A brand-new press retires any stale drag-click suppression.
+  state.paletteSuppressClick = false;
   event.stopPropagation();
   if (!paletteDragAllowed(item)) {
     return;
+  }
+  // preventDefault stops the native focus, so focus the owning entry now:
+  // after Esc + Enter its keyboard activation must still open the dialog.
+  const owner = event.currentTarget instanceof Element
+    ? event.currentTarget.closest(".palette-item")
+    : null;
+  if (owner instanceof HTMLElement) {
+    owner.focus({ preventScroll: true });
   }
   event.preventDefault();
   startPaletteDrag(event, item);
@@ -5291,6 +5321,8 @@ function onPaletteItemPointerDown(event, item) {
   if (event.button !== 0) {
     return;
   }
+  // A brand-new press retires any stale drag-click suppression.
+  state.paletteSuppressClick = false;
   if (event.target instanceof Element && event.target.closest(".palette-grip")) {
     return;
   }
@@ -5304,15 +5336,24 @@ function onPaletteItemPointerDown(event, item) {
     // Touch scrolls the list; only its grip has touch-action: none for drags.
     return;
   }
+  // Keep the entry focused so Esc then Enter can immediately open it again,
+  // even while a compatibility click from the release is still pending.
+  if (event.currentTarget instanceof HTMLElement) {
+    event.currentTarget.focus({ preventScroll: true });
+  }
   beginPaletteBodyDrag(event, item);
 }
 
 function onPaletteItemClick(event, item) {
-  if (state.paletteSuppressClick) {
+  // Consume only the pointer click a drag may synthesise, however late it
+  // arrives (even after Esc and a long hold). Keyboard activation reports
+  // detail === 0, is never that compatibility click, and opens immediately.
+  if (state.paletteSuppressClick && event.detail > 0) {
     state.paletteSuppressClick = false;
     event.preventDefault();
     return;
   }
+  state.paletteSuppressClick = false;
   if (event.target instanceof Element && event.target.closest(".palette-grip")) {
     return;
   }
@@ -5407,9 +5448,12 @@ function renderPaletteResults() {
     if (!group || !entry.list || !entry.toggle) {
       continue;
     }
-    // While a search is active, matching groups open regardless of the saved
-    // collapsed flags; clearing the query restores those flags.
-    const expanded = searching ? group.items.length > 0 : !state.paletteCollapsed[group.id];
+    // While a search is active, matching groups start open and the headers
+    // collapse the filtered results through search-only flags. Clearing the
+    // query restores the untouched pre-search collapse state.
+    const expanded = searching
+      ? group.items.length > 0 && !state.paletteSearchCollapsed[group.id]
+      : !state.paletteCollapsed[group.id];
     entry.toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
     entry.list.hidden = !expanded;
     if (group.items.length === 0) {
@@ -5433,6 +5477,7 @@ function renderPaletteResults() {
     ? (searching ? `没有匹配“${query}”的组件` : "暂无可添加的组件")
     : "";
   els.paletteClear.hidden = state.paletteQuery === "";
+  clearStalePaletteStatus(view);
 }
 
 function renderPalette() {
@@ -5454,8 +5499,15 @@ function togglePalette() {
   els.paletteToggle.setAttribute("aria-expanded", state.paletteOpen ? "true" : "false");
 }
 
+function resetPaletteSearchCollapsed() {
+  state.paletteSearchCollapsed = { builtin: false, shape: false, subgraphs: false, library: false };
+}
+
 function onPaletteSearchInput() {
   state.paletteQuery = els.paletteSearch.value;
+  if (state.paletteQuery.trim() === "") {
+    resetPaletteSearchCollapsed();
+  }
   renderPaletteResults();
 }
 
@@ -5470,6 +5522,7 @@ function onPaletteSearchKeydown(event) {
 function clearPaletteSearch() {
   state.paletteQuery = "";
   els.paletteSearch.value = "";
+  resetPaletteSearchCollapsed();
   renderPaletteResults();
 }
 
@@ -5477,7 +5530,19 @@ function togglePaletteGroup(group) {
   if (!Object.hasOwn(state.paletteCollapsed, group)) {
     return;
   }
-  state.paletteCollapsed[group] = !state.paletteCollapsed[group];
+  if (state.paletteQuery.trim() !== "") {
+    // Search mode: collapse or reopen only the current filtered results. The
+    // pre-search flags stay untouched so clearing the query restores them.
+    const view = paletteViewState();
+    const current = view.groups.find((entry) => entry.id === group);
+    if (!current || current.items.length === 0) {
+      setPaletteStatus("该分组在当前搜索下没有可折叠的结果");
+      return;
+    }
+    state.paletteSearchCollapsed[group] = !state.paletteSearchCollapsed[group];
+  } else {
+    state.paletteCollapsed[group] = !state.paletteCollapsed[group];
+  }
   renderPaletteResults();
 }
 
@@ -5519,6 +5584,7 @@ function openComponentDialog(item, point) {
     setPaletteStatus("模型尚未加载，稍后再添加");
     return false;
   }
+  setPaletteStatus("");
   state.pendingDrop = { item, point: { x: point.x, y: point.y }, token: Symbol() };
   let opened = false;
   if (item.kind === "operator") {

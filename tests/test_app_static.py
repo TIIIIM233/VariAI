@@ -1876,6 +1876,79 @@ class DirectCanvasTask3ContractTests(StaticTestCase):
         self.assertIn("annotateOpOrigins(", self._body(app, "load", asynchronous=True))
         self.assertIn("renderPalette()", self._body(app, "renderBusy"))
 
+    def test_palette_status_expiry_and_search_collapse_contract(self):
+        app = self._app()
+        self.assertIn(
+            "paletteSearchCollapsed: { builtin: false, shape: false, subgraphs: false, library: false }",
+            app,
+        )
+        # The drag's compatibility click can arrive after Esc and a long hold:
+        # the flag stays until that pointer click (or a new pointerdown/keyboard click).
+        suppress = self._body(app, "suppressPaletteClick")
+        self.assertIn("state.paletteSuppressClick = true", suppress)
+        self.assertNotIn("setTimeout", suppress)
+        self.assertNotIn("state.paletteSuppressClick = false", suppress)
+        for name in ("onPaletteItemPointerDown", "onPaletteGripPointerDown"):
+            body = self._body(app, name)
+            self.assertIn("state.paletteSuppressClick = false", body, name)
+            self.assertIn("focus(", body, name)
+        pointerdown = self._body(app, "onPaletteItemPointerDown")
+        self.assertLess(
+            pointerdown.index("state.paletteSuppressClick = false"),
+            pointerdown.index('event.pointerType === "touch"'),
+        )
+        click = self._body(app, "onPaletteItemClick")
+        self.assertIn("event.detail > 0", click)
+        self.assertIn("state.paletteSuppressClick = false", click)
+        self.assertLess(click.index("event.detail > 0"), click.index("state.paletteSuppressClick = false"))
+        self.assertIn("event.preventDefault()", click)
+
+        # Search-mode collapse is a separate state: pre-search flags are untouched
+        # until the query clears, then the original collapse state is restored.
+        reset = self._body(app, "resetPaletteSearchCollapsed")
+        self.assertIn(
+            "state.paletteSearchCollapsed = { builtin: false, shape: false, subgraphs: false, library: false }",
+            reset,
+        )
+        for name in ("clearPaletteSearch", "onPaletteSearchInput"):
+            self.assertIn("resetPaletteSearchCollapsed()", self._body(app, name), name)
+        group = self._body(app, "togglePaletteGroup")
+        for fragment in (
+            'state.paletteQuery.trim() !== ""',
+            "paletteViewState()",
+            "state.paletteSearchCollapsed[group] = !state.paletteSearchCollapsed[group]",
+            "state.paletteCollapsed[group] = !state.paletteCollapsed[group]",
+            "该分组在当前搜索下没有可折叠的结果",
+            "renderPaletteResults()",
+        ):
+            self.assertIn(fragment, group, fragment)
+        search_branch = group[group.index('state.paletteQuery.trim() !== "'):group.index("} else {")]
+        self.assertIn("state.paletteSearchCollapsed[group]", search_branch)
+        self.assertNotIn("state.paletteCollapsed[group] =", search_branch)
+        results = self._body(app, "renderPaletteResults")
+        for fragment in (
+            'const searching = view.query !== "";',
+            "group.items.length > 0 && !state.paletteSearchCollapsed[group.id]",
+            "state.paletteCollapsed[group.id]",
+            "clearStalePaletteStatus(view)",
+        ):
+            self.assertIn(fragment, results, fragment)
+        self.assertLess(results.index("const view = paletteViewState()"), results.index("clearStalePaletteStatus(view)"))
+
+        # Stale disabled reasons expire once no visible item still carries them;
+        # a successful drop also clears the status and a fresh drag clears it too.
+        stale = self._body(app, "clearStalePaletteStatus")
+        for fragment in (
+            "els.paletteStatus.hidden", "els.paletteStatus.textContent",
+            "view.groups.some", "item.disabled && item.reason === text",
+            'setPaletteStatus("")',
+        ):
+            self.assertIn(fragment, stale, fragment)
+        open_dialog = self._body(app, "openComponentDialog")
+        self.assertIn('setPaletteStatus("")', open_dialog)
+        self.assertLess(open_dialog.index('setPaletteStatus("")'), open_dialog.index("state.pendingDrop = {"))
+        self.assertIn('setPaletteStatus("")', self._body(app, "startPaletteDrag"))
+
     def test_palette_click_drag_and_whole_row_drag_contract(self):
         app = self._app()
         for name in (
