@@ -2240,5 +2240,307 @@ class DirectCanvasTask3ContractTests(StaticTestCase):
 
 
 
+
+
+class DirectCanvasTask4ContractTests(StaticTestCase):
+    """Task 4: on-demand details panel, error overlay and direct-canvas README."""
+
+    def _app(self) -> str:
+        return (self.root / "app.mjs").read_text(encoding="utf-8")
+
+    def _html(self) -> str:
+        return (self.root / "index.html").read_text(encoding="utf-8")
+
+    def _css(self) -> str:
+        return (self.root / "style.css").read_text(encoding="utf-8")
+
+    def _body(self, source: str, name: str, asynchronous: bool = False) -> str:
+        prefix = ("async " if asynchronous else "") + "function " + name + "("
+        start = source.index(prefix)
+        brace = source.index(") {", start)
+        body_start = source.index("\n", brace) + 1
+        end = source.index("\n}\n", body_start)
+        return source[body_start:end]
+
+    def _imported(self, source: str, module: str) -> str:
+        match = re.search(r'import\s*\{(.*?)\}\s*from\s*"' + re.escape(module) + r'"', source, re.S)
+        self.assertIsNotNone(match, f"import from {module} missing")
+        return match.group(1)
+
+    def test_details_ids_defaults_and_error_overlay_location(self):
+        html = self._html()
+        for element_id in (
+            "details-toggle", "details-close", "details-title", "inspector",
+            "selection-panel", "selection-summary", "group-details", "group-slot",
+            "subgraph-create", "error-list", "errors", "group-selection",
+            "group-count", "group-hint", "subgraph-name", "canvas-area",
+        ):
+            self.assertIn('id="' + element_id + '"', html, element_id)
+        inspector = re.search(r'<aside id="inspector"[^>]*>.*?</aside>', html, re.S)
+        self.assertIsNotNone(inspector, "inspector aside missing")
+        inspector_tag = re.search(r'<aside id="inspector"[^>]*>', html).group(0)
+        self.assertIn("hidden", inspector_tag)
+        self.assertIn('aria-labelledby="details-title"', inspector_tag)
+        self.assertIn('aria-hidden="true"', inspector_tag)
+        inside = inspector.group(0)
+        for inner in (
+            "selection-panel", "selection-summary", "group-details", "group-slot",
+            "group-selection", "group-count", "group-hint", "subgraph-name",
+            "version-panel", "publish-subgraph", "outer-variable",
+            "variable-create", "variable-form", "module-form", "subgraph-form",
+            "op-register-open",
+        ):
+            self.assertIn('id="' + inner + '"', inside, inner + " must live in inspector")
+        # The error list is an overlay on the canvas, never inside the details panel.
+        self.assertNotIn('id="error-list"', inside)
+        self.assertNotIn('id="errors"', inside)
+        shell = re.search(r'<main id="shell".*?</main>', html, re.S)
+        self.assertIsNotNone(shell)
+        self.assertIn('id="error-list"', shell.group(0))
+        self.assertLess(html.index('id="canvas-area"'), html.index('id="error-list"'))
+        self.assertLess(html.index('id="error-list"'), html.index('id="canvas"'))
+        error_tag = re.search(r'<div id="error-list"[^>]*>', html)
+        self.assertIsNotNone(error_tag)
+        self.assertIn("hidden", error_tag.group(0))
+        # Toolbar toggle: a secondary control with explicit expanded state.
+        toggle = re.search(r'<button[^>]*id="details-toggle"[^>]*>.*?</button>', html, re.S)
+        self.assertIsNotNone(toggle, "details-toggle missing")
+        self.assertIn('aria-controls="inspector"', toggle.group(0))
+        self.assertIn('aria-expanded="false"', toggle.group(0))
+        self.assertIn("详情", toggle.group(0))
+        self.assertLess(html.index('id="details-toggle"'), html.index('id="shell"'))
+        close = re.search(r'<button[^>]*id="details-close"[^>]*>', html)
+        self.assertIsNotNone(close)
+        self.assertIn('aria-label="收起详情"', close.group(0))
+        # The palette now says how entries are added, and the canvas title hints gestures.
+        self.assertIn("拖到画布，或点击添加", html)
+        canvas_tag = re.search(r'<div id="canvas"[^>]*>', html)
+        self.assertIsNotNone(canvas_tag)
+        for fragment in ("Ctrl", "多选", "拖动复制", "框选"):
+            self.assertIn(fragment, canvas_tag.group(0), fragment)
+        # Single-module grouping reuses the one #group-selection/#subgraph-name pair.
+        self.assertEqual(html.count('id="group-selection"'), 1)
+        self.assertEqual(html.count('id="subgraph-name"'), 1)
+        self.assertEqual(html.count('id="selection-summary"'), 1)
+        selection = re.search(r'<section[^>]*id="selection-panel"[^>]*>.*?</section>', inside, re.S)
+        self.assertIsNotNone(selection, "selection-panel must be a section inside inspector")
+        for inner in ("selection-summary", "group-details", "group-slot", "group-selection", "group-count", "group-hint", "subgraph-name"):
+            self.assertIn('id="' + inner + '"', selection.group(0), inner)
+        self.assertIn("hidden", re.search(r'<section[^>]*id="selection-panel"[^>]*>', inside).group(0))
+        # The no-selection create entry still reaches the same #subgraph-name input.
+        subgraph_form = re.search(r'<form id="subgraph-form"[^>]*>.*?</form>', inside, re.S)
+        self.assertIsNotNone(subgraph_form)
+        self.assertRegex(subgraph_form.group(0), r"<legend[^>]*>子图</legend>")
+
+    def test_panel_pure_module_and_shell_wiring(self):
+        panel = (self.root / "panel.mjs").read_text(encoding="utf-8")
+        for symbol in ("detailsOpenForSelection", "panelMode", "panelTitle", "panelSummary"):
+            self.assertRegex(panel, r"export function " + symbol + r"\b", symbol)
+        self.assertIn('from "./selection.mjs"', panel)
+        self.assertNotIn("document.", panel)
+        self.assertNotIn("window.", panel)
+        app = self._app()
+        imported = self._imported(app, "./panel.mjs")
+        for symbol in ("detailsOpenForSelection", "panelMode", "panelTitle", "panelSummary"):
+            self.assertIn(symbol, imported, symbol)
+        for fragment in ("detailsOpen: false", "fieldRenderKey: null", "groupDetailsOpen: false"):
+            self.assertIn(fragment, app, fragment)
+        self.assertIn("function setDetailsOpen", app)
+        self.assertIn("function syncDetailsChrome", app)
+        changed = self._body(app, "onSelectionChanged")
+        for fragment in (
+            "detailsOpenForSelection(next)", "state.detailsOpen",
+            "state.fieldRenderKey = null", "state.groupDetailsOpen",
+            '"marquee"',
+        ):
+            self.assertIn(fragment, changed, fragment)
+        open_panel = self._body(app, "setDetailsOpen")
+        for fragment in (
+            "state.detailsOpen", "els.inspector.hidden = !", "els.inspector.setAttribute(\"aria-hidden\"",
+            'els.detailsToggle.setAttribute("aria-expanded"',
+            'els.detailsToggle.setAttribute("aria-controls", "inspector")',
+            "renderInspector()", "renderOuterVariableSelect()",
+            "els.inspector.contains", "els.detailsToggle.focus()",
+        ):
+            self.assertIn(fragment, open_panel, fragment)
+        self.assertNotIn("render()", open_panel, "setDetailsOpen must not repaint the whole shell")
+        inspector = self._body(app, "renderInspector")
+        for fragment in (
+            "panelMode(state.detailsOpen, state.selection)", "panelTitle(",
+            "soleSelection(state.selection", "renderModuleForm()",
+            "els.detailsTitle.textContent", "els.selectionPanel.hidden",
+            "renderVersionPanel()", "renderOuterVariableSelect()",
+            "els.groupSlot.append(els.subgraphCreate)", "els.subgraphForm.append(els.subgraphCreate)",
+        ):
+            self.assertIn(fragment, inspector, fragment)
+        module_form = self._body(app, "renderModuleForm")
+        for fragment in (
+            "state.fieldRenderKey", "JSON.stringify", "catalogEntry(", "replaceChildren",
+        ):
+            self.assertIn(fragment, module_form, fragment)
+        self.assertRegex(module_form, r"===\s*state\.fieldRenderKey|state\.fieldRenderKey\s*===")
+        self.assertIn("renderModuleControls()", module_form)
+        errors = self._body(app, "renderErrors")
+        self.assertIn("els.errorList.hidden", errors)
+        outer = self._body(app, "renderOuterVariableSelect")
+        for fragment in ("visibleVariables", "isLockedView", "state.path.length", "state.detailsOpen"):
+            self.assertIn(fragment, outer, fragment)
+        self.assertIn('els.detailsToggle.addEventListener("click"', app)
+        self.assertIn('els.detailsClose.addEventListener("click"', app)
+        self.assertIn('els.subgraphName.addEventListener("input", renderGroupControls)', app)
+        self.assertIn('els.groupDetails.addEventListener("toggle"', app)
+        self.assertIn("setDetailsOpen(false)", app)
+
+    def test_grouping_single_module_name_and_lock_publish_gating(self):
+        app = self._app()
+        group = self._body(app, "renderGroupControls")
+        for fragment in (
+            "groupSelectionInfo(state.selection", "panelSummary(state.selection",
+            "info.names", "info.count", "info.hint",
+            "els.groupSelection.disabled", "editBlocked",
+            "els.subgraphName.value.trim()", "els.groupCount", "els.groupHint",
+            "els.selectionSummary",
+        ):
+            self.assertIn(fragment, group, fragment)
+        self.assertIn("先填写子图名称", group)
+        group_sel = self._body(app, "groupSelection", asynchronous=True)
+        for fragment in (
+            "groupSelectionInfo", "groupModulesIntoSubgraph", "nextSubgraphName",
+            'setSelection([{ kind: "subgraph", path: [...path], name }], "action")',
+            "els.subgraphName.value = \"\"",
+        ):
+            self.assertIn(fragment, group_sel, fragment)
+        publish = self._body(app, "renderPublishButton")
+        for fragment in (
+            "soleSelection(state.selection", "selected.path", "editBlocked",
+            "isLockedView", "title",
+        ):
+            self.assertIn(fragment, publish, fragment)
+        self.assertIn("锁定视图只读", publish)
+        # Locked-view version actions still show because the version panel only
+        # requires a binding from isLockedView()/selected subgraph and busy state.
+        version = self._body(app, "renderVersionPanel")
+        self.assertIn("documentBusy()", version)
+        self.assertIn("isLockedView()", version)
+        self.assertNotIn("editBlocked()", version)
+        self.assertIn("currentVersionBinding", version)
+
+    def test_escape_and_modal_guards_with_details(self):
+        app = self._app()
+        keys = self._body(app, "onGlobalKeydown")
+        for predicate in (
+            "opDialogOpen()", "publishDialogOpen()", "insertDialogOpen()",
+            "upgradeDialogOpen()", "operatorDialogOpen()", "subgraphCopyDialogOpen()",
+        ):
+            self.assertIn(predicate, keys, predicate)
+        pos = keys.index("subgraphCopyDialogOpen()")
+        for shortcut in ("saveModel", "exitScope()", "deleteSelected()", "copySelectionKey", "pasteClipboardAt"):
+            self.assertLess(pos, keys.index(shortcut), shortcut)
+        self.assertLess(keys.rfind('"Escape"'), keys.index("documentBusy()"))
+        self.assertIn('setSelection([], "escape")', keys)
+        self.assertIn("state.detailsOpen", keys)
+        self.assertIn("setDetailsOpen(false)", keys)
+        self.assertLess(keys.index('setSelection([], "escape")'), keys.index("setDetailsOpen(false)"))
+        self.assertLess(keys.index("setDetailsOpen(false)"), keys.index("exitScope()"))
+        selection_guard = keys[keys.index('setSelection([], "escape")') - 260:keys.index('setSelection([], "escape")')]
+        self.assertIn("documentBusy()", selection_guard)
+        self.assertIn("state.selection.length > 0", selection_guard)
+        for name in ("removeNode", "nodeDelete", "deleteSelectedModule", "deleteSelectedVariable"):
+            self.assertIn(name, app)
+        # Both delete entry points use the sole-selection helpers, never a list.
+        for name in ("deleteSelectedModule", "deleteSelectedVariable"):
+            body = self._body(app, name, asynchronous=True)
+            self.assertIn("selectedNode()" if name == "deleteSelectedModule" else "selectedVariable()", body)
+            self.assertNotIn("for (", body)
+
+    def test_details_and_error_overlay_styles_and_narrow_drawers(self):
+        css = self._css()
+        self.assertIn("display: none", css_rule(css, r"#inspector\[hidden\]"))
+        error = css_rule(css, r"#error-list")
+        for fragment in ("position: absolute", "z-index", "max-width"):
+            self.assertIn(fragment, error, fragment)
+        self.assertIn("var(", error)
+        self.assertIn("display: flex", css_rule(css, r"\.inspector-head"))
+        self.assertIn("var(", css_rule(css, r"#details-close"))
+        self.assertIn("var(", css_rule(css, r"#details-toggle"))
+        self.assertRegex(css, r'#details-toggle\[aria-expanded="true"\]\s*\{[^}]*var\(')
+        self.assertRegex(css, r"#details-close:focus-visible\s*\{[^}]*outline: 2px solid var\(--accent\)")
+        self.assertRegex(css, r"#details-toggle:focus-visible\s*\{[^}]*outline: 2px solid var\(--accent\)")
+        self.assertIn("var(", css_rule(css, r"#selection-summary"))
+        self.assertIn("var(", css_rule(css, r"\.palette-tip"))
+        # Narrow screens: both columns become overlay drawers, so the canvas is
+        # never squeezed between two open panels and nothing scrolls sideways.
+        narrow = css[css.index("@media (max-width: 900px)"):]
+        self.assertIn("width: 264px", narrow)
+        drawer = re.search(r"#inspector\s*\{([^}]*)\}", narrow, re.S)
+        self.assertIsNotNone(drawer, "narrow inspector drawer rule missing")
+        for fragment in ("position: absolute", "z-index", "var(--panel-bg)", "right: 0"):
+            self.assertIn(fragment, drawer.group(1), fragment)
+        self.assertIn("background: var(--save-bg)", css_rule(css, r"#save"))
+
+    def test_followup_placement_lock_context_focus_and_single_grouping(self):
+        app = self._app()
+        # Placement lands at the pointer: no unconditional center on select/drop.
+        locate = self._body(app, "selectAndLocate")
+        self.assertIn("revealSelectionIfClipped", locate)
+        self.assertNotIn("revealSelection(item)", locate)
+        self.assertNotIn("scrollIntoView", locate)
+        # Single-module grouping keeps using the one #group-details disclosure,
+        # but moves it out of #selection-panel so module mode hides the multi area.
+        inspector = self._body(app, "renderInspector")
+        self.assertIn("showSingleGroup", inspector)
+        self.assertIn("singleGroupSlot", inspector)
+        self.assertIn("els.selectionPanel.hidden = !showSelection", inspector)
+        self.assertIn("els.groupDetails.hidden", inspector)
+        # Entering/navigating inside a bound read-only scope opens a locked
+        # version context instead of pushing the create forms.
+        changed = self._body(app, "onSelectionChanged")
+        self.assertIn('source === "scope"', changed)
+        self.assertIn("isLockedView()", changed)
+        self.assertIn("state.detailsOpen = true", changed)
+        self.assertIn("nextSubgraphName()", changed)
+        self.assertIn("lockedContext", inspector)
+        self.assertIn("锁定视图", inspector)
+        self.assertIn("showOverviewCreate", inspector)
+        # Error jump must reopen details even when the target is still selected.
+        jump = self._body(app, "applyErrorJump")
+        self.assertIn("if (!state.detailsOpen)", jump)
+        self.assertGreaterEqual(jump.count("setDetailsOpen(true)"), 2)
+        # Ctrl/Cmd+S restores the field focus that the busy disable took away.
+        save = self._body(app, "saveModel", asynchronous=True)
+        self.assertIn("focusedField", save)
+        self.assertIn("focusedField.focus({ preventScroll: true })", save)
+        # Locked views allow a plain blank click to dismiss details, not a marquee.
+        marquee = self._body(app, "startMarquee")
+        self.assertIn("editBlocked", marquee)
+        self.assertIn("isLockedView()", marquee)
+        self.assertIn("locked: Boolean(isLockedView())", marquee)
+        self.assertIn("drag.locked", self._body(app, "onMarqueeMove"))
+        self.assertIn("drag.locked", self._body(app, "onMarqueeEnd"))
+
+    def test_readme_direct_canvas_section_and_esc(self):
+        readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+        for keyword in (
+            "直接操作", "Ctrl+C", "Ctrl+V", "Ctrl+拖动", "自动整理", "组件",
+            "详情", "只在本页", "组合模块", "未连线草稿", "锁定", "ScaleBlock",
+            "由选区建子图", "编辑副本", "解除关联", "拖到画布，或点击添加",
+        ):
+            self.assertIn(keyword, readme, keyword)
+        match = re.search(r"^## 直接操作画布\s*$.*?(?=^## |\Z)", readme, re.S | re.M)
+        self.assertIsNotNone(match, "README section 直接操作画布 missing")
+        section = match.group(0).strip().splitlines()
+        self.assertLessEqual(len(section), 30, f"section is {len(section)} lines")
+        text = "\n".join(section)
+        for keyword in (
+            "Ctrl+C", "Ctrl+V", "Ctrl+拖动", "自动整理", "只在本页", "未连线草稿",
+            "组合模块", "详情", "锁定", "保存", "ScaleBlock", "由选区建子图",
+        ):
+            self.assertIn(keyword, text, keyword)
+        self.assertIn("视图偏移", text)
+        self.assertIn("错误浮层", readme)
+        self.assertNotIn("右侧错误列表", readme)
+        self.assertNotIn("`Esc` 退出作用域（根作用域下取消选择）", readme)
+
+
 if __name__ == "__main__":
     unittest.main()

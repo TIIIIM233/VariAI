@@ -123,6 +123,12 @@ import {
   operatorFieldValues,
   paletteView,
 } from "./palette.mjs";
+import {
+  detailsOpenForSelection,
+  panelMode,
+  panelSummary,
+  panelTitle,
+} from "./panel.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -223,9 +229,17 @@ const state = {
   paletteSuppressClick: false,
   // The one pending drop waiting to be confirmed by its dialog (or cancelled).
   pendingDrop: null,
+  // On-demand details: closed at load, opened by any non-empty selection or
+  // the toolbar toggle. `groupDetailsOpen` is the single-module disclosure.
+  detailsOpen: false,
+  groupDetailsOpen: false,
+  // Cache key for the module field list so unrelated repaints never rebuild
+  // (and blur) inputs that are currently being edited.
+  fieldRenderKey: null,
 };
 
 const els = {
+  shell: document.getElementById("shell"),
   canvas: document.getElementById("canvas"),
   errors: document.getElementById("errors"),
   errorList: document.getElementById("error-list"),
@@ -238,6 +252,19 @@ const els = {
   opPicker: document.getElementById("op-picker"),
   addNode: document.getElementById("add-node"),
   removeNode: document.getElementById("remove-node"),
+  detailsToggle: document.getElementById("details-toggle"),
+  inspector: document.getElementById("inspector"),
+  detailsClose: document.getElementById("details-close"),
+  detailsTitle: document.getElementById("details-title"),
+  selectionPanel: document.getElementById("selection-panel"),
+  selectionSummary: document.getElementById("selection-summary"),
+  groupDetails: document.getElementById("group-details"),
+  groupSlot: document.getElementById("group-slot"),
+  singleGroupSlot: document.getElementById("single-group-slot"),
+  subgraphCreate: document.getElementById("subgraph-create"),
+  variablesGroup: document.getElementById("group-variables"),
+  nodesGroup: document.getElementById("group-nodes"),
+  scopeGroup: document.getElementById("group-scope"),
   variableForm: document.getElementById("variable-form"),
   variableCreate: document.getElementById("variable-create"),
   varName: document.getElementById("var-name"),
@@ -958,6 +985,7 @@ function renderErrors(errors) {
     return item;
   });
   els.errors.replaceChildren(...items);
+  els.errorList.hidden = items.length === 0;
 }
 
 /**
@@ -1008,6 +1036,9 @@ function applyErrorJump(target) {
       return false;
     }
     if (selectionIs("variable", target.scope, target.name)) {
+      if (!state.detailsOpen) {
+        setDetailsOpen(true);
+      }
       return true;
     }
     if (!samePath(state.path, target.scope)) {
@@ -1038,6 +1069,9 @@ function applyErrorJump(target) {
       return true;
     } else {
       if (selectionIs("module", target.scope, target.name)) {
+        if (!state.detailsOpen) {
+          setDetailsOpen(true);
+        }
         return true;
       }
       if (!samePath(state.path, target.scope)) {
@@ -1098,6 +1132,12 @@ async function saveModel() {
     renderErrors([issue("", "正在保存模型，请稍候…")]);
     return;
   }
+  // Disabling a focused field for the save blurs it; remember it so the caret
+  // returns after the busy state ends (Ctrl/Cmd+S must not steal typing focus).
+  const focusedField = document.activeElement instanceof HTMLElement
+    && els.fieldList.contains(document.activeElement)
+    ? document.activeElement
+    : null;
   // Claim the busy state synchronously: every mutation entry point checks
   // documentBusy(), so nothing can start while the save is pending.
   state.saving = true;
@@ -1157,6 +1197,10 @@ async function saveModel() {
   } finally {
     state.saving = false;
     renderBusy();
+    if (focusedField && focusedField.isConnected && !focusedField.disabled
+        && (document.activeElement === document.body || document.activeElement === null)) {
+      focusedField.focus({ preventScroll: true });
+    }
   }
 }
 
@@ -1528,9 +1572,13 @@ function renderBusy() {
   const blockFields = state.saving
     || state.varSaving
     || (state.putKind !== null && state.putKind !== "field")
-    || (state.editBase !== null && !sameTarget);
+    || (state.editBase !== null && !sameTarget)
+    || Boolean(isLockedView());
   for (const input of els.fieldList.querySelectorAll("[data-field]")) {
     input.disabled = blockFields;
+    input.title = blockFields
+      ? (isLockedView() ? "锁定视图只读，不能修改模块参数" : "正在保存或同步修改，稍后再编辑")
+      : "";
   }
   renderModuleControls();
   renderVariableControls();
@@ -1558,13 +1606,24 @@ function renderVariableControls() {
   const selected = selectedVariable();
   const editable = selected !== null && isLocalVariable(selected.name);
   const busy = editBlocked();
+  const blockedReason = !state.doc
+    ? "模型尚未加载"
+    : isLockedView()
+      ? "锁定视图只读，不能修改变量"
+      : busy
+        ? busyMessage()
+        : "";
   els.varApply.disabled = state.varSaving || busy || !editable;
   els.addVar.disabled = !state.doc || busy;
   els.newVarName.disabled = !state.doc || busy;
-  els.varDtype.disabled = !editable;
-  els.varShape.disabled = !editable;
+  els.varDtype.disabled = !editable || busy;
+  els.varShape.disabled = !editable || busy;
   els.varRename.disabled = !editable || busy;
   els.varNewName.disabled = !editable || busy;
+  els.varDtype.title = editable ? blockedReason : "这是外层作用域的变量，只能在外层修改";
+  els.varShape.title = editable ? blockedReason : "这是外层作用域的变量，只能在外层修改";
+  els.varRename.title = blockedReason;
+  els.varApply.title = blockedReason;
 }
 
 /**
@@ -1738,6 +1797,12 @@ function onGlobalKeydown(event) {
       setSelection([], "escape");
       return;
     }
+    if (state.detailsOpen) {
+      // A manually opened overview closes first; the next Esc leaves scope.
+      event.preventDefault();
+      setDetailsOpen(false);
+      return;
+    }
     if (state.path.length > 0) {
       event.preventDefault();
       exitScope();
@@ -1795,22 +1860,156 @@ function applySelectionState(items, source) {
   return { previous, next };
 }
 
+/** Move focus out of a panel that is about to become hidden. */
+function moveFocusOutOfInspector() {
+  const active = document.activeElement;
+  if (active instanceof Node && els.inspector.contains(active)) {
+    els.detailsToggle.focus();
+  }
+}
+
+/** Keep the toolbar toggle, the aside and its accessible state in step. */
+function syncDetailsChrome() {
+  const open = state.detailsOpen === true;
+  els.inspector.hidden = !open;
+  els.inspector.setAttribute("aria-hidden", open ? "false" : "true");
+  els.detailsToggle.setAttribute("aria-controls", "inspector");
+  els.detailsToggle.setAttribute("aria-expanded", open ? "true" : "false");
+  els.detailsToggle.title = open ? "收起详情面板" : "打开详情面板";
+  els.shell.classList.toggle("palette-open", state.paletteOpen);
+}
+
+/**
+ * Scroll just enough to keep the current selection inside the visible canvas
+ * after the details panel opens. Never centers on a switch and never runs
+ * while a drag owns the pointer, so marks that were on screen do not jump.
+ */
+function revealSelectionIfClipped() {
+  if (!state.doc || state.selection.length === 0) {
+    return false;
+  }
+  if (state.pointerDrag || state.marqueeDrag || state.paletteDrag || state.wireDrag) {
+    return false;
+  }
+  const canvasBox = els.canvas.getBoundingClientRect();
+  if (!(canvasBox.width > 0) || !(canvasBox.height > 0)) {
+    return false;
+  }
+  let left = Infinity;
+  let top = Infinity;
+  let right = -Infinity;
+  let bottom = -Infinity;
+  for (const item of state.selection) {
+    const group = [...svg.querySelectorAll(".node, .variable")].find((element) => (
+      element.dataset.kind === item.kind && element.dataset.name === item.name
+    ));
+    if (!group) {
+      continue;
+    }
+    const box = group.getBoundingClientRect();
+    if (box.width === 0 && box.height === 0) {
+      continue;
+    }
+    left = Math.min(left, box.left);
+    top = Math.min(top, box.top);
+    right = Math.max(right, box.right);
+    bottom = Math.max(bottom, box.bottom);
+  }
+  if (!Number.isFinite(left) || !Number.isFinite(top)) {
+    return false;
+  }
+  const margin = 12;
+  const visibleWidth = canvasBox.width - margin * 2;
+  const visibleHeight = canvasBox.height - margin * 2;
+  let dx = 0;
+  let dy = 0;
+  if (right - left <= visibleWidth) {
+    if (right > canvasBox.right - margin) {
+      dx = right - (canvasBox.right - margin);
+    } else if (left < canvasBox.left + margin) {
+      dx = -(canvasBox.left + margin - left);
+    }
+  }
+  if (bottom - top <= visibleHeight) {
+    if (bottom > canvasBox.bottom - margin) {
+      dy = bottom - (canvasBox.bottom - margin);
+    } else if (top < canvasBox.top + margin) {
+      dy = -(canvasBox.top + margin - top);
+    }
+  }
+  if (dx === 0 && dy === 0) {
+    return false;
+  }
+  els.canvas.scrollLeft += dx;
+  els.canvas.scrollTop += dy;
+  return true;
+}
+
+/**
+ * Open or close the details panel without changing the selection or calling
+ * the full shell repaint. Closing moves focus back to the toolbar toggle when
+ * it was inside the panel; opening never steals focus or recenters the canvas.
+ */
+function setDetailsOpen(open) {
+  const next = open === true;
+  const hadFocus = document.activeElement instanceof Node
+    && els.inspector.contains(document.activeElement);
+  state.detailsOpen = next;
+  els.inspector.hidden = !next;
+  els.inspector.setAttribute("aria-hidden", next ? "false" : "true");
+  els.detailsToggle.setAttribute("aria-expanded", next ? "true" : "false");
+  els.detailsToggle.setAttribute("aria-controls", "inspector");
+  els.detailsToggle.title = next ? "收起详情面板" : "打开详情面板";
+  renderInspector();
+  renderOuterVariableSelect();
+  if (next) {
+    revealSelectionIfClipped();
+  } else if (hadFocus) {
+    els.detailsToggle.focus();
+  }
+}
+
+/** Toolbar and panel-header toggle; never changes which items are selected. */
+function toggleDetails() {
+  setDetailsOpen(!state.detailsOpen);
+}
+
 /** The single user-facing selection write path: transition, then repaint. */
 function setSelection(items, source = "click") {
   const { next } = applySelectionState(items, source);
   render();
+  revealSelectionIfClipped();
   return next;
 }
 
 /**
- * Selection change hook. T2 only clears the rename draft; T4 extends this for
- * the on-demand details state without adding another selection write path.
+ * Selection change hook. Any non-empty selection opens the details panel and
+ * an empty selection closes it; explicit open/close never travels through
+ * here. A single module picked by a marquee opens the grouping disclosure so
+ * the old "marquee one module, name and group it" path stays one step shorter.
  */
 function onSelectionChanged(previous, next, source) {
   void previous;
-  void next;
-  void source;
+  const wasOpen = state.detailsOpen;
+  state.detailsOpen = detailsOpenForSelection(next);
+  if (next.length === 0 && source === "scope" && isLockedView()) {
+    // Entering (or navigating inside) a bound read-only scope opens the version
+    // protection context; blank click, Escape or the close button may hide it.
+    state.detailsOpen = true;
+  }
+  state.fieldRenderKey = null;
+  state.groupDetailsOpen = next.length > 1
+    || (source === "marquee" && next.length === 1 && next[0] && next[0].kind === "module");
+  if (state.groupDetailsOpen && next.some((item) => item.kind === "module")
+      && els.subgraphName.value.trim() === "") {
+    // Multi-select grouping can start immediately with the next automatic name;
+    // single-module grouping stays explicit (the user names it, e.g. ScaleBlock).
+    els.subgraphName.value = nextSubgraphName();
+  }
   els.varNewName.value = "";
+  if (wasOpen && !state.detailsOpen) {
+    moveFocusOutOfInspector();
+  }
 }
 
 /** Drop selection items that no longer exist in the current scope or kind. */
@@ -2017,15 +2216,61 @@ function pinCurrentScopePositions() {
   return pinned;
 }
 
-/** Show the selected variable and module forms; hide the variable form. */
+/**
+ * Paint the on-demand details panel for one mode: closed, the create/import
+ * overview, one variable/module/subgraph, or a multi-selection summary. The
+ * existing forms are only shown or hidden (never duplicated); group creation
+ * reuses one #subgraph-create block that moves between the overview form and
+ * the selection disclosure so #group-selection/#subgraph-name keep one id.
+ */
 function renderInspector() {
   renderScopeCounts();
+  const mode = panelMode(state.detailsOpen, state.selection);
+  syncDetailsChrome();
+  const lockedContext = mode === "overview" && Boolean(isLockedView());
+  if (els.detailsTitle) {
+    els.detailsTitle.textContent = lockedContext ? "锁定视图" : panelTitle(mode, state.selection);
+  }
+  if (mode === "closed") {
+    return;
+  }
   const variable = soleSelection(state.selection, "variable") ? selectedVariable() : null;
-  if (!variable) {
-    els.variableForm.hidden = true;
-    els.varHint.hidden = true;
-    els.varHint.textContent = "";
-  } else {
+  const module = soleSelection(state.selection, "module") ? selectedModule() : null;
+  const subgraph = soleSelection(state.selection, "subgraph") ? selectedSubgraph() : null;
+  const info = groupSelectionInfo(state.selection, state.doc, state.path, state.drafts);
+  const showSelection = mode === "multi";
+  const showSingleGroup = mode === "module" && info.count > 0;
+  els.selectionPanel.hidden = !showSelection;
+  els.selectionSummary.hidden = mode !== "multi";
+  els.groupDetails.hidden = !(showSelection || showSingleGroup);
+  els.singleGroupSlot.hidden = !showSingleGroup;
+  if (showSelection) {
+    if (!els.selectionPanel.contains(els.groupDetails)) {
+      els.selectionPanel.append(els.groupDetails);
+    }
+    if (!els.groupSlot.contains(els.subgraphCreate)) {
+      els.groupSlot.append(els.subgraphCreate);
+    }
+    els.groupDetails.open = Boolean(state.groupDetailsOpen);
+  } else if (showSingleGroup) {
+    if (!els.singleGroupSlot.contains(els.groupDetails)) {
+      els.singleGroupSlot.append(els.groupDetails);
+    }
+    if (!els.groupSlot.contains(els.subgraphCreate)) {
+      els.groupSlot.append(els.subgraphCreate);
+    }
+    els.groupDetails.open = Boolean(state.groupDetailsOpen);
+  } else if (mode === "overview") {
+    if (!els.subgraphForm.contains(els.subgraphCreate)) {
+      els.subgraphForm.append(els.subgraphCreate);
+    }
+  }
+  // Variables: overview shows only create; a single variable shows only edit.
+  const showOverviewCreate = mode === "overview" && !lockedContext;
+  const hasVariable = mode === "variable" && variable !== null;
+  els.variablesGroup.hidden = !(showOverviewCreate || hasVariable);
+  els.variableCreate.hidden = !showOverviewCreate;
+  if (hasVariable) {
     els.varName.value = variable.name;
     els.varDtype.value = typeof variable.body.dtype === "string" ? variable.body.dtype : "";
     els.varShape.value = formatShape(variable.body.shape);
@@ -2033,8 +2278,39 @@ function renderInspector() {
     els.varHint.hidden = local;
     els.varHint.textContent = local ? "" : "这是外层作用域的变量，只能在外层修改";
     els.variableForm.hidden = false;
+  } else {
+    els.variableForm.hidden = true;
+    els.varHint.hidden = true;
+    els.varHint.textContent = "";
   }
+  // Nodes: overview shows create + registration; a single module adds fields
+  // and deletion. Multi/variable/subgraph hide the node group entirely.
+  const hasModule = mode === "module" && module !== null;
+  els.nodesGroup.hidden = !(showOverviewCreate || hasModule);
+  els.nodeDelete.hidden = mode !== "module";
+  els.fieldList.hidden = mode !== "module";
   renderModuleForm();
+  // Scope: overview creates a subgraph with the shared input; a single
+  // subgraph shows its publish entry and version panel instead.
+  els.scopeGroup.hidden = !(showOverviewCreate || mode === "subgraph");
+  els.subgraphForm.hidden = !showOverviewCreate;
+  if (showOverviewCreate) {
+    els.subgraphCreate.hidden = false;
+    els.addSubgraph.hidden = false;
+    els.groupSelection.hidden = true;
+  } else if (showSelection || showSingleGroup) {
+    els.subgraphCreate.hidden = false;
+    els.addSubgraph.hidden = true;
+    els.groupSelection.hidden = false;
+  } else {
+    els.subgraphCreate.hidden = true;
+  }
+  els.publishSubgraph.hidden = !(mode === "subgraph" && subgraph !== null);
+  renderGroupControls();
+  renderVariableControls();
+  renderModuleControls();
+  renderVersionPanel();
+  renderOuterVariableSelect();
 }
 
 /** Small counts beside the inspector group headings (visible variables / nodes). */
@@ -2053,15 +2329,24 @@ function renderScopeCounts() {
   }
 }
 
-/** Rebuild the module panel: create controls, selected name, and fields. */
+/**
+ * Rebuild the module panel only when the selected module/catalog pair changes.
+ * A cached key keeps the current inputs (and the caret) intact across busy,
+ * palette and focus-free repaints; leaving the module resets the create form.
+ */
 function renderModuleForm() {
-  const selected = selectedModule();
-  els.nodeName.value = selected ? selected.name : "";
-  if (!selected) {
-    els.fieldList.replaceChildren(
-      fieldHint("点击模块框编辑参数，双击子图框进入"),
-    );
-  } else {
+  const mode = panelMode(state.detailsOpen, state.selection);
+  const selected = mode === "module" ? selectedModule() : null;
+  const key = selected
+    ? JSON.stringify([state.path, selected.name, selected.node.op, catalogEntry(selected.node.op) || null])
+    : "create";
+  if (state.fieldRenderKey === key) {
+    renderModuleControls();
+    return;
+  }
+  state.fieldRenderKey = key;
+  if (selected) {
+    els.nodeName.value = selected.name;
     const fields = catalogFields(selected.node.op);
     if (fields.length === 0) {
       const known = catalogEntry(selected.node.op) !== null;
@@ -2073,6 +2358,11 @@ function renderModuleForm() {
         ...fields.map((field) => fieldRow(selected.node, field)),
       );
     }
+  } else {
+    els.nodeName.value = "";
+    els.fieldList.replaceChildren(
+      fieldHint("点击模块框编辑参数，双击子图框进入"),
+    );
   }
   renderModuleControls();
 }
@@ -2083,14 +2373,24 @@ function renderModuleControls() {
   const selected = selectedNode();
   const noOps = state.ops.length === 0;
   const busy = editBlocked();
+  const blockedReason = !hasDoc
+    ? "模型尚未加载"
+    : isLockedView()
+      ? "锁定视图只读"
+      : busy
+        ? busyMessage()
+        : "";
   els.opPicker.disabled = noOps;
-  els.nodeOp.disabled = noOps;
+  els.nodeOp.disabled = noOps || busy;
+  els.nodeName.disabled = !hasDoc || busy;
   els.addNode.disabled = !hasDoc || busy;
   els.nodeCreate.disabled = !hasDoc || busy;
   els.removeNode.disabled = !selected || busy;
   els.nodeDelete.disabled = !selected || busy;
   els.addSubgraph.disabled = !hasDoc || busy;
   els.subgraphName.disabled = !hasDoc || busy;
+  els.addSubgraph.title = blockedReason || "新建一个空白子图并进入（名称留空自动命名）";
+  els.subgraphName.title = blockedReason || "输入子图名称；新建空白子图时可留空自动命名";
   renderGroupControls();
 }
 
@@ -2785,7 +3085,11 @@ function revealSelection(item = state.selection[0] || null) {
 /** Select one item and bring its box into the middle of the visible canvas. */
 function selectAndLocate(item, source = "action") {
   setSelection([item], source);
-  return revealSelection(item);
+  // Placement must land at the pointer/drop point: never center an item that
+  // is already completely visible; only nudge the scroll when the details
+  // panel or a viewport edge hides part of it.
+  revealSelectionIfClipped();
+  return true;
 }
 
 /** Start dragging a wire from one variable circle toward a port. */
@@ -2889,14 +3193,37 @@ function currentScopeDraftNames() {
   return names;
 }
 
-/** Selection count, draft hint and the group button, derived from state. */
+/**
+ * Selection summary, groupable counts and the one group button, derived from
+ * the unified selection. The button needs at least one groupable module, a
+ * non-empty name, and an unlocked idle document; its title explains any
+ * refusal. The same controls serve multi-select and single-module grouping.
+ */
 function renderGroupControls() {
   const info = groupSelectionInfo(state.selection, state.doc, state.path, state.drafts);
+  const draftHint = info.draftNames.length > 0 ? info.hint : "";
+  const summary = panelSummary(state.selection, draftHint);
+  els.selectionSummary.textContent = summary.text;
   els.groupCount.hidden = info.count === 0;
-  els.groupCount.textContent = info.count === 0 ? "" : `已选 ${info.count} 个模块`;
+  els.groupCount.textContent = info.count === 0
+    ? ""
+    : info.names.length > 0
+      ? `可成组 ${info.names.length} 个模块`
+      : `已选 ${info.count} 个模块`;
   els.groupHint.hidden = !info.hint;
   els.groupHint.textContent = info.hint;
-  els.groupSelection.disabled = !state.doc || editBlocked() || info.names.length === 0;
+  const named = els.subgraphName.value.trim() !== "";
+  els.groupSelection.disabled = !state.doc || editBlocked()
+    || info.names.length === 0 || !named;
+  els.groupSelection.title = !state.doc
+    ? "模型尚未加载"
+    : editBlocked()
+      ? (isLockedView() ? "锁定视图只读，不能建子图" : busyMessage())
+      : info.names.length === 0
+        ? (info.hint || "先选择当前作用域的普通模块")
+        : !named
+          ? "先填写子图名称"
+          : "把选中的模块收进一个新子图（位置只在本页）";
 }
 
 /**
@@ -2980,7 +3307,12 @@ function startMarquee(event) {
   if (event.button !== 0 || event.defaultPrevented) {
     return;
   }
-  if (!state.doc || editBlocked() || state.wireDrag || state.pointerDrag || state.marqueeDrag) {
+  if (!state.doc || state.wireDrag || state.pointerDrag || state.marqueeDrag) {
+    return;
+  }
+  // A locked read-only scope still allows a plain blank click to close its
+  // details context; a blank drag there must not marquee-select or edit.
+  if (documentBusy() || (editBlocked() && !isLockedView())) {
     return;
   }
   if (!isBlankCanvasTarget(event.target)) {
@@ -2997,6 +3329,7 @@ function startMarquee(event) {
     current: { x: start.x, y: start.y },
     active: false,
     rect: null,
+    locked: Boolean(isLockedView()),
   };
   window.addEventListener("pointermove", onMarqueeMove);
   window.addEventListener("pointerup", onMarqueeEnd);
@@ -3027,6 +3360,9 @@ function onMarqueeMove(event) {
       return;
     }
     drag.active = true;
+    if (drag.locked) {
+      return;
+    }
     setSelection(emptySelection(), "marquee");
     drag.rect = svgEl("rect", { class: "marquee", x: 0, y: 0, width: 0, height: 0 });
     svg.append(drag.rect);
@@ -3051,6 +3387,9 @@ function onMarqueeEnd(event) {
     if (event.type === "pointerup" && !documentBusy() && isBlankCanvasTarget(event.target)) {
       setSelection([], "blank");
     }
+    return;
+  }
+  if (drag.locked) {
     return;
   }
   if (!state.doc) {
@@ -4134,6 +4473,9 @@ function applyFieldInput(event) {
     return;
   }
   if (fieldMutationBlocked(selected)) {
+    if (isLockedView()) {
+      renderErrors([issue("", "锁定视图只读，不能修改模块参数")]);
+    }
     renderBusy();
     return;
   }
@@ -4179,6 +4521,9 @@ function applyFieldInput(event) {
  * field edit; every other document mutation waits for it to finish.
  */
 function fieldMutationBlocked(selected) {
+  if (isLockedView()) {
+    return true;
+  }
   if (state.saving) {
     return true;
   }
@@ -4995,8 +5340,23 @@ function renderPublishButton() {
   const locked = selected
     ? isSubgraphLocked(state.bindings, selected.path, selected.name)
     : null;
-  const canPublish = Boolean(selected && available && !busy && !hasDrafts && !locked);
+  const lockedView = Boolean(isLockedView());
+  const blocked = editBlocked();
+  const canPublish = Boolean(selected && available && !blocked && !hasDrafts && !locked);
   els.publishSubgraph.disabled = !canPublish;
+  els.publishSubgraph.title = !selected
+    ? "先单选一个普通子图"
+    : lockedView
+      ? "锁定视图只读，不能发布组合模块"
+      : busy
+        ? busyMessage()
+        : hasDrafts
+          ? "当前有未连线草稿，先完成连线再发布"
+          : locked
+            ? "绑定实例受保护，请先编辑副本或解除关联"
+            : !available
+              ? "组合模块库不可用"
+              : "把选中的普通子图保存为组合模块版本";
 }
 
 // --- component palette and drop dialogs (Task 3) ---------------------------
@@ -5486,6 +5846,9 @@ function renderPalette() {
   }
   els.palette.hidden = !state.paletteOpen;
   els.paletteToggle.setAttribute("aria-expanded", state.paletteOpen ? "true" : "false");
+  if (els.shell) {
+    els.shell.classList.toggle("palette-open", state.paletteOpen);
+  }
   renderPaletteResults();
   // The palette owns the library entry now, so keep the publish entry in sync
   // from here as well (selection, library availability, drafts and busy).
@@ -5497,6 +5860,9 @@ function togglePalette() {
   state.paletteOpen = !state.paletteOpen;
   els.palette.hidden = !state.paletteOpen;
   els.paletteToggle.setAttribute("aria-expanded", state.paletteOpen ? "true" : "false");
+  if (els.shell) {
+    els.shell.classList.toggle("palette-open", state.paletteOpen);
+  }
 }
 
 function resetPaletteSearchCollapsed() {
@@ -7109,7 +7475,8 @@ async function submitUpgrade() {
 function renderOuterVariableSelect() {
   if (!els.outerVariableWrap) return;
   const locked = isLockedView();
-  const inNested = Boolean(state.doc) && state.path.length > 0 && !locked;
+  const inNested = state.detailsOpen === true
+    && Boolean(state.doc) && state.path.length > 0 && !locked;
   if (!inNested) {
     els.outerVariableWrap.hidden = true;
     return;
@@ -7179,6 +7546,12 @@ els.varNewName.addEventListener("keydown", (event) => {
 els.subgraphForm.addEventListener("submit", (event) => event.preventDefault());
 els.addSubgraph.addEventListener("click", addSubgraphFromForm);
 els.groupSelection.addEventListener("click", groupSelection);
+els.detailsToggle.addEventListener("click", toggleDetails);
+els.detailsClose.addEventListener("click", () => setDetailsOpen(false));
+els.subgraphName.addEventListener("input", renderGroupControls);
+els.groupDetails.addEventListener("toggle", () => {
+  state.groupDetailsOpen = els.groupDetails.open;
+});
 els.subgraphName.addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
     addSubgraphFromForm(event);

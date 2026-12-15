@@ -38,6 +38,7 @@
     <div class="toolbar-primary">
       <span id="busy" class="busy" aria-live="polite" hidden></span>
       <span id="dirty" class="dirty" aria-live="polite" hidden></span>
+      <button id="details-toggle" type="button" aria-controls="inspector" aria-expanded="false" title="打开详情面板"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="3" width="11" height="10" rx="2"></rect><path d="M9.4 3v10M11.1 6.2h.9M11.1 8h.9M11.1 9.8h.9"></path></svg><span>详情</span></button>
       <button id="save" type="button" title="保存到模型文件 (Ctrl+S)" disabled><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.6v7.2M5.1 7l2.9 2.9L10.9 7M3.2 12.7h9.6"></path></svg>保存</button>
     </div>
   </header>
@@ -47,6 +48,7 @@
         <input id="palette-search" type="search" placeholder="搜索组件、分类或版本" aria-label="搜索组件" autocomplete="off" spellcheck="false">
         <button id="palette-clear" type="button" aria-label="清空搜索" title="清空搜索" hidden>×</button>
       </div>
+      <p id="palette-tip" class="palette-tip" title="点击条目可添加到画布中心；拖动拖柄或条目可放到落点。在画布上 Ctrl/Cmd 点击多选，Ctrl/Cmd 拖动复制，空白拖动框选。">拖到画布，或点击添加</p>
       <p id="palette-status" class="palette-status" role="status" aria-live="polite" hidden></p>
       <p id="palette-empty" class="palette-empty" hidden></p>
       <div class="palette-groups">
@@ -68,11 +70,38 @@
         </section>
       </div>
     </aside>
-    <div id="canvas" role="img" aria-label="模型图"></div>
-    <aside id="inspector" aria-label="属性面板">
-      <div id="error-list" class="error-list">
+    <div id="canvas-area">
+      <div id="error-list" class="error-list" hidden>
         <ul id="errors" class="errors" aria-live="polite"></ul>
       </div>
+      <div id="canvas" role="img" aria-label="模型图" title="Ctrl/Cmd 点击多选 · Ctrl/Cmd 拖动复制 · 空白拖动框选 · Esc 取消或清空选择"></div>
+    </div>
+    <aside id="inspector" aria-label="属性面板" aria-labelledby="details-title" aria-hidden="true" hidden>
+      <header class="inspector-head">
+        <h2 id="details-title" class="details-title">创建与导入</h2>
+        <button id="details-close" class="details-close" type="button" aria-label="收起详情" title="收起详情（Esc）">×</button>
+      </header>
+      <section id="selection-panel" class="inspector-group selection-panel" aria-label="选区" hidden>
+        <p id="selection-summary" class="selection-summary" aria-live="polite"></p>
+        <details id="group-details" class="group-details">
+          <summary>创建子图</summary>
+          <div id="group-slot" class="group-slot">
+            <div id="subgraph-create" class="subgraph-create">
+              <label class="field">
+                <span class="field-label">子图名称</span>
+                <input id="subgraph-name" type="text" placeholder="子图名称（新建可留空）" autocomplete="off" spellcheck="false" disabled>
+              </label>
+              <div class="group-row">
+                <span id="group-count" class="field-hint" aria-live="polite" hidden></span>
+                <button id="add-subgraph" type="button" disabled>新建子图</button>
+                <button id="group-selection" type="button" disabled>由选区建子图</button>
+              </div>
+              <p id="group-hint" class="field-hint" aria-live="polite" hidden></p>
+            </div>
+          </div>
+        </details>
+      </section>
+      <div id="single-group-slot" class="group-slot single-group-slot" hidden></div>
       <section id="version-panel" class="inspector-group version-panel" aria-labelledby="version-name" hidden>
         <h2 class="group-title">
           <svg class="group-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2 13 4.6v6.8L8 13.8 3 11.4V4.6L8 2.2Z"></path><path d="M3 4.6 8 7l5-2.4M8 7v6.8"></path></svg>
@@ -97,7 +126,7 @@
         </label>
         <p id="outer-variable-hint" class="field-hint" role="status" aria-live="polite" hidden></p>
       </div>
-      <section class="inspector-group" data-group="variables">
+      <section id="group-variables" class="inspector-group" data-group="variables">
         <h2 class="group-title"><svg class="group-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="4.6"></circle><circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"></circle></svg><span>变量</span><span class="group-count" id="variable-count"></span></h2>
         <form id="variable-create" class="panel">
           <fieldset>
@@ -140,7 +169,7 @@
           </fieldset>
         </form>
       </section>
-      <section class="inspector-group" data-group="nodes">
+      <section id="group-nodes" class="inspector-group" data-group="nodes">
         <h2 class="group-title"><svg class="group-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.8" y="3.8" width="10.4" height="8.4" rx="2.6"></rect><path d="M6 6.6h4"></path></svg><span>节点</span><span class="group-count" id="node-count"></span></h2>
         <button id="op-register-open" class="op-register-open" type="button" aria-haspopup="dialog" aria-controls="op-dialog">
           <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9"></path></svg>注册 Python 算子
@@ -167,23 +196,11 @@
           </fieldset>
         </form>
       </section>
-      <section class="inspector-group" data-group="scope">
+      <section id="group-scope" class="inspector-group" data-group="scope">
         <h2 class="group-title"><svg class="group-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.6 13.2 5.3 8 8 2.8 5.3 8 2.6ZM2.8 8 8 10.7 13.2 8M2.8 10.7 8 13.4l5.2-2.7"></path></svg><span>作用域</span></h2>
         <form id="subgraph-form" class="panel">
           <fieldset>
             <legend class="sr-only">子图</legend>
-            <div class="create-row">
-              <label class="field">
-                <span class="field-label">名称</span>
-                <input id="subgraph-name" type="text" placeholder="留空自动命名" autocomplete="off" spellcheck="false" disabled>
-              </label>
-              <button id="add-subgraph" type="button" disabled><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9"></path></svg>新建子图</button>
-            </div>
-            <div class="group-row">
-              <span id="group-count" class="field-hint" aria-live="polite" hidden></span>
-              <button id="group-selection" type="button" disabled>由选区建子图</button>
-            </div>
-            <p id="group-hint" class="field-hint" aria-live="polite" hidden></p>
           </fieldset>
         </form>
         <button id="publish-subgraph" class="publish-entry" type="button" disabled aria-haspopup="dialog" aria-controls="publish-dialog">保存为组合模块</button>
