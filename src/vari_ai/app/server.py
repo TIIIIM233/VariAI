@@ -9,6 +9,7 @@ loopback only, has no authentication, and serves the frontend straight from
 from __future__ import annotations
 
 import contextlib
+import copy
 import ipaddress
 import json
 import socket
@@ -18,11 +19,15 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from .. import subgraph_index as sidx
+from .. import subgraph_ports as sp
+from .. import subgraph_store as store
 from ..document import Document
 from ..errors import DocumentError
 from ..graph import BaseGraph
 from ..shape_ops import ShapeOp, ShapeOpError
 from . import op_store
+from . import subgraph_service
 from .catalog import catalog
 
 _STATIC_ROOT = Path(__file__).resolve().parent / "static"
@@ -44,6 +49,38 @@ _INDEX = "index.html"
 _MAX_OP_BODY = 16 * 1024
 _OPS_PATH = "/api/ops"
 _OPS_PREVIEW_PATH = "/api/ops/preview"
+
+#: Hard cap for versioned subgraph request bodies (64 KiB).
+_MAX_SUBGRAPH_BODY = 64 * 1024
+_SUBGRAPH_PREFIX = "/api/subgraphs/"
+_SUBGRAPH_ROUTES = {
+    "publish/preview": subgraph_service.publish_preview,
+    "publish": subgraph_service.publish,
+    "insert/preview": subgraph_service.insert_preview,
+    "insert": subgraph_service.insert,
+    "upgrade/preview": subgraph_service.upgrade_preview,
+    "upgrade": subgraph_service.upgrade,
+    "detach": subgraph_service.detach,
+    "edit-copy": subgraph_service.edit_copy,
+}
+_SUBGRAPH_STATUS = {
+    "module-not-found": HTTPStatus.NOT_FOUND,
+    "version-not-found": HTTPStatus.NOT_FOUND,
+    "instance-not-found": HTTPStatus.NOT_FOUND,
+    "stale-preview": HTTPStatus.CONFLICT,
+    "stale-binding": HTTPStatus.CONFLICT,
+    "publish-conflict": HTTPStatus.CONFLICT,
+    "module-exists": HTTPStatus.CONFLICT,
+    "definition-mismatch": HTTPStatus.CONFLICT,
+    "source-missing": HTTPStatus.CONFLICT,
+    "upgrade-target": HTTPStatus.CONFLICT,
+    "locked-ancestor": HTTPStatus.CONFLICT,
+    "bound-instance": HTTPStatus.CONFLICT,
+    "binding-locked": HTTPStatus.CONFLICT,
+    "library-unavailable": HTTPStatus.SERVICE_UNAVAILABLE,
+    "io": HTTPStatus.INTERNAL_SERVER_ERROR,
+    "index-io": HTTPStatus.INTERNAL_SERVER_ERROR,
+}
 
 
 class LoopbackOnlyError(ValueError):
@@ -195,16 +232,21 @@ class AppState:
     the API and a later save agree.
     """
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, library_dir: "Path | str | None" = None) -> None:
         self.path = Path(path)
         self.ops_path = op_store.ops_path(self.path)
         # Shape ops load before the model: their names must be registered
         # before Document.load rebuilds and infers nodes that reference them.
         self.ops: dict[str, ShapeOp] = op_store.load_ops(self.path)
+        # Startup only resolves the library location; it never reads or creates it.
+        self.library_dir = (
+            Path(library_dir) if library_dir is not None else store.default_library_dir()
+        )
+        existed = self.path.exists()
         try:
             source = (
                 self.path.read_text(encoding="utf-8")
-                if self.path.exists()
+                if existed
                 else json.dumps(_EMPTY_DOCUMENT)
             )
         except (OSError, UnicodeDecodeError) as exc:
@@ -213,6 +255,17 @@ class AppState:
         self.text = self.document.dump()
         self.shapes = _shape_table(self.document)
         self.scope_shapes = _scope_shapes(self.document)
+        # A file already in canonical dump form has no pending model rewrite;
+        # a missing or non-canonical file keeps digest None so first save writes.
+        self.saved_model_digest = (
+            sp.model_digest(self.text) if existed and source == self.text else None
+        )
+        index = sidx.read_index(self.path, self.text)
+        self.bindings: list[dict[str, Any]] = index["bindings"]
+        self.index_warning = index["warning"]
+        self.saved_bindings: list[dict[str, Any]] = copy.deepcopy(self.bindings)
+        self.index_present = sidx.index_path(self.path).exists()
+        self.index_pending = False
 
     def payload(self) -> dict[str, Any]:
         """The one response envelope shared by GET and a successful PUT."""
@@ -222,6 +275,10 @@ class AppState:
             "shapes": self.shapes,
             "scope_shapes": self.scope_shapes,
             "errors": [],
+            "subgraphs": {
+                "bindings": self.bindings,
+                "warnings": [self.index_warning] if self.index_warning else [],
+            },
         }
 
     def replace(self, payload: object) -> dict[str, Any]:
@@ -239,13 +296,24 @@ class AppState:
                 message, [{"path": "", "code": "json", "message": message}]
             ) from exc
         document = Document.load(text)
+        # Reconcile bindings only after the whole document loads; a locked
+        # instance change rejects the entire PUT before any state is adopted.
+        new_bindings = subgraph_service.reconcile_after_put(
+            self.document, document, self.bindings
+        )
+        self._adopt_document(document, new_bindings)
+        return self.payload()
+
+    def _adopt_document(self, document: Document, bindings: list | None = None) -> None:
+        """Atomically replace the loaded document, text and shape tables."""
         self.document = document
         self.text = document.dump()
         self.shapes = _shape_table(document)
         self.scope_shapes = _scope_shapes(document)
-        return self.payload()
+        if bindings is not None:
+            self.bindings = bindings
 
-    def save(self) -> None:
+    def _write_model(self) -> None:
         """Write the canonical text atomically: a temp file then a replace.
 
         Writing beside the target keeps the rename on one filesystem, so a
@@ -260,6 +328,10 @@ class AppState:
             with contextlib.suppress(OSError):
                 temporary.unlink()
             raise
+
+    def save(self) -> dict[str, Any]:
+        """Delegate model-then-index persistence and pending retry to service."""
+        return subgraph_service.save_state(self)
 
     def register_op(self, source: str) -> ShapeOp:
         """Persist and install one web-registered shape op.
@@ -309,6 +381,11 @@ class _Handler(BaseHTTPRequestHandler):
         if target == "/api/ops":
             self._respond_ops()
             return
+        if target == "/api/library":
+            self._respond_json(
+                HTTPStatus.OK, subgraph_service.library_payload(self.server.state)
+            )
+            return
         self._respond_static(target)
 
     def do_PUT(self) -> None:
@@ -346,7 +423,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         try:
             envelope = self.server.state.replace(payload)
-        except DocumentError as exc:
+        except (DocumentError, sp.SubgraphError) as exc:
             self._respond_json(
                 HTTPStatus.BAD_REQUEST, {"ok": False, "errors": exc.issues}
             )
@@ -362,12 +439,15 @@ class _Handler(BaseHTTPRequestHandler):
         self._respond_json(HTTPStatus.OK, envelope)
 
     def do_POST(self) -> None:
-        """Save the in-memory document and register shape ops over JSON."""
+        """Save the model, register shape ops, or run versioned subgraph actions."""
         if self._reject_forbidden(drain=True):
             return
         target = self._request_target()
         if target in (_OPS_PATH, _OPS_PREVIEW_PATH):
             self._handle_ops_post(target)
+            return
+        if target.startswith(_SUBGRAPH_PREFIX):
+            self._handle_subgraph_post(target)
             return
         if self._read_body() is None:
             return
@@ -375,7 +455,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._respond_missing(target)
             return
         try:
-            self.server.state.save()
+            result = self.server.state.save()
         except OSError as exc:
             self._respond_failure(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -392,7 +472,17 @@ class _Handler(BaseHTTPRequestHandler):
                 f"无法保存模型文件: {exc}",
             )
             return
-        self._respond_json(HTTPStatus.OK, self.server.state.payload())
+        if result.get("errors"):
+            self._respond_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"ok": False, "errors": result["errors"]},
+            )
+            return
+        payload = self.server.state.payload()
+        payload["saved"] = {
+            "model": result.get("model"), "bindings": result.get("bindings")
+        }
+        self._respond_json(HTTPStatus.OK, payload)
 
     def _reject_forbidden(self, *, drain: bool = False) -> bool:
         """Enforce loopback Host, same-origin Origin and Sec-Fetch-Site."""
@@ -573,6 +663,61 @@ class _Handler(BaseHTTPRequestHandler):
             HTTPStatus.OK, {"ok": True, "op": op.name, "ops": ops}
         )
 
+    def _handle_subgraph_post(self, target: str) -> None:
+        """Bounded, JSON-only, request-headered dispatch for /api/subgraphs/*."""
+        body = self._read_body(limit=_MAX_SUBGRAPH_BODY)
+        if body is None:
+            return
+        if not self._is_json_request():
+            self._respond_failure(
+                HTTPStatus.BAD_REQUEST, "", "content-type",
+                "请求必须使用 Content-Type: application/json",
+            )
+            return
+        if self.headers.get("X-VariAI-Request") != "1":
+            self._respond_failure(
+                HTTPStatus.FORBIDDEN, "", "forbidden",
+                "缺少或错误的 X-VariAI-Request 请求头",
+            )
+            return
+        try:
+            payload = json.loads(body)
+        except ValueError as exc:
+            self._respond_failure(
+                HTTPStatus.BAD_REQUEST, "", "json", f"请求不是合法 JSON: {exc}"
+            )
+            return
+        if not isinstance(payload, dict):
+            self._respond_failure(
+                HTTPStatus.BAD_REQUEST, "", "request", "请求体必须是 JSON 对象"
+            )
+            return
+        action = target[len(_SUBGRAPH_PREFIX):]
+        handler = _SUBGRAPH_ROUTES.get(action)
+        if handler is None:
+            self._respond_missing(target)
+            return
+        try:
+            result = handler(self.server.state, payload)
+        except sp.SubgraphError as exc:
+            code = exc.issues[0].get("code") if exc.issues else "subgraph"
+            status = _SUBGRAPH_STATUS.get(code, HTTPStatus.BAD_REQUEST)
+            self._respond_json(status, {"ok": False, "errors": exc.issues})
+            return
+        except OSError as exc:
+            self._respond_failure(
+                HTTPStatus.INTERNAL_SERVER_ERROR, str(self.server.state.path),
+                "io", f"无法写入: {exc}",
+            )
+            return
+        except Exception as exc:  # any other bug becomes a JSON 500
+            self._respond_failure(
+                HTTPStatus.INTERNAL_SERVER_ERROR, target,
+                "internal", f"子图操作失败: {exc}",
+            )
+            return
+        self._respond_json(HTTPStatus.OK, result)
+
     def _respond_ops(self) -> None:
         """Answer the op catalog; a bug there must not drop the connection."""
         try:
@@ -703,17 +848,19 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def create_server(
-    model_path: Path, host: str = "127.0.0.1", port: int = 0
+    model_path: Path, host: str = "127.0.0.1", port: int = 0,
+    library_dir: "Path | str | None" = None,
 ) -> HTTPServer:
     """Bind a loopback server that serves `model_path` and the static shell.
 
     Only loopback hosts are accepted: the app has no authentication, so any
     other interface would expose the model and its edits to the network.
     `port=0` picks a free port, which is how tests run without collisions.
+    `library_dir` overrides the user-level subgraph library for tests.
     """
     if not _is_loopback(host):
         raise LoopbackOnlyError(
             f"只允许绑定回环地址（127.0.0.0/8、::1、localhost），收到 {host!r}；"
             "本应用没有鉴权，不能暴露到网络"
         )
-    return _Server((host, port), AppState(model_path))
+    return _Server((host, port), AppState(model_path, library_dir=library_dir))
