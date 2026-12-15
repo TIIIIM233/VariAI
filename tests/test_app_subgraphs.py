@@ -268,6 +268,67 @@ class PublishHttpTests(ApiTestBase):
         self.assertEqual(len(lib["modules"]), 1)
         self.assertEqual(len(lib["modules"][0]["versions"]), 1)
 
+    def test_new_module_duplicate_retry_is_idempotent(self):
+        body = {"path": [], "name": "block", "moduleName": "Block",
+                "category": "cat", "target": {"moduleId": None}}
+        st, prev = self.post("/api/subgraphs/publish/preview", body)
+        self.assertEqual(st, 200, prev)
+        self.assertFalse(prev["preview"]["duplicate"])
+        token = prev["preview"]["token"]
+        apply_body = dict(body)
+        apply_body["expected"] = token
+        st, done = self.post("/api/subgraphs/publish", apply_body)
+        self.assertEqual(st, 200, done)
+        self.assertTrue(done["created"])
+        self.assertFalse(done["duplicate"])
+        self.assertEqual(done["version"]["version"], 1)
+
+        # Identical retry: same null-id new-module request, fresh preview token.
+        st, retry = self.post("/api/subgraphs/publish/preview", body)
+        self.assertEqual(st, 200, retry)  # was 400 port-id-conflict
+        self.assertTrue(retry["preview"]["duplicate"])
+        self.assertEqual(retry["preview"]["existingVersion"], 1)
+        token2 = retry["preview"]["token"]
+        retry_apply = dict(body)
+        retry_apply["expected"] = token2
+        st, done2 = self.post("/api/subgraphs/publish", retry_apply)
+        self.assertEqual(st, 200, done2)
+        self.assertFalse(done2["created"])
+        self.assertTrue(done2["duplicate"])
+        self.assertEqual(done2["version"]["version"], 1)
+        st, lib = self.get("/api/library")
+        self.assertEqual(len(lib["modules"]), 1)
+        self.assertEqual(len(lib["modules"][0]["versions"]), 1)
+
+    def test_same_name_different_semantic_does_not_overwrite(self):
+        body = {"path": [], "name": "block", "moduleName": "Block",
+                "category": "cat", "target": {"moduleId": None}}
+        st, prev = self.post("/api/subgraphs/publish/preview", body)
+        token = prev["preview"]["token"]
+        apply_body = dict(body)
+        apply_body["expected"] = token
+        st, done = self.post("/api/subgraphs/publish", apply_body)
+        self.assertEqual(st, 200, done)
+        self.assertTrue(done["created"])
+
+        # Change model content (M2 adds a gain input), publish same name as a new id.
+        put_st, _ = self.request("PUT", "/api/model", M2)
+        self.assertEqual(put_st, 200)
+        st, prev2 = self.post("/api/subgraphs/publish/preview", body)
+        self.assertEqual(st, 200, prev2)
+        token2 = prev2["preview"]["token"]
+        apply2 = dict(body)
+        apply2["expected"] = token2
+        st, resp = self.post("/api/subgraphs/publish", apply2)
+        self.assertEqual(st, 409)
+        self.assertEqual(resp["errors"][0]["code"], "module-exists")
+        st, lib = self.get("/api/library")
+        self.assertEqual(len(lib["modules"]), 1)
+        versions = lib["modules"][0]["versions"]
+        self.assertEqual(len(versions), 1)
+        input_names = [p["name"] for p in versions[0]["interface"]["inputs"]]
+        self.assertNotIn("gain", input_names)  # v1 definition not overwritten
+
 
 class SubgraphApiTests(ApiTestBase):
     def test_publish_next_version_ids_inheritance_and_conflicts(self):
@@ -430,6 +491,26 @@ class SubgraphApiTests(ApiTestBase):
         for var in copy_outs:
             self.assertIn(var, doc["variables"])
         self.assertEqual(orig_outs, {"y_b", "z_b"})
+
+    def test_edit_copy_invalid_and_occupied_name_fields(self):
+        self.insert_instance("residual_b", outputs={"y": "y_b", "z": "z_b"})
+        b = self.binding("residual_b")
+        self.assertIsNotNone(b)
+        base = {"path": [], "name": "residual_b",
+                "instanceId": b["instanceId"], "version": b["version"]}
+        st, resp = self.post("/api/subgraphs/edit-copy",
+                            {**base, "copyName": "bad-name"})
+        self.assertEqual(st, 400)
+        err = resp["errors"][0]
+        self.assertEqual(err["code"], "name-invalid")
+        self.assertEqual(err["path"], "copyName")
+        self.assertIn("标识符", err["message"])
+        st, resp = self.post("/api/subgraphs/edit-copy",
+                            {**base, "copyName": "residual_b"})
+        self.assertEqual(st, 400)
+        err = resp["errors"][0]
+        self.assertEqual(err["code"], "name-exists")
+        self.assertEqual(err["path"], "copyName")
 
     def test_put_rename_sync_and_binding_locked(self):
         self.insert_instance("residual_a", outputs={"y": "y_a", "z": "z_a"})

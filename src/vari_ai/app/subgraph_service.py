@@ -181,7 +181,15 @@ def _evaluate_publish(state, body, library, module_id):
             if module.get("name") == module_name:
                 same_name = module
                 break
-        previous_interface = same_name["versions"][-1]["interface"] if same_name else None
+        # A brand-new module id has no previous interface of its own.  A
+        # same-name module is a different id: do not pass its interface as an
+        # inheritable previous, or an identical idempotent retry regenerates
+        # the same v1 ids and trips port-id-conflict before the store's
+        # same-name duplicate branch (contract F1).  The store handles
+        # same-name idempotency / module-exists via semantic origins and the
+        # expected_latest=0 CAS; known-id version inheritance is unchanged in
+        # the existing-module branch above.
+        previous_interface = None
         expected_latest = 0
         next_version = 1
 
@@ -475,9 +483,9 @@ def _unique_copy_name(parent_scope, name, requested=None):
     occupied = set(modules) if isinstance(modules, dict) else set()
     if requested:
         if not isinstance(requested, str) or not requested.isidentifier():
-            sp.fail(_issue("copyName", "name-invalid", f"副本名必须是合法标识符: {requested!r}"))
+            sp.fail(_issue("name-invalid", f"副本名必须是合法标识符: {requested!r}", "copyName"))
         if requested in occupied:
-            sp.fail(_issue("copyName", "name-exists", f"作用域已存在节点 {requested}"))
+            sp.fail(_issue("name-exists", f"作用域已存在节点 {requested}", "copyName"))
         return requested
     base = f"{name}_copy"
     candidate, counter = base, 2
