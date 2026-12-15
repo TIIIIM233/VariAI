@@ -383,6 +383,90 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(shadow_new["modules"]["inst"]["modules"]["shadow"]["modules"]["a"]["inputs"],
                          ["x"])
 
+    def test_reconcile_accepts_outer_private_rename_shadowed_by_root_name(self):
+        # outer private x shadows root x; outer renames x->x2 while root keeps x.
+        old = _doc(["x", "z"], {
+            "rootleaf": _leaf([], ["x"]),
+            "outer": _node({
+                "src": _leaf([], ["x"]),
+                "inner": _node({"leaf": _leaf(["x"], ["z"])}),
+            }, variables={"x": {"dtype": "float32"}}),
+        })
+        binding = _binding(old, ["outer"], "inner", {P_IN: "x", P_OUT: "z"},
+                           instance_id="inst_" + "9" * 12)
+        new = _doc(["x", "z"], {
+            "rootleaf": _leaf([], ["x"]),
+            "outer": _node({
+                "src": _leaf([], ["x2"]),
+                "inner": _node({"leaf": _leaf(["x2"], ["z"])}),
+            }, variables={"x2": {"dtype": "float32"}}),
+        })
+        original = copy.deepcopy(binding)
+        result = idx.reconcile_on_put(old, new, [binding])
+        self.assertEqual(result["issues"], [])
+        updated = result["bindings"][0]
+        self.assertEqual(updated["ports"], {P_IN: "x2", P_OUT: "z"})
+        self.assertEqual(updated["snapshotDigest"],
+                         sp.digest_json(new["modules"]["outer"]["modules"]["inner"]))
+        self.assertEqual(binding, original)
+        self.assertEqual(set(new["variables"]), {"x", "z"})
+        self.assertEqual(set(new["modules"]["outer"]["variables"]), {"x2"})
+        model_text = json.dumps(new, ensure_ascii=False, indent=2)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        model_path = Path(tmp.name) / "model.json"
+        model_path.write_text(model_text, encoding="utf-8")
+        idx.write_index(model_path, model_text, [updated])
+        self.assertEqual(idx.read_index(model_path, model_text),
+                         {"bindings": [updated], "warning": None})
+
+    def test_reconcile_requires_same_scope_true_rename(self):
+        def locked(old, new, path, name, ports, instance_id):
+            binding = _binding(old, path, name, ports, instance_id=instance_id)
+            result = idx.reconcile_on_put(old, new, [binding])
+            self.assertEqual([i["code"] for i in result["issues"]], ["binding-locked"], new)
+            self.assertEqual(result["bindings"][0]["ports"], binding["ports"])
+
+        # Bind to a higher ancestor: outer private x disappears; inner x now resolves
+        # to root x while the output z is renamed to z2 (rewrite would otherwise match).
+        old_anc = _doc(["x", "z"], {
+            "rootleaf": _leaf([], ["x"]),
+            "outer": _node({
+                "src": _leaf([], ["x"]),
+                "inner": _node({"leaf": _leaf(["x"], ["z"])}),
+            }, variables={"x": {"dtype": "float32"}}),
+        })
+        new_anc = _doc(["x", "z2"], {
+            "rootleaf": _leaf([], ["x"]),
+            "outer": _node({"inner": _node({"leaf": _leaf(["x"], ["z2"])})}, variables={}),
+        })
+        locked(old_anc, new_anc, ["outer"], "inner", {P_IN: "x", P_OUT: "z"},
+               "inst_" + "a" * 12)
+
+        # Rewire to a variable that already exists at the same scope (not a rename).
+        old_same = _doc(["x", "q", "z"], {"inst": _node({"leaf": _leaf(["x"], ["z"])})})
+        new_same = _doc(["x", "q", "z"], {"inst": _node({"leaf": _leaf(["q"], ["z"])})})
+        locked(old_same, new_same, [], "inst", {P_IN: "x", P_OUT: "z"},
+               "inst_" + "b" * 12)
+
+        # Rewire to a new name while the old declaration still remains at the scope.
+        old_keep = _doc(["x", "z"], {"inst": _node({"leaf": _leaf(["x"], ["z"])})})
+        new_keep = _doc(["x", "q", "z"], {"inst": _node({"leaf": _leaf(["q"], ["z"])})})
+        locked(old_keep, new_keep, [], "inst", {P_IN: "x", P_OUT: "z"},
+               "inst_" + "c" * 12)
+
+        # Private wiring inside the instance changed together with a legal x->x2.
+        old_priv = _doc(["x", "z"], {"outer": _node({
+            "inner": _node({"leaf": _leaf(["x", "inner__tmp"], ["z"])},
+                           variables={"inner__tmp": {"dtype": "float32"}}),
+        }, variables={"x": {"dtype": "float32"}})})
+        new_priv = _doc(["x", "z"], {"outer": _node({
+            "inner": _node({"leaf": _leaf(["x2", "inner__other"], ["z"])},
+                           variables={"inner__other": {"dtype": "float32"}}),
+        }, variables={"x2": {"dtype": "float32"}})})
+        locked(old_priv, new_priv, ["outer"], "inner", {P_IN: "x", P_OUT: "z"},
+               "inst_" + "d" * 12)
+
     def test_reconcile_rename_updates_all_instances_locked_cases(self):
         old = self._old()
         binding = _binding(old, [], "inst", {P_IN: "x", P_OUT: "z"},

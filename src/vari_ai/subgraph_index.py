@@ -108,6 +108,10 @@ def _module_label(path: Sequence[str], name: str) -> str:
     return "modules." + ".modules.".join([*path, name]) if path else f"modules.{name}"
 
 
+def _scope_label(path: Sequence[str]) -> str:
+    return "根作用域" if not path else ".".join(path)
+
+
 def _locate_scope(doc: Any, path: Sequence[str]) -> tuple[Mapping[str, Any], list[Mapping[str, Any]]] | None:
     """Return (parent scope, root..parent scopes) for a relative scope path."""
     if not isinstance(doc, Mapping):
@@ -147,6 +151,21 @@ def _visible_names(ancestors: Sequence[Mapping[str, Any]]) -> set[str]:
         if isinstance(variables, Mapping):
             names.update(key for key in variables if isinstance(key, str))
     return names
+
+
+def _resolve_declaration(doc: Any, path: Sequence[str],
+                         variable: str) -> tuple[tuple[str, ...], Mapping[str, Any]] | None:
+    """Return (scope path, scope) of the nearest declaration visible from path."""
+    located = _locate_scope(doc, path)
+    if located is None:
+        return None
+    _parent, ancestors = located
+    for depth in range(len(ancestors) - 1, -1, -1):
+        scope = ancestors[depth]
+        variables = scope.get("variables", {})
+        if isinstance(variables, Mapping) and variable in variables:
+            return tuple(path[:depth]), scope
+    return None
 
 
 # --- make_binding ------------------------------------------------------------
@@ -542,16 +561,32 @@ def _rename_binding(old_doc: Mapping[str, Any], new_doc: Mapping[str, Any],
         new_ports[port_id] = new_var
     if len(set(new_ports.values())) != len(new_ports):
         raise _Locked("改名后多个端口共用同一变量，不是合法外层改名")
-    located = _locate_scope(new_doc, path)
-    visible = _visible_names(located[1]) if located is not None else set()
     for port_id, old_var in raw_ports.items():
         if not isinstance(old_var, str):
             continue
         new_var = new_ports[port_id]
-        if new_var not in visible:
+        old_decl = _resolve_declaration(old_doc, path, old_var)
+        new_decl = _resolve_declaration(new_doc, path, new_var)
+        if old_decl is None:
+            raise _Locked(f"旧端口变量 {old_var} 在旧父作用域不可见")
+        if new_decl is None:
             raise _Locked(f"新端口变量 {new_var} 在父作用域不可见")
-        if new_var != old_var and old_var in visible:
-            raise _Locked(f"旧端口变量 {old_var} 仍在父作用域可见，不是合法外层改名")
+        old_scope_path, old_scope = old_decl
+        new_scope_path, new_scope = new_decl
+        if old_scope_path != new_scope_path:
+            raise _Locked(
+                f"端口变量 {old_var} 的声明作用域发生变化"
+                f"（{_scope_label(old_scope_path)} -> {_scope_label(new_scope_path)}），只接受同一层改名"
+            )
+        if new_var != old_var:
+            old_vars = old_scope.get("variables", {})
+            new_vars = new_scope.get("variables", {})
+            if not isinstance(old_vars, Mapping) or not isinstance(new_vars, Mapping):
+                raise _Locked("声明作用域缺少 variables 映射，无法确认同一层改名")
+            if old_var in new_vars:
+                raise _Locked(f"旧端口变量 {old_var} 在原声明作用域仍然声明，不是同一层改名")
+            if new_var in old_vars:
+                raise _Locked(f"新端口变量 {new_var} 在原声明作用域已经存在，不是同一层改名")
     mapping = {old_var: new_ports[port_id] for port_id, old_var in raw_ports.items()
                if isinstance(old_var, str)}
     rewritten = _rewrite_node(old_node, mapping)
