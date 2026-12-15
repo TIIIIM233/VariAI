@@ -1164,6 +1164,29 @@ class VersionedSubgraphTask6ContractTests(StaticTestCase):
         self.assertNotIn("p.keptBinding ||", rows_body)
         self.assertIn('p.status === "kept"', rows_body)
 
+    def test_global_keydown_isolates_all_four_modals(self):
+        app = self._app()
+        keys = function_body(app, "onGlobalKeydown")
+        # One unconditional modal guard isolates every native dialog from the
+        # window shortcuts (Delete/Escape/Ctrl+S), in both locked and normal views.
+        for predicate in (
+            "opDialogOpen()", "publishDialogOpen()",
+            "insertDialogOpen()", "upgradeDialogOpen()",
+        ):
+            self.assertIn(predicate, keys, predicate)
+        pos = keys.index("upgradeDialogOpen()")
+        # The early return precedes every shortcut that could leak to the canvas.
+        self.assertLess(pos, keys.index("saveModel"))
+        self.assertLess(pos, keys.index("exitScope"))
+        self.assertLess(pos, keys.index("deleteSelected()"))
+        guard_start = keys.rfind("if (", 0, pos)
+        guard_end = keys.index("}", pos)
+        guard = keys[guard_start:guard_end]
+        self.assertIn("return", guard)
+        # Isolation is pure dialog state, not narrowed by lock/busy: same in both views.
+        self.assertNotIn("isLockedView", guard)
+        self.assertNotIn("editBlocked", guard)
+
     def test_outer_variable_control_is_hidden_by_default_with_help(self):
         html = self._html()
         wrap = re.search(r'<div[^>]*id="outer-variable-wrap"[^>]*>', html)

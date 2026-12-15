@@ -194,6 +194,20 @@ test("test_nested_subgraph_lock_uses_current_scope_path", () => {
   assert.ok(isSubgraphLocked(bindings, [], "outer"));
 });
 
+test("locked and ordinary views resolve lock state for key isolation", () => {
+  const bindings = [
+    { instanceId: "i1", moduleId: "m1", version: 1, definitionDigest: "d1",
+      path: [], name: "residual_a", ports: {}, portOrder: [] },
+  ];
+  // Locked view: drilled into the bound instance scope.
+  assert.ok(enclosingBinding(bindings, ["residual_a"]));
+  assert.ok(isSubgraphLocked(bindings, [], "residual_a"));
+  // Normal views: root, an unbound ordinary subgraph, or an empty library.
+  assert.equal(enclosingBinding(bindings, []), null);
+  assert.equal(isSubgraphLocked([], [], "ordinary"), null);
+  assert.equal(enclosingBinding([], ["freeScope"]), null);
+});
+
 test("boundaryHints omits portOrder entries that have no bound variable", () => {
   const bindings = [{
     instanceId: "i1", path: [], name: "b",

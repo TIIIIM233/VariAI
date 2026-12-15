@@ -1511,7 +1511,7 @@ function onGlobalKeydown(event) {
     return;
   }
   // The native modals own Escape, Delete and Ctrl+S while one is open.
-  if (opDialogOpen() || publishDialogOpen() || insertDialogOpen()) {
+  if (opDialogOpen() || publishDialogOpen() || insertDialogOpen() || upgradeDialogOpen()) {
     return;
   }
   if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey
