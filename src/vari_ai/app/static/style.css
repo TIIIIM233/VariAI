@@ -637,6 +637,12 @@ select:disabled {
   min-width: 0;
 }
 
+/* The content of a closed disclosure must stay hidden even though its own
+   layout rules set display:flex on the shared subgraph-create block. */
+.group-details:not([open]) > :not(summary) {
+  display: none;
+}
+
 /* Single-module grouping: the same compact #group-details disclosure is moved
    outside the hidden #selection-panel so module mode hides the multi summary
    while keeping one shared #group-selection/#subgraph-name pair. */

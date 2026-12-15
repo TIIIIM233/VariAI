@@ -2518,6 +2518,69 @@ class DirectCanvasTask4ContractTests(StaticTestCase):
         self.assertIn("drag.locked", self._body(app, "onMarqueeMove"))
         self.assertIn("drag.locked", self._body(app, "onMarqueeEnd"))
 
+    def test_subgraph_name_enter_close_tip_lock_titles_and_readme(self):
+        html = self._html()
+        close = re.search(r'<button[^>]*id="details-close"[^>]*>', html)
+        self.assertIsNotNone(close)
+        self.assertIn('aria-label="收起详情"', close.group(0))
+        self.assertIn('title="仅收起详情并保留当前选择"', close.group(0))
+        self.assertNotIn("Esc", close.group(0))
+        app = self._app()
+        imported = self._imported(app, "./panel.mjs")
+        self.assertIn("subgraphNameEnterAction", imported)
+        panel = (self.root / "panel.mjs").read_text(encoding="utf-8")
+        self.assertRegex(panel, r"export function subgraphNameEnterAction\b")
+        for fragment in ('"create"', '"group"', '"none"', "composing", "keyCode === 229", "repeat", 'mode === "overview"', 'mode === "module"', 'mode === "multi"'):
+            self.assertIn(fragment, panel, fragment)
+        self.assertIn("function onSubgraphNameKeydown", app)
+        handler = self._body(app, "onSubgraphNameKeydown")
+        for fragment in (
+            'event.key !== "Enter"', "event.isComposing", "229", "event.repeat",
+            "event.preventDefault()", "panelMode(state.detailsOpen, state.selection)",
+            "subgraphNameEnterAction(", "els.addSubgraph.disabled",
+            "els.groupSelection.disabled", "documentBusy()",
+            "subgraphNameEnterPending", "groupSelection()", "addSubgraphFromForm(event)",
+        ):
+            self.assertIn(fragment, handler, fragment)
+        self.assertIn('els.subgraphName.addEventListener("keydown", onSubgraphNameKeydown)', app)
+        self.assertNotIn('els.subgraphName.addEventListener("keydown", (event)', app)
+        # Locked read-only node controls carry a clear reason and normal titles come back.
+        controls = self._body(app, "renderModuleControls")
+        for element in (
+            "els.addNode.title", "els.removeNode.title", "els.nodeCreate.title",
+            "els.nodeDelete.title", "els.nodeOp.title", "els.nodeName.title",
+            "els.opPicker.title",
+        ):
+            self.assertIn(element, controls, element)
+        for reason in (
+            "锁定视图只读，不能添加节点", "锁定视图只读，不能删除节点",
+            "锁定视图只读，不能修改节点算子", "锁定视图只读，不能修改节点名称",
+            "锁定视图只读，不能操作节点",
+        ):
+            self.assertIn(reason, controls, reason)
+        for normal in ("用所选算子添加一个新节点", "先单选一个节点或子图", "删除选中的节点或子图"):
+            self.assertIn(normal, controls, normal)
+        self.assertIn("els.opPicker.disabled = noOps || busy", controls)
+        css = self._css()
+        self.assertIn(".group-details:not([open]) > :not(summary)", css)
+        self.assertRegex(css, r"\.group-details:not\(\[open\]\) > :not\(summary\)\s*\{[^}]*display: none")
+        solve = self._body(app, "renderSolveToggle")
+        self.assertIn("锁定视图只读，不能切换 solve", solve)
+        self.assertIn("声明与推导的差交给 z3 当方程解", solve)
+        self.assertIn("isLockedView()", solve)
+        # README: manual close keeps the selection; canvas Esc clears it (drag first).
+        readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("`收起详情`或 `Esc` 收起并保留选择轮廓", readme)
+        self.assertIn("仅收起详情并保留当前选择", readme)
+        self.assertIn("在画布上按 `Esc`", readme)
+        self.assertIn("清空选择并收起详情", readme)
+        self.assertIn("撤销", readme)
+        self.assertIn("跨作用域", readme)
+        self.assertIn("共享输入", readme)
+        self.assertIn("pin", readme)
+        section = re.search(r"^## 直接操作画布\s*$.*?(?=^## |\Z)", readme, re.S | re.M).group(0)
+        self.assertLessEqual(len(section.strip().splitlines()), 30)
+
     def test_readme_direct_canvas_section_and_esc(self):
         readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
         for keyword in (

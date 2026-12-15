@@ -5,6 +5,7 @@ import {
   panelMode,
   panelSummary,
   panelTitle,
+  subgraphNameEnterAction,
 } from "../../src/vari_ai/app/static/panel.mjs";
 
 function item(kind, name, path = []) {
@@ -93,4 +94,37 @@ test("test_panel_summary_counts_and_draft_hint_independent_of_dom", () => {
   assert.equal(typeof marked.draftHint, "string");
   assert.ok(marked.draftHint.includes("草稿"));
   assert.equal(panelSummary(null).text, "未选择");
+});
+
+test("test_subgraph_name_enter_resolves_by_mode_and_guards_ime_repeat", () => {
+  const base = {
+    key: "Enter", composing: false, keyCode: 13, repeat: false,
+    addDisabled: false, groupDisabled: false, busy: false,
+  };
+  // Only the no-selection overview creates a blank subgraph.
+  assert.equal(subgraphNameEnterAction({ ...base, mode: "overview" }), "create");
+  assert.equal(subgraphNameEnterAction({ ...base, mode: "overview", addDisabled: false, groupDisabled: true }), "create");
+  assert.equal(subgraphNameEnterAction({ ...base, mode: "overview", addDisabled: true }), "none");
+  // Single-module and multi selection run the visible group action, not create.
+  assert.equal(subgraphNameEnterAction({ ...base, mode: "module" }), "group");
+  assert.equal(subgraphNameEnterAction({ ...base, mode: "multi" }), "group");
+  // A disabled group button is inert: no blank subgraph fallback and no request.
+  assert.equal(subgraphNameEnterAction({ ...base, mode: "multi", groupDisabled: true }), "none");
+  assert.equal(subgraphNameEnterAction({ ...base, mode: "module", groupDisabled: true }), "none");
+  assert.equal(subgraphNameEnterAction({ ...base, mode: "multi", addDisabled: true }), "group");
+  for (const mode of ["variable", "subgraph", "closed", "other", ""]) {
+    assert.equal(subgraphNameEnterAction({ ...base, mode }), "none", mode);
+  }
+  // IME composition (isComposing or keyCode 229), held repeats, other keys and
+  // a busy document never trigger an action.
+  assert.equal(subgraphNameEnterAction({ ...base, mode: "overview", composing: true }), "none");
+  assert.equal(subgraphNameEnterAction({ ...base, mode: "multi", composing: true }), "none");
+  assert.equal(subgraphNameEnterAction({ ...base, mode: "overview", keyCode: 229 }), "none");
+  assert.equal(subgraphNameEnterAction({ ...base, mode: "module", keyCode: 229 }), "none");
+  assert.equal(subgraphNameEnterAction({ ...base, mode: "overview", repeat: true }), "none");
+  assert.equal(subgraphNameEnterAction({ ...base, mode: "multi", repeat: true }), "none");
+  assert.equal(subgraphNameEnterAction({ ...base, mode: "overview", key: "a" }), "none");
+  assert.equal(subgraphNameEnterAction({ ...base, mode: "overview", busy: true }), "none");
+  assert.equal(subgraphNameEnterAction({ ...base, mode: "multi", busy: true }), "none");
+  assert.equal(subgraphNameEnterAction(), "none");
 });

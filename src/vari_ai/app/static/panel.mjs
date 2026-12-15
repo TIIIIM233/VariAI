@@ -114,3 +114,36 @@ export function panelSummary(selection, hint = "") {
   }
   return draftHint === "" ? { text, counts } : { text, counts, draftHint };
 }
+
+/**
+ * Decide what Enter on the shared #subgraph-name input means in the current
+ * panel mode. The shell passes the event flags; nothing here reads the DOM.
+ * - overview creates a new blank subgraph, unless #add-subgraph is disabled
+ * - single-module and multi selection run the visible group action, unless
+ *   #group-selection is disabled
+ * - every other mode is inert, so Enter can never fall through to a blank
+ *   subgraph; IME composition (isComposing or keyCode 229), repeated keys,
+ *   other keys and a busy document always resolve to "none".
+ */
+export function subgraphNameEnterAction({
+  mode = "",
+  key = "Enter",
+  composing = false,
+  keyCode = 0,
+  repeat = false,
+  addDisabled = false,
+  groupDisabled = false,
+  busy = false,
+} = {}) {
+  if (key !== "Enter" || composing === true || keyCode === 229
+      || repeat === true || busy === true) {
+    return "none";
+  }
+  if (mode === "overview") {
+    return addDisabled === true ? "none" : "create";
+  }
+  if (mode === "module" || mode === "multi") {
+    return groupDisabled === true ? "none" : "group";
+  }
+  return "none";
+}

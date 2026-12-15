@@ -128,6 +128,7 @@ import {
   panelMode,
   panelSummary,
   panelTitle,
+  subgraphNameEnterAction,
 } from "./panel.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -1597,9 +1598,13 @@ function renderSolveToggle() {
   const hasDoc = Boolean(state.doc);
   els.solveToggle.checked = hasDoc && state.doc.solve === true;
   els.solveToggle.disabled = !hasDoc || editBlocked();
-  els.solveToggle.title = hasDoc
-    ? "打开后，声明与推导的差交给 z3 当方程解"
-    : "模型尚未加载";
+  els.solveToggle.title = !hasDoc
+    ? "模型尚未加载"
+    : isLockedView()
+      ? "锁定视图只读，不能切换 solve"
+      : editBlocked()
+        ? busyMessage()
+        : "打开后，声明与推导的差交给 z3 当方程解";
 }
 
 function renderVariableControls() {
@@ -2373,14 +2378,52 @@ function renderModuleControls() {
   const selected = selectedNode();
   const noOps = state.ops.length === 0;
   const busy = editBlocked();
+  const locked = isLockedView();
   const blockedReason = !hasDoc
     ? "模型尚未加载"
-    : isLockedView()
+    : locked
       ? "锁定视图只读"
       : busy
         ? busyMessage()
         : "";
-  els.opPicker.disabled = noOps;
+  const addReason = !hasDoc
+    ? "模型尚未加载"
+    : locked
+      ? "锁定视图只读，不能添加节点"
+      : busy
+        ? busyMessage()
+        : "";
+  const deleteReason = !hasDoc
+    ? "模型尚未加载"
+    : locked
+      ? "锁定视图只读，不能删除节点"
+      : busy
+        ? busyMessage()
+        : "";
+  const pickReason = locked
+    ? "锁定视图只读，不能操作节点"
+    : !hasDoc
+      ? "模型尚未加载"
+      : busy
+        ? busyMessage()
+        : "";
+  const opReason = locked
+    ? "锁定视图只读，不能修改节点算子"
+    : !hasDoc
+      ? "模型尚未加载"
+      : busy
+        ? busyMessage()
+        : noOps
+          ? "没有可用算子"
+          : "";
+  const nameReason = locked
+    ? "锁定视图只读，不能修改节点名称"
+    : !hasDoc
+      ? "模型尚未加载"
+      : busy
+        ? busyMessage()
+        : "";
+  els.opPicker.disabled = noOps || busy;
   els.nodeOp.disabled = noOps || busy;
   els.nodeName.disabled = !hasDoc || busy;
   els.addNode.disabled = !hasDoc || busy;
@@ -2389,8 +2432,15 @@ function renderModuleControls() {
   els.nodeDelete.disabled = !selected || busy;
   els.addSubgraph.disabled = !hasDoc || busy;
   els.subgraphName.disabled = !hasDoc || busy;
-  els.addSubgraph.title = blockedReason || "新建一个空白子图并进入（名称留空自动命名）";
-  els.subgraphName.title = blockedReason || "输入子图名称；新建空白子图时可留空自动命名";
+  els.addNode.title = addReason || "用所选算子添加一个新节点";
+  els.nodeCreate.title = addReason || "添加节点（本地草稿，接线后提升）";
+  els.removeNode.title = deleteReason || (selected ? "删除选中的节点或子图" : "先单选一个节点或子图");
+  els.nodeDelete.title = deleteReason || (selected ? "删除选中的节点或子图" : "先单选一个节点或子图");
+  els.opPicker.title = pickReason || "配合「添加节点」选择要创建的算子";
+  els.nodeOp.title = opReason || "选择要添加或编辑的节点算子";
+  els.nodeName.title = nameReason || "新节点名称；选中节点时显示其名称";
+  els.addSubgraph.title = locked ? "锁定视图只读，不能新建子图" : blockedReason || "新建一个空白子图并进入（名称留空自动命名）";
+  els.subgraphName.title = locked ? "锁定视图只读，不能输入子图名称" : blockedReason || "输入子图名称；新建空白子图时可留空自动命名";
   renderGroupControls();
 }
 
@@ -4593,6 +4643,42 @@ function nextSubgraphName() {
     name = "subgraph" + index;
   }
   return name;
+}
+
+let subgraphNameEnterPending = false;
+
+/**
+ * Enter on the shared #subgraph-name follows the action that is actually
+ * visible: the no-selection overview creates a blank subgraph; single-module
+ * and multi selection run #group-selection when it is enabled; every other
+ * mode or disabled button is inert. IME composition, held repeats and a busy
+ * or already-pending request never fire a request; preventDefault stops the
+ * implicit form submit without blocking the IME commit.
+ */
+function onSubgraphNameKeydown(event) {
+  if (event.key !== "Enter" || event.isComposing || event.keyCode === 229
+      || event.which === 229 || event.repeat) {
+    return;
+  }
+  event.preventDefault();
+  const action = subgraphNameEnterAction({
+    mode: panelMode(state.detailsOpen, state.selection),
+    key: event.key,
+    composing: event.isComposing === true,
+    keyCode: event.keyCode || 0,
+    repeat: event.repeat === true,
+    addDisabled: els.addSubgraph.disabled,
+    groupDisabled: els.groupSelection.disabled,
+    busy: documentBusy() || subgraphNameEnterPending,
+  });
+  if (action === "none" || subgraphNameEnterPending) {
+    return;
+  }
+  subgraphNameEnterPending = true;
+  const pending = action === "group" ? groupSelection() : addSubgraphFromForm(event);
+  Promise.resolve(pending).finally(() => {
+    subgraphNameEnterPending = false;
+  });
 }
 
 /**
@@ -7552,11 +7638,7 @@ els.subgraphName.addEventListener("input", renderGroupControls);
 els.groupDetails.addEventListener("toggle", () => {
   state.groupDetailsOpen = els.groupDetails.open;
 });
-els.subgraphName.addEventListener("keydown", (event) => {
-  if (event.key === "Enter") {
-    addSubgraphFromForm(event);
-  }
-});
+els.subgraphName.addEventListener("keydown", onSubgraphNameKeydown);
 els.nodeCreate.addEventListener("click", createNode);
 els.addNode.addEventListener("click", createNode);
 els.nodeDelete.addEventListener("click", deleteSelectedModule);
