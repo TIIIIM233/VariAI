@@ -1209,5 +1209,52 @@ class VersionedSubgraphTask6ContractTests(StaticTestCase):
             self.assertIn(fragment, readme, fragment)
 
 
+class VersionedSubgraphFinalFixContractTests(StaticTestCase):
+    """Publish-target metadata, session origin hints and stale target rows."""
+
+    def _app(self):
+        return (self.root / "app.mjs").read_text(encoding="utf-8")
+
+    def test_origin_hints_use_success_origin_and_are_cleared_on_delete_and_load(self):
+        app = self._app()
+        copy_body = function_body(app, "editCopy")
+        self.assertIn("copy.origin", copy_body)
+        self.assertIn("originHintFrom", copy_body)
+        self.assertIn("originHints", copy_body)
+        detach_body = function_body(app, "detachBinding")
+        self.assertIn("payload.detached", detach_body)
+        self.assertIn("originHintFrom", detach_body)
+        self.assertIn("originHints", detach_body)
+        self.assertIn("adoptApplied", detach_body)
+        load_body = function_body(app, "load")
+        self.assertIn("originHints.clear()", load_body)
+        delete_body = function_body(app, "deleteSelectedModule")
+        self.assertIn("pruneOriginHints", delete_body)
+        self.assertIn("selected.name", delete_body)
+
+    def test_publish_target_switch_uses_library_metadata_and_clears_stale_rows(self):
+        app = self._app()
+        for symbol in (
+            "onPublishTargetChange", "publishTargetOptions",
+            "switchPublishTarget", "publishMetadataWarning",
+        ):
+            self.assertIn(symbol, app, symbol)
+        self.assertIn('els.publishTarget.addEventListener("change", onPublishTargetChange)', app)
+        change_body = function_body(app, "onPublishTargetChange")
+        self.assertIn("switchPublishTarget", change_body)
+        self.assertIn("els.publishName.value", change_body)
+        self.assertIn("els.publishCategory.value", change_body)
+        self.assertIn("renderPublishRows", change_body)
+        self.assertIn("renderPublishDiff", change_body)
+        self.assertIn("syncPublishSubmit", change_body)
+        open_body = function_body(app, "openPublishDialog")
+        self.assertIn("publishTargetOptions", open_body)
+        self.assertIn("newDraft", open_body)
+        preview_body = function_body(app, "requestPublishPreview")
+        self.assertIn("renderPublishDiff(preview, body)", preview_body)
+        diff_body = function_body(app, "renderPublishDiff")
+        self.assertIn("publishMetadataWarning", diff_body)
+
+
 if __name__ == "__main__":
     unittest.main()

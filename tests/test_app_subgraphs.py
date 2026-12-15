@@ -330,6 +330,179 @@ class PublishHttpTests(ApiTestBase):
         self.assertNotIn("gain", input_names)  # v1 definition not overwritten
 
 
+class PublishTargetMetadataHttpTests(ApiTestBase):
+    """Publishing onto an existing module id keeps or explicitly changes its metadata."""
+
+    model_doc = M1
+    seed_lib = False
+
+    def publish_initial_block(self):
+        body = {"path": [], "name": "block", "moduleName": "Block", "category": "cat",
+                "target": {"moduleId": None}}
+        st, prev = self.post("/api/subgraphs/publish/preview", body)
+        self.assertEqual(st, 200, prev)
+        target = prev["preview"]["target"]
+        self.assertFalse(target["existing"])
+        self.assertIsNone(target["name"])
+        self.assertIsNone(target["category"])
+        token = prev["preview"]["token"]
+        applied = dict(body)
+        applied["expected"] = token
+        st, done = self.post("/api/subgraphs/publish", applied)
+        self.assertEqual(st, 200, done)
+        self.assertTrue(done["created"])
+        return done["module"]["moduleId"], done
+
+    def library_module(self, module_id):
+        st, library = self.get("/api/library")
+        self.assertEqual(st, 200)
+        return next(m for m in library["modules"] if m["moduleId"] == module_id)
+
+    def test_preview_reports_library_metadata_and_normal_version_preserves_it(self):
+        mid, done = self.publish_initial_block()
+        original_versions = copy.deepcopy(done["module"]["versions"])
+        v1 = done["version"]
+
+        # Same content on the same id: the preview identifies the library record
+        # by id and exposes its metadata for the UI's explicit-change warning.
+        same_body = {"path": [], "name": "block", "moduleName": "Block",
+                     "category": "cat", "target": {"moduleId": mid}}
+        st, prev = self.post("/api/subgraphs/publish/preview", same_body)
+        self.assertEqual(st, 200, prev)
+        preview = prev["preview"]
+        self.assertEqual(preview["target"]["moduleId"], mid)
+        self.assertTrue(preview["target"]["existing"])
+        self.assertEqual(preview["target"]["name"], "Block")
+        self.assertEqual(preview["target"]["category"], "cat")
+        self.assertTrue(preview["duplicate"])
+        applied = {**same_body, "expected": preview["token"]}
+        st, dup = self.post("/api/subgraphs/publish", applied)
+        self.assertEqual(st, 200, dup)
+        self.assertTrue(dup["duplicate"])
+        self.assertFalse(dup["created"])
+        self.assertEqual(dup["module"]["name"], "Block")
+        self.assertEqual(dup["module"]["category"], "cat")
+        self.assertEqual(dup["module"]["versions"], original_versions)
+
+        # A real next version from the same target keeps the library name and
+        # category instead of writing a copy name or an empty category.
+        put_st, _ = self.request("PUT", "/api/model", M2)
+        self.assertEqual(put_st, 200)
+        old_ids = _ids(v1["interface"])
+        next_body = {"path": [], "name": "block", "moduleName": "Block",
+                     "category": "cat", "target": {"moduleId": mid},
+                     "portMap": {key: old_ids[key] for key in ("x", "a", "y", "z")}}
+        st, prev2 = self.post("/api/subgraphs/publish/preview", next_body)
+        self.assertEqual(st, 200, prev2)
+        preview2 = prev2["preview"]
+        self.assertEqual(preview2["target"]["name"], "Block")
+        self.assertEqual(preview2["target"]["category"], "cat")
+        self.assertFalse(preview2["duplicate"])
+        self.assertTrue(preview2["canApply"], preview2)
+        st, created = self.post("/api/subgraphs/publish",
+                                {**next_body, "expected": preview2["token"]})
+        self.assertEqual(st, 200, created)
+        self.assertTrue(created["created"])
+        self.assertEqual(created["version"]["version"], 2)
+        self.assertEqual(created["module"]["name"], "Block")
+        self.assertEqual(created["module"]["category"], "cat")
+        module = self.library_module(mid)
+        self.assertEqual(module["name"], "Block")
+        self.assertEqual(module["category"], "cat")
+        self.assertEqual(module["versions"][0], original_versions[0])
+
+    def test_explicit_metadata_rename_on_duplicate_keeps_version_and_is_retry_safe(self):
+        mid, done = self.publish_initial_block()
+        original_versions = copy.deepcopy(done["module"]["versions"])
+        body = {"path": [], "name": "block", "moduleName": "Block Renamed",
+                "category": "newcat", "target": {"moduleId": mid}}
+        st, prev = self.post("/api/subgraphs/publish/preview", body)
+        self.assertEqual(st, 200, prev)
+        preview = prev["preview"]
+        self.assertTrue(preview["duplicate"])
+        self.assertEqual(preview["target"]["name"], "Block")
+        self.assertEqual(preview["target"]["category"], "cat")
+        applied = {**body, "expected": preview["token"]}
+        st, renamed = self.post("/api/subgraphs/publish", applied)
+        self.assertEqual(st, 200, renamed)
+        self.assertTrue(renamed["duplicate"])
+        self.assertFalse(renamed["created"])
+        self.assertEqual(renamed["version"]["version"], 1)
+        self.assertEqual(renamed["module"]["name"], "Block Renamed")
+        self.assertEqual(renamed["module"]["category"], "newcat")
+        module = self.library_module(mid)
+        self.assertEqual(module["name"], "Block Renamed")
+        self.assertEqual(module["category"], "newcat")
+        self.assertEqual(module["versions"], original_versions)
+
+        # A network retry of the exact successful request must stay idempotent:
+        # the metadata already equals the request, so it is not stale overwrite.
+        st, retry = self.post("/api/subgraphs/publish", applied)
+        self.assertEqual(st, 200, retry)
+        self.assertTrue(retry["duplicate"])
+        module = self.library_module(mid)
+        self.assertEqual(len(module["versions"]), 1)
+        self.assertEqual(module["versions"], original_versions)
+
+        # A fresh preview still reports the renamed metadata and remains a no-op.
+        st, fresh = self.post("/api/subgraphs/publish/preview", body)
+        self.assertEqual(st, 200, fresh)
+        self.assertEqual(fresh["preview"]["target"]["name"], "Block Renamed")
+        self.assertEqual(fresh["preview"]["target"]["category"], "newcat")
+        self.assertTrue(fresh["preview"]["duplicate"])
+        st, again = self.post("/api/subgraphs/publish",
+                              {**body, "expected": fresh["preview"]["token"]})
+        self.assertEqual(st, 200, again)
+        self.assertTrue(again["duplicate"])
+        self.assertEqual(self.library_module(mid)["versions"], original_versions)
+
+    def test_stale_target_metadata_overwrite_is_blocked_inside_library_lock(self):
+        mid, done = self.publish_initial_block()
+        original_versions = copy.deepcopy(done["module"]["versions"])
+        put_st, _ = self.request("PUT", "/api/model", M2)
+        self.assertEqual(put_st, 200)
+        old_ids = _ids(done["version"]["interface"])
+        body = {"path": [], "name": "block", "moduleName": "Block",
+                "category": "cat", "target": {"moduleId": mid},
+                "portMap": {key: old_ids[key] for key in ("x", "a", "y", "z")}}
+        st, prev = self.post("/api/subgraphs/publish/preview", body)
+        self.assertEqual(st, 200, prev)
+        preview = prev["preview"]
+        self.assertTrue(preview["canApply"], preview)
+        self.assertEqual(preview["target"]["name"], "Block")
+        self.assertEqual(preview["target"]["category"], "cat")
+        token = preview["token"]
+
+        # Another writer renames the shared module after the preview but before
+        # the submit. The old request would otherwise overwrite it and append v2.
+        store.update_module_meta(self.lib, mid, name="Concurrent", category="newcat")
+        st, blocked = self.post("/api/subgraphs/publish", {**body, "expected": token})
+        self.assertEqual(st, 409, blocked)
+        self.assertEqual(blocked["errors"][0]["code"], "stale-preview")
+        self.assertIn("名称", blocked["errors"][0]["message"])
+        module = self.library_module(mid)
+        self.assertEqual(module["name"], "Concurrent")
+        self.assertEqual(module["category"], "newcat")
+        self.assertEqual(module["versions"], original_versions)
+
+        # Re-previewing against the current library record is not blocked and an
+        # explicit request matching the new metadata may append the next version.
+        fresh_body = {**body, "moduleName": "Concurrent", "category": "newcat"}
+        st, fresh = self.post("/api/subgraphs/publish/preview", fresh_body)
+        self.assertEqual(st, 200, fresh)
+        self.assertEqual(fresh["preview"]["target"]["name"], "Concurrent")
+        self.assertEqual(fresh["preview"]["target"]["category"], "newcat")
+        st, applied = self.post("/api/subgraphs/publish",
+                                {**fresh_body, "expected": fresh["preview"]["token"]})
+        self.assertEqual(st, 200, applied)
+        self.assertTrue(applied["created"])
+        self.assertEqual(applied["version"]["version"], 2)
+        module = self.library_module(mid)
+        self.assertEqual(module["name"], "Concurrent")
+        self.assertEqual(module["category"], "newcat")
+        self.assertEqual(module["versions"][0], original_versions[0])
+
+
 class SubgraphApiTests(ApiTestBase):
     def test_publish_next_version_ids_inheritance_and_conflicts(self):
         v1_ids = _ids(self.v1["interface"])

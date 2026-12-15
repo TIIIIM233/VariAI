@@ -226,6 +226,44 @@ def _evaluate_publish(state, body, library, module_id):
     }
 
 
+def _check_previewed_target_metadata(locked_library, module_id, token, body):
+    """Block a stale preview from overwriting a concurrent metadata change.
+
+    Runs inside the library lock via publish's build callback. A request that
+    intentionally renames an existing target (or retries a completed rename)
+    is allowed: a conflict is raised only when a field changed after the
+    preview AND the new request still carries a different value for that
+    field. A target that disappeared keeps the store's existing CAS error.
+    """
+    original_name = token.get("targetName")
+    if original_name is None:
+        return
+    current = _find_module(locked_library, module_id)
+    if current is None:
+        return
+    requested_name = body.get("moduleName")
+    requested_category = body.get("category", "")
+    if not isinstance(requested_name, str) or not isinstance(requested_category, str):
+        return  # Let the regular validation own type errors unchanged.
+    requested_name = requested_name.strip()
+    requested_category = requested_category.strip()
+    current_name = current.get("name")
+    current_category = current.get("category", "")
+    original_category = token.get("targetCategory", "")
+    if current_name != original_name and requested_name != current_name:
+        sp.fail(_issue(
+            "stale-preview",
+            f"目标模块名称已在预览后改变（当前为“{current_name}”），请重新预览以确认",
+            "moduleName",
+        ))
+    if current_category != original_category and requested_category != current_category:
+        sp.fail(_issue(
+            "stale-preview",
+            f"目标模块分类已在预览后改变（当前为“{current_category}”），请重新预览以确认",
+            "category",
+        ))
+
+
 def publish_preview(state, body):
     path = list(body.get("path", []))
     name = body.get("name")
@@ -234,15 +272,27 @@ def publish_preview(state, body):
     target = body.get("target") if isinstance(body.get("target"), dict) else {}
     module_id = target.get("moduleId") or ("mod_" + secrets.token_hex(6))
     ev = _evaluate_publish(state, body, library, module_id)
+    target_record = _find_module(library, module_id)
     token = {
         "kind": "publish", **_baselines(state), "moduleId": module_id,
         "expectedLatest": ev["expectedLatest"],
         "definitionDigest": ev["definitionDigest"],
         "semanticDigest": ev["semanticDigest"],
         "requestDigest": _digest_body(body),
+        "targetName": target_record.get("name") if target_record is not None else None,
+        "targetCategory": (target_record.get("category", "")
+                           if target_record is not None else None),
+    }
+    target_payload = {
+        "moduleId": module_id,
+        "expectedLatest": ev["expectedLatest"],
+        "existing": target_record is not None,
+        "name": target_record.get("name") if target_record is not None else None,
+        "category": (target_record.get("category", "")
+                     if target_record is not None else None),
     }
     preview = {
-        "target": {"moduleId": module_id, "expectedLatest": ev["expectedLatest"]},
+        "target": target_payload,
         "candidates": ev["candidates"],
         "previousPorts": ev["previousInterface"],
         "ports": ev["definition"]["interface"],
@@ -264,6 +314,7 @@ def publish(state, body):
     module_id = token["moduleId"]
 
     def build(locked_library):
+        _check_previewed_target_metadata(locked_library, module_id, token, body)
         ev = _evaluate_publish(state, body, locked_library, module_id)
         return {key: ev[key] for key in
                 ("moduleName", "category", "definition", "semanticDigest")}

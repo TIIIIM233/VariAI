@@ -91,8 +91,13 @@ import {
   nextInstanceName,
   categoriesOf,
   originKey,
+  originHintFrom,
+  pruneOriginHints,
   defaultPortRows,
   portsRequest,
+  publishTargetOptions,
+  switchPublishTarget,
+  publishMetadataWarning,
 } from "./subgraph.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -314,6 +319,9 @@ async function load() {
     const payload = modelResult.value;
     errors.push(...payloadErrors(payload, "无法加载模型"));
     if (payload && payload.ok && payload.doc) {
+      // Origin hints live only for this editing session; a reloaded model
+      // starts with none, so same-path nodes never reuse an old source hint.
+      state.originHints.clear();
       state.doc = payload.doc;
       adoptShapes(payload);
       const subWarnings = payload && payload.subgraphs && payload.subgraphs.warnings;
@@ -3279,6 +3287,7 @@ async function deleteSelectedModule() {
   ) {
     return;
   }
+  const deletedPath = [...state.path, selected.name];
   const previous = snapshotLocal();
   const previousVersion = state.docVersion;
   let draft;
@@ -3294,6 +3303,7 @@ async function deleteSelectedModule() {
   renderErrors([]);
   if (isDraft(state.path, selected.name)) {
     state.drafts.delete(draftKey(state.path, selected.name));
+    pruneOriginHints(state.originHints, deletedPath);
     state.doc = draft;
     render();
     return;
@@ -3310,6 +3320,7 @@ async function deleteSelectedModule() {
       return;
     }
     adoptShapes(payload);
+    pruneOriginHints(state.originHints, deletedPath);
     if (state.docVersion === deleteVersion) {
       state.doc = withDrafts(payload.doc, state.doc);
       state.docVersion += 1;
@@ -4031,6 +4042,45 @@ function markPublishDirty() {
   els.publishSubmit.disabled = true;
 }
 
+/**
+ * Selecting another publish target must not carry stale metadata, options,
+ * inheritance or a token across identities. Refill name/category from the
+ * library record by moduleId, restore the saved new-module draft when going
+ * back, clear every old inherit choice and rebuild row options for the new
+ * target. The user re-previews before the submit can become enabled again.
+ */
+function onPublishTargetChange() {
+  const ctx = publishUI.ctx;
+  if (!ctx || publishUI.busy) {
+    return;
+  }
+  const nextTarget = els.publishTarget.value || "";
+  if ((ctx.targetId || "") === nextTarget) {
+    return;
+  }
+  const transition = switchPublishTarget({
+    targetId: ctx.targetId || "",
+    name: els.publishName.value,
+    category: els.publishCategory.value,
+    rows: ctx.rows,
+    newDraft: ctx.newDraft,
+  }, libraryModules(), nextTarget, ctx.name);
+  ctx.targetId = transition.targetId;
+  ctx.newDraft = transition.newDraft;
+  ctx.rows = transition.rows;
+  ctx.token = transition.token;
+  ctx.body = transition.body;
+  ctx.preview = transition.preview;
+  ctx.canApply = transition.canApply;
+  ctx.dirty = transition.dirty;
+  els.publishName.value = transition.name;
+  els.publishCategory.value = transition.category;
+  renderPublishRows(ctx.rows);
+  renderPublishDiff(null);
+  clearPublishErrors();
+  syncPublishSubmit();
+}
+
 function syncPublishSubmit() {
   const ctx = publishUI.ctx;
   const can = !publishUI.busy && Boolean(ctx && ctx.token && ctx.canApply === true && !ctx.dirty);
@@ -4153,14 +4203,20 @@ function renderPublishRows(rows) {
   });
 }
 
-function renderPublishDiff(preview) {
+function renderPublishDiff(preview, request) {
   const el = els.publishDiff;
   const parts = [];
-  if (preview.duplicate) {
-    parts.push("内容与已有版本 v" + (preview.existingVersion != null ? preview.existingVersion : "") + " 相同，将幂等返回该版本，不新增版本。");
-  } else if (preview.nextVersion) {
-    const tail = preview.existingVersion ? "（当前最新 v" + preview.existingVersion + "）" : "（首个版本）";
-    parts.push("将发布为 v" + preview.nextVersion + tail + "。");
+  if (preview) {
+    if (preview.duplicate) {
+      parts.push("内容与已有版本 v" + (preview.existingVersion != null ? preview.existingVersion : "") + " 相同，将幂等返回该版本，不新增版本。");
+    } else if (preview.nextVersion) {
+      const tail = preview.existingVersion ? "（当前最新 v" + preview.existingVersion + "）" : "（首个版本）";
+      parts.push("将发布为 v" + preview.nextVersion + tail + "。");
+    }
+    const warning = publishMetadataWarning(preview, request);
+    if (warning) {
+      parts.push(warning);
+    }
   }
   el.textContent = parts.join(" ");
   el.hidden = parts.length === 0;
@@ -4225,7 +4281,11 @@ async function requestPublishPreview() {
     const old = previousRows.find((r) => r.key === row.key);
     if (old) {
       row.name = old.name;
-      row.inherit = old.inherit;
+      // Keep an explicit inheritance only when it still exists for this
+      // target and direction; an old id must never be sent as unknown-port.
+      row.inherit = old.inherit && row.options.some((opt) => opt.portId === old.inherit)
+        ? old.inherit
+        : "";
     }
   }
   // Keep the user's chosen display order (and inherited ports) after preview:
@@ -4240,11 +4300,12 @@ async function requestPublishPreview() {
   }
   ctx.rows = rows;
   ctx.body = body;
+  ctx.preview = preview;
   ctx.token = preview.token || null;
   ctx.canApply = preview.canApply === true;
   ctx.dirty = false;
   renderPublishRows(rows);
-  renderPublishDiff(preview);
+  renderPublishDiff(preview, body);
   const previewErrors = Array.isArray(preview.errors) ? preview.errors : [];
   if (preview.canApply === false || previewErrors.length) {
     showPublishErrors(previewErrors.length ? previewErrors : [issue("", "当前子图无法发布")]);
@@ -4272,15 +4333,14 @@ function openPublishDialog() {
   publishUI.ctx = {
     path: [...path], name, token: null, body: null, canApply: false,
     dirty: false, rows: [], seq: 0,
+    targetId: "", newDraft: { name, category: "" }, preview: null,
   };
   els.publishName.value = name;
   els.publishCategory.value = "";
   const target = els.publishTarget;
-  target.replaceChildren(new Option("发布为新模块", ""));
   const hint = state.originHints.get(originKey(path, name));
-  if (hint && hint.moduleId) {
-    target.add(new Option("作为 " + (hint.moduleName || "来源模块") + " 的下一版", hint.moduleId));
-  }
+  const targetOptions = publishTargetOptions(hint, libraryModules());
+  target.replaceChildren(...targetOptions.map((option) => new Option(option.label, option.value)));
   target.value = "";
   els.publishDiff.hidden = true;
   els.publishDiff.textContent = "";
@@ -4715,13 +4775,9 @@ async function editCopy() {
   }
   const copy = payload.copy || {};
   adoptApplied(payload);
-  if (copy.origin) {
-    state.originHints.set(originKey(copy.path || [], copy.name), {
-      moduleId: copy.origin.moduleId,
-      moduleName: binding.moduleName,
-      version: copy.origin.version,
-      definitionDigest: copy.origin.definitionDigest,
-    });
+  const copyHint = originHintFrom(copy.origin, libraryModules(), binding.moduleName);
+  if (copyHint) {
+    state.originHints.set(originKey(copy.path || [], copy.name), copyHint);
   }
   state.selected = null;
   if (copy.name) {
@@ -4749,6 +4805,11 @@ async function detachBinding() {
     return;
   }
   adoptApplied(payload);
+  const origin = payload.detached && payload.detached.origin;
+  const originHint = originHintFrom(origin, libraryModules(), binding.moduleName);
+  if (originHint) {
+    state.originHints.set(originKey(binding.path || [], binding.name), originHint);
+  }
   // Stay on the current path: the node is now an ordinary, editable subgraph.
   renderErrors([]);
   render();
@@ -5233,6 +5294,7 @@ els.libraryModule.addEventListener("change", () => { populateVersionOptions(libr
 els.libraryVersion.addEventListener("change", renderLibrary);
 els.libraryInsert.addEventListener("click", openInsertDialog);
 els.publishPreview.addEventListener("click", requestPublishPreview);
+els.publishTarget.addEventListener("change", onPublishTargetChange);
 els.publishForm.addEventListener("submit", submitPublish);
 els.publishForm.addEventListener("input", markPublishDirty);
 els.publishForm.addEventListener("change", markPublishDirty);
