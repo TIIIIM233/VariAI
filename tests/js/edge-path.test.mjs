@@ -516,3 +516,325 @@ test("RED 165: dragged midpoint detours over without folding back along the same
   assert.ok(near(last2.p1, e2), "staggered: ends at the port");
   assert.ok(isJunction(segs2, p2), "staggered: passes through the dragged point");
 });
+
+// ---------------------------------------------------------------------------
+// RED 180: manual elbow obstacle avoidance (route.obstacles)
+// ---------------------------------------------------------------------------
+// planEdgeRoutes may attach route.obstacles = { modules, variables } with shared
+// refs shaped { name, x, y, w, h }. Manual elbow routes keep every user
+// waypoint, both endpoints and the natural first/last direction while avoiding
+// other boxes. Straight/curve keep explicit user intent; auto is untouched.
+
+const box = (name, x, y, w, h) => ({ name, x, y, w, h });
+const withObstacles = (route, modules = [], variables = []) => ({
+  ...route,
+  obstacles: { modules, variables },
+});
+const inputRoute = (start, end, module, variable) =>
+  makeRoute([line(start, end)], { fromVariable: true, port: end, module, variable });
+const outputRoute = (start, end, module, variable) =>
+  makeRoute([line(start, end)], { fromVariable: false, side: 'outputs', port: start, module, variable });
+
+/** True when a line segment enters the strict interior of a box. */
+function segmentCrossesBox(seg, b, eps = 1e-6) {
+  const minX = Math.min(seg.p0.x, seg.p1.x);
+  const maxX = Math.max(seg.p0.x, seg.p1.x);
+  const minY = Math.min(seg.p0.y, seg.p1.y);
+  const maxY = Math.max(seg.p0.y, seg.p1.y);
+  return maxX > b.x + eps && minX < b.x + b.w - eps &&
+    maxY > b.y + eps && minY < b.y + b.h - eps;
+}
+
+/** Sorted unique names of boxes crossed by any segment. */
+function hitNames(segs, boxes) {
+  const names = new Set();
+  for (const seg of segs) for (const b of boxes) {
+    if (segmentCrossesBox(seg, b)) names.add(b.name);
+  }
+  return [...names].sort();
+}
+
+const isVertex = (segs, p) =>
+  segs.some((s) => near(s.p0, p, 1e-6) || near(s.p1, p, 1e-6));
+const segDir = (s) => [Math.sign(s.p1.x - s.p0.x), Math.sign(s.p1.y - s.p0.y)];
+
+function assertPolyline(segs, label = '') {
+  assert.ok(segs.length >= 1, label + ': route needs segments');
+  for (const s of segs) {
+    assert.equal(s.type, 'line', label + ': elbow must stay a line polyline');
+    const dx = Math.abs(s.p1.x - s.p0.x);
+    const dy = Math.abs(s.p1.y - s.p0.y);
+    assert.ok((dx < 1e-6) !== (dy < 1e-6),
+      label + ': segment must be horizontal or vertical: ' + JSON.stringify(s));
+  }
+  for (let k = 0; k + 1 < segs.length; k += 1) {
+    const a = segs[k];
+    const b = segs[k + 1];
+    const ax = a.p1.x - a.p0.x, ay = a.p1.y - a.p0.y;
+    const bx = b.p1.x - b.p0.x, by = b.p1.y - b.p0.y;
+    assert.ok(!(Math.abs(ax * by - ay * bx) < 1e-6 && ax * bx + ay * by < -1e-6),
+      label + ': reverse-collinear foldback at ' + k);
+  }
+}
+
+function assertTerminalDirections(out, before, label = '') {
+  assert.deepEqual(segDir(out.segments[0]), segDir(before.segments[0]), label + ': first dir');
+  assert.deepEqual(
+    segDir(out.segments[out.segments.length - 1]),
+    segDir(before.segments[before.segments.length - 1]),
+    label + ': last dir');
+}
+
+test("RED 180: elbow detours around one blocking module; before crosses, after clears, ports kept", () => {
+  const start = pt(40, 100);
+  const end = pt(300, 100);
+  const module = box("m", 300, 80, 60, 40);
+  const variable = box("v", 0, 90, 40, 20);
+  const base = inputRoute(start, end, module, variable);
+  const blocker = box("blocker", 140, 70, 80, 60);
+  const style = { mode: "elbow", points: [] };
+  const before = styledRoute(base, style);
+  assert.deepEqual(hitNames(before.segments, [blocker]), ["blocker"]);
+  const route = withObstacles(base, [module, blocker], [variable]);
+  const out = styledRoute(route, style);
+  assertPolyline(out.segments, "single");
+  assertTerminalDirections(out, before, "single");
+  assert.ok(near(out.segments[0].p0, start));
+  assert.ok(near(out.segments[out.segments.length - 1].p1, end));
+  const last = out.segments[out.segments.length - 1];
+  assert.ok(Math.abs(last.p1.y - last.p0.y) < 1e-6 && last.p1.x > last.p0.x);
+  assert.deepEqual(hitNames(out.segments, [blocker]), []);
+  assert.ok(out.segments.some((s) => Math.min(s.p0.y, s.p1.y) < 70 || Math.max(s.p0.y, s.p1.y) > 130));
+});
+
+test("RED 180: manual waypoints stay junctions while the span between them is detoured", () => {
+  const start = pt(40, 100);
+  const end = pt(300, 100);
+  const base = inputRoute(start, end, box("m", 300, 80, 60, 40), box("v", 0, 90, 40, 20));
+  const style = { mode: "elbow", points: [pt(100, 50), pt(220, 50)] };
+  const blocker = box("blocker", 150, 30, 50, 40);
+  const before = styledRoute(base, style);
+  assert.deepEqual(hitNames(before.segments, [blocker]), ["blocker"]);
+  const route = withObstacles(base, [blocker], [base.variable]);
+  const styleSnapshot = JSON.stringify(style);
+  const out = styledRoute(route, style);
+  assertPolyline(out.segments, "waypoints");
+  assertTerminalDirections(out, before, "waypoints");
+  for (const p of style.points) assert.ok(isVertex(out.segments, p));
+  assert.ok(near(out.segments[0].p0, start));
+  assert.ok(near(out.segments[out.segments.length - 1].p1, end));
+  assert.deepEqual(hitNames(out.segments, [blocker]), []);
+  assert.equal(JSON.stringify(style), styleSnapshot);
+  assert.equal(out.obstacles, route.obstacles);
+});
+
+test("RED 180: two touching adjacent obstacles are bypassed together", () => {
+  const start = pt(40, 100);
+  const end = pt(420, 100);
+  const base = inputRoute(start, end, box("m", 420, 80, 60, 40), box("v", 0, 90, 40, 20));
+  const style = { mode: "elbow", points: [] };
+  const b1 = box("b1", 120, 80, 70, 40);
+  const b2 = box("b2", 190, 74, 70, 50);
+  const before = styledRoute(base, style);
+  assert.deepEqual(hitNames(before.segments, [b1, b2]), ["b1", "b2"]);
+  const route = withObstacles(base, [b1, b2], [base.variable]);
+  const out = styledRoute(route, style);
+  assertPolyline(out.segments, "adjacent");
+  assertTerminalDirections(out, before, "adjacent");
+  assert.deepEqual(hitNames(out.segments, [b1, b2]), []);
+  assert.ok(out.segments.length >= 3);
+});
+
+test("RED 180: stacked boxes over the naive lane still leave a clean way around both", () => {
+  const start = pt(40, 100);
+  const end = pt(420, 100);
+  const base = inputRoute(start, end, box("m", 420, 80, 60, 40), box("v", 0, 90, 40, 20));
+  const style = { mode: "elbow", points: [] };
+  const upper = box("upper", 140, 20, 80, 70);
+  const lower = box("lower", 140, 80, 80, 70);
+  const before = styledRoute(base, style);
+  assert.deepEqual(hitNames(before.segments, [upper, lower]), ["lower"]);
+  const out = styledRoute(withObstacles(base, [upper, lower], []), style);
+  assertPolyline(out.segments, "stacked");
+  assertTerminalDirections(out, before, "stacked");
+  assert.deepEqual(hitNames(out.segments, [upper, lower]), []);
+  assert.ok(out.segments.some((s) => Math.max(s.p0.y, s.p1.y) >= 160 || Math.min(s.p0.y, s.p1.y) <= 10));
+});
+
+test("RED 180: reverse input elbow detours around a blocker and keeps its horizontal arrival", () => {
+  const start = pt(300, 100);
+  const end = pt(40, 100);
+  const base = inputRoute(start, end, box("m", -20, 80, 60, 40), box("v", 300, 90, 40, 20));
+  const style = { mode: "elbow", points: [pt(200, 40)] };
+  const blocker = box("blocker", 150, 70, 80, 60);
+  const before = styledRoute(base, style);
+  assert.deepEqual(hitNames(before.segments, [blocker]), ["blocker"]);
+  const out = styledRoute(withObstacles(base, [blocker], [base.variable]), style);
+  assertPolyline(out.segments, "reverse");
+  assertTerminalDirections(out, before, "reverse");
+  assert.ok(near(out.segments[0].p0, start));
+  assert.ok(near(out.segments[out.segments.length - 1].p1, end));
+  assert.ok(isVertex(out.segments, pt(200, 40)));
+  assert.deepEqual(hitNames(out.segments, [blocker]), []);
+  const last = out.segments[out.segments.length - 1];
+  assert.ok(last.p1.x < last.p0.x && Math.abs(last.p1.y - last.p0.y) < 1e-6);
+});
+
+test("RED 180: output elbow detours while keeping its vertical legacy arrival and waypoint", () => {
+  const start = pt(100, 100);
+  const end = pt(340, 100);
+  const base = outputRoute(start, end, box("m", 40, 80, 60, 40), box("v", 340, 90, 40, 20));
+  const style = { mode: "elbow", points: [pt(140, 40)] };
+  const blocker = box("blocker", 180, 20, 80, 50);
+  const before = styledRoute(base, style);
+  assert.deepEqual(hitNames(before.segments, [blocker]), ["blocker"]);
+  const out = styledRoute(withObstacles(base, [blocker, base.module], [base.variable]), style);
+  assertPolyline(out.segments, "output");
+  assertTerminalDirections(out, before, "output");
+  assert.ok(near(out.segments[0].p0, start));
+  assert.ok(near(out.segments[out.segments.length - 1].p1, end));
+  assert.ok(isVertex(out.segments, pt(140, 40)));
+  assert.deepEqual(hitNames(out.segments, [blocker]), []);
+  const last = out.segments[out.segments.length - 1];
+  assert.ok(last.p1.y > last.p0.y && Math.abs(last.p1.x - last.p0.x) < 1e-6);
+});
+
+test("RED 180: intentional waypoint inside a box keeps its spans; another span still avoids", () => {
+  const start = pt(40, 100);
+  const end = pt(300, 100);
+  const base = inputRoute(start, end, box("m", 300, 80, 60, 40), box("v", 0, 90, 40, 20));
+  const style = { mode: "elbow", points: [pt(100, 40), pt(170, 100), pt(240, 40)] };
+  const intended = box("intended", 150, 80, 50, 40);
+  const other = box("other", 255, 20, 40, 40);
+  const before = styledRoute(base, style);
+  assert.deepEqual(hitNames(before.segments, [intended, other]), ["intended", "other"]);
+  const out = styledRoute(withObstacles(base, [intended, other], [base.variable]), style);
+  assertPolyline(out.segments, "intended");
+  assertTerminalDirections(out, before, "intended");
+  assert.ok(isVertex(out.segments, pt(170, 100)));
+  assert.deepEqual(hitNames(out.segments, [other]), []);
+  assert.ok(hitNames(out.segments, [intended]).includes("intended"));
+  assert.deepEqual(out.segments.slice(0, 6), before.segments.slice(0, 6));
+});
+
+test("RED 180: without obstacles, or with only own/far nodes, elbow output equals legacy", () => {
+  const start = pt(40, 100);
+  const end = pt(300, 100);
+  const module = box("m", 300, 80, 60, 40);
+  const variable = box("v", 0, 90, 40, 20);
+  const base = inputRoute(start, end, module, variable);
+  const style = { mode: "elbow", points: [pt(100, 40), pt(200, 80)] };
+  const expected = [
+    line(pt(40, 100), pt(100, 100)),
+    line(pt(100, 100), pt(100, 40)),
+    line(pt(100, 40), pt(200, 40)),
+    line(pt(200, 40), pt(200, 80)),
+    line(pt(200, 80), pt(250, 80)),
+    line(pt(250, 80), pt(250, 100)),
+    line(pt(250, 100), pt(300, 100)),
+  ];
+  assert.deepEqual(styledRoute(base, style).segments, expected);
+  const variants = [
+    base,
+    { ...base, obstacles: undefined },
+    { ...base, obstacles: {} },
+    withObstacles(base, [], []),
+    withObstacles(base, [module], [variable]),
+    withObstacles(base, [box("far", 500, 500, 40, 40)], [variable]),
+  ];
+  for (const route of variants) {
+    assert.deepEqual(styledRoute(route, style).segments, expected);
+  }
+});
+
+test("RED 180: straight ignores obstacles, curve stays explicit, auto returns the original route", () => {
+  const start = pt(40, 100);
+  const end = pt(300, 100);
+  const base = inputRoute(start, end, box("m", 300, 80, 60, 40), box("v", 0, 90, 40, 20));
+  const blocker = box("blocker", 140, 70, 80, 60);
+  const route = withObstacles(base, [blocker], [base.variable]);
+  const straightStyle = { mode: "straight", points: [pt(120, 40)] };
+  const straight = styledRoute(route, straightStyle);
+  assert.deepEqual(straight.segments, [line(start, end)]);
+  assert.deepEqual(hitNames(straight.segments, [blocker]), ["blocker"]);
+  const curveStyle = { mode: "curve", points: [pt(120, 40), pt(220, 30)] };
+  assert.deepEqual(styledRoute(route, curveStyle).segments, styledRoute(base, curveStyle).segments);
+  assert.equal(styledRoute(route, { mode: "auto", points: [] }), route);
+  assert.equal(styledRoute(route, undefined), route);
+});
+
+test("RED 180: multiple bends and three colliding spans all avoid their boxes; waypoints stay", () => {
+  const start = pt(40, 100);
+  const end = pt(360, 100);
+  const base = inputRoute(start, end, box("m", 360, 80, 60, 40), box("v", 0, 90, 40, 20));
+  const points = [pt(110, 40), pt(210, 150), pt(290, 40)];
+  const style = { mode: "elbow", points };
+  const o1 = box("o1", 140, 20, 40, 40);
+  const o2 = box("o2", 230, 130, 40, 40);
+  const o3 = box("o3", 315, 60, 30, 20);
+  const all = [o1, o2, o3];
+  const before = styledRoute(base, style);
+  assert.deepEqual(hitNames(before.segments, all), ["o1", "o2", "o3"]);
+  const out = styledRoute(withObstacles(base, [...all, base.module], [base.variable]), style);
+  assertPolyline(out.segments, "multi");
+  assertTerminalDirections(out, before, "multi");
+  for (const p of points) assert.ok(isVertex(out.segments, p));
+  assert.ok(near(out.segments[0].p0, start));
+  assert.ok(near(out.segments[out.segments.length - 1].p1, end));
+  assert.deepEqual(hitNames(out.segments, all), []);
+  assert.ok(out.segments.length > before.segments.length);
+});
+
+test("RED 180: malformed entries are ignored; detours never mutate or share styles/obstacles", () => {
+  const start = pt(40, 100);
+  const end = pt(300, 100);
+  const base = inputRoute(start, end, box("m", 300, 80, 60, 40), box("v", 0, 90, 40, 20));
+  const style = { mode: "elbow", points: [pt(100, 40), pt(220, 50)] };
+  const blocker = box("blocker", 140, 20, 50, 40);
+  const dirty = {
+    ...base,
+    obstacles: {
+      modules: [null, 42, { name: "nan", x: NaN, y: NaN, w: 40, h: 40 },
+        { name: "negative", x: 0, y: 0, w: -10, h: 40 }, blocker],
+      variables: undefined,
+    },
+  };
+  const styleBefore = JSON.stringify(style);
+  const before = styledRoute(base, style);
+  const baseBefore = JSON.stringify(base.segments);
+  assert.deepEqual(hitNames(before.segments, [blocker]), ["blocker"]);
+  const out = styledRoute(dirty, style);
+  assertPolyline(out.segments, "dirty");
+  assert.deepEqual(hitNames(out.segments, [blocker]), []);
+  assert.equal(JSON.stringify(style), styleBefore);
+  assert.equal(JSON.stringify(base.segments), baseBefore);
+  assert.notEqual(out.segments, style.points);
+  for (const seg of out.segments) {
+    assert.ok(!style.points.includes(seg.p0));
+    assert.ok(!style.points.includes(seg.p1));
+  }
+  const snapshot = JSON.stringify({ style, baseSegments: base.segments, blocker });
+  out.segments[0].p0.x = -999;
+  out.segments.push(line(pt(0, 0), pt(1, 0)));
+  assert.equal(JSON.stringify({ style, baseSegments: base.segments, blocker }), snapshot);
+});
+
+test("RED 180: blockers close to the start or port still leave room to turn around them", () => {
+  const start = pt(40, 100);
+  const end = pt(300, 100);
+  const module = box("m", 300, 80, 60, 40);
+  const variable = box("v", 0, 90, 40, 20);
+  const style = { mode: "elbow", points: [] };
+  const cases = [box("near-start", 45, 70, 60, 60), box("near-end", 240, 70, 55, 60)];
+  for (const blocker of cases) {
+    const base = inputRoute(start, end, module, variable);
+    const before = styledRoute(base, style);
+    assert.deepEqual(hitNames(before.segments, [blocker]), [blocker.name]);
+    const out = styledRoute(withObstacles(base, [blocker], [variable]), style);
+    assertPolyline(out.segments, blocker.name);
+    assertTerminalDirections(out, before, blocker.name);
+    assert.ok(near(out.segments[0].p0, start));
+    assert.ok(near(out.segments[out.segments.length - 1].p1, end));
+    assert.deepEqual(hitNames(out.segments, [blocker]), []);
+  }
+});

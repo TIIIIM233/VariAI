@@ -233,25 +233,23 @@ function buildStraight(start, end) {
  * (no V-up/V-down retrace spike) and still runs horizontally into the port.
  * Aligned pairs and outputs use the default horizontal-first order.
  */
-function buildElbow(start, points, end, fromVariable) {
+function buildElbowSpans(start, points, end, fromVariable) {
   const verts = [start, ...points, end].filter(isFinitePoint).map(clonePoint);
-  const segs = [];
-  if (verts.length < 2) {
-    return [lineSeg(clonePoint(start), clonePoint(end))];
-  }
+  if (verts.length < 2) return [];
   // variable -> module is an input; module -> variable is an output. undefined
   // is treated as input to preserve the historical (arrow-at-end) lead rule.
   const isInput = fromVariable !== false;
+  const spans = [];
   let cur = clonePoint(verts[0]);
   for (let i = 1; i < verts.length; i += 1) {
     const T = verts[i];
+    const from = clonePoint(cur);
     const isLastPair = i === verts.length - 1;
     const nonCoaxial = Math.abs(T.x - cur.x) > EPS && Math.abs(T.y - cur.y) > EPS;
+    const segs = [];
     if (isInput && isLastPair && nonCoaxial) {
-      // Last approach to an input port from a waypoint offset in both axes.
-      // Leave horizontally first so a vertical arrival is not retraced as
-      // V-up/V-down; drop the channel at the midpoint x, then run horizontally
-      // into the port: a short horizontal-vertical-horizontal detour.
+      // Last approach to an input port from a waypoint offset in both axes:
+      // leave horizontally, drop the channel at midpoint x, run into the port.
       const midX = (cur.x + T.x) / 2;
       if (Math.abs(midX - cur.x) > EPS) {
         const h1 = pt(midX, cur.y);
@@ -269,26 +267,34 @@ function buildElbow(start, points, end, fromVariable) {
         cur = h2;
       }
       cur = clonePoint(T);
-      continue;
-    }
-    if (Math.abs(T.x - cur.x) > EPS) {
-      const hEnd = pt(T.x, cur.y);
-      segs.push(lineSeg(clonePoint(cur), hEnd));
-      cur = hEnd;
     } else {
-      cur = pt(T.x, cur.y);
+      if (Math.abs(T.x - cur.x) > EPS) {
+        const hEnd = pt(T.x, cur.y);
+        segs.push(lineSeg(clonePoint(cur), hEnd));
+        cur = hEnd;
+      } else {
+        cur = pt(T.x, cur.y);
+      }
+      if (Math.abs(T.y - cur.y) > EPS) {
+        const vEnd = pt(T.x, T.y);
+        segs.push(lineSeg(clonePoint(cur), vEnd));
+        cur = clonePoint(vEnd);
+      } else {
+        cur = pt(T.x, T.y);
+      }
     }
-    if (Math.abs(T.y - cur.y) > EPS) {
-      const vEnd = pt(T.x, T.y);
-      segs.push(lineSeg(clonePoint(cur), vEnd));
-      cur = clonePoint(vEnd);
-    } else {
-      cur = pt(T.x, T.y);
-    }
+    spans.push({ from, to: clonePoint(T), segments: segs });
+    cur = clonePoint(T);
   }
-  if (segs.length === 0) {
-    segs.push(lineSeg(clonePoint(start), clonePoint(end)));
+  return spans;
+}
+
+function buildElbow(start, points, end, fromVariable) {
+  const segs = [];
+  for (const span of buildElbowSpans(start, points, end, fromVariable)) {
+    for (const seg of span.segments) segs.push(seg);
   }
+  if (segs.length === 0) return [lineSeg(clonePoint(start), clonePoint(end))];
   return segs;
 }
 
@@ -398,7 +404,10 @@ export function styledRoute(route, style) {
     segments = buildCurve(start, points, end, fromVariable);
   } else {
     // elbow and any future manual default
-    segments = buildElbow(start, points, end, fromVariable);
+    const obstacles = foreignObstacles(route);
+    segments = obstacles.length > 0
+      ? buildElbowAvoiding(start, points, end, fromVariable, obstacles)
+      : buildElbow(start, points, end, fromVariable);
   }
   return { ...route, segments };
 }
@@ -495,4 +504,336 @@ export function insertWaypoint(route, style, point) {
     ...existingPoints.slice(insertIndex),
   ];
   return { mode, points };
+}
+
+// --- obstacle avoidance for manual elbow routes ---------------------------
+
+const AVOID_GAP = 10;    // preferred clearance from foreign boxes
+const AVOID_PAD = 2;     // margin rejected while finding a grid route
+const AVOID_BEND = 28;   // bend price used when comparing grid routes
+const AVOID_EPS = 1e-7;
+const AVOID_MAX_GRID = 4096; // guard nx*ny before allocating grid state arrays
+// Grid movement directions: east, south, west, north (+x, +y, -x, -y).
+const GRID_DIRS = [[1, 0], [0, 1], [-1, 0], [0, -1]];
+
+function dirOfSegment(seg) {
+  const dx = seg.p1.x - seg.p0.x;
+  const dy = seg.p1.y - seg.p0.y;
+  if (Math.abs(dx) >= Math.abs(dy)) return dx >= 0 ? 0 : 2;
+  return dy >= 0 ? 1 : 3;
+}
+
+function uniqueSorted(values) {
+  const sorted = values.slice().sort((a, b) => a - b);
+  const out = [];
+  for (const value of sorted) {
+    if (out.length === 0 || value - out[out.length - 1] > 1e-6) out.push(value);
+  }
+  return out;
+}
+
+function indexOfCoord(values, target) {
+  for (let i = 0; i < values.length; i += 1) {
+    if (Math.abs(values[i] - target) <= 1e-6) return i;
+  }
+  return -1;
+}
+
+function pointInBox(p, box, pad = 0) {
+  return p.x > box.x - pad + AVOID_EPS && p.x < box.x + box.w + pad - AVOID_EPS &&
+    p.y > box.y - pad + AVOID_EPS && p.y < box.y + box.h + pad - AVOID_EPS;
+}
+
+/** Slab test for a segment entering the open interior of a padded box. */
+function segmentHitsBox(a, b, box, pad = 0) {
+  const left = box.x - pad, right = box.x + box.w + pad;
+  const top = box.y - pad, bottom = box.y + box.h + pad;
+  const dx = b.x - a.x, dy = b.y - a.y;
+  let t0 = 0, t1 = 1;
+  if (Math.abs(dx) < AVOID_EPS) {
+    if (a.x <= left + AVOID_EPS || a.x >= right - AVOID_EPS) return false;
+  } else {
+    let u1 = (left - a.x) / dx, u2 = (right - a.x) / dx;
+    if (u1 > u2) { const tmp = u1; u1 = u2; u2 = tmp; }
+    if (u1 > t0) t0 = u1;
+    if (u2 < t1) t1 = u2;
+    if (t1 <= t0 + AVOID_EPS) return false;
+  }
+  if (Math.abs(dy) < AVOID_EPS) {
+    if (a.y <= top + AVOID_EPS || a.y >= bottom - AVOID_EPS) return false;
+  } else {
+    let v1 = (top - a.y) / dy, v2 = (bottom - a.y) / dy;
+    if (v1 > v2) { const tmp = v1; v1 = v2; v2 = tmp; }
+    if (v1 > t0) t0 = v1;
+    if (v2 < t1) t1 = v2;
+    if (t1 <= t0 + AVOID_EPS) return false;
+  }
+  return t1 > t0 + AVOID_EPS;
+}
+
+function pathHitsBox(segments, box, pad = 0) {
+  for (const seg of segments) {
+    if (segmentHitsBox(seg.p0, seg.p1, box, pad)) return true;
+  }
+  return false;
+}
+
+/** Foreign boxes from route.obstacles (shared lists, own nodes excluded). */
+function foreignObstacles(route) {
+  const obs = route && route.obstacles;
+  if (!obs || typeof obs !== "object") return [];
+  const out = [];
+  const add = (list, own) => {
+    if (!Array.isArray(list)) return;
+    for (const box of list) {
+      if (!box || typeof box !== "object") continue;
+      if (box === own) continue;
+      if (own && box.name != null && box.name === own.name) continue;
+      if (!Number.isFinite(box.x) || !Number.isFinite(box.y) || !(box.w > 0) || !(box.h > 0)) continue;
+      if (!out.includes(box)) out.push(box);
+    }
+  };
+  add(obs.modules, route.module);
+  add(obs.variables, route.variable);
+  return out;
+}
+
+function segmentBounds(segments) {
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const seg of segments) {
+    for (const p of [seg.p0, seg.p1]) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+  }
+  return { minX, maxX, minY, maxY };
+}
+
+function boxNearBounds(box, bounds, margin) {
+  return box.x < bounds.maxX + margin && box.x + box.w > bounds.minX - margin &&
+    box.y < bounds.maxY + margin && box.y + box.h > bounds.minY - margin;
+}
+
+function heapPush(heap, item) {
+  let i = heap.length;
+  heap.push(item);
+  while (i > 0) {
+    const parent = (i - 1) >> 1;
+    if (heap[parent][0] <= item[0]) break;
+    heap[i] = heap[parent];
+    i = parent;
+  }
+  heap[i] = item;
+}
+
+function heapPop(heap) {
+  const top = heap[0];
+  const last = heap.pop();
+  if (heap.length > 0) {
+    let i = 0;
+    for (;;) {
+      let child = i * 2 + 1;
+      if (child >= heap.length) break;
+      if (child + 1 < heap.length && heap[child + 1][0] < heap[child][0]) child += 1;
+      if (heap[child][0] >= last[0]) break;
+      heap[i] = heap[child];
+      i = child;
+    }
+    heap[i] = last;
+  }
+  return top;
+}
+
+function simplifyPolyline(points) {
+  const clean = [points[0]];
+  for (let i = 1; i < points.length; i += 1) {
+    if (dist(points[i], clean[clean.length - 1]) > AVOID_EPS) clean.push(points[i]);
+  }
+  if (clean.length <= 2) return clean;
+  const out = [clean[0]];
+  for (let i = 1; i < clean.length - 1; i += 1) {
+    const a = out[out.length - 1];
+    const b = clean[i];
+    const c = clean[i + 1];
+    const abx = b.x - a.x, aby = b.y - a.y;
+    const bcx = c.x - b.x, bcy = c.y - b.y;
+    if (Math.abs(abx * bcy - aby * bcx) > 1e-7) out.push(b);
+  }
+  out.push(clean[clean.length - 1]);
+  return out;
+}
+
+function routeGrid(A, B, baseSegs, obstacles, startDir, endDir, pad) {
+  if (obstacles.length === 0 || dist(A, B) < AVOID_EPS) return null;
+  const xsRaw = [A.x, B.x];
+  const ysRaw = [A.y, B.y];
+  for (const seg of baseSegs) {
+    xsRaw.push(seg.p0.x, seg.p1.x);
+    ysRaw.push(seg.p0.y, seg.p1.y);
+  }
+  const anchorXs = xsRaw.slice();
+  const anchorYs = ysRaw.slice();
+  const addGapMid = (list, anchor, edge) => {
+    const gap = Math.abs(edge - anchor);
+    if (gap > AVOID_EPS && gap < 2 * AVOID_GAP) list.push((anchor + edge) / 2);
+  };
+  for (const box of obstacles) {
+    xsRaw.push(box.x - AVOID_GAP, box.x + box.w + AVOID_GAP, box.x, box.x + box.w);
+    ysRaw.push(box.y - AVOID_GAP, box.y + box.h + AVOID_GAP, box.y, box.y + box.h);
+    for (const x of anchorXs) {
+      addGapMid(xsRaw, x, box.x);
+      addGapMid(xsRaw, x, box.x + box.w);
+    }
+    for (const y of anchorYs) {
+      addGapMid(ysRaw, y, box.y);
+      addGapMid(ysRaw, y, box.y + box.h);
+    }
+  }
+  const xs = uniqueSorted(xsRaw);
+  const ys = uniqueSorted(ysRaw);
+  const nx = xs.length;
+  const ny = ys.length;
+  if (nx * ny > AVOID_MAX_GRID) return null;
+  const ixA = indexOfCoord(xs, A.x), iyA = indexOfCoord(ys, A.y);
+  const ixB = indexOfCoord(xs, B.x), iyB = indexOfCoord(ys, B.y);
+  if (ixA < 0 || iyA < 0 || ixB < 0 || iyB < 0) return null;
+  const startNode = iyA * nx + ixA;
+  const endNode = iyB * nx + ixB;
+  if (startNode === endNode) return null;
+  const stateCount = nx * ny * 4;
+  const distArr = new Float64Array(stateCount).fill(Infinity);
+  const prev = new Int32Array(stateCount).fill(-1);
+  const heap = [];
+  const openEdge = (ax, ay, bx, by) => {
+    for (const box of obstacles) {
+      if (segmentHitsBox({ x: ax, y: ay }, { x: bx, y: by }, box, pad)) return false;
+    }
+    return true;
+  };
+  for (let dir = 0; dir < 4; dir += 1) {
+    if (startDir != null && dir !== startDir) continue;
+    const dx = GRID_DIRS[dir][0], dy = GRID_DIRS[dir][1];
+    const nix = ixA + dx, niy = iyA + dy;
+    if (nix < 0 || nix >= nx || niy < 0 || niy >= ny) continue;
+    const node = niy * nx + nix;
+    if (node === startNode) continue;
+    if (node === endNode && endDir != null && dir !== endDir) continue;
+    const ax = xs[ixA], ay = ys[iyA], bx = xs[nix], by = ys[niy];
+    if (!openEdge(ax, ay, bx, by)) continue;
+    const state = node * 4 + dir;
+    const cost = Math.hypot(bx - ax, by - ay);
+    if (cost < distArr[state]) {
+      distArr[state] = cost;
+      prev[state] = -1;
+      heapPush(heap, [cost, state]);
+    }
+  }
+  let success = -1;
+  while (heap.length > 0) {
+    const topItem = heapPop(heap);
+    const cost = topItem[0];
+    const state = topItem[1];
+    if (cost > distArr[state] + 1e-9) continue;
+    const node = Math.floor(state / 4);
+    const dir = state & 3;
+    if (node === endNode) { success = state; break; }
+    const ix = node % nx;
+    const iy = Math.floor(node / nx);
+    for (let nd = 0; nd < 4; nd += 1) {
+      if (nd === (dir + 2) % 4) continue;
+      const nix = ix + GRID_DIRS[nd][0];
+      const niy = iy + GRID_DIRS[nd][1];
+      if (nix < 0 || nix >= nx || niy < 0 || niy >= ny) continue;
+      const nnode = niy * nx + nix;
+      if (nnode === startNode) continue;
+      if (nnode === endNode && endDir != null && nd !== endDir) continue;
+      const ax = xs[ix], ay = ys[iy], bx = xs[nix], by = ys[niy];
+      if (!openEdge(ax, ay, bx, by)) continue;
+      const nstate = nnode * 4 + nd;
+      const ncost = cost + Math.hypot(bx - ax, by - ay) + (nd !== dir ? AVOID_BEND : 0);
+      if (ncost < distArr[nstate] - 1e-9) {
+        distArr[nstate] = ncost;
+        prev[nstate] = state;
+        heapPush(heap, [ncost, nstate]);
+      }
+    }
+  }
+  if (success < 0) return null;
+  const states = [];
+  for (let s = success; s >= 0; s = prev[s]) states.push(s);
+  states.reverse();
+  const raw = [clonePoint(A)];
+  for (const st of states) {
+    const idx = Math.floor(st / 4);
+    raw.push(pt(xs[idx % nx], ys[Math.floor(idx / nx)]));
+  }
+  const corners = simplifyPolyline(raw);
+  const segs = [];
+  for (let i = 1; i < corners.length; i += 1) {
+    if (dist(corners[i - 1], corners[i]) > AVOID_EPS) {
+      segs.push(lineSeg(clonePoint(corners[i - 1]), clonePoint(corners[i])));
+    }
+  }
+  return segs.length > 0 ? segs : null;
+}
+
+/** Try to reroute one blocked elbow span around obstacles. Returns null to keep the base span. */
+function avoidSpan(span, obstacles) {
+  const baseSegs = span.segments;
+  if (baseSegs.length === 0) return null;
+  const bounds = segmentBounds(baseSegs);
+  const margin = AVOID_GAP + AVOID_PAD + 2;
+  const active = obstacles.filter((box) => boxNearBounds(box, bounds, margin));
+  for (const box of obstacles) {
+    if (!active.includes(box) && pathHitsBox(baseSegs, box, 0)) active.push(box);
+  }
+  const startDir = dirOfSegment(baseSegs[0]);
+  const endDir = dirOfSegment(baseSegs[baseSegs.length - 1]);
+  for (let attempt = 0; attempt <= obstacles.length; attempt += 1) {
+    let segs = routeGrid(span.from, span.to, baseSegs, active, startDir, endDir, AVOID_PAD);
+    let usedPad = AVOID_PAD;
+    if (!segs) {
+      segs = routeGrid(span.from, span.to, baseSegs, active, startDir, endDir, 0);
+      usedPad = 0;
+    }
+    if (!segs) return null;
+    const intruders = obstacles.filter((box) => pathHitsBox(segs, box, usedPad));
+    if (intruders.length === 0) return segs;
+    let added = false;
+    for (const box of intruders) {
+      if (!active.includes(box)) {
+        active.push(box);
+        added = true;
+      }
+    }
+    if (!added) return null;
+  }
+  return null;
+}
+
+/**
+ * Obstacle-aware elbow: legacy spans between pinned anchors are kept whenever
+ * they are clear, spans that cross a foreign box are replaced by a small
+ * orthogonal grid route. User waypoints, endpoints and terminal directions stay fixed.
+ */
+function buildElbowAvoiding(start, points, end, fromVariable, obstacles) {
+  const spans = buildElbowSpans(start, points, end, fromVariable);
+  if (spans.length === 0) return buildElbow(start, points, end, fromVariable);
+  const anchors = [spans[0].from, ...spans.map((span) => span.to)];
+  const pinned = anchors.map((p) => obstacles.some((box) => pointInBox(p, box, 0)));
+  const segs = [];
+  for (let i = 0; i < spans.length; i += 1) {
+    const span = spans[i];
+    let chosen = span.segments;
+    if (chosen.length > 0 && !pinned[i] && !pinned[i + 1] &&
+        obstacles.some((box) => pathHitsBox(chosen, box, 0))) {
+      const rerouted = avoidSpan(span, obstacles);
+      if (rerouted) chosen = rerouted;
+    }
+    for (const seg of chosen) segs.push(seg);
+  }
+  if (segs.length === 0) return buildElbow(start, points, end, fromVariable);
+  return segs;
 }
