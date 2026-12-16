@@ -1,0 +1,237 @@
+/* graph-nav.css — 全局快速定位、可收起小地图与分级缩放的独立浮层样式。
+   由菜单组在 index.html 以 <link rel="stylesheet" href="/graph-nav.css"> 引入；
+   只使用既有主题令牌，明暗自适应；不改动 #canvas / .node / .chip 的几何、命中与拖动。 */
+
+#graph-search-panel.gnav-search {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 60;
+  width: min(560px, calc(100% - 32px));
+  max-height: calc(100% - 24px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  color: var(--text);
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 18px 48px rgb(0 0 0 / 0.22);
+}
+
+#graph-search-panel.gnav-search:not(.is-open) { display: none; }
+
+.gnav-search-head { display: flex; }
+
+.gnav-search-input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 12px;
+  font-size: 13px;
+  color: var(--text);
+  background: var(--canvas-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  outline: none;
+}
+
+.gnav-search-input:focus-visible {
+  border-color: var(--accent);
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.gnav-search-results {
+  list-style: none;
+  margin: 0;
+  padding: 4px;
+  overflow-y: auto;
+  max-height: 320px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.gnav-search-results[hidden] { display: none; }
+
+.gnav-search-result {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  grid-template-rows: auto auto;
+  gap: 2px 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.gnav-search-result.is-active,
+.gnav-search-result:hover { background: var(--accent-soft); }
+
+.gnav-search-result-name {
+  grid-column: 1;
+  grid-row: 1;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.gnav-search-result-kind {
+  grid-column: 2;
+  grid-row: 1;
+  align-self: start;
+  font-size: 11px;
+  color: var(--accent-deep, var(--accent));
+  background: var(--accent-softer);
+  border: 1px solid var(--accent-soft-border);
+  border-radius: 999px;
+  padding: 1px 8px;
+  white-space: nowrap;
+}
+
+.gnav-search-result-path {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  font-size: 11px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.gnav-search-empty {
+  padding: 14px 10px;
+  font-size: 12px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.gnav-search-empty[hidden] { display: none; }
+
+.gnav-search-foot {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.gnav-search-count { font-variant-numeric: tabular-nums; }
+
+#graph-minimap.gnav-map {
+  position: absolute;
+  right: 14px;
+  bottom: 62px;
+  z-index: 38;
+  width: 216px;
+  display: flex;
+  flex-direction: column;
+  color: var(--text);
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 4px 14px rgb(0 0 0 / 0.14);
+  overflow: hidden;
+}
+
+#graph-minimap.gnav-map:not(.is-open) { display: none; }
+
+.gnav-map-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px 6px 10px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.gnav-map-title { font-size: 12px; font-weight: 700; color: var(--text); }
+
+.gnav-map-close {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  font-size: 15px;
+  line-height: 1;
+  color: var(--muted);
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.gnav-map-close:hover {
+  color: var(--text);
+  background: var(--control-bg, var(--accent-softer));
+}
+
+.gnav-map-body { position: relative; padding: 6px; }
+
+.gnav-map-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 4 / 3;
+  background: var(--canvas-bg);
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.gnav-map-edge { stroke: var(--muted); stroke-width: 0.6; opacity: 0.5; }
+
+.gnav-map-node {
+  fill: var(--accent-soft-border);
+  stroke: var(--accent-deep, var(--accent));
+  stroke-width: 0.8;
+}
+
+.gnav-map-node.is-subgraph { fill: var(--accent-soft); }
+.gnav-map-node.is-variable { fill: var(--panel-bg); stroke: var(--muted); }
+.gnav-map-node.is-selected { fill: var(--accent); stroke: var(--accent-deep, var(--accent)); }
+
+.gnav-map-view {
+  fill: rgb(47 111 235 / 0.12);
+  stroke: var(--accent);
+  stroke-width: 1;
+  stroke-dasharray: 3 2;
+}
+
+.gnav-map-empty {
+  position: absolute;
+  inset: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+  font-size: 11px;
+  color: var(--muted);
+  text-align: center;
+  pointer-events: none;
+}
+
+.gnav-map-empty[hidden] { display: none; }
+
+/* 分级缩放：低倍率只隐藏密集次要文字，保留节点名/变量名/边/端口/插孔与全部几何命中。
+   visibility 保留排版与边界，事件落到同组盒/芯片，拖动、框选、连线、命中均不受影响；
+   放大到 normal/near 时这些维度与作用域标签原样恢复，不新增也不移除画布元素。 */
+#canvas-area[data-gnav-lod="far"] .variable-shape,
+#canvas-area[data-gnav-lod="far"] .node-eyebrow { visibility: hidden; }
+
+#canvas-area[data-gnav-lod="normal"] .variable-shape,
+#canvas-area[data-gnav-lod="normal"] .node-eyebrow,
+#canvas-area[data-gnav-lod="near"] .variable-shape,
+#canvas-area[data-gnav-lod="near"] .node-eyebrow { visibility: visible; }
+
+/* 窄屏与双面板：详情抽屉在 ≤900px 浮层覆盖右侧时，小地图与缩放条一致左移；≤680px 收窄。 */
+@media (max-width: 900px) {
+  #shell:has(#inspector:not([hidden])) #graph-minimap { right: 274px; }
+}
+
+@media (max-width: 680px) {
+  #graph-minimap.gnav-map { right: 10px; bottom: 58px; width: 168px; }
+  #graph-search-panel.gnav-search { top: 8px; width: calc(100% - 20px); }
+}
