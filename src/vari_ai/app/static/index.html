@@ -7,6 +7,11 @@
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/edge-editor.css">
+  <link rel="stylesheet" href="/alignment.css">
+  <link rel="stylesheet" href="/wire-hints.css">
+  <link rel="stylesheet" href="/flow-lens.css">
+  <link rel="stylesheet" href="/graph-nav.css">
+  <link rel="stylesheet" href="/canvas-menu.css">
 </head>
 <body>
   <header id="toolbar">
@@ -23,7 +28,7 @@
     </div>
     <span class="brand-divider" aria-hidden="true"></span>
     <nav id="breadcrumb" aria-label="作用域">top</nav>
-    <div class="toolbar-controls">
+    <div class="toolbar-controls" role="group" aria-label="节点与布局工具">
       <select id="op-picker" aria-label="算子" disabled>
         <option value="">选择算子…</option>
       </select>
@@ -35,12 +40,18 @@
         <span>解方程</span>
       </label>
       <button id="arrange" type="button" disabled title="清除当前作用域的手动位置，恢复自动整理（不保存到模型）">自动整理</button>
+      <button id="align-toggle" type="button" class="toolbar-align-toggle" aria-haspopup="menu" aria-expanded="false" aria-controls="align-popover" title="对齐与分布（先选中至少两个模块、子图或变量）" disabled><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3v10"></path><path d="M5 4.8h7M5 8h5M5 11.2h8"></path></svg><span>对齐</span></button>
     </div>
-    <div class="toolbar-primary">
+    <div class="toolbar-primary" role="group" aria-label="状态与文件操作">
       <span id="busy" class="busy" aria-live="polite" hidden></span>
       <span id="dirty" class="dirty" aria-live="polite" hidden></span>
+      <span id="layout-status" class="layout-status" hidden></span>
+      <span class="toolbar-divider toolbar-divider-primary" aria-hidden="true"></span>
       <button id="details-toggle" type="button" aria-controls="inspector" aria-expanded="false" title="打开详情面板"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="3" width="11" height="10" rx="2"></rect><path d="M9.4 3v10M11.1 6.2h.9M11.1 8h.9M11.1 9.8h.9"></path></svg><span>详情</span></button>
-      <button id="undo" type="button" title="撤销（Ctrl+Z）" aria-label="撤销（Ctrl+Z）" aria-keyshortcuts="Control+Z" disabled><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.2 5 3.2 8l3 3"></path><path d="M3.2 8H10a3 3 0 1 1-3 3"></path></svg><span>撤销</span></button>
+      <span class="toolbar-history" role="group" aria-label="撤销与重做">
+        <button id="undo" type="button" title="撤销（Ctrl+Z）" aria-label="撤销（Ctrl+Z）" aria-keyshortcuts="Control+Z" disabled><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.2 5 3.2 8l3 3"></path><path d="M3.2 8H10a3 3 0 1 1-3 3"></path></svg><span>撤销</span></button>
+        <button id="redo" type="button" title="重做（Ctrl+Y）" aria-label="重做（Ctrl+Y）" aria-keyshortcuts="Control+Y" disabled><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M9.8 5 12.8 8l-3 3"></path><path d="M12.8 8H6a3 3 0 1 0 3 3"></path></svg><span>重做</span></button>
+      </span>
       <button id="save" type="button" title="保存到模型文件 (Ctrl+S)" disabled><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.6v7.2M5.1 7l2.9 2.9L10.9 7M3.2 12.7h9.6"></path></svg>保存</button>
     </div>
   </header>
@@ -77,6 +88,11 @@
         <ul id="errors" class="errors" aria-live="polite"></ul>
       </div>
       <div id="canvas" role="img" aria-label="模型图" title="滚轮缩放 · 中键或 Space 拖动平移 · Ctrl/Cmd 点击多选 · Ctrl/Cmd 拖动复制 · 空白拖动框选 · Esc 取消或清空选择"></div>
+      <div id="canvas-tools" role="group" aria-label="画布工具">
+        <button id="graph-search" type="button" class="canvas-tool-btn" aria-label="全局搜索（Ctrl/Cmd+F）" title="全局搜索（Ctrl/Cmd+F）" aria-haspopup="dialog" aria-expanded="false" aria-controls="graph-search-panel" aria-keyshortcuts="Control+F Meta+F"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="3.6"></circle><path d="m9.8 9.8 3.2 3.2"></path></svg></button>
+        <button id="trace-toggle" type="button" class="canvas-tool-btn" aria-label="追踪上下游" title="追踪上下游（当前开启）" aria-pressed="true"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.4" cy="4" r="1.4"></circle><circle cx="12.6" cy="12" r="1.4"></circle><path d="M4.8 4h2.1a2 2 0 0 1 2 2v4a2 2 0 0 0 2 2h.4"></path></svg></button>
+        <button id="minimap-toggle" type="button" class="canvas-tool-btn" aria-label="展开或收起小地图" title="展开或收起小地图" aria-pressed="false" aria-controls="graph-minimap"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.2" y="3" width="11.6" height="10" rx="2"></rect><rect x="8.1" y="7.1" width="4" height="3.4" rx="0.9" fill="currentColor" stroke="none" opacity="0.55"></rect></svg></button>
+      </div>
       <div id="zoom-controls" role="group" aria-label="画布缩放与平移">
         <button id="zoom-out" type="button" aria-label="缩小画布" title="缩小画布">−</button>
         <button id="zoom-reset" type="button" aria-label="重置缩放" title="重置为 100% 并回到左上角">100%</button>
