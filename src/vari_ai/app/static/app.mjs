@@ -166,6 +166,11 @@ import {
 } from "./history.mjs";
 import { createEdgeEditor } from "./edge-ui.mjs";
 import { edgeKey, planReconnect, pruneEdgeStyles } from "./edge-edit.mjs";
+import { createAlignment } from "./alignment.mjs";
+import { createWireHints } from "./wire-hints.mjs";
+import { createFlowLens } from "./flow-lens.mjs";
+import { createGraphNav } from "./graph-nav.mjs";
+import { createCanvasMenu } from "./canvas-menu.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -248,11 +253,12 @@ const state = {
   ignorePortClick: false,
   // Blank-canvas marquee gesture.
   marqueeDrag: null,
-  // Page-only interaction state: multi-selection, manual positions (never
-  // written to the model), stable frame, in-page clipboard and active drag.
+  // Interaction state kept out of the model: multi-selection, manual positions
+  // and edge routing (saved only through the independent layout), stable frame,
+  // in-page clipboard and active drag. Positions are never written to the model.
   positions: new Map(),
-  // Page-only edge routing overrides keyed by edgeKey(path, E); never sent to
-  // the v2 model or persisted. An absent key means automatic routing.
+  // Independent-layout edge routing overrides keyed by edgeKey(path, E); never
+  // sent to the v2 model. An absent key means automatic routing.
   edgeStyles: new Map(),
   // Independent layout persistence: canonical key of the last loaded/saved
   // layout and the latest warning. Kept apart from model dirty/save state.
@@ -314,6 +320,9 @@ const els = {
   save: document.getElementById("save"),
   undo: document.getElementById("undo"),
   redo: document.getElementById("redo"),
+  traceToggle: document.getElementById("trace-toggle"),
+  graphSearch: document.getElementById("graph-search"),
+  minimapToggle: document.getElementById("minimap-toggle"),
   arrange: document.getElementById("arrange"),
   solveToggle: document.getElementById("solve-toggle"),
   opPicker: document.getElementById("op-picker"),
@@ -467,7 +476,24 @@ const graphCache = { signature: null };
 // existing items at their on-screen coordinates before adding a new one.
 let lastScopeLayout = null;
 
-// --- PPT-like edge editor: page-only styles, drag reconnect and removal ---
+// The canvas tools share one read-only context and action dispatcher. The
+// factory bindings stay null until the tail constructs them, so helpers and
+// event wiring never read a temporal-dead-zone binding.
+let alignment = null;
+let flowLens = null;
+let graphNav = null;
+let canvasMenu = null;
+const api = {
+  svg,
+  canvas: els.canvas,
+  context,
+  point,
+  notify,
+  act,
+};
+const wireHints = createWireHints(api);
+
+// --- PPT-like edge editor: independent-layout styles, drag reconnect, removal ---
 
 // App-level pointer gestures that own the canvas. The internal edge-ui drag is
 // not an app state.* drag, so it stays out of this list and out of context.blocked.
@@ -539,8 +565,8 @@ function edgeChangeStyle(edge, style) {
   } else {
     state.edgeStyles.set(key, style);
   }
-  // Styles are page-only and absent from the graph signature; force a route
-  // repaint while edge-ui keeps the current edge selected across the redraw.
+  // Styles live in the independent layout and stay absent from the graph
+  // signature; force a route repaint while edge-ui keeps the edge selected.
   graphCache.signature = null;
   redrawGraph();
   recordUndo(isAuto ? "恢复自动走线" : "修改连线线型", before, path, epoch);
@@ -637,9 +663,13 @@ async function edgeRemove(edge) {
   if (!edge) {
     return;
   }
-  // Deletion always goes through the existing port removal, which keeps its
-  // undo / serialized PUT / rollback and right-click semantics unchanged.
-  await removePortAt({ module: edge.module, kind: edge.kind, index: edge.index });
+  // All port removals enter the shared action, keeping the existing undo,
+  // serialized PUT, rollback and guard behavior.
+  await act("remove-port", {
+    module: edge.module,
+    kind: edge.kind,
+    index: edge.index,
+  });
 }
 
 const edgeEditor = createEdgeEditor({
@@ -653,7 +683,8 @@ const edgeEditor = createEdgeEditor({
   reconnect: edgeReconnect,
   remove: edgeRemove,
   notify: edgeNotify,
-});
+  hints: wireHints,
+}, wireHints);
 
 // --- independent layout persistence ----------------------------------------
 
@@ -1331,6 +1362,7 @@ function renderErrors(errors) {
   });
   els.errors.replaceChildren(...items);
   els.errorList.hidden = items.length === 0;
+  if (flowLens) flowLens.errors(errors);
 }
 
 /**
@@ -1782,12 +1814,17 @@ function redrawGraph() {
   const layout = base ? applyPositions(base, state.positions, state.path) : null;
   lastScopeLayout = layout ? { path: [...state.path], layout } : null;
   const signature = currentGraphSignature(layout);
-  if (signature === graphCache.signature) {
+  if (signature !== graphCache.signature) {
+    drawGraph(layout);
+    graphCache.signature = signature;
+  } else {
     applyGraphSelection();
-    return;
   }
-  drawGraph(layout);
-  graphCache.signature = signature;
+  // Overlay layers read the freshly drawn SVG: both the cached selection-only
+  // path and a full redraw must refresh them, without calling render() again.
+  if (flowLens) flowLens.render();
+  if (graphNav) graphNav.render();
+  if (canvasMenu) canvasMenu.render();
 }
 
 /**
@@ -2078,6 +2115,7 @@ function renderBusy() {
   }
   renderPalette();
   renderZoomControls();
+  if (canvasMenu) canvasMenu.render();
 }
 
 /** Bind #solve-toggle to the document's own `solve` switch, never to UI state. */
@@ -2175,6 +2213,10 @@ function isLocalVariable(name) {
 /** Enter the subgraph node named by a box in the current scope. */
 function enterSubgraph(name) {
   dismissSubgraphPortHint();
+  if (canvasMenu) canvasMenu.close();
+  if (graphNav) graphNav.close();
+  if (alignment) alignment.clear();
+  wireHints.clear();
   const scope = currentScope();
   if (scope === null || !Object.hasOwn(scope.modules, name)) {
     return;
@@ -2193,6 +2235,10 @@ function enterSubgraph(name) {
 /** Leave the current scope for its parent; the root scope stays put. */
 function exitScope() {
   dismissSubgraphPortHint();
+  if (canvasMenu) canvasMenu.close();
+  if (graphNav) graphNav.close();
+  if (alignment) alignment.clear();
+  wireHints.clear();
   if (state.path.length === 0) {
     return;
   }
@@ -2207,6 +2253,10 @@ function exitScope() {
 /** Jump to a breadcrumb depth (0 is the root scope). */
 function goToDepth(depth) {
   dismissSubgraphPortHint();
+  if (canvasMenu) canvasMenu.close();
+  if (graphNav) graphNav.close();
+  if (alignment) alignment.clear();
+  wireHints.clear();
   if (!Number.isInteger(depth) || depth < 0 || depth >= state.path.length) {
     return;
   }
@@ -2305,10 +2355,13 @@ function onGlobalKeydown(event) {
       || operatorDialogOpen() || subgraphCopyDialogOpen()) {
     return;
   }
-  // Edge editor gets first look at Escape/Delete: cancel an active handle or
-  // waypoint drag, close its menu, or clear its selection. edge-ui self-guards
-  // text fields and IME and returns false when it has no edge state, so app
-  // gestures and shortcuts keep their existing behavior otherwise.
+  if (event.key === "Escape" && dismissCanvasOverlays(event)) {
+    return;
+  }
+  // Floating overlays close first; then edge-ui gets next look at Escape/Delete
+  // to cancel a handle drag, close its menu, or clear its selection. It guards
+  // text fields and IME and returns false with no edge state, so app gestures
+  // and shortcuts keep their existing behavior otherwise.
   if (!isFormControl(event.target) && !event.isComposing && event.keyCode !== 229) {
     if (edgeEditor && typeof edgeEditor.keydown === "function" && edgeEditor.keydown(event)) {
       event.preventDefault();
@@ -2834,8 +2887,8 @@ function layoutEntryFor(layout, item) {
 /**
  * Pin every item currently visible in this scope at its effective position.
  * Copy/paste and insertion add nodes without asking existing nodes to reflow:
- * their current (manual or automatic) coordinates become page-only overrides
- * before the document grows. The overlay keeps source nodes exactly in place.
+ * their current (manual or automatic) coordinates become independent-layout
+ * overrides before the document grows. The overlay keeps source nodes in place.
  */
 function pinCurrentScopePositions() {
   const pinned = new Map(state.positions);
@@ -3206,6 +3259,20 @@ function setFrameView(frame) {
   svg.setAttribute("viewBox", `${box.x} ${box.y} ${box.w} ${box.h}`);
   svg.setAttribute("width", String(size.width));
   svg.setAttribute("height", String(size.height));
+  viewChanged();
+}
+
+/** Reposition view-dependent overlays after zoom, pan, scroll or resize. */
+function viewChanged() {
+  if (edgeEditor && typeof edgeEditor.viewChanged === "function") {
+    edgeEditor.viewChanged();
+  }
+  if (flowLens && typeof flowLens.viewChanged === "function") {
+    flowLens.viewChanged();
+  }
+  if (graphNav && typeof graphNav.viewChanged === "function") {
+    graphNav.viewChanged();
+  }
 }
 
 /** Re-apply the current view after a zoom, pan or frame change and refresh
@@ -3630,7 +3697,7 @@ function portHotspots(module, node) {
 
 function portHotspot(module, x, y, kind, index, name) {
   const title = svgEl("title");
-  title.textContent = `${kind === "inputs" ? "输入" : "输出"} ${index + 1}: ${name}（右键移除）`;
+  title.textContent = `${kind === "inputs" ? "输入" : "输出"} ${index + 1}: ${name}（右键打开菜单，选择移除连接）`;
   // The transparent hit circle is twice the visual port: easy to grab without
   // making the resting graph look heavy. The visual circle and halo paint below
   // it and never take pointer events.
@@ -3655,7 +3722,14 @@ function portHotspot(module, x, y, kind, index, name) {
   hit.addEventListener("contextmenu", (event) => {
     event.preventDefault();
     event.stopPropagation();
-    removePortAt({ module: module.name, kind, index });
+    const port = { module: module.name, kind, index };
+    if (isLockedView()) {
+      renderErrors([issue("", "当前为锁定的版本视图，端口只读，不能移除；如需修改请使用「编辑副本」。")]);
+      return;
+    }
+    if (canvasMenu && typeof canvasMenu.openPort === "function") {
+      canvasMenu.openPort(event, port);
+    }
   });
   const group = svgEl("g", { class: "port-group", "data-port-kind": kind });
   group.append(
@@ -4137,6 +4211,13 @@ function onWireDragMove(event) {
   const point = svgPoint(event);
   state.wireDrag.line.setAttribute("x2", String(round(point.x)));
   state.wireDrag.line.setAttribute("y2", String(round(point.y)));
+  wireHints.show({
+    edge: null,
+    side: "new",
+    variable: state.wireDrag.name,
+    clientX: event.clientX,
+    clientY: event.clientY,
+  });
 }
 
 /** Drop the wire: a port/append hotspot under the pointer completes it. */
@@ -4179,6 +4260,7 @@ function onWireDragCancel() {
 }
 
 function cancelWireDrag() {
+  wireHints.clear();
   if (state.wireDrag) {
     state.wireDrag.line.remove();
     state.wireDrag = null;
@@ -4379,7 +4461,7 @@ function renderGroupControls() {
         ? (info.hint || "先选择当前作用域的普通模块")
         : !named
           ? "先填写子图名称"
-          : "把选中的模块收进一个新子图（位置只在本页）";
+          : "把选中的模块收进一个新子图（位置随布局单独保存）";
 }
 
 /**
@@ -4913,8 +4995,22 @@ function syncPointerDrag(event, providedPoint) {
   if (point) {
     drag.currentPoint = point;
   }
-  const dx = drag.currentPoint.x - drag.startPoint.x;
-  const dy = drag.currentPoint.y - drag.startPoint.y;
+  let dx = drag.currentPoint.x - drag.startPoint.x;
+  let dy = drag.currentPoint.y - drag.startPoint.y;
+  if (drag.kind === "move" && alignment) {
+    // Smart guides only apply to moves; Ctrl/Cmd copy drags stay raw.
+    const snapped = alignment.snap({
+      layout: drag.startLayout,
+      items: drag.items,
+      dx,
+      dy,
+      altKey: Boolean(event && event.altKey),
+    });
+    if (snapped && Number.isFinite(snapped.dx) && Number.isFinite(snapped.dy)) {
+      dx = snapped.dx;
+      dy = snapped.dy;
+    }
+  }
   if (drag.kind === "copy") {
     if (drag.ghost) {
       drag.ghost.setAttribute("transform", `translate(${round(dx)} ${round(dy)})`);
@@ -4972,18 +5068,33 @@ function onPointerDragEnd(event) {
   svg.classList.remove("moving", "copying");
   if (!drag.active) {
     // A press that never moved is an ordinary click; let the click handler decide.
+    if (alignment) alignment.clear();
     return;
   }
   state.ignoreClick = true;
   const point = canvasPointFromClient(event.clientX, event.clientY) || drag.currentPoint;
   if (drag.kind === "copy") {
+    if (alignment) alignment.clear();
     finishCopyDrag(drag, point);
     return;
   }
   if (drag.kind === "move" && point) {
     drag.currentPoint = point;
-    const dx = point.x - drag.startPoint.x;
-    const dy = point.y - drag.startPoint.y;
+    let dx = point.x - drag.startPoint.x;
+    let dy = point.y - drag.startPoint.y;
+    if (alignment) {
+      const snapped = alignment.snap({
+        layout: drag.startLayout,
+        items: drag.items,
+        dx,
+        dy,
+        altKey: Boolean(event && event.altKey),
+      });
+      if (snapped && Number.isFinite(snapped.dx) && Number.isFinite(snapped.dy)) {
+        dx = snapped.dx;
+        dy = snapped.dy;
+      }
+    }
     state.positions = withMovedItems(
       drag.startPositions,
       state.path,
@@ -4992,6 +5103,7 @@ function onPointerDragEnd(event) {
       dx,
       dy,
     );
+    if (alignment) alignment.clear();
     clearMovedPreview(drag);
     render();
     // Opening the previously closed panel (and its busy area) waits until the
@@ -5018,6 +5130,7 @@ function detachPointerListeners() {
 
 /** Abort a pending or active drag: restore start positions and write nothing. */
 function cancelPointerDrag() {
+  if (alignment) alignment.clear();
   const drag = state.pointerDrag;
   detachPointerListeners();
   state.pointerDrag = null;
@@ -9277,6 +9390,448 @@ function onOuterVariableChange() {
   els.outerVariable.value = "";
 }
 
+// --- four-stage canvas tools: shared context and action entry ------------
+
+/**
+ * Read-only snapshot for the canvas tool factories. Layout comes from the last
+ * painted effective layout rather than recomputing layoutScope on every move.
+ */
+function context() {
+  const layout = lastScopeLayout && samePath(lastScopeLayout.path, state.path)
+    ? lastScopeLayout.layout
+    : null;
+  const selectedEdge = edgeEditor && typeof edgeEditor.selected === "function"
+    ? edgeEditor.selected()
+    : null;
+  return {
+    doc: state.doc,
+    path: state.path,
+    layout: layout,
+    selection: state.selection,
+    positions: state.positions,
+    edgeStyles: state.edgeStyles,
+    drafts: state.drafts,
+    bindings: state.bindings,
+    shapes: currentScopeShapes(),
+    view: state.view,
+    selectedEdge: selectedEdge,
+    busy: documentBusy(),
+    locked: Boolean(isLockedView()),
+    blocked: Boolean(canvasGestureActive() || paletteBodyPress || anyDialogOpen()),
+    canPaste: Boolean(state.clipboard && state.clipboard.snapshot),
+  };
+}
+
+/** Map a client point into world coordinates for the canvas tools. */
+function point(clientX, clientY) {
+  return canvasPointFromClient(clientX, clientY) ?? { x: clientX, y: clientY };
+}
+
+/** Show a Chinese notice through the existing error/status list. */
+function notify(message) {
+  renderErrors([issue("", typeof message === "string" ? message : String(message))]);
+}
+
+function graphSearchPanelOpen() {
+  const panel = document.getElementById("graph-search-panel");
+  return Boolean(panel && !panel.hidden);
+}
+
+/** Close floating overlays first; return true when the key closed one. */
+function dismissCanvasOverlays(event) {
+  let closed = false;
+  if (canvasMenu && canvasMenu.close()) {
+    closed = true;
+  }
+  if (graphNav && graphSearchPanelOpen()) {
+    graphNav.close();
+    closed = true;
+  }
+  if (alignment) {
+    alignment.clear();
+  }
+  if (closed && event && typeof event.preventDefault === "function") {
+    event.preventDefault();
+  }
+  return closed;
+}
+
+/**
+ * Locate an item across scope layers: resolve the actual declaration kind and
+ * owning scope, switch layers when needed, select it, and center its box.
+ */
+function locateCanvasItem(item) {
+  if (!state.doc || !item || typeof item !== "object" || typeof item.name !== "string" || !item.name) {
+    return false;
+  }
+  if (anyDialogOpen() || canvasGestureActive() || paletteBodyPress) {
+    return false;
+  }
+  let targetPath = Array.isArray(item.path) ? [...item.path] : [...state.path];
+  let targetKind = "module";
+  if (item.kind === "variable") {
+    targetKind = "variable";
+    let scope;
+    let visible;
+    try {
+      scope = getScope(state.doc, targetPath);
+      visible = visibleVariables(state.doc, targetPath);
+    } catch {
+      return false;
+    }
+    if (!scope || !visible || !Object.hasOwn(visible, item.name)) {
+      return false;
+    }
+  } else {
+    let scope;
+    try {
+      scope = getScope(state.doc, targetPath);
+    } catch {
+      return false;
+    }
+    if (!scope || !scope.modules || !Object.hasOwn(scope.modules, item.name)) {
+      return false;
+    }
+    targetKind = isSubgraph(scope.modules[item.name]) ? "subgraph" : "module";
+  }
+  const resolved = { kind: targetKind, path: [...targetPath], name: item.name };
+  const scopeChanged = !samePath(state.path, targetPath);
+  if (scopeChanged) {
+    state.path = [...targetPath];
+    state.frame = null;
+    state.view = { ...state.view, panX: 0, panY: 0 };
+    els.canvas.scrollLeft = 0;
+    els.canvas.scrollTop = 0;
+    // A layer change is a real repaint, never a cached selection flip.
+    graphCache.signature = null;
+  }
+  if (canvasMenu) canvasMenu.close();
+  if (alignment) alignment.clear();
+  wireHints.clear();
+  setSelection([resolved], "action");
+  if (!state.detailsOpen) {
+    setDetailsOpen(true);
+  }
+  const layout = lastScopeLayout && samePath(lastScopeLayout.path, state.path)
+    ? lastScopeLayout.layout
+    : effectiveLayout();
+  const entry = layoutEntryFor(layout, resolved);
+  if (!entry) {
+    return true;
+  }
+  const rect = els.canvas.getBoundingClientRect();
+  const clientX = rect.left + els.canvas.clientWidth / 2;
+  const clientY = rect.top + els.canvas.clientHeight / 2;
+  settleViewAnchor({ x: entry.x + entry.w / 2, y: entry.y + entry.h / 2 }, clientX, clientY);
+  viewChanged();
+  return true;
+}
+
+/** Normalize a port descriptor arriving from a menu or the API. */
+function normalizeCanvasPort(data) {
+  if (!data || typeof data !== "object" || typeof data.module !== "string" || !data.module) {
+    return null;
+  }
+  const index = Number(data.index);
+  if (!Number.isInteger(index) || index < 0) {
+    return null;
+  }
+  return {
+    module: data.module,
+    kind: data.kind === "outputs" ? "outputs" : "inputs",
+    index,
+  };
+}
+
+/** Shared narrow action dispatcher for the canvas tool modules. */
+function act(action, data) {
+  if (typeof action !== "string" || !action) {
+    return false;
+  }
+  const blocked = anyDialogOpen() || canvasGestureActive() || paletteBodyPress;
+  switch (action) {
+    case "select": {
+      if (blocked) {
+        return false;
+      }
+      if (!data) {
+        setSelection([], "action");
+        return true;
+      }
+      if (typeof data !== "object" || typeof data.kind !== "string" || typeof data.name !== "string") {
+        return false;
+      }
+      const item = {
+        kind: data.kind,
+        path: Array.isArray(data.path) ? [...data.path] : [...state.path],
+        name: data.name,
+      };
+      setSelection([item], "action");
+      return true;
+    }
+    case "locate":
+      return locateCanvasItem(data);
+    case "enter": {
+      if (blocked) {
+        return false;
+      }
+      const name = typeof data === "string" ? data : (data && typeof data.name === "string" ? data.name : "");
+      const scope = currentScope();
+      if (!name || !scope || !Object.hasOwn(scope.modules, name) || !isSubgraph(scope.modules[name])) {
+        return false;
+      }
+      enterSubgraph(name);
+      return true;
+    }
+    case "center": {
+      if (!state.doc || !state.frame || blocked) {
+        return false;
+      }
+      const x = Number(data && data.x);
+      const y = Number(data && data.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        return false;
+      }
+      const rect = els.canvas.getBoundingClientRect();
+      const clientX = rect.left + els.canvas.clientWidth / 2;
+      const clientY = rect.top + els.canvas.clientHeight / 2;
+      settleViewAnchor({ x, y }, clientX, clientY);
+      viewChanged();
+      return true;
+    }
+    case "fit":
+      if (blocked) {
+        return false;
+      }
+      fitZoom();
+      return true;
+    case "zoom-reset":
+      if (blocked) {
+        return false;
+      }
+      resetZoom();
+      return true;
+    case "arrange":
+      if (blocked) {
+        return false;
+      }
+      arrangeScope();
+      return true;
+    case "copy":
+      if (blocked) {
+        return false;
+      }
+      return copySelectionKey();
+    case "paste":
+      if (blocked) {
+        return false;
+      }
+      return pasteClipboardAt();
+    case "delete":
+      if (blocked) {
+        return false;
+      }
+      deleteSelected();
+      return true;
+    case "group":
+      if (blocked) {
+        return false;
+      }
+      groupSelection();
+      return true;
+    case "details":
+      if (blocked) {
+        return false;
+      }
+      setDetailsOpen(true);
+      return true;
+    case "undo":
+      return undoHistory();
+    case "redo":
+      return redoHistory();
+    case "connect": {
+      if (blocked) {
+        return false;
+      }
+      const port = normalizeCanvasPort(data);
+      if (!port || !state.doc) {
+        return false;
+      }
+      connectSelectedVariable(port);
+      return true;
+    }
+    case "remove-port": {
+      if (blocked) {
+        return false;
+      }
+      const port = normalizeCanvasPort(data);
+      if (!port || !state.doc) {
+        return false;
+      }
+      return removePortAt(port);
+    }
+    case "align": {
+      if (!state.doc || !alignment) {
+        return false;
+      }
+      if (blocked) {
+        notify("当前有手势或弹窗进行中，请稍候");
+        return false;
+      }
+      if (documentBusy()) {
+        notify(busyMessage());
+        return false;
+      }
+      if (isLockedView()) {
+        notify("锁定视图只读，不能对齐或移动");
+        return false;
+      }
+      const mode = typeof data === "string" ? data : "";
+      const nextPositions = alignment.arrange(mode);
+      if (!(nextPositions instanceof Map)) {
+        return false;
+      }
+      const before = undoSnapshot();
+      const epoch = state.history.epoch;
+      const path = [...state.path];
+      state.positions = nextPositions;
+      alignment.clear();
+      render();
+      recordUndo("对齐", before, path, epoch);
+      return true;
+    }
+    case "trace":
+      if (blocked) {
+        return false;
+      }
+      return flowLens ? flowLens.toggle() : false;
+    case "search":
+      if (blocked || !graphNav) {
+        return false;
+      }
+      if (canvasMenu) {
+        canvasMenu.close();
+      }
+      if (alignment) {
+        alignment.clear();
+      }
+      graphNav.search();
+      return true;
+    case "minimap":
+      if (blocked || !graphNav) {
+        return false;
+      }
+      if (canvasMenu) {
+        canvasMenu.close();
+      }
+      return graphNav.toggleMap();
+    default:
+      return false;
+  }
+}
+
+/** Arrow-key nudge: world steps of 1 or 10, only while the canvas owns focus. */
+function onCanvasArrowKey(event) {
+  if (!event || event.defaultPrevented || event.isComposing || event.keyCode === 229) {
+    return;
+  }
+  if (event.ctrlKey || event.metaKey || event.altKey) {
+    return;
+  }
+  const delta = {
+    ArrowLeft: [-1, 0],
+    ArrowRight: [1, 0],
+    ArrowUp: [0, -1],
+    ArrowDown: [0, 1],
+  }[event.key];
+  if (!delta) {
+    return;
+  }
+  if (!state.doc || anyDialogOpen()) {
+    return;
+  }
+  if (isFormControl(event.target)) {
+    return;
+  }
+  if (event.target instanceof Element
+      && event.target.closest("button, a, summary, dialog, [role='menuitem'], [role='combobox'], [contenteditable='true']")) {
+    return;
+  }
+  const active = document.activeElement;
+  if (active && active !== document.body && active !== document.documentElement && !els.canvas.contains(active)) {
+    return;
+  }
+  if (state.selection.length === 0 || canvasGestureActive() || paletteBodyPress) {
+    return;
+  }
+  if (documentBusy()) {
+    notify(busyMessage());
+    return;
+  }
+  if (isLockedView()) {
+    notify("锁定视图只读，不能移动");
+    return;
+  }
+  if (!alignment) {
+    return;
+  }
+  const step = event.shiftKey ? 10 : 1;
+  const nextPositions = alignment.nudge(delta[0] * step, delta[1] * step);
+  if (!(nextPositions instanceof Map)) {
+    return;
+  }
+  const before = undoSnapshot();
+  const epoch = state.history.epoch;
+  const path = [...state.path];
+  state.positions = nextPositions;
+  alignment.clear();
+  render();
+  recordUndo("移动", before, path, epoch);
+  event.preventDefault();
+}
+
+/** Global search shortcut: let inputs, modals and active gestures keep native keys. */
+function onCanvasSearchShortcut(event) {
+  if (!event || event.defaultPrevented || event.isComposing || event.keyCode === 229) {
+    return;
+  }
+  if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) {
+    return;
+  }
+  const keyName = typeof event.key === "string" ? event.key.toLowerCase() : "";
+  if (keyName !== "f") {
+    return;
+  }
+  if (isFormControl(event.target)) {
+    return;
+  }
+  if (anyDialogOpen() || canvasGestureActive() || paletteBodyPress) {
+    return;
+  }
+  if (event.target instanceof Element && event.target.closest("dialog[open]")) {
+    return;
+  }
+  if (!state.doc) {
+    return;
+  }
+  event.preventDefault();
+  if (canvasMenu) {
+    canvasMenu.close();
+  }
+  if (alignment) {
+    alignment.clear();
+  }
+  if (graphNav) {
+    graphNav.search();
+  }
+}
+
+// Construct the canvas tools after every helper and const they read exists.
+alignment = createAlignment(api);
+flowLens = createFlowLens(api);
+graphNav = createGraphNav(api);
+canvasMenu = createCanvasMenu(api);
+
 els.versionCopy.addEventListener("click", editCopy);
 els.versionDetach.addEventListener("click", detachBinding);
 els.versionUpgrade.addEventListener("click", () => openUpgradeDialog(currentVersionBinding()));
@@ -9324,6 +9879,24 @@ els.save.addEventListener("click", saveModel);
 els.undo.addEventListener("click", undoHistory);
 if (els.redo) {
   els.redo.addEventListener("click", redoHistory);
+}
+if (els.traceToggle) {
+  els.traceToggle.addEventListener("click", () => {
+    if (flowLens) flowLens.toggle();
+  });
+}
+if (els.graphSearch) {
+  els.graphSearch.addEventListener("click", () => {
+    if (canvasMenu) canvasMenu.close();
+    if (alignment) alignment.clear();
+    if (graphNav) graphNav.search();
+  });
+}
+if (els.minimapToggle) {
+  els.minimapToggle.addEventListener("click", () => {
+    if (canvasMenu) canvasMenu.close();
+    if (graphNav) graphNav.toggleMap();
+  });
 }
 els.solveToggle.addEventListener("change", toggleSolve);
 els.opRegisterOpen.addEventListener("click", openOpDialog);
@@ -9385,12 +9958,15 @@ els.errorList.addEventListener("click", (event) => {
 els.errorList.addEventListener("click", onSubgraphHintClick);
 window.addEventListener("keydown", onGlobalKeydown);
 window.addEventListener("keydown", onSpaceKeydown);
+window.addEventListener("keydown", onCanvasArrowKey);
+window.addEventListener("keydown", onCanvasSearchShortcut);
 window.addEventListener("keyup", onSpaceKeyup);
 window.addEventListener("blur", onSpaceBlur);
 window.addEventListener("pointerdown", onGlobalPointerDown, true);
 window.addEventListener("click", onPanClickCapture, true);
 window.addEventListener("auxclick", onPanClickCapture, true);
 els.canvas.addEventListener("wheel", onCanvasWheel, { passive: false });
+els.canvas.addEventListener("scroll", viewChanged, { passive: true });
 svg.addEventListener("contextmenu", onGraphContextMenu, true);
 els.canvas.addEventListener("pointerdown", startPan, true);
 els.canvas.addEventListener("pointerdown", startMarquee);
@@ -9485,6 +10061,15 @@ els.insertDialog.addEventListener("close", () => {
   clearPendingDrop();
   restorePaletteReturnFocus();
 });
+
+window.addEventListener("resize", viewChanged);
+window.addEventListener("blur", () => {
+  if (alignment) alignment.clear();
+});
+if (typeof ResizeObserver === "function") {
+  const canvasResizeObserver = new ResizeObserver(() => viewChanged());
+  canvasResizeObserver.observe(els.canvas);
+}
 
 load().catch((error) => {
   renderErrors([issue("", `页面初始化失败: ${messageOf(error)}`)]);
