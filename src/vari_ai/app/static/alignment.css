@@ -1,0 +1,38 @@
+/* Alignment smart guides: thin, non-interactive overlay in the main SVG.
+   Colours follow the light/blue theme and switch automatically in dark mode. */
+
+.alignment-guides {
+  pointer-events: none;
+}
+
+.alignment-guides .alignment-guide-line,
+.alignment-guides .alignment-guide-spacing,
+.alignment-guides .alignment-guide-tick {
+  fill: none;
+  stroke: var(--accent, #2f6feb);
+  stroke-width: 1;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+
+.alignment-guides .alignment-guide-line {
+  stroke-opacity: 0.9;
+}
+
+.alignment-guides .alignment-guide-spacing {
+  stroke-width: 1.25;
+  stroke-opacity: 0.95;
+}
+
+.alignment-guides .alignment-guide-tick {
+  stroke-width: 1.25;
+  stroke-opacity: 0.95;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .alignment-guides * {
+    transition: none !important;
+    animation: none !important;
+  }
+}
