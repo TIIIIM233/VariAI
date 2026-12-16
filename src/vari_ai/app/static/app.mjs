@@ -160,6 +160,8 @@ import {
   topUndo,
   validateUndo,
 } from "./history.mjs";
+import { createEdgeEditor } from "./edge-ui.mjs";
+import { edgeKey, planReconnect, pruneEdgeStyles } from "./edge-edit.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -245,6 +247,9 @@ const state = {
   // Page-only interaction state: multi-selection, manual positions (never
   // written to the model), stable frame, in-page clipboard and active drag.
   positions: new Map(),
+  // Page-only edge routing overrides keyed by edgeKey(path, E); never sent to
+  // the v2 model or persisted. An absent key means automatic routing.
+  edgeStyles: new Map(),
   frame: null,
   // Items raised above overlapping marks (last moved/placed/copied), in paint order.
   front: [],
@@ -451,6 +456,194 @@ const graphCache = { signature: null };
 // The last effective layout of the visible scope; placement uses it to pin
 // existing items at their on-screen coordinates before adding a new one.
 let lastScopeLayout = null;
+
+// --- PPT-like edge editor: page-only styles, drag reconnect and removal ---
+
+// App-level pointer gestures that own the canvas. The internal edge-ui drag is
+// not an app state.* drag, so it stays out of this list and out of context.blocked.
+function edgeOtherGesturesActive() {
+  return Boolean(
+    state.wireDrag || state.pointerDrag || state.marqueeDrag
+      || state.panDrag || state.paletteDrag,
+  );
+}
+
+function edgeActive() {
+  return Boolean(edgeEditor && typeof edgeEditor.active === "function" && edgeEditor.active());
+}
+
+function edgeNotify(message) {
+  renderErrors([issue("", message)]);
+}
+
+function edgePoint(clientX, clientY) {
+  return canvasPointFromClient(clientX, clientY);
+}
+
+function edgeContext() {
+  // blocked = other app gestures or an open modal only. It must exclude the edge
+  // editor own active drag or edge-ui would block its own gesture (recursion).
+  return {
+    path: state.path,
+    styles: state.edgeStyles,
+    busy: documentBusy(),
+    locked: Boolean(isLockedView()),
+    blocked: edgeOtherGesturesActive() || anyDialogOpen(),
+    spaceHeld: Boolean(state.spaceHeld),
+  };
+}
+
+// Insert the real .edge path and arrows under the node layer, exactly as the
+// old inline draw loop did, and return the visible path for edge-ui.
+function edgePaint(route, anchor) {
+  const pathEl = edgeEl(route);
+  svg.insertBefore(pathEl, anchor);
+  const arrow = arrowForRoute(route);
+  if (arrow) {
+    svg.insertBefore(arrowEl(route, arrow), anchor);
+  }
+  return pathEl;
+}
+
+// edge-ui asks the app to drop its normal node/variable selection when an edge
+// is pressed. Clear only that selection and repaint; never call edgeEditor.clear(),
+// which would immediately deselect the edge just clicked and recurse.
+function edgeClearItems() {
+  if (state.selection.length) {
+    applySelectionState([], "edge-items");
+    render();
+  }
+}
+
+function edgeChangeStyle(edge, style) {
+  if (!state.doc) {
+    return;
+  }
+  const before = undoSnapshot();
+  const epoch = state.history.epoch;
+  const path = [...state.path];
+  const key = edgeKey(state.path, edge);
+  const isAuto = !style || style.mode === "auto";
+  if (isAuto) {
+    state.edgeStyles.delete(key);
+  } else {
+    state.edgeStyles.set(key, style);
+  }
+  // Styles are page-only and absent from the graph signature; force a route
+  // repaint while edge-ui keeps the current edge selected across the redraw.
+  graphCache.signature = null;
+  redrawGraph();
+  recordUndo(isAuto ? "恢复自动走线" : "修改连线线型", before, path, epoch);
+}
+
+async function edgeReconnect(edge, drop) {
+  if (!state.doc || editBlocked()) {
+    renderBusy();
+    return;
+  }
+  if (isLockedView()) {
+    renderErrors([issue("", "锁定视图只读，不能改接连线")]);
+    return;
+  }
+  const before = undoSnapshot();
+  const epoch = state.history.epoch;
+  const path = [...state.path];
+  const previous = snapshotLocal();
+  let planned;
+  try {
+    planned = planReconnect(state.doc, state.path, edge, drop, state.drafts);
+  } catch (error) {
+    renderErrors([issue("", messageOf(error))]);
+    return;
+  }
+  if (!planned) {
+    return; // identical target: no document change, no PUT or history step
+  }
+  const { doc: nextDoc, edge: newEdge, changed } = planned;
+  const oldKey = edgeKey(state.path, edge);
+  const newKey = edgeKey(state.path, newEdge);
+  const migrated = state.edgeStyles.get(oldKey);
+  const rollbackStyleMigration = () => {
+    if (oldKey === newKey) {
+      return;
+    }
+    state.edgeStyles.delete(newKey);
+    if (migrated !== undefined) {
+      state.edgeStyles.set(oldKey, migrated);
+    }
+  };
+  // Optimistic local document plus style identity migration; rolled back on failure.
+  state.doc = nextDoc;
+  if (oldKey !== newKey) {
+    state.edgeStyles.delete(oldKey);
+    if (migrated !== undefined) {
+      state.edgeStyles.set(newKey, migrated);
+    }
+  }
+  renderErrors([]);
+  const draftNames = (changed || []).filter((name) => isDraft(state.path, name));
+  if (draftNames.length > 0) {
+    // planReconnect never splits one change across the draft/formal divide.
+    render();
+    for (const name of draftNames) {
+      try {
+        await promoteDraft(name);
+      } catch (error) {
+        rollbackStyleMigration();
+        restoreAfterFailedWire(previous, state.docVersion, [issue("", `无法改接连线: ${messageOf(error)}`)]);
+        return;
+      }
+    }
+    state.edgeStyles = pruneEdgeStyles(state.edgeStyles, state.doc);
+    recordUndo("改接连线", before, path, epoch);
+    render();
+    return;
+  }
+  state.docVersion += 1;
+  const wireVersion = state.docVersion;
+  render();
+  try {
+    const payload = await putModel(() => withoutDrafts(state.doc), "wire");
+    if (!accepted(payload)) {
+      rollbackStyleMigration();
+      restoreAfterFailedWire(previous, wireVersion, payloadErrors(payload, "无法改接连线"));
+      return;
+    }
+    adoptShapes(payload);
+    if (state.docVersion === wireVersion) {
+      state.doc = withDrafts(payload.doc, state.doc);
+      state.docVersion += 1;
+    }
+    render();
+    state.edgeStyles = pruneEdgeStyles(state.edgeStyles, state.doc);
+    recordUndo("改接连线", before, path, epoch);
+  } catch (error) {
+    rollbackStyleMigration();
+    restoreAfterFailedWire(previous, wireVersion, [issue("", `无法改接连线: ${messageOf(error)}`)]);
+  }
+}
+
+async function edgeRemove(edge) {
+  if (!edge) {
+    return;
+  }
+  // Deletion always goes through the existing port removal, which keeps its
+  // undo / serialized PUT / rollback and right-click semantics unchanged.
+  await removePortAt({ module: edge.module, kind: edge.kind, index: edge.index });
+}
+
+const edgeEditor = createEdgeEditor({
+  svg,
+  canvas: els.canvas,
+  point: edgePoint,
+  context: edgeContext,
+  clearItems: edgeClearItems,
+  paint: edgePaint,
+  changeStyle: edgeChangeStyle,
+  reconnect: edgeReconnect,
+  remove: edgeRemove,
+  notify: edgeNotify,
+});
 
 // --- loading --------------------------------------------------------------
 
@@ -1900,7 +2093,7 @@ function onGlobalKeydown(event) {
     && typeof event.key === "string" && event.key.toLowerCase() === "z";
   const gestureActive = Boolean(
     state.wireDrag || state.pointerDrag || state.panDrag
-      || state.marqueeDrag || state.paletteDrag,
+      || state.marqueeDrag || state.paletteDrag || edgeActive(),
   );
   if (undoChord && gestureActive && !isFormControl(event.target)
       && !event.isComposing && event.keyCode !== 229) {
@@ -1914,6 +2107,16 @@ function onGlobalKeydown(event) {
   if (opDialogOpen() || publishDialogOpen() || insertDialogOpen() || upgradeDialogOpen()
       || operatorDialogOpen() || subgraphCopyDialogOpen()) {
     return;
+  }
+  // Edge editor gets first look at Escape/Delete: cancel an active handle or
+  // waypoint drag, close its menu, or clear its selection. edge-ui self-guards
+  // text fields and IME and returns false when it has no edge state, so app
+  // gestures and shortcuts keep their existing behavior otherwise.
+  if (!isFormControl(event.target) && !event.isComposing && event.keyCode !== 229) {
+    if (edgeEditor && typeof edgeEditor.keydown === "function" && edgeEditor.keydown(event)) {
+      event.preventDefault();
+      return;
+    }
   }
   if (state.paletteDrag) {
     if (event.key === "Escape") {
@@ -2180,6 +2383,13 @@ function toggleDetails() {
 /** The single user-facing selection write path: transition, then repaint. */
 function setSelection(items, source = "click") {
   const { next } = applySelectionState(items, source);
+  // A normal node/variable selection, marquee or blank click dismisses a selected
+  // edge. edge-ui own clearItems bypasses setSelection (it calls applySelectionState
+  // directly with source "edge-items"), so this never recurses into clearItems and
+  // never clears the edge just clicked.
+  if (source !== "edge-items" && edgeEditor && typeof edgeEditor.clear === "function") {
+    edgeEditor.clear();
+  }
   render();
   revealSelectionIfClipped();
   return next;
@@ -2753,13 +2963,8 @@ function drawGraph(layout) {
         owner: group ? group.dataset.name : "",
       };
     });
-  for (const route of planEdgeRoutes(layout, nodes, textBoxes)) {
-    svg.insertBefore(edgeEl(route), anchor);
-    const arrow = arrowForRoute(route);
-    if (arrow) {
-      svg.insertBefore(arrowEl(route, arrow), anchor);
-    }
-  }
+  const routes = planEdgeRoutes(layout, nodes, textBoxes);
+  edgeEditor.draw(routes, anchor);
   frameGraph(layout);
   orderGraphLayers();
 }
@@ -3389,6 +3594,10 @@ function onGraphContextMenu(event) {
   if (!hit || !hit.name) {
     return;
   }
+  // The read-only boundary dot owns this right-click: drop any stale edge and
+  // node selection so a following Delete/edge action cannot target the old one.
+  if (edgeEditor && typeof edgeEditor.clear === "function") edgeEditor.clear();
+  if (state.selection.length) applySelectionState([], "contextmenu");
   // Only swallow the browser menu for an actual derived boundary dot.
   event.preventDefault();
   event.stopPropagation();
@@ -3530,12 +3739,16 @@ function svgPoint(event) {
 
 /** True while any pointer/wire/marquee/palette/pan gesture owns the canvas. */
 function canvasGestureActive() {
+  // Includes an active edge-ui drag for wheel/zoom/pan locking. The blocked
+  // flag passed to edge-ui uses edgeOtherGesturesActive() without edgeActive(),
+  // so the editor never blocks its own gesture.
   return Boolean(
     state.pointerDrag
     || state.wireDrag
     || state.marqueeDrag
     || state.paletteDrag
-    || state.panDrag,
+    || state.panDrag
+    || edgeActive(),
   );
 }
 
@@ -4047,7 +4260,7 @@ async function groupSelection() {
 function isBlankCanvasTarget(target) {
   return target instanceof Element
     && els.canvas.contains(target)
-    && target.closest(".node, .variable, .port, .port-hit, .subgraph-port, .edge, .edge-arrow") === null;
+    && target.closest(".node, .variable, .port, .port-hit, .subgraph-port, .edge, .edge-arrow, .edge-hit, [data-edge-handle], .edge-toolbar, .edge-menu") === null;
 }
 
 /** Normalize two SVG points into an axis-aligned rectangle. */
@@ -5035,6 +5248,7 @@ function undoSnapshot() {
     positions: state.positions,
     originHints: state.originHints,
     bindings: state.bindings,
+    edgeStyles: state.edgeStyles,
   });
 }
 
@@ -5134,7 +5348,7 @@ async function undoHistory() {
   }
   // Entry-level guard for active gestures and modals; the key handler guards too.
   if (anyDialogOpen() || state.wireDrag || state.pointerDrag
-      || state.marqueeDrag || state.panDrag || state.paletteDrag) {
+      || state.marqueeDrag || state.panDrag || state.paletteDrag || edgeActive()) {
     return;
   }
   const current = undoSnapshot();
@@ -5184,6 +5398,10 @@ async function undoHistory() {
     // either clear the stack (external binding boundary) or pop the undone step.
     state.positions = restored.positions;
     state.originHints = restored.originHints;
+    state.edgeStyles = restored.edgeStyles instanceof Map ? restored.edgeStyles : new Map();
+    // Style-only undo changes edgeStyles but not the graph signature; force a
+    // route repaint so the SVG path data reverts instead of staying cached.
+    graphCache.signature = null;
     state.docVersion += 1;
     if (externalBinding) {
       resetUndo();
@@ -5194,6 +5412,7 @@ async function undoHistory() {
       state.path = [...entry.path];
     }
     applySelectionState([], "undo");
+    if (edgeEditor && typeof edgeEditor.clear === "function") edgeEditor.clear();
     renderErrors([]);
     render();
     renderUndo();
@@ -6054,6 +6273,7 @@ async function removePortAt(target) {
     // R7: draft-targeted edits stay local until promotion accepts them.
     render();
     await promoteDraft(target.module);
+    state.edgeStyles = pruneEdgeStyles(state.edgeStyles, state.doc);
     recordUndo("移除端口", undoBefore, undoPath, undoEpoch);
     return;
   }
@@ -6071,6 +6291,7 @@ async function removePortAt(target) {
       state.docVersion += 1;
     }
     render();
+    state.edgeStyles = pruneEdgeStyles(state.edgeStyles, state.doc);
     recordUndo("移除端口", undoBefore, undoPath, undoEpoch);
   } catch (error) {
     restoreAfterFailedWire(previous, removeVersion, [
