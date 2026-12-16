@@ -60,6 +60,8 @@
   --halo-op: 0.17;
   --card-shadow: drop-shadow(0 1px 1px rgba(16, 24, 40, 0.04)) drop-shadow(0 7px 16px rgba(16, 24, 40, 0.06));
   --chip-shadow: drop-shadow(0 1px 1px rgba(16, 24, 40, 0.04));
+  --wire-handle-fill: #ffffff;
+  --wire-handle-inverse: #ffffff;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -117,6 +119,8 @@
     --halo-op: 0.24;
     --card-shadow: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.35)) drop-shadow(0 7px 18px rgba(0, 0, 0, 0.42));
     --chip-shadow: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.3));
+    --wire-handle-fill: #1e2329;
+    --wire-handle-inverse: #0c1522;
   }
 }
 
@@ -1665,6 +1669,49 @@ select:disabled {
   pointer-events: none;
 }
 
+/* Persistent wire handles: each chip edge midpoint paints an accent ring and
+   core above the chip; only its local transparent hit circle receives events. */
+.graph .wire-handle {
+  cursor: crosshair;
+}
+
+.graph .wire-handle-hit {
+  fill: transparent;
+  stroke: none;
+  pointer-events: all;
+  cursor: crosshair;
+}
+
+.graph .wire-handle-ring {
+  fill: var(--wire-handle-fill);
+  stroke: var(--accent);
+  stroke-width: 2;
+  pointer-events: none;
+}
+
+.graph .wire-handle-core {
+  fill: var(--accent);
+  pointer-events: none;
+}
+
+.graph .wire-handle:hover .wire-handle-ring {
+  fill: var(--accent);
+  stroke: var(--accent);
+}
+
+.graph .wire-handle:hover .wire-handle-core {
+  fill: var(--wire-handle-inverse);
+}
+
+.graph .variable.selected .wire-handle-ring {
+  fill: var(--accent-soft);
+  stroke: var(--accent);
+}
+
+.graph .variable.selected .wire-handle-core {
+  fill: var(--accent-deep);
+}
+
 .graph .variable {
   cursor: grab;
 }
@@ -2159,6 +2206,79 @@ body.palette-dragging { user-select: none; cursor: grabbing; }
   color: var(--accent-deep);
 }
 
+/* Canvas pan cursor feedback (Space held or middle-button drag). */
+#canvas.pan-ready { cursor: grab; }
+#canvas.pan-ready .graph .node,
+#canvas.pan-ready .graph .variable { cursor: grab; }
+#canvas.panning { cursor: grabbing; }
+#canvas.panning .graph .node,
+#canvas.panning .graph .variable { cursor: grabbing; }
+
+/* Zoom controls float over a canvas corner, outside the scroller. */
+#zoom-controls {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px;
+  color: var(--text);
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.10);
+}
+
+#zoom-controls button {
+  min-width: 28px;
+  height: 28px;
+  padding: 0 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  background: var(--button-bg);
+  border: 1px solid var(--button-border);
+  border-radius: 6px;
+}
+
+#zoom-controls button:not(:disabled):hover {
+  background: var(--control-bg);
+  border-color: var(--node-hover);
+}
+
+#zoom-controls button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+#zoom-controls button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+#zoom-reset {
+  min-width: 52px;
+  font-variant-numeric: tabular-nums;
+}
+
+.zoom-divider {
+  width: 1px;
+  height: 18px;
+  margin: 0 1px;
+  background: var(--border);
+}
+
+#zoom-hint {
+  margin: 0 4px 0 2px;
+  padding: 0 2px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
 /* --- responsive ---------------------------------------------------------- */
 
 /* Narrow viewports: keep every control label, drop the wordmark and rules,
@@ -2211,6 +2331,12 @@ body.palette-dragging { user-select: none; cursor: grabbing; }
     left: 292px;
     max-width: min(420px, calc(100% - 592px));
   }
+
+  /* The details drawer overlays the right of the canvas on narrow screens;
+     keep the zoom bar left of it so the buttons stay visible and reachable. */
+  #shell:has(#inspector:not([hidden])) #zoom-controls {
+    right: 274px;
+  }
 }
 
 @media (max-width: 680px) {
@@ -2218,6 +2344,15 @@ body.palette-dragging { user-select: none; cursor: grabbing; }
     left: 12px;
     max-width: min(320px, calc(100% - 304px));
     z-index: 36;
+  }
+
+  #zoom-controls {
+    right: 10px;
+    bottom: 10px;
+  }
+
+  #zoom-hint {
+    display: none;
   }
 }
 

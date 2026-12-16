@@ -434,7 +434,8 @@ class GraphPolishContractTests(StaticTestCase):
             "variable-shape",
             'addEventListener("click"',
             'addEventListener("pointerdown"',
-            "startWireDrag(variable.name, center, event)",
+            "startWireDrag(variable.name, origin, event)",
+            "startItemDrag",
         ):
             self.assertIn(fragment, variable)
         self.assertIn("chipLabels", app)
@@ -1371,10 +1372,14 @@ class DirectCanvasTask2ContractTests(StaticTestCase):
         self.assertIn("padding: 12px", canvas)
         self.assertRegex(app, r"const CANVAS_GUTTER = 24;")
         apply_frame = self._body(app, "applyFrame")
-        self.assertIn("els.canvas.clientWidth - CANVAS_GUTTER", apply_frame)
-        self.assertIn("els.canvas.clientHeight - CANVAS_GUTTER", apply_frame)
+        viewport_box = self._body(app, "effectiveViewport")
+        # The content box is computed once in effectiveViewport and shared by
+        # applyFrame, setFrameView and zoom/fit; it subtracts only the gutter.
+        self.assertIn("effectiveViewport()", apply_frame)
+        self.assertIn("els.canvas.clientWidth - CANVAS_GUTTER", viewport_box)
+        self.assertIn("els.canvas.clientHeight - CANVAS_GUTTER", viewport_box)
+        self.assertIn("Math.max(1", viewport_box)
         self.assertNotIn("2 * GRAPH_PADDING", apply_frame)
-        self.assertIn("Math.max(1", apply_frame)
 
     def test_arrange_button_css_positions_and_frame_contract(self):
         html = self._html()
@@ -1483,10 +1488,15 @@ class DirectCanvasTask2ContractTests(StaticTestCase):
         variable = self._body(app, "variableNode")
         for fragment in (
             'addEventListener("click"', 'addEventListener("pointerdown"',
-            "startWireDrag(variable.name, center, event)", "ctrlKey", "metaKey",
+            "startWireDrag(variable.name, origin, event)",
             "startItemDrag", "ignoreClick",
         ):
             self.assertIn(fragment, variable, fragment)
+        # Plain move vs Ctrl/Cmd copy is decided inside the shared item drag,
+        # not in the variable pointerdown branch (the body always starts a drag).
+        item_drag = self._body(app, "startItemDrag")
+        self.assertIn("event.ctrlKey", item_drag)
+        self.assertIn("event.metaKey", item_drag)
         module = self._body(app, "moduleNode")
         for fragment in (
             'addEventListener("click"', 'addEventListener("pointerdown"',
@@ -2680,6 +2690,271 @@ class DirectCanvasTask4ContractTests(StaticTestCase):
         self.assertIn('noOps ? "没有可用算子"', controls)
         self.assertIn("els.opPicker.title", controls)
         self.assertNotIn("function revealSelection(", app)
+
+
+class CanvasNavigationContractTests(StaticTestCase):
+    """Persistent wire handles, variable body drag and page-only viewport navigation."""
+
+    def _app(self) -> str:
+        return (self.root / "app.mjs").read_text(encoding="utf-8")
+
+    def _html(self) -> str:
+        return (self.root / "index.html").read_text(encoding="utf-8")
+
+    def _css(self) -> str:
+        return (self.root / "style.css").read_text(encoding="utf-8")
+
+    def _viewport(self) -> str:
+        return (self.root / "viewport.mjs").read_text(encoding="utf-8")
+
+    def _body(self, source: str, name: str, asynchronous: bool = False) -> str:
+        prefix = ("async " if asynchronous else "") + "function " + name + "("
+        start = source.index(prefix)
+        brace = source.index(") {", start)
+        body_start = source.index("\n", brace) + 1
+        end = source.index("\n}\n", body_start)
+        return source[body_start:end]
+
+    def _imported(self, source: str, module: str) -> str:
+        match = re.search(r'import\s*\{(.*?)\}\s*from\s*"' + re.escape(module) + r'"', source, re.S)
+        self.assertIsNotNone(match, f"import from {module} missing")
+        return match.group(1)
+    def test_variable_handles_and_body_gestures_contract(self):
+        app, css, html = self._app(), self._css(), self._html()
+        variable = self._body(app, "variableNode")
+        # Both sockets are rendered inside the variable group at its edge midpoints.
+        self.assertIn('[ ["left", variable.x], ["right", variable.x + variable.w]]'.replace('[ ', '['), variable)
+        for fragment in (
+            '"data-wire-handle": side',
+            'class: "wire-handle"',
+            "wire-handle-hit",
+            "wire-handle-ring",
+            "wire-handle-core",
+            "WIRE_HANDLE_HIT_RADIUS",
+            "WIRE_HANDLE_RADIUS",
+            "WIRE_HANDLE_CORE_RADIUS",
+            "title",
+        ):
+            self.assertIn(fragment, variable, fragment)
+        self.assertLess(variable.index('class: "chip"'), variable.index("wire-handle-ring"))
+        # Handle pointerdown starts a wire from that side's socket; body presses
+        # always start an item drag (plain move or Ctrl/Cmd copy handled inside).
+        pointer = variable[variable.index('addEventListener("pointerdown"'):]
+        self.assertIn('closest("[data-wire-handle]")', pointer)
+        self.assertIn("handle.dataset.wireHandle", pointer)
+        self.assertLess(pointer.index("startWireDrag("), pointer.index("startItemDrag("))
+        self.assertNotIn("startWireDrag", pointer[pointer.index("startItemDrag("):])
+        self.assertNotIn("ctrlKey", variable)
+        self.assertNotIn("metaKey", variable)
+        self.assertRegex(app, r"function startWireDrag\(name, origin, event\)")
+        wire = self._body(app, "startWireDrag")
+        for fragment in (
+            'addEventListener("pointermove", onWireDragMove)',
+            'addEventListener("pointerup", onWireDragEnd)',
+            'addEventListener("pointercancel", onWireDragCancel)',
+            'addEventListener("blur", onWireDragCancel)',
+        ):
+            self.assertIn(fragment, wire, fragment)
+        self.assertIn("function onWireDragCancel", app)
+        cancel_wire = self._body(app, "cancelWireDrag")
+        self.assertIn('removeEventListener("pointercancel", onWireDragCancel)', cancel_wire)
+        self.assertIn('removeEventListener("blur", onWireDragCancel)', cancel_wire)
+        connect = self._body(app, "connectSelectedVariable")
+        self.assertIn("selectedVariable()", connect)
+        self.assertIn("wireVariable(source.name, target)", connect)
+        for name in ("portHotspot", "portAppend"):
+            body = self._body(app, name)
+            self.assertIn("ignorePortClick", body, name)
+            self.assertIn("connectSelectedVariable", body, name)
+        self.assertIn('"data-port-kind": kind', app)
+        ring = css_rule(css, r"\.graph \.wire-handle-ring")
+        core = css_rule(css, r"\.graph \.wire-handle-core")
+        hit = css_rule(css, r"\.graph \.wire-handle-hit")
+        self.assertIn("stroke: var(--accent)", ring)
+        self.assertIn("fill: var(--wire-handle-fill)", ring)
+        self.assertIn("fill: var(--accent)", core)
+        self.assertIn("pointer-events: none", ring)
+        self.assertIn("pointer-events: none", core)
+        self.assertIn("pointer-events: all", hit)
+        self.assertIn("cursor: crosshair", hit)
+        self.assertIn("fill: transparent", hit)
+        self.assertIn("cursor: crosshair", css_rule(css, r"\.graph \.wire-handle"))
+        hover_ring = css_rule(css, r"\.graph \.wire-handle:hover \.wire-handle-ring")
+        hover_core = css_rule(css, r"\.graph \.wire-handle:hover \.wire-handle-core")
+        self.assertIn("fill: var(--accent)", hover_ring)
+        self.assertIn("fill: var(--wire-handle-inverse)", hover_core)
+        selected_ring = css_rule(css, r"\.graph \.variable\.selected \.wire-handle-ring")
+        selected_core = css_rule(css, r"\.graph \.variable\.selected \.wire-handle-core")
+        self.assertIn("var(--accent)", selected_ring)
+        self.assertIn("var(--accent-soft)", selected_ring)
+        self.assertIn("var(--accent-deep)", selected_core)
+        dark_start = css.index("@media (prefers-color-scheme: dark)")
+        light_root = css[:dark_start]
+        dark_block = css[dark_start:]
+        for token in ("--wire-handle-fill", "--wire-handle-inverse"):
+            self.assertIn(token + ":", light_root, token)
+            self.assertIn(token + ":", dark_block, token)
+        self.assertIn("WIRE_HANDLE_HIT_RADIUS = 11", app)
+        self.assertIn("WIRE_HANDLE_RADIUS = 5.4", app)
+        self.assertIn("WIRE_HANDLE_CORE_RADIUS = 2.4", app)
+        self.assertIn('class: "chip"', variable)
+        self.assertIn('class: "chip-dot"', variable)
+        self.assertIn("fill: var(--variable-fill)", css_rule(css, r"\.graph \.chip"))
+        module = self._body(app, "moduleNode")
+        self.assertIn('class: "node-box"', module)
+        self.assertRegex(css, r"\.graph \.node-box\s*\{")
+
+    def test_zoom_pan_controls_and_event_contract(self):
+        app, css, html = self._app(), self._css(), self._html()
+        for element_id in ("zoom-controls", "zoom-out", "zoom-reset", "zoom-in", "zoom-fit", "zoom-hint"):
+            self.assertIn('id="' + element_id + '"', html, element_id)
+        reset = re.search(r'<button[^>]*id="zoom-reset"[^>]*>([^<]*)</button>', html)
+        self.assertIsNotNone(reset)
+        self.assertEqual(reset.group(1).strip(), "100%")
+        area = html[html.index('<div id="canvas-area">'):html.index('<aside id="inspector"')]
+        self.assertIn('id="zoom-controls"', area)
+        self.assertIn('id="canvas"', area)
+        self.assertGreater(html.index('id="zoom-controls"'), html.index('id="canvas"'))
+        canvas_only = re.search(r'<div id="canvas"[^>]*></div>', html).group(0)
+        self.assertNotIn('id="zoom-controls"', canvas_only)
+        canvas_tag = re.search(r'<div id="canvas"[^>]*>', html).group(0)
+        for fragment in ("滚轮", "中键", "Space"):
+            self.assertIn(fragment, canvas_tag, fragment)
+        hint = re.search(r'id="zoom-hint"[^>]*>([^<]*)<', html)
+        self.assertIsNotNone(hint)
+        self.assertIn("滚轮", hint.group(1))
+        self.assertIn("中键", hint.group(1))
+        self.assertTrue("空格" in hint.group(1) or "Space" in hint.group(1))
+        self.assertEqual(app.count("passive: false"), 1)
+        self.assertIn('els.canvas.addEventListener("wheel", onCanvasWheel, { passive: false })', app)
+        wheel = self._body(app, "onCanvasWheel")
+        for fragment in (
+            "preventDefault", "Math.exp(-event.deltaY * 0.0015)", "zoomAtClient",
+            "canvasGestureActive", "state.frame",
+        ):
+            self.assertIn(fragment, wheel, fragment)
+        for forbidden in ("ctrlKey", "metaKey", "shiftKey", "altKey"):
+            self.assertNotIn(forbidden, wheel)
+        self.assertIn('els.canvas.addEventListener("pointerdown", startPan, true)', app)
+        self.assertLess(
+            app.index('addEventListener("pointerdown", startPan, true)'),
+            app.index('addEventListener("pointerdown", startMarquee)'),
+        )
+        pan = self._body(app, "startPan")
+        for fragment in (
+            "event.button === 1", "state.spaceHeld", "event.button === 0",
+            "canvasGestureActive()", "stopPropagation()", "preventDefault()",
+            "state.panDrag =", "insideCanvasClient", "state.ignoreClick = true",
+        ):
+            self.assertIn(fragment, pan, fragment)
+        for fragment in (
+            'addEventListener("pointermove", onPanMove)',
+            'addEventListener("pointerup", onPanEnd)',
+            'addEventListener("pointercancel", onPanCancel)',
+            'addEventListener("blur", onPanCancel)',
+        ):
+            self.assertIn(fragment, pan, fragment)
+        move = self._body(app, "onPanMove")
+        for fragment in ("panBy(pan.startView", "applyView()", "event.clientX", "event.clientY"):
+            self.assertIn(fragment, move, fragment)
+        cancel = self._body(app, "cancelPanDrag")
+        for fragment in ("startView", "applyView()", "state.panDrag = null", 'removeEventListener("pointermove"'):
+            self.assertIn(fragment, cancel, fragment)
+        gesture = self._body(app, "canvasGestureActive")
+        for name in ("state.pointerDrag", "state.wireDrag", "state.marqueeDrag", "state.paletteDrag", "state.panDrag"):
+            self.assertIn(name, gesture, name)
+        marquee = self._body(app, "startMarquee")
+        for fragment in ("event.button !== 0", "state.panDrag", "isBlankCanvasTarget", "svgPoint(event)", "MARQUEE_THRESHOLD"):
+            self.assertIn(fragment, marquee, fragment)
+        keydown = self._body(app, "onSpaceKeydown")
+        for fragment in ('event.code !== "Space"', "spacePanBlocked(event.target)", "state.spaceHeld = true", "preventDefault()"):
+            self.assertIn(fragment, keydown, fragment)
+        blocked = self._body(app, "spacePanBlocked")
+        for fragment in ("anyDialogOpen()", "isFormControl(target)", "button", "dialog"):
+            self.assertIn(fragment, blocked, fragment)
+        self.assertIn("clearSpaceHeld()", self._body(app, "onSpaceKeyup"))
+        self.assertIn("clearSpaceHeld()", self._body(app, "onSpaceBlur"))
+        controls = self._body(app, "renderZoomControls")
+        for fragment in (
+            "zoomPercent(state.view)", "els.zoomReset.textContent",
+            "els.zoomOut.disabled", "els.zoomIn.disabled", "els.zoomFit.disabled",
+        ):
+            self.assertIn(fragment, controls, fragment)
+        for event in (
+            'els.zoomOut.addEventListener("click"',
+            'els.zoomIn.addEventListener("click"',
+            'els.zoomReset.addEventListener("click", resetZoom)',
+            'els.zoomFit.addEventListener("click", fitZoom)',
+        ):
+            self.assertIn(event, app, event)
+        self.assertIn("renderZoomControls()", self._body(app, "render"))
+        self.assertIn("renderZoomControls()", self._body(app, "renderBusy"))
+        fit = self._body(app, "fitZoom")
+        for fragment in ("fitView(graphContentBox()", "effectiveViewport()", "state.view =", "scrollLeft = 0", "scrollTop = 0", "applyView()"):
+            self.assertIn(fragment, fit, fragment)
+        reset = self._body(app, "resetZoom")
+        for fragment in ("resetView()", "scrollLeft = 0", "scrollTop = 0", "applyView()"):
+            self.assertIn(fragment, reset, fragment)
+        controls_css = css_rule(css, r"#zoom-controls")
+        for fragment in ("position: absolute", "bottom:", "right:", "var(--panel-bg)", "var(--border)", "z-index:"):
+            self.assertIn(fragment, controls_css, fragment)
+        self.assertNotIn("var(--save-bg)", controls_css)
+        buttons_css = css_rule(css, r"#zoom-controls button")
+        self.assertNotIn("var(--save-bg)", buttons_css)
+        self.assertIn("var(--button-bg)", buttons_css)
+        hint_css = css_rule(css, r"#zoom-hint")
+        self.assertIn("var(--muted)", hint_css)
+        self.assertIn("font-size", hint_css)
+        narrow_start = css.index("@media (max-width: 680px)")
+        narrow = css[narrow_start:css.index("@media", narrow_start + 1)]
+        self.assertIn("#zoom-hint", narrow)
+        self.assertIn("display: none", narrow)
+
+    def test_viewport_is_page_only_and_coordinate_safe_contract(self):
+        app, css = self._app(), self._css()
+        viewport = self._viewport()
+        imported = self._imported(app, "./viewport.mjs")
+        for symbol in ("ZOOM_STEP", "initialView", "resetView", "zoomPercent", "zoomAt", "panBy", "viewBoxFor", "viewSize", "fitView"):
+            self.assertIn(symbol, imported, symbol)
+        for forbidden in ("document.", "window.", "getScreenCTM", "DOMPoint", "state.", "fetch("):
+            self.assertNotIn(forbidden, viewport, forbidden)
+        for symbol in ("ZOOM_MIN", "ZOOM_MAX", "ZOOM_STEP", "initialView", "resetView", "clampZoom", "zoomPercent", "worldToLocal", "localToWorld", "zoomAt", "panBy", "viewBoxFor", "viewSize", "fitView"):
+            self.assertRegex(viewport, r"export (?:const|function) " + symbol + r"\b")
+        set_frame = self._body(app, "setFrameView")
+        for fragment in ("viewBoxFor(", "viewSize(", "effectiveViewport()", "viewBox", "width", "height"):
+            self.assertIn(fragment, set_frame, fragment)
+        apply_frame = self._body(app, "applyFrame")
+        for fragment in ("effectiveViewport()", "stableFrame", "state.frame", "setFrameView", "settleViewAnchor"):
+            self.assertIn(fragment, apply_frame, fragment)
+        viewport_fn = self._body(app, "effectiveViewport")
+        self.assertIn("els.canvas.clientWidth - CANVAS_GUTTER", viewport_fn)
+        self.assertIn("els.canvas.clientHeight - CANVAS_GUTTER", viewport_fn)
+        self.assertIn("getScreenCTM()", self._body(app, "canvasPointFromClient"))
+        self.assertIn("DOMPoint", self._body(app, "canvasPointFromClient"))
+        self.assertIn(".inverse()", self._body(app, "canvasPointFromClient"))
+        for name in ("startItemDrag", "onPointerDragMove", "syncPointerDrag", "onPointerDragEnd"):
+            self.assertIn("canvasPointFromClient(", self._body(app, name), name)
+        for name in ("startMarquee", "onMarqueeMove", "onMarqueeEnd", "onWireDragMove"):
+            self.assertIn("svgPoint(", self._body(app, name), name)
+        self.assertIn("canvasPointFromClient(", self._body(app, "onPaletteDragEnd"))
+        for name in ("startItemDrag", "startMarquee", "startWireDrag"):
+            self.assertIn("state.panDrag", self._body(app, name), name)
+        for name in ("onCanvasWheel", "startPan", "zoomAtClient", "fitZoom"):
+            self.assertIn("canvasGestureActive()", self._body(app, name), name)
+        put = self._body(app, "putModel")
+        for forbidden in ("state.view", "zoom", "panX", "panY", "state.frame", "state.positions"):
+            self.assertNotIn(forbidden, put, forbidden)
+        for name in ("positions", "layout", "doc"):
+            source = (self.root / (name + ".mjs")).read_text(encoding="utf-8")
+            for forbidden in ("zoom", "panX", "panY", "viewBox"):
+                self.assertNotIn(forbidden, source, name + ".mjs: " + forbidden)
+        for fragment in ("view: initialView()", "spaceHeld: false", "panDrag: null", "panSuppressClick: false"):
+            self.assertIn(fragment, app, fragment)
+        self.assertIn("state.view = resetView()", self._body(app, "load", asynchronous=True))
+        for name in ("enterSubgraph", "exitScope", "goToDepth"):
+            body = self._body(app, name)
+            for fragment in ("...state.view", "panX: 0", "panY: 0", "scrollLeft = 0", "scrollTop = 0"):
+                self.assertIn(fragment, body, name + ": " + fragment)
 
 if __name__ == "__main__":
     unittest.main()

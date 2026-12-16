@@ -133,6 +133,19 @@ import {
   panelTitle,
   subgraphNameEnterAction,
 } from "./panel.mjs";
+import {
+  ZOOM_MAX,
+  ZOOM_MIN,
+  ZOOM_STEP,
+  fitView,
+  initialView,
+  panBy,
+  resetView,
+  viewBoxFor,
+  viewSize,
+  zoomAt,
+  zoomPercent,
+} from "./viewport.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -145,6 +158,13 @@ const FIELD_DEBOUNCE_MS = 200;
 const PORT_HIT_RADIUS = 10;
 const PORT_HALO_RADIUS = 9;
 const SUBGRAPH_PORT_RADIUS = 4.6;
+
+// Persistent wire handles at each variable chip edge: a small accent ring
+// and core paint above the chip, while a larger transparent hit circle is
+// the only part that receives pointer events.
+const WIRE_HANDLE_HIT_RADIUS = 11;
+const WIRE_HANDLE_RADIUS = 5.4;
+const WIRE_HANDLE_CORE_RADIUS = 2.4;
 
 // The graph is framed by its real boxes and label bounds: the frame is
 // centered on the boxes/text union and padded symmetrically on all sides.
@@ -217,6 +237,12 @@ const state = {
   clipboard: null,
   pointerDrag: null,
   ignoreClick: false,
+  // Page-only canvas viewport (zoom/pan), Space/middle panning and the click
+  // suppression that follows a pan. Never written to the model or positions.
+  view: initialView(),
+  spaceHeld: false,
+  panDrag: null,
+  panSuppressClick: false,
   // Versioned shared subgraphs: bindings adopted from model payloads, the
   // shared library catalog, and per-node publish-origin hints (Task 5).
   bindings: [],
@@ -245,6 +271,10 @@ const state = {
 const els = {
   shell: document.getElementById("shell"),
   canvas: document.getElementById("canvas"),
+  zoomOut: document.getElementById("zoom-out"),
+  zoomReset: document.getElementById("zoom-reset"),
+  zoomIn: document.getElementById("zoom-in"),
+  zoomFit: document.getElementById("zoom-fit"),
   errors: document.getElementById("errors"),
   errorList: document.getElementById("error-list"),
   breadcrumb: document.getElementById("breadcrumb"),
@@ -481,6 +511,7 @@ async function load() {
   renderOpPicker();
   state.positions = new Map();
   state.frame = null;
+  state.view = resetView();
   state.front = [];
   state.clipboard = null;
   setSelection(emptySelection(), "load");
@@ -1311,6 +1342,7 @@ function render() {
   redrawGraph();
   renderArrangeButton();
   renderBusy();
+  renderZoomControls();
   renderVersionPanel();
   renderOuterVariableSelect();
 }
@@ -1624,6 +1656,7 @@ function renderBusy() {
     window.setTimeout(flushPendingJump, 0);
   }
   renderPalette();
+  renderZoomControls();
 }
 
 /** Bind #solve-toggle to the document's own `solve` switch, never to UI state. */
@@ -1729,6 +1762,9 @@ function enterSubgraph(name) {
   }
   state.path = [...state.path, name];
   state.frame = null;
+  state.view = { ...state.view, panX: 0, panY: 0 };
+  els.canvas.scrollLeft = 0;
+  els.canvas.scrollTop = 0;
   setSelection(emptySelection(), "scope");
 }
 
@@ -1739,6 +1775,9 @@ function exitScope() {
   }
   state.path = state.path.slice(0, -1);
   state.frame = null;
+  state.view = { ...state.view, panX: 0, panY: 0 };
+  els.canvas.scrollLeft = 0;
+  els.canvas.scrollTop = 0;
   setSelection(emptySelection(), "scope");
 }
 
@@ -1749,6 +1788,9 @@ function goToDepth(depth) {
   }
   state.path = state.path.slice(0, depth);
   state.frame = null;
+  state.view = { ...state.view, panX: 0, panY: 0 };
+  els.canvas.scrollLeft = 0;
+  els.canvas.scrollTop = 0;
   setSelection(emptySelection(), "scope");
 }
 
@@ -1760,6 +1802,46 @@ function isFormControl(target) {
   const tag = target.tagName;
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT"
     || target.isContentEditable;
+}
+
+/** Hold Space and left-drag to pan; text controls, buttons and dialogs keep Space. */
+function onSpaceKeydown(event) {
+  if (event.code !== "Space" || spacePanBlocked(event.target)) {
+    return;
+  }
+  if (state.spaceHeld) {
+    return;
+  }
+  event.preventDefault();
+  state.spaceHeld = true;
+  els.canvas.classList.add("pan-ready");
+}
+
+function spacePanBlocked(target) {
+  if (anyDialogOpen()) {
+    return true;
+  }
+  if (isFormControl(target)) {
+    return true;
+  }
+  return target instanceof Element
+    && target.closest("button, a, dialog") !== null;
+}
+
+function clearSpaceHeld() {
+  state.spaceHeld = false;
+  els.canvas.classList.remove("pan-ready");
+}
+
+function onSpaceKeyup(event) {
+  if (event.code !== "Space") {
+    return;
+  }
+  clearSpaceHeld();
+}
+
+function onSpaceBlur() {
+  clearSpaceHeld();
 }
 
 /**
@@ -2599,23 +2681,90 @@ function drawGraph(layout) {
   orderGraphLayers();
 }
 
-/** Write one world frame to the SVG without touching any drawn marks. */
+/** Effective CSS content box of the scroll canvas: client size minus the
+ *  12px padding on each side (CANVAS_GUTTER), read at call time. */
+function effectiveViewport() {
+  return {
+    width: Math.max(1, els.canvas.clientWidth - CANVAS_GUTTER),
+    height: Math.max(1, els.canvas.clientHeight - CANVAS_GUTTER),
+  };
+}
+
+/** Write the current frame plus page-only view (zoom/pan) to the SVG. The
+ *  viewBox world window is always at least viewport/zoom, so below 100% the
+ *  SVG still covers the visible canvas instead of shrinking to a small box. */
 function setFrameView(frame) {
-  svg.setAttribute("viewBox", `${frame.x} ${frame.y} ${frame.w} ${frame.h}`);
-  svg.setAttribute("width", String(frame.w));
-  svg.setAttribute("height", String(frame.h));
+  const viewport = effectiveViewport();
+  const box = viewBoxFor(frame, state.view, viewport);
+  const size = viewSize(frame, state.view, viewport);
+  svg.setAttribute("viewBox", `${box.x} ${box.y} ${box.w} ${box.h}`);
+  svg.setAttribute("width", String(size.width));
+  svg.setAttribute("height", String(size.height));
+}
+
+/** Re-apply the current view after a zoom, pan or frame change and refresh
+ *  the zoom controls. Does not rebuild graph marks. */
+function applyView() {
+  if (!state.frame) {
+    return;
+  }
+  setFrameView(state.frame);
+  renderZoomControls();
+}
+
+/**
+ * Keep anchorWorld under the fixed client point after a view or frame change.
+ * The viewBox math already preserves the anchor local offset; this corrects
+ * the SVG element on-screen shift from scrollbar show/hide, scroll clamping
+ * and frame expansion. Scroll is corrected first; any residual the scroll
+ * range cannot absorb at an edge is taken up by pan so the anchor stays put.
+ */
+function settleViewAnchor(anchorWorld, clientX, clientY) {
+  if (!anchorWorld || !Number.isFinite(anchorWorld.x) || !Number.isFinite(anchorWorld.y)
+      || !Number.isFinite(clientX) || !Number.isFinite(clientY) || !state.frame) {
+    return;
+  }
+  const matrix = svg.getScreenCTM();
+  if (!matrix) {
+    return;
+  }
+  const after = new DOMPoint(anchorWorld.x, anchorWorld.y).matrixTransform(matrix);
+  const errX = after.x - clientX;
+  const errY = after.y - clientY;
+  if (Math.abs(errX) < 0.5 && Math.abs(errY) < 0.5) {
+    return;
+  }
+  const zoom = Number.isFinite(state.view.zoom) && state.view.zoom > 0 ? state.view.zoom : 1;
+  const maxScrollX = Math.max(0, els.canvas.scrollWidth - els.canvas.clientWidth);
+  const maxScrollY = Math.max(0, els.canvas.scrollHeight - els.canvas.clientHeight);
+  const oldScrollX = els.canvas.scrollLeft;
+  const oldScrollY = els.canvas.scrollTop;
+  const nextScrollX = Math.max(0, Math.min(maxScrollX, oldScrollX + errX));
+  const nextScrollY = Math.max(0, Math.min(maxScrollY, oldScrollY + errY));
+  els.canvas.scrollLeft = nextScrollX;
+  els.canvas.scrollTop = nextScrollY;
+  const residualX = errX - (nextScrollX - oldScrollX);
+  const residualY = errY - (nextScrollY - oldScrollY);
+  if (Math.abs(residualX) > 0.5 || Math.abs(residualY) > 0.5) {
+    state.view = {
+      ...state.view,
+      panX: state.view.panX + residualX / zoom,
+      panY: state.view.panY + residualY / zoom,
+    };
+    setFrameView(state.frame);
+  }
 }
 
 /**
  * Apply `stableFrame` to the SVG. A left/top expansion is compensated in the
  * canvas scroll so already-drawn items and the mark under the pointer do not
  * jump; helpers below also call this during a drag without rebuilding marks.
+ * When an anchor (world point plus its client position) is supplied, residual
+ * drift after the expansion and scroll correction is settled through the same
+ * CTM path used by wheel zoom.
  */
-function applyFrame(previous, content) {
-  const viewport = {
-    width: Math.max(1, els.canvas.clientWidth - CANVAS_GUTTER),
-    height: Math.max(1, els.canvas.clientHeight - CANVAS_GUTTER),
-  };
+function applyFrame(previous, content, anchor = null) {
+  const viewport = effectiveViewport();
   const result = stableFrame(previous, content, viewport, GRAPH_PADDING);
   const frame = result.frame;
   state.frame = { x: frame.x, y: frame.y, w: frame.w, h: frame.h };
@@ -2626,6 +2775,9 @@ function applyFrame(previous, content) {
     const scaleY = matrix && Number.isFinite(matrix.d) && matrix.d !== 0 ? matrix.d : 1;
     els.canvas.scrollLeft += result.shiftX * scaleX;
     els.canvas.scrollTop += result.shiftY * scaleY;
+  }
+  if (anchor) {
+    settleViewAnchor(anchor.world, anchor.clientX, anchor.clientY);
   }
   return result;
 }
@@ -2854,11 +3006,20 @@ function variableNode(variable, body) {
     if (event.button !== 0) {
       return;
     }
-    if (event.ctrlKey || event.metaKey) {
-      startItemDrag(event, { kind: "variable", path: [...state.path], name: variable.name });
+    const handle = event.target.closest("[data-wire-handle]");
+    if (handle) {
+      const side = handle.dataset.wireHandle;
+      const origin = {
+        x: side === "left" ? variable.x : variable.x + variable.w,
+        y: center.y,
+      };
+      startWireDrag(variable.name, origin, event);
       return;
     }
-    startWireDrag(variable.name, center, event);
+    // A body press always starts an item drag: plain move vs Ctrl/Cmd copy is
+    // decided inside the drag once the movement threshold is crossed. The
+    // body never starts a wire; only the explicit sockets do.
+    startItemDrag(event, { kind: "variable", path: [...state.path], name: variable.name });
   });
   const title = svgEl("title");
   title.textContent = accessibleLabel;
@@ -2901,6 +3062,42 @@ function variableNode(variable, body) {
       x: round(variable.x + 23 + labels.nameWidth + 7),
       y: round(center.y + 3.8),
     }));
+  }
+  // Persistent wire sockets at the two chip-edge midpoints. They paint above
+  // the chip; only the transparent hit circle receives pointer events. The
+  // group pointerdown above delegates a socket press to a wire drag.
+  const handleSides = [["left", variable.x], ["right", variable.x + variable.w]];
+  for (const [side, handleX] of handleSides) {
+    const socket = svgEl("g", {
+      class: "wire-handle",
+      "data-wire-handle": side,
+    });
+    const socketTitle = svgEl("title");
+    socketTitle.textContent = side === "left"
+      ? "从左侧连接点拖到模块端口连线（输入、输出或 + 均可）"
+      : "从右侧连接点拖到模块端口连线（输入、输出或 + 均可）";
+    socket.append(
+      socketTitle,
+      svgEl("circle", {
+        class: "wire-handle-hit",
+        cx: round(handleX),
+        cy: round(center.y),
+        r: WIRE_HANDLE_HIT_RADIUS,
+      }),
+      svgEl("circle", {
+        class: "wire-handle-ring",
+        cx: round(handleX),
+        cy: round(center.y),
+        r: WIRE_HANDLE_RADIUS,
+      }),
+      svgEl("circle", {
+        class: "wire-handle-core",
+        cx: round(handleX),
+        cy: round(center.y),
+        r: WIRE_HANDLE_CORE_RADIUS,
+      }),
+    );
+    group.append(socket);
   }
   return group;
 }
@@ -3115,6 +3312,77 @@ function svgPoint(event) {
     ?? { x: event.clientX, y: event.clientY };
 }
 
+/** True while any pointer/wire/marquee/palette/pan gesture owns the canvas. */
+function canvasGestureActive() {
+  return Boolean(
+    state.pointerDrag
+    || state.wireDrag
+    || state.marqueeDrag
+    || state.paletteDrag
+    || state.panDrag,
+  );
+}
+
+/** Refresh the zoom label and button enabled state from the current view. */
+function renderZoomControls() {
+  if (!els.zoomReset) {
+    return;
+  }
+  els.zoomReset.textContent = zoomPercent(state.view);
+  const zoom = Number.isFinite(state.view.zoom) ? state.view.zoom : 1;
+  els.zoomOut.disabled = zoom <= ZOOM_MIN + 1e-9;
+  els.zoomIn.disabled = zoom >= ZOOM_MAX - 1e-9;
+  els.zoomFit.disabled = !state.frame;
+}
+
+/** Zoom by factor about a client point, keeping the world anchor under it. */
+function zoomAtClient(clientX, clientY, factor) {
+  if (canvasGestureActive() || !state.frame) {
+    return;
+  }
+  const anchor = canvasPointFromClient(clientX, clientY);
+  const viewport = effectiveViewport();
+  state.view = zoomAt(
+    state.view,
+    factor,
+    anchor ?? { x: 0, y: 0 },
+    state.frame,
+    viewport,
+  );
+  applyView();
+  settleViewAnchor(anchor, clientX, clientY);
+}
+
+/** Wheel zooms without a modifier gate; preventDefault stops page scroll. */
+function onCanvasWheel(event) {
+  if (canvasGestureActive() || !state.frame) {
+    return;
+  }
+  event.preventDefault();
+  const factor = Math.exp(-event.deltaY * 0.0015);
+  zoomAtClient(event.clientX, event.clientY, factor);
+}
+
+/** Reset zoom/pan to 100% and scroll back to the top-left. */
+function resetZoom() {
+  state.view = resetView();
+  els.canvas.scrollLeft = 0;
+  els.canvas.scrollTop = 0;
+  applyView();
+}
+
+/** Fit the drawn content into the canvas with padding, centered and capped. */
+function fitZoom() {
+  if (canvasGestureActive() || !state.frame) {
+    return;
+  }
+  const viewport = effectiveViewport();
+  state.view = fitView(graphContentBox(), state.frame, viewport);
+  els.canvas.scrollLeft = 0;
+  els.canvas.scrollTop = 0;
+  applyView();
+}
+
 /**
  * Place an existing item so its box lands at `point` (world units). `center`
  * puts the box centre on the point; `topLeft` puts its top-left corner there.
@@ -3161,18 +3429,18 @@ function selectAndLocate(item, source = "action") {
   return true;
 }
 
-/** Start dragging a wire from one variable circle toward a port. */
-function startWireDrag(name, center, event) {
+/** Start dragging a wire from a variable socket toward a port. */
+function startWireDrag(name, origin, event) {
   state.ignoreClick = false;
-  if (!state.doc || editBlocked()) {
+  if (state.panDrag || !state.doc || editBlocked()) {
     return;
   }
   cancelWireDrag();
   const point = svgPoint(event);
   const line = svgEl("line", {
     class: "drag-edge",
-    x1: round(center.x),
-    y1: round(center.y),
+    x1: round(origin.x),
+    y1: round(origin.y),
     x2: round(point.x),
     y2: round(point.y),
   });
@@ -3181,6 +3449,8 @@ function startWireDrag(name, center, event) {
   state.wireDrag = { name, line };
   window.addEventListener("pointermove", onWireDragMove);
   window.addEventListener("pointerup", onWireDragEnd);
+  window.addEventListener("pointercancel", onWireDragCancel);
+  window.addEventListener("blur", onWireDragCancel);
   window.addEventListener("keydown", onWireDragKey);
 }
 
@@ -3228,6 +3498,10 @@ function onWireDragKey(event) {
   }
 }
 
+function onWireDragCancel() {
+  cancelWireDrag();
+}
+
 function cancelWireDrag() {
   if (state.wireDrag) {
     state.wireDrag.line.remove();
@@ -3236,7 +3510,105 @@ function cancelWireDrag() {
   svg.classList.remove("wiring");
   window.removeEventListener("pointermove", onWireDragMove);
   window.removeEventListener("pointerup", onWireDragEnd);
+  window.removeEventListener("pointercancel", onWireDragCancel);
+  window.removeEventListener("blur", onWireDragCancel);
   window.removeEventListener("keydown", onWireDragKey);
+}
+
+/** Capture-phase canvas press: middle button or Space+left starts a pan. */
+function startPan(event) {
+  const middleButton = event.button === 1;
+  const spaceLeftButton = state.spaceHeld && event.button === 0;
+  if (!middleButton && !spaceLeftButton) {
+    return;
+  }
+  if (canvasGestureActive()) {
+    return;
+  }
+  if (!insideCanvasClient(event.clientX, event.clientY)) {
+    return;
+  }
+  event.preventDefault();
+  event.stopPropagation();
+  const pan = {
+    pointerId: event.pointerId,
+    startView: { ...state.view },
+    startClientX: event.clientX,
+    startClientY: event.clientY,
+  };
+  state.panDrag = pan;
+  state.ignoreClick = true;
+  state.panSuppressClick = true;
+  els.canvas.classList.add("panning");
+  window.addEventListener("pointermove", onPanMove);
+  window.addEventListener("pointerup", onPanEnd);
+  window.addEventListener("pointercancel", onPanCancel);
+  window.addEventListener("blur", onPanCancel);
+}
+
+function onPanMove(event) {
+  const pan = state.panDrag;
+  if (!pan) {
+    return;
+  }
+  const dx = event.clientX - pan.startClientX;
+  const dy = event.clientY - pan.startClientY;
+  state.view = panBy(pan.startView, dx, dy);
+  applyView();
+}
+
+function onPanEnd() {
+  const pan = state.panDrag;
+  if (!pan) {
+    return;
+  }
+  window.removeEventListener("pointermove", onPanMove);
+  window.removeEventListener("pointerup", onPanEnd);
+  window.removeEventListener("pointercancel", onPanCancel);
+  window.removeEventListener("blur", onPanCancel);
+  state.panDrag = null;
+  els.canvas.classList.remove("panning");
+  // The release after a middle or Space pan is followed by click/auxclick;
+  // swallow it so panning never selects, clears selection or sticks Space.
+  state.panSuppressClick = true;
+  state.ignoreClick = true;
+  window.setTimeout(() => {
+    state.panSuppressClick = false;
+    state.ignoreClick = false;
+  }, 0);
+}
+
+function onPanCancel() {
+  cancelPanDrag();
+}
+
+function cancelPanDrag() {
+  const pan = state.panDrag;
+  window.removeEventListener("pointermove", onPanMove);
+  window.removeEventListener("pointerup", onPanEnd);
+  window.removeEventListener("pointercancel", onPanCancel);
+  window.removeEventListener("blur", onPanCancel);
+  state.panDrag = null;
+  els.canvas.classList.remove("panning");
+  if (pan) {
+    // pointercancel/blur aborts the pan: restore the view from the start.
+    state.view = pan.startView;
+    applyView();
+  }
+  state.panSuppressClick = false;
+}
+
+/** Capture click/auxclick right after a pan so the release never selects. */
+function onPanClickCapture(event) {
+  if (!state.panSuppressClick) {
+    return;
+  }
+  state.panSuppressClick = false;
+  event.preventDefault();
+  event.stopPropagation();
+  if (typeof event.stopImmediatePropagation === "function") {
+    event.stopImmediatePropagation();
+  }
 }
 
 
@@ -3410,7 +3782,7 @@ function startMarquee(event) {
   if (event.button !== 0 || event.defaultPrevented) {
     return;
   }
-  if (!state.doc || state.wireDrag || state.pointerDrag || state.marqueeDrag) {
+  if (!state.doc || state.wireDrag || state.pointerDrag || state.marqueeDrag || state.panDrag) {
     return;
   }
   // A locked read-only scope still allows a plain blank click to close its
@@ -3432,6 +3804,7 @@ function startMarquee(event) {
     current: { x: start.x, y: start.y },
     active: false,
     rect: null,
+    threshold: MARQUEE_THRESHOLD,
     locked: Boolean(isLockedView()),
   };
   window.addEventListener("pointermove", onMarqueeMove);
@@ -3459,7 +3832,7 @@ function onMarqueeMove(event) {
   if (!drag.active) {
     const dx = event.clientX - drag.startClient.x;
     const dy = event.clientY - drag.startClient.y;
-    if (Math.hypot(dx, dy) <= MARQUEE_THRESHOLD) {
+    if (Math.hypot(dx, dy) <= (drag.threshold ?? MARQUEE_THRESHOLD)) {
       return;
     }
     drag.active = true;
@@ -3628,7 +4001,7 @@ function isPointerDragExcluded(target) {
 /** Record a node / Ctrl-variable press; it becomes a drag only past the threshold. */
 function startItemDrag(event, item) {
   state.ignoreClick = false;
-  if (!state.doc || state.wireDrag || state.pointerDrag || state.marqueeDrag) {
+  if (!state.doc || state.wireDrag || state.pointerDrag || state.marqueeDrag || state.panDrag) {
     return;
   }
   const startPoint = canvasPointFromClient(event.clientX, event.clientY);
@@ -3807,12 +4180,12 @@ function movedContentBox(drag, dx, dy) {
 }
 
 /** Move the ghost or recompute the selection's manual positions on every move. */
-function syncPointerDrag(event) {
+function syncPointerDrag(event, providedPoint) {
   const drag = state.pointerDrag;
   if (!drag || !drag.active) {
     return;
   }
-  const point = canvasPointFromClient(event.clientX, event.clientY);
+  const point = providedPoint ?? canvasPointFromClient(event.clientX, event.clientY);
   if (point) {
     drag.currentPoint = point;
   }
@@ -3834,7 +4207,11 @@ function syncPointerDrag(event) {
       dy,
     );
     previewMovedGroups(drag, dx, dy);
-    applyFrame(state.frame, movedContentBox(drag, dx, dy));
+    applyFrame(state.frame, movedContentBox(drag, dx, dy), {
+      world: drag.currentPoint,
+      clientX: event.clientX,
+      clientY: event.clientY,
+    });
   }
 }
 
@@ -3854,7 +4231,8 @@ function onPointerDragMove(event) {
       return;
     }
   }
-  syncPointerDrag(event);
+  const movePoint = canvasPointFromClient(event.clientX, event.clientY);
+  syncPointerDrag(event, movePoint);
 }
 
 function onPointerDragEnd(event) {
@@ -7907,7 +8285,24 @@ els.errorList.addEventListener("click", (event) => {
   jumpToError(jump.dataset.path);
 });
 window.addEventListener("keydown", onGlobalKeydown);
+window.addEventListener("keydown", onSpaceKeydown);
+window.addEventListener("keyup", onSpaceKeyup);
+window.addEventListener("blur", onSpaceBlur);
+window.addEventListener("click", onPanClickCapture, true);
+window.addEventListener("auxclick", onPanClickCapture, true);
+els.canvas.addEventListener("wheel", onCanvasWheel, { passive: false });
+els.canvas.addEventListener("pointerdown", startPan, true);
 els.canvas.addEventListener("pointerdown", startMarquee);
+els.zoomOut.addEventListener("click", () => {
+  const rect = els.canvas.getBoundingClientRect();
+  zoomAtClient(rect.left + els.canvas.clientWidth / 2, rect.top + els.canvas.clientHeight / 2, 1 / ZOOM_STEP);
+});
+els.zoomIn.addEventListener("click", () => {
+  const rect = els.canvas.getBoundingClientRect();
+  zoomAtClient(rect.left + els.canvas.clientWidth / 2, rect.top + els.canvas.clientHeight / 2, ZOOM_STEP);
+});
+els.zoomReset.addEventListener("click", resetZoom);
+els.zoomFit.addEventListener("click", fitZoom);
 els.arrange.addEventListener("click", arrangeScope);
 renderOpPicker();
 renderHeader();

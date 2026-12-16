@@ -74,7 +74,15 @@
       <div id="error-list" class="error-list" hidden>
         <ul id="errors" class="errors" aria-live="polite"></ul>
       </div>
-      <div id="canvas" role="img" aria-label="模型图" title="Ctrl/Cmd 点击多选 · Ctrl/Cmd 拖动复制 · 空白拖动框选 · Esc 取消或清空选择"></div>
+      <div id="canvas" role="img" aria-label="模型图" title="滚轮缩放 · 中键或 Space 拖动平移 · Ctrl/Cmd 点击多选 · Ctrl/Cmd 拖动复制 · 空白拖动框选 · Esc 取消或清空选择"></div>
+      <div id="zoom-controls" role="group" aria-label="画布缩放与平移">
+        <button id="zoom-out" type="button" aria-label="缩小画布" title="缩小画布">−</button>
+        <button id="zoom-reset" type="button" aria-label="重置缩放" title="重置为 100% 并回到左上角">100%</button>
+        <button id="zoom-in" type="button" aria-label="放大画布" title="放大画布">+</button>
+        <span class="zoom-divider" aria-hidden="true"></span>
+        <button id="zoom-fit" type="button" aria-label="适应画布内容" title="适应内容并居中">适应</button>
+        <span id="zoom-hint" class="zoom-hint">滚轮缩放 · 中键 / 空格拖动平移</span>
+      </div>
     </div>
     <aside id="inspector" aria-label="属性面板" aria-labelledby="details-title" aria-hidden="true" hidden>
       <header class="inspector-head">
