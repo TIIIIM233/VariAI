@@ -173,6 +173,216 @@ export function lodLevel(zoom) {
   return "normal";
 }
 
+const NEAR_PORT_FONT = 7.6;
+const NEAR_META_FONT = 7;
+const NEAR_VARIABLE_FONT = 7.2;
+const NEAR_INSET = 16;
+const NEAR_TEXT_MAX = 180;
+
+/** 估算小字标注宽度：CJK/全角按 1em，其余按 0.56em。只用于适配节点空隙。 */
+export function estimateTextWidth(text, fontSize = 10) {
+  const value = typeof text === "string" ? text : "";
+  const size = Number.isFinite(fontSize) && fontSize > 0 ? fontSize : 10;
+  let width = 0;
+  for (const char of value) {
+    const code = char.codePointAt(0) || 0;
+    width += code >= 0x2e80 ? size : size * 0.56;
+  }
+  return width;
+}
+
+/** 按可用宽度截断并加省略号；空串与极小预算返回空串，从不抛错或改动原文。 */
+export function fitNearText(text, maxWidth, fontSize = 10) {
+  const value = typeof text === "string" ? text : "";
+  if (value === "") return "";
+  const limit = Number.isFinite(maxWidth) && maxWidth > 0 ? maxWidth : 0;
+  const size = Number.isFinite(fontSize) && fontSize > 0 ? fontSize : 10;
+  if (limit <= 0) return "";
+  if (estimateTextWidth(value, size) <= limit) return value;
+  const ellipsis = "…";
+  const ellipsisWidth = size * 0.56;
+  if (limit < ellipsisWidth) return "";
+  let width = 0;
+  let out = "";
+  for (const char of value) {
+    const charWidth = estimateTextWidth(char, size);
+    if (width + charWidth + ellipsisWidth > limit + 1e-9) break;
+    out += char;
+    width += charWidth;
+  }
+  return out + ellipsis;
+}
+
+function fitPortsText(inputs, outputs, maxWidth, fontSize) {
+  const inList = Array.isArray(inputs) ? inputs.map((value) => String(value)) : [];
+  const outList = Array.isArray(outputs) ? outputs.map((value) => String(value)) : [];
+  if (inList.length === 0 && outList.length === 0) return "";
+  const left = "入 " + (inList.length ? inList.join(", ") : "—");
+  const right = "出 " + (outList.length ? outList.join(", ") : "—");
+  const separator = " · ";
+  if (inList.length === 0) return fitNearText(right, maxWidth, fontSize);
+  if (outList.length === 0) return fitNearText(left, maxWidth, fontSize);
+  const full = left + separator + right;
+  if (estimateTextWidth(full, fontSize) <= maxWidth) return full;
+  const separatorWidth = estimateTextWidth(separator, fontSize);
+  const budget = Math.max(0, maxWidth - separatorWidth);
+  const leftWidth = estimateTextWidth(left, fontSize) || 1;
+  const rightWidth = estimateTextWidth(right, fontSize) || 1;
+  const leftBudget = budget * leftWidth / (leftWidth + rightWidth);
+  const rightBudget = budget - leftBudget;
+  return fitNearText(left, leftBudget, fontSize) + separator + fitNearText(right, rightBudget, fontSize);
+}
+
+function scopeChainOf(doc, path) {
+  const chain = [];
+  let scope = isPlainObject(doc) ? doc : null;
+  if (!scope) return chain;
+  chain.push(scope);
+  for (const segment of Array.isArray(path) ? path : []) {
+    if (!isPlainObject(scope.modules) || !Object.hasOwn(scope.modules, segment)) break;
+    const next = scope.modules[segment];
+    if (!isPlainObject(next)) break;
+    scope = next;
+    chain.push(scope);
+  }
+  return chain;
+}
+
+function visibleVariableBody(chain, name) {
+  let body = null;
+  for (const scope of chain) {
+    if (isPlainObject(scope.variables) && Object.hasOwn(scope.variables, name)) {
+      const candidate = scope.variables[name];
+      body = isPlainObject(candidate) ? candidate : null;
+    }
+  }
+  return body;
+}
+
+function bindingFor(bindings, path, name) {
+  for (const binding of Array.isArray(bindings) ? bindings : []) {
+    if (isPlainObject(binding) && binding.name === name && samePath(binding.path, path)) return binding;
+  }
+  return null;
+}
+
+function nearFieldValue(value) {
+  if (typeof value === "string") return value.length > 24 ? value.slice(0, 23) + "…" : value;
+  if (typeof value === "number" || typeof value === "boolean" || value === null) return String(value);
+  if (typeof value === "undefined" || typeof value === "function" || typeof value === "symbol") return "";
+  try {
+    const json = JSON.stringify(value);
+    if (typeof json !== "string") return "";
+    return json.length > 24 ? json.slice(0, 23) + "…" : json;
+  } catch {
+    return "";
+  }
+}
+
+function moduleMetaText(node) {
+  if (!isPlainObject(node)) return "";
+  const parts = [];
+  for (const [key, value] of Object.entries(node)) {
+    if (key === "op" || key === "inputs" || key === "outputs" || key === "variables" || key === "modules") continue;
+    const text = nearFieldValue(value);
+    if (text !== "") parts.push(key + "=" + text);
+  }
+  return parts.join(" · ");
+}
+
+function nearShapeText(shape) {
+  return Array.isArray(shape) ? shape.map((dim) => String(dim)).join("×") : "";
+}
+
+/**
+ * 高倍率（near）档的只读属性标注：端口名放在节点框内顶部空隙，字段/绑定摘要放在
+ * 底部空隙，变量 dtype 与固定/推导形状放在 chip 下方；不覆盖名称、算子或端口圆形。
+ * 返回的 x/y 为世界坐标，text 已按各自 maxWidth 适配；只读输入，不改文档或布局。
+ */
+export function buildNearDetails(input) {
+  const source = isPlainObject(input) ? input : {};
+  const layout = isPlainObject(source.layout) ? source.layout : null;
+  if (!layout) return [];
+  const doc = isPlainObject(source.doc) ? source.doc : null;
+  const path = Array.isArray(source.path) ? source.path : [];
+  const shapeTable = isPlainObject(source.shapes) ? source.shapes : {};
+  const bindings = Array.isArray(source.bindings) ? source.bindings : [];
+  const chain = scopeChainOf(doc, path);
+  const scope = chain.length ? chain[chain.length - 1] : null;
+  const scopeModules = scope && isPlainObject(scope.modules) ? scope.modules : {};
+  const details = [];
+  for (const entry of Array.isArray(layout.modules) ? layout.modules : []) {
+    if (!finiteBox(entry) || typeof entry.name !== "string") continue;
+    const kind = entry.kind === "subgraph" ? "subgraph" : "module";
+    const node = Object.hasOwn(scopeModules, entry.name) ? scopeModules[entry.name] : null;
+    let inputs = [];
+    let outputs = [];
+    if (kind === "subgraph") {
+      inputs = Array.isArray(entry.inputs) ? [...entry.inputs] : [];
+      outputs = Array.isArray(entry.outputs) ? [...entry.outputs] : [];
+      if (Array.isArray(entry.inputLabels) && entry.inputLabels.length) {
+        inputs = inputs.map((value, index) => entry.inputLabels[index] || value);
+      }
+      if (Array.isArray(entry.outputLabels) && entry.outputLabels.length) {
+        outputs = outputs.map((value, index) => entry.outputLabels[index] || value);
+      }
+    } else if (isPlainObject(node)) {
+      inputs = Array.isArray(node.inputs) ? node.inputs : [];
+      outputs = Array.isArray(node.outputs) ? node.outputs : [];
+    }
+    const maxWidth = Math.max(0, entry.w - NEAR_INSET * 2);
+    const portText = fitPortsText(inputs, outputs, maxWidth, NEAR_PORT_FONT);
+    if (portText !== "") {
+      details.push({
+        key: navItemKey(path, kind, entry.name) + ":ports",
+        kind, name: entry.name, slot: "top",
+        x: entry.x + entry.w / 2, y: entry.y + 10.5, maxWidth, text: portText,
+      });
+    }
+    let meta = "";
+    if (kind === "subgraph") {
+      const binding = bindingFor(bindings, path, entry.name);
+      if (binding) {
+        const moduleName = typeof binding.moduleName === "string" && binding.moduleName ? binding.moduleName : "组合模块";
+        meta = "绑定 " + moduleName + (Number.isInteger(binding.version) ? " · v" + binding.version : "");
+      }
+    } else {
+      meta = moduleMetaText(node);
+    }
+    meta = fitNearText(meta, maxWidth, NEAR_META_FONT);
+    if (meta !== "") {
+      details.push({
+        key: navItemKey(path, kind, entry.name) + ":meta",
+        kind, name: entry.name, slot: "bottom",
+        x: entry.x + entry.w / 2, y: entry.y + entry.h - 4.4, maxWidth, text: meta,
+      });
+    }
+  }
+  for (const entry of Array.isArray(layout.variables) ? layout.variables : []) {
+    if (!finiteBox(entry) || typeof entry.name !== "string") continue;
+    const body = visibleVariableBody(chain, entry.name);
+    const dtype = body && typeof body.dtype === "string" ? body.dtype : "";
+    const serverShape = Array.isArray(shapeTable[entry.name]) && shapeTable[entry.name].length ? shapeTable[entry.name] : null;
+    const pinnedShape = body && Array.isArray(body.shape) && body.shape.length ? body.shape : null;
+    const layoutShape = Array.isArray(entry.shape) && entry.shape.length ? entry.shape : null;
+    let shapeText = "形状未定";
+    if (serverShape) shapeText = "推导 " + nearShapeText(serverShape);
+    else if (pinnedShape) shapeText = "固定 " + nearShapeText(pinnedShape);
+    else if (layoutShape) shapeText = "形状 " + nearShapeText(layoutShape);
+    const raw = dtype ? dtype + " · " + shapeText : shapeText;
+    const maxWidth = Math.min(NEAR_TEXT_MAX, Math.max(104, entry.w + 20));
+    const text = fitNearText(raw, maxWidth, NEAR_VARIABLE_FONT);
+    if (text !== "") {
+      details.push({
+        key: navItemKey(path, "variable", entry.name) + ":shape",
+        kind: "variable", name: entry.name, slot: "variable",
+        x: entry.x + entry.w / 2, y: entry.y + entry.h + 11.5, maxWidth, text,
+      });
+    }
+  }
+  return details;
+}
+
 function finiteBox(box) {
   return isPlainObject(box) && [box.x, box.y, box.w, box.h].every(Number.isFinite);
 }
@@ -374,6 +584,8 @@ export function createGraphNav(api) {
   let searchOpen = false;
   let lastFocused = null;
   let mapView = null;
+  let viewGroupEl = null;
+  let viewRectEl = null;
   let dragState = null;
   let searchIndex = [];
   let results = [];
@@ -392,6 +604,10 @@ export function createGraphNav(api) {
   const inputEl = searchPanel.querySelector(".gnav-search-input");
   const emptyEl = searchPanel.querySelector(".gnav-search-empty");
   const countEl = searchPanel.querySelector(".gnav-search-count");
+
+  // 捕获阶段监听外部 pointerdown：即使画布里的手势阻止冒泡，点击外侧也能关闭搜索；
+  // 搜索浮层与两个开关按钮自身不关闭，浮层内部的 pointerdown 仍由 stopCanvasBubble 处理。
+  document.addEventListener("pointerdown", onDocumentPointerDown, true);
 
   function resolveArea() {
     if (canvas && canvas.parentElement) return canvas.parentElement;
@@ -560,7 +776,8 @@ export function createGraphNav(api) {
     } catch { /* 原焦点已移除时无需恢复 */ }
   }
 
-  function closeSearch() {
+  function closeSearch(options) {
+    const restore = !options || options.restore !== false;
     const wasOpen = searchOpen;
     searchOpen = false;
     if (searchPanel) {
@@ -568,8 +785,9 @@ export function createGraphNav(api) {
       searchPanel.setAttribute("hidden", "");
     }
     if (inputEl) inputEl.setAttribute("aria-expanded", "false");
+    if (!restore) lastFocused = null;
     syncAria();
-    if (wasOpen) restoreFocus();
+    if (wasOpen && restore) restoreFocus();
   }
 
   function onQueryInput() {
@@ -600,7 +818,8 @@ export function createGraphNav(api) {
         id: "gnav-result-" + index,
         "aria-selected": index === activeIndex ? "true" : "false",
       }, [name, kind, pathText]);
-      item.addEventListener("click", () => locateEntry(entry));
+      // 点击只由 resultsList 的事件委托 onResultsClick 处理；不再给 item 绑 click，
+      // 否则一次冒泡会让 item 与 list 两个监听器各调一次 act("locate")。
       item.addEventListener("pointerenter", () => {
         activeIndex = index;
         renderActive();
@@ -672,6 +891,17 @@ export function createGraphNav(api) {
     }
   }
 
+  function onDocumentPointerDown(event) {
+    if (!searchOpen) return;
+    const target = event.target;
+    if (target && typeof target.closest === "function") {
+      if (target.closest("#graph-search-panel")) return;
+      if (target.closest("#graph-search, #minimap-toggle")) return;
+    }
+    // 不 preventDefault/stopPropagation，也不恢复焦点：让外侧的框选/平移/按钮点击照常继续。
+    closeSearch({ restore: false });
+  }
+
   function locateEntry(entry) {
     if (!entry || !entry.item) return;
     if (typeof act === "function") {
@@ -738,6 +968,8 @@ export function createGraphNav(api) {
     const selection = Array.isArray(c.selection) ? c.selection : [];
     const bounds = contentBounds(layout);
     clearChildren(mapSvg);
+    viewGroupEl = null;
+    viewRectEl = null;
     if (!bounds) {
       mapView = null;
       if (mapEmpty) mapEmpty.hidden = false;
@@ -752,6 +984,10 @@ export function createGraphNav(api) {
     mapSvg.appendChild(edgeGroup);
     mapSvg.appendChild(nodeGroup);
     mapSvg.appendChild(viewGroup);
+    viewGroupEl = viewGroup;
+    viewRectEl = svgEl("rect", { class: "gnav-map-view" });
+    viewGroup.appendChild(viewRectEl);
+    drawViewport();
 
     const modules = Array.isArray(layout.modules) ? layout.modules : [];
     const variables = Array.isArray(layout.variables) ? layout.variables : [];
@@ -806,17 +1042,26 @@ export function createGraphNav(api) {
       }));
     }
 
+  }
+
+  function drawViewport() {
+    if (!viewRectEl || !mapView) return;
     const visible = visibleWorldRect();
-    if (visible) {
-      const indicator = worldRectToMap(view, visible);
-      if (indicator) {
-        viewGroup.appendChild(svgEl("rect", {
-          class: "gnav-map-view",
-          x: round100(indicator.x), y: round100(indicator.y),
-          width: round100(indicator.width), height: round100(indicator.height),
-        }));
-      }
+    const indicator = visible ? worldRectToMap(mapView, visible) : null;
+    if (!indicator) {
+      viewRectEl.style.display = "none";
+      return;
     }
+    viewRectEl.style.display = "";
+    viewRectEl.setAttribute("x", round100(indicator.x));
+    viewRectEl.setAttribute("y", round100(indicator.y));
+    viewRectEl.setAttribute("width", round100(indicator.width));
+    viewRectEl.setAttribute("height", round100(indicator.height));
+  }
+
+  function updateViewport() {
+    if (!mapOpen || !mapView) return;
+    drawViewport();
   }
 
   function eventMapWorld(event) {
@@ -860,15 +1105,72 @@ export function createGraphNav(api) {
     endDrag();
   }
 
+  function renderNear() {
+    if (!svg || typeof svg.querySelectorAll !== "function") return;
+    for (const stale of svg.querySelectorAll(".gnav-near-layer")) {
+      if (stale.parentNode) stale.parentNode.removeChild(stale);
+    }
+    const c = safeContext();
+    const details = buildNearDetails({
+      doc: c.doc,
+      path: currentPathOf(c),
+      layout: c.layout,
+      shapes: c.shapes,
+      bindings: c.bindings,
+    });
+    if (!details.length) return;
+    const nodeGroups = new Map();
+    const variableGroups = new Map();
+    for (const group of svg.querySelectorAll(".node")) {
+      const name = typeof group.getAttribute === "function" ? group.getAttribute("data-name") : null;
+      if (name !== null) nodeGroups.set(name, group);
+    }
+    for (const group of svg.querySelectorAll(".variable")) {
+      const name = typeof group.getAttribute === "function" ? group.getAttribute("data-name") : null;
+      if (name !== null) variableGroups.set(name, group);
+    }
+    let layer = null;
+    let layerGroup = null;
+    for (const detail of details) {
+      const group = detail.kind === "variable" ? variableGroups.get(detail.name) : nodeGroups.get(detail.name);
+      if (!group || typeof group.appendChild !== "function") continue;
+      if (group !== layerGroup) {
+        layer = svgEl("g", {
+          class: "gnav-near-layer",
+          "pointer-events": "none",
+          "aria-hidden": "true",
+        });
+        group.appendChild(layer);
+        layerGroup = group;
+      }
+      const suffix = detail.slot === "top" ? "ports" : detail.slot === "bottom" ? "meta" : "variable";
+      const text = svgEl("text", {
+        class: "gnav-near-detail gnav-near-" + suffix,
+        x: round100(detail.x),
+        y: round100(detail.y),
+        "text-anchor": "middle",
+        "pointer-events": "none",
+        "aria-hidden": "true",
+        "data-gnav-kind": detail.kind,
+        "data-gnav-slot": detail.slot,
+      });
+      text.textContent = detail.text;
+      layer.appendChild(text);
+    }
+  }
+
   function render() {
     syncLod();
     syncAria();
     if (mapOpen) renderMap();
+    renderNear();
   }
 
   function viewChanged() {
     syncLod();
-    if (mapOpen) renderMap();
+    // 缩放/平移/滚动只改变可视区指示框与 LOD 档位；小地图节点/边的内容变换不依赖主视图，
+    // 不再每次 clearChildren 全量重建，render()（画布重绘、选区或布局变化）才整绘。
+    if (mapOpen) updateViewport();
   }
 
   function search() {

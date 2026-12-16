@@ -217,7 +217,7 @@
 
 /* 分级缩放：低倍率只隐藏密集次要文字，保留节点名/变量名/边/端口/插孔与全部几何命中。
    visibility 保留排版与边界，事件落到同组盒/芯片，拖动、框选、连线、命中均不受影响；
-   放大到 normal/near 时这些维度与作用域标签原样恢复，不新增也不移除画布元素。 */
+   放大到 normal 时这些维度与作用域标签原样恢复；near 再叠加只读属性标注（见下）。 */
 #canvas-area[data-gnav-lod="far"] .variable-shape,
 #canvas-area[data-gnav-lod="far"] .node-eyebrow { visibility: hidden; }
 
@@ -225,6 +225,43 @@
 #canvas-area[data-gnav-lod="normal"] .node-eyebrow,
 #canvas-area[data-gnav-lod="near"] .variable-shape,
 #canvas-area[data-gnav-lod="near"] .node-eyebrow { visibility: visible; }
+
+/* near 档：在节点空隙呈现只读的端口/参数/形状细节；不改原标签，不接收指针事件。 */
+.gnav-near-layer { display: none; pointer-events: none; user-select: none; }
+
+#canvas-area[data-gnav-lod="near"] .gnav-near-layer,
+.graph[data-gnav-lod="near"] .gnav-near-layer { display: inline; }
+
+.gnav-near-detail {
+  pointer-events: none;
+  user-select: none;
+  paint-order: stroke;
+  stroke-linejoin: round;
+  font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Noto Sans SC", sans-serif;
+  font-weight: 600;
+  letter-spacing: 0.015em;
+}
+
+.gnav-near-ports,
+.gnav-near-meta {
+  fill: var(--muted);
+  stroke: var(--node-fill);
+  stroke-width: 2.2px;
+}
+
+.node.subgraph .gnav-near-ports,
+.node.subgraph .gnav-near-meta { stroke: var(--subgraph-fill); }
+
+.gnav-near-ports { font-size: 7.6px; }
+.gnav-near-meta { font-size: 7px; }
+
+/* chip 下方的 dtype/形状摘要用画布底色描边，轻微遮住穿过的线也不影响读图。 */
+.gnav-near-variable {
+  fill: var(--variable-shape);
+  stroke: var(--canvas-bg);
+  stroke-width: 2.4px;
+  font-size: 7.2px;
+}
 
 /* 窄屏与双面板：详情抽屉在 ≤900px 浮层覆盖右侧时，小地图与缩放条一致左移；≤680px 收窄。 */
 @media (max-width: 900px) {

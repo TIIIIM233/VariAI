@@ -21,6 +21,9 @@ import {
   worldRectToMap,
   selectionKeys,
   isNodeSelected,
+  estimateTextWidth,
+  buildNearDetails,
+  fitNearText,
 } from "../../src/vari_ai/app/static/graph-nav.mjs";
 
 const SEP = " › ";
@@ -293,4 +296,160 @@ test("test_query_does_not_mutate_frozen_index", () => {
   queryIndex(index, "add", { currentPath: ["pack"] });
   const after = index.map((entry) => entry.name).join(",");
   assert.equal(after, before);
+});
+
+// ---- 高倍率（near）细节：端口名、参数与变量形状 -----------------------------
+
+function nearDoc() {
+  return {
+    version: 2,
+    variables: {
+      x: { dtype: "float32", shape: [5, 7] },
+      plain: { dtype: "float32" },
+      pinned: { dtype: "int64", shape: ["batch", 4] },
+    },
+    modules: {
+      scale: { op: "add", inputs: ["x", "x"], outputs: ["y"], axis: 1, keepdims: true },
+      empty: { op: "noop", inputs: [], outputs: [], note: "hello" },
+      pack: {
+        variables: {
+          local: { dtype: "int32", shape: ["batch", 4] },
+          x: { dtype: "float32" },
+        },
+        modules: { calc: { op: "mul", inputs: ["local"], outputs: ["q"] } },
+      },
+    },
+  };
+}
+
+function nearLayout() {
+  return {
+    modules: [
+      { name: "scale", kind: "module", x: -200, y: -60, w: 160, h: 64 },
+      { name: "empty", kind: "module", x: 20, y: -60, w: 160, h: 64 },
+      {
+        name: "pack", kind: "subgraph", x: 240, y: -60, w: 172, h: 68,
+        inputs: ["x", "local"], outputs: ["q"],
+        inputLabels: ["批量", "局部"], outputLabels: ["输出 q"],
+      },
+    ],
+    variables: [
+      { name: "x", x: -120, y: 0, w: 80, h: 30, shape: null },
+      { name: "plain", x: -120, y: 70, w: 80, h: 30, shape: null },
+      { name: "pinned", x: -120, y: 140, w: 80, h: 30, shape: ["batch", 4] },
+    ],
+  };
+}
+
+function nearInput() {
+  return {
+    doc: nearDoc(),
+    path: [],
+    layout: nearLayout(),
+    shapes: { x: [5, 7], plain: [] },
+    bindings: [{ path: [], name: "pack", moduleName: "Pack", version: 2, instanceId: "inst-1" }],
+  };
+}
+
+test("test_near_details_port_fields_and_variables_are_derived_in_safe_gaps", () => {
+  const input = frozen(nearInput());
+  const snapshot = JSON.stringify(input);
+  const details = buildNearDetails(input);
+  assert.equal(JSON.stringify(input), snapshot, "near detail derivation must not mutate inputs");
+  const find = (name, slot) => details.find((detail) => detail.name === name && detail.slot === slot);
+
+  const scaleTop = find("scale", "top");
+  assert.ok(scaleTop);
+  assert.equal(scaleTop.text, "入 x, x · 出 y");
+  assert.equal(scaleTop.x, -120);
+  assert.equal(scaleTop.y, -49.5);
+  assert.ok(scaleTop.y <= -48, "port line stays above the original node name");
+  assert.ok(scaleTop.maxWidth <= 160 - 32, "port line stays inside the horizontal safe inset");
+  assert.ok(estimateTextWidth(scaleTop.text, 7.6) <= scaleTop.maxWidth);
+
+  const scaleMeta = find("scale", "bottom");
+  assert.ok(scaleMeta);
+  assert.equal(scaleMeta.text, "axis=1 · keepdims=true");
+  assert.ok(scaleMeta.y >= -60 + 64 - 6, "meta stays in the bottom band below the op chip");
+  assert.ok(scaleMeta.y < -60 + 64 - 4);
+  assert.ok(scaleMeta.maxWidth <= 160 - 32);
+
+  assert.equal(find("empty", "top"), undefined, "an unported module does not get an empty port stamp");
+  const emptyMeta = find("empty", "bottom");
+  assert.ok(emptyMeta);
+  assert.equal(emptyMeta.text, "note=hello");
+
+  const packTop = find("pack", "top");
+  assert.ok(packTop);
+  assert.equal(packTop.text, "入 批量, 局部 · 出 输出 q");
+  assert.ok(packTop.maxWidth <= 172 - 32);
+  const packMeta = find("pack", "bottom");
+  assert.ok(packMeta);
+  assert.equal(packMeta.text, "绑定 Pack · v2");
+
+  const xDetail = find("x", "variable");
+  assert.ok(xDetail);
+  assert.equal(xDetail.text, "float32 · 推导 5×7");
+  assert.equal(xDetail.x, -80);
+  assert.ok(xDetail.y >= 30 + 10, "variable detail sits below the chip, not on top of it");
+  assert.equal(find("plain", "variable").text, "float32 · 形状未定");
+  assert.equal(find("pinned", "variable").text, "int64 · 固定 batch×4");
+});
+
+test("test_near_details_in_nested_scope_read_server_shape_before_pinned_shape", () => {
+  const doc = frozen(nearDoc());
+  const layout = frozen({
+    modules: [],
+    variables: [
+      { name: "local", x: -100, y: 30, w: 80, h: 30, shape: ["batch", 4] },
+      { name: "x", x: -100, y: 100, w: 80, h: 30, shape: null },
+    ],
+  });
+  const details = buildNearDetails({ doc, path: ["pack"], layout, shapes: frozen({ local: [8] }), bindings: [] });
+  assert.equal(details.find((entry) => entry.name === "local").text, "int32 · 推导 8");
+  assert.equal(details.find((entry) => entry.name === "x").text, "float32 · 形状未定");
+  const pinnedOnly = buildNearDetails({ doc, path: ["pack"], layout, shapes: {}, bindings: [] });
+  assert.equal(pinnedOnly.find((entry) => entry.name === "local").text, "int32 · 固定 batch×4");
+});
+
+test("test_near_details_tolerate_malformed_input_and_truncate_long_ports", () => {
+  assert.deepEqual(buildNearDetails(null), []);
+  assert.deepEqual(buildNearDetails({ layout: null }), []);
+  assert.doesNotThrow(() => buildNearDetails({ doc: null, path: ["missing"], layout: { modules: [{}], variables: [{}] } }));
+  const doc = {
+    version: 2,
+    variables: {},
+    modules: {
+      m: {
+        op: "add",
+        inputs: ["very_long_input_name_one", "very_long_input_name_two"],
+        outputs: ["a_very_long_output_name"],
+        epsilon: 0.001,
+      },
+    },
+  };
+  const layout = { modules: [{ name: "m", x: 10, y: 20, w: 160, h: 64 }], variables: [] };
+  const details = buildNearDetails({ doc, path: [], layout, shapes: {}, bindings: [] });
+  const top = details.find((entry) => entry.slot === "top");
+  assert.ok(top);
+  assert.ok(top.text.startsWith("入 "), "input side stays visible");
+  assert.ok(top.text.includes("出 "), "output side stays present");
+  assert.ok(top.text.endsWith("…"));
+  assert.ok(estimateTextWidth(top.text, 7.6) <= top.maxWidth + 1e-9);
+  const meta = details.find((entry) => entry.slot === "bottom");
+  assert.equal(meta.text, "epsilon=0.001");
+});
+
+test("test_near_text_measurement_and_fit_keep_chinese_special_chars_literal", () => {
+  assert.equal(fitNearText("x+y[0](a)", 100, 10), "x+y[0](a)");
+  assert.equal(fitNearText("", 10, 10), "");
+  assert.equal(fitNearText("短名", 100, 10), "短名");
+  assert.ok(estimateTextWidth("中文名", 10) > estimateTextWidth("abc", 10));
+  assert.ok(estimateTextWidth("中文", 10) >= 10);
+  const source = "模块与算子[a+b](c)很长很长";
+  const fitted = fitNearText(source, 42, 10);
+  assert.ok(fitted.endsWith("…"));
+  assert.ok(fitted.length < source.length);
+  assert.ok(estimateTextWidth(fitted, 10) <= 42 + 1e-9);
+  assert.equal(fitNearText(source, 0, 10), "");
 });
