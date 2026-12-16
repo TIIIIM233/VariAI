@@ -171,6 +171,14 @@ import { createWireHints } from "./wire-hints.mjs";
 import { createFlowLens } from "./flow-lens.mjs";
 import { createGraphNav } from "./graph-nav.mjs";
 import { createCanvasMenu } from "./canvas-menu.mjs";
+import {
+  previewLayout,
+  setPreviewExpanded as computePreviewExpanded,
+} from "./subgraph-preview.mjs";
+import { appendSubgraphView } from "./subgraph-view.mjs";
+import { confirmRelease } from "./subgraph-actions.mjs";
+import { releaseBlockReason, planReleaseSubgraph } from "./subgraph-release.mjs";
+import { releasePlacement } from "./subgraph-placement.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -250,6 +258,14 @@ const state = {
   putChain: Promise.resolve(),
   // Drag-from-variable wiring state: {name, line} while a pointer is down.
   wireDrag: null,
+  // Expanded subgraph previews are page-only, keyed by the full path as
+  // JSON.stringify([...path, name]). Reloading clears them; previews never
+  // enter the model, manual positions, undo snapshots or the saved layout.
+  expandedSubgraphs: new Set(),
+  // True only while edit-only alignment math runs against the raw layout.
+  previewRawLayout: false,
+  // True while a confirmed release owns the single PUT and its adoption.
+  releasePending: false,
   ignorePortClick: false,
   // Blank-canvas marquee gesture.
   marqueeDrag: null,
@@ -387,6 +403,9 @@ const els = {
   varCount: document.getElementById("variable-count"),
   nodeCount: document.getElementById("node-count"),
   publishSubgraph: document.getElementById("publish-subgraph"),
+  toggleSubgraph: document.getElementById("toggle-subgraph"),
+  releaseSubgraph: document.getElementById("release-subgraph"),
+  releaseDialog: document.getElementById("release-dialog"),
   palette: document.getElementById("palette"),
   paletteToggle: document.getElementById("palette-toggle"),
   paletteSearch: document.getElementById("palette-search"),
@@ -797,6 +816,7 @@ async function load() {
   }
   renderOpPicker();
   state.positions = new Map();
+  state.expandedSubgraphs = new Set();
   state.edgeStyles = new Map();
   state.layoutSavedKey = "";
   state.layoutWarning = "";
@@ -1182,7 +1202,7 @@ function showOpStatus(text) {
 
 /** Open the modal: focus the editor and clear any previous errors. */
 function openOpDialog() {
-  if (anyDialogOpen()) {
+  if (anyDialogOpen() || state.releasePending) {
     return;
   }
   resetOpDialogTransient();
@@ -1407,6 +1427,9 @@ function flushPendingJump() {
 
 /** Move to the scope and selection one resolved error path names. */
 function applyErrorJump(target) {
+  if (state.releasePending) {
+    return false;
+  }
   if (!state.doc) {
     return false;
   }
@@ -1511,6 +1534,10 @@ function markServerChanged() {
  */
 async function saveModel() {
   if (!state.doc) {
+    return;
+  }
+  if (state.releasePending) {
+    renderErrors([issue("", "正在释放子图，请稍候…")]);
     return;
   }
   if (state.saving) {
@@ -1819,7 +1846,11 @@ function redrawGraph() {
   const base = state.doc
     ? layoutScope(state.doc, state.path, currentScopeShapes(), boundaryHints(state.bindings, state.path))
     : null;
-  const layout = base ? applyPositions(base, state.positions, state.path) : null;
+  const positioned = base ? applyPositions(base, state.positions, state.path) : null;
+  // Expanded cards change the drawn boxes only for this repaint. The preview
+  // layout (including local avoidance) is never written back to positions,
+  // drag start data, undo or the saved layout.
+  const layout = positioned ? previewLayout(positioned, previewOptions()) : null;
   lastScopeLayout = layout ? { path: [...state.path], layout } : null;
   const signature = currentGraphSignature(layout);
   if (signature !== graphCache.signature) {
@@ -2074,6 +2105,9 @@ function busyMessage() {
   if (state.putKind === "insert") {
     return "正在插入组合模块…";
   }
+  if (state.putKind === "release") {
+    return "正在释放子图…";
+  }
   if (state.putKind === "field" || state.editBase !== null) {
     return "正在保存模块参数…";
   }
@@ -2117,6 +2151,7 @@ function renderBusy() {
   renderUndo();
   renderSolveToggle();
   renderArrangeButton();
+  renderSubgraphActions();
   if (!busy && state.pendingJump !== null) {
     // No jump from inside a paint: let this render finish, then replay it.
     window.setTimeout(flushPendingJump, 0);
@@ -2220,6 +2255,11 @@ function isLocalVariable(name) {
 
 /** Enter the subgraph node named by a box in the current scope. */
 function enterSubgraph(name) {
+  // Scope navigation is locked while a confirmed release is in flight; the
+  // accepted reply must still land on the scope that planned it.
+  if (state.releasePending) {
+    return;
+  }
   dismissSubgraphPortHint();
   if (canvasMenu) canvasMenu.close();
   if (graphNav) graphNav.close();
@@ -2242,6 +2282,9 @@ function enterSubgraph(name) {
 
 /** Leave the current scope for its parent; the root scope stays put. */
 function exitScope() {
+  if (state.releasePending) {
+    return;
+  }
   dismissSubgraphPortHint();
   if (canvasMenu) canvasMenu.close();
   if (graphNav) graphNav.close();
@@ -2260,6 +2303,9 @@ function exitScope() {
 
 /** Jump to a breadcrumb depth (0 is the root scope). */
 function goToDepth(depth) {
+  if (state.releasePending) {
+    return;
+  }
   dismissSubgraphPortHint();
   if (canvasMenu) canvasMenu.close();
   if (graphNav) graphNav.close();
@@ -2360,7 +2406,7 @@ function onGlobalKeydown(event) {
   }
   // The native modals own Escape, Delete and Ctrl+S while one is open.
   if (opDialogOpen() || publishDialogOpen() || insertDialogOpen() || upgradeDialogOpen()
-      || operatorDialogOpen() || subgraphCopyDialogOpen()) {
+      || operatorDialogOpen() || subgraphCopyDialogOpen() || releaseDialogOpen()) {
     return;
   }
   if (event.key === "Escape" && dismissCanvasOverlays(event)) {
@@ -2468,6 +2514,12 @@ function onGlobalKeydown(event) {
     return;
   }
   if (event.key === "Escape") {
+    if (state.releasePending) {
+      // Escape must not leave the scope or close the panel while the accepted
+      // release reply is still on its way back to this same scope.
+      event.preventDefault();
+      return;
+    }
     if (state.marqueeDrag) {
       event.preventDefault();
       cancelMarqueeDrag();
@@ -2724,6 +2776,9 @@ function reconcileSelection() {
 }
 
 function selectVariable(name, event) {
+  if (state.releasePending) {
+    return;
+  }
   if (!state.doc) {
     return;
   }
@@ -2739,6 +2794,9 @@ function selectVariable(name, event) {
 
 /** Click a module box: select it and show its catalog fields. */
 function selectModule(name, event) {
+  if (state.releasePending) {
+    return;
+  }
   if (!state.doc) {
     return;
   }
@@ -2764,6 +2822,9 @@ function selectModule(name, event) {
 
 /** Click a subgraph box: select it so Delete / #remove-node can remove it. */
 function selectSubgraph(name, event) {
+  if (state.releasePending) {
+    return;
+  }
   if (!state.doc) {
     return;
   }
@@ -2865,8 +2926,31 @@ function samePath(left, right) {
     && left.every((segment, index) => segment === right[index]);
 }
 
-/** The automatic layout with this page's manual positions applied. */
-function effectiveLayout() {
+/** Per-scope shape tables for nested preview scopes, with the legacy root fallback. */
+function previewScopeTables() {
+  const tables = state.scopeShapes && typeof state.scopeShapes === "object"
+    ? { ...state.scopeShapes }
+    : {};
+  if (state.path.length === 0 && !Object.hasOwn(tables, "")) {
+    tables[""] = state.shapes || {};
+  }
+  return tables;
+}
+
+/** Read-only options for the pure preview layout. */
+function previewOptions() {
+  return {
+    doc: state.doc,
+    path: state.path,
+    positions: state.positions,
+    bindings: state.bindings,
+    scopeShapes: previewScopeTables(),
+    expanded: state.expandedSubgraphs instanceof Set ? state.expandedSubgraphs : new Set(),
+  };
+}
+
+/** Manual layout before ephemeral previews: what drag, align and save persist. */
+function positionedLayout() {
   if (!state.doc) {
     return null;
   }
@@ -2877,6 +2961,136 @@ function effectiveLayout() {
     boundaryHints(state.bindings, state.path),
   );
   return applyPositions(base, state.positions, state.path);
+}
+
+/** The automatic layout with this page's manual positions and previews applied. */
+function effectiveLayout() {
+  if (!state.doc) {
+    return null;
+  }
+  const base = layoutScope(
+    state.doc,
+    state.path,
+    currentScopeShapes(),
+    boundaryHints(state.bindings, state.path),
+  );
+  const positioned = applyPositions(base, state.positions, state.path);
+  return previewLayout(positioned, previewOptions());
+}
+
+/**
+ * Scroll just enough to bring one subgraph group into view after an expansion
+ * or collapse. The existing world-to-screen position and pan/zoom are kept:
+ * only the canvas scroll changes, and an oversized card shows its top.
+ */
+function revealGraphGroupIfClipped(group) {
+  if (!group || typeof group.getBoundingClientRect !== "function") {
+    return false;
+  }
+  if (state.pointerDrag || state.marqueeDrag || state.paletteDrag || state.wireDrag) {
+    return false;
+  }
+  const canvasBox = els.canvas.getBoundingClientRect();
+  if (!(canvasBox.width > 0) || !(canvasBox.height > 0)) {
+    return false;
+  }
+  const box = group.getBoundingClientRect();
+  if (box.width === 0 && box.height === 0) {
+    return false;
+  }
+  const margin = 12;
+  const visibleWidth = canvasBox.width - margin * 2;
+  const visibleHeight = canvasBox.height - margin * 2;
+  let dx = 0;
+  let dy = 0;
+  if (box.width <= visibleWidth) {
+    if (box.right > canvasBox.right - margin) {
+      dx = box.right - (canvasBox.right - margin);
+    } else if (box.left < canvasBox.left + margin) {
+      dx = -(canvasBox.left + margin - box.left);
+    }
+  } else if (box.left < canvasBox.left + margin || box.left > canvasBox.right - margin) {
+    dx = box.left - (canvasBox.left + margin);
+  }
+  if (box.height <= visibleHeight) {
+    if (box.bottom > canvasBox.bottom - margin) {
+      dy = box.bottom - (canvasBox.bottom - margin);
+    } else if (box.top < canvasBox.top + margin) {
+      dy = -(canvasBox.top + margin - box.top);
+    }
+  } else if (box.top < canvasBox.top + margin || box.top > canvasBox.bottom - margin) {
+    dy = box.top - (canvasBox.top + margin);
+  }
+  if (dx === 0 && dy === 0) {
+    return false;
+  }
+  els.canvas.scrollLeft += dx;
+  els.canvas.scrollTop += dy;
+  return true;
+}
+
+/**
+ * Toggle one preview path in page-only state. This is a view action: it only
+ * repaints the graph, refreshes the details action label and reveals the card;
+ * it never renders the whole shell, asks the server, touches positions or
+ * records history. `mode` is "toggle", "all" (recursive) or "close".
+ */
+function setPreviewExpanded(fullPath, mode) {
+  if (!state.doc) {
+    return false;
+  }
+  const current = state.expandedSubgraphs instanceof Set ? state.expandedSubgraphs : new Set();
+  const next = computePreviewExpanded(current, state.doc, fullPath, mode);
+  if (next.size === current.size && [...next].every((key) => current.has(key))) {
+    return false;
+  }
+  state.expandedSubgraphs = next;
+  redrawGraph();
+  const target = Array.isArray(fullPath) ? fullPath : [];
+  const name = target.length ? target[target.length - 1] : "";
+  const scopePath = target.slice(0, -1);
+  if (name && samePath(scopePath, state.path)) {
+    const group = [...svg.querySelectorAll(".node.subgraph")].find((el) => el.dataset.name === name);
+    if (group) {
+      revealGraphGroupIfClipped(group);
+    }
+  }
+  renderSubgraphActions();
+  return true;
+}
+
+/** Validate a preview-only target and change the expanded set for this view. */
+function requestSubgraphPreview(name, mode) {
+  if (!state.doc || typeof name !== "string" || !name) {
+    return false;
+  }
+  if (anyDialogOpen() || canvasGestureActive() || paletteBodyPress || state.releasePending) {
+    return false;
+  }
+  if (documentBusy()) {
+    notify(busyMessage());
+    return false;
+  }
+  const scope = currentScope();
+  if (!scope || !Object.hasOwn(scope.modules || {}, name) || !isSubgraph(scope.modules[name])) {
+    return false;
+  }
+  return setPreviewExpanded([...state.path, name], mode);
+}
+
+/** The Chinese reason this subgraph cannot be released, or "". */
+function releaseReasonFor(name) {
+  if (!state.doc || typeof name !== "string" || !name) {
+    return "";
+  }
+  try {
+    return releaseBlockReason(state.doc, state.path, name, {
+      bindings: state.bindings,
+      drafts: state.drafts,
+    });
+  } catch (error) {
+    return messageOf(error);
+  }
 }
 
 /** The start-layout entry for one selection item, or null. */
@@ -2900,7 +3114,9 @@ function layoutEntryFor(layout, item) {
  */
 function pinCurrentScopePositions() {
   const pinned = new Map(state.positions);
-  const layout = effectiveLayout();
+  // Only the manual/automatic coordinates are pinned; ephemeral preview
+  // avoidance must never become a stored position.
+  const layout = positionedLayout();
   if (!layout) {
     return pinned;
   }
@@ -3004,6 +3220,7 @@ function renderInspector() {
   }
   els.publishSubgraph.hidden = !(mode === "subgraph" && subgraph !== null);
   renderGroupControls();
+  renderSubgraphActions();
   renderVariableControls();
   renderModuleControls();
   renderVersionPanel();
@@ -3513,6 +3730,18 @@ function moduleNode(module, node) {
       });
       group.append(hint);
     }
+    // Read-only preview affordances are mounted for every subgraph (whether or
+    // not the current layout carries a preview) before the boundary ports.
+    // The toggle stops its own pointer/double-click events; this handler only
+    // changes the expanded view for this node.
+    appendSubgraphView(group, module, {
+      onToggle: (event) => {
+        if (event && typeof event.stopPropagation === "function") {
+          event.stopPropagation();
+        }
+        requestSubgraphPreview(module.name, "toggle");
+      },
+    });
     for (const hotspot of subgraphPorts(module)) {
       group.append(hotspot);
     }
@@ -4066,7 +4295,7 @@ function renderZoomControls() {
 
 /** Zoom by factor about a client point, keeping the world anchor under it. */
 function zoomAtClient(clientX, clientY, factor) {
-  if (canvasGestureActive() || !state.frame) {
+  if (canvasGestureActive() || state.releasePending || !state.frame) {
     return;
   }
   const anchor = canvasPointFromClient(clientX, clientY);
@@ -4091,7 +4320,7 @@ function onCanvasWheel(event) {
     return;
   }
   event.preventDefault();
-  if (canvasGestureActive()) {
+  if (canvasGestureActive() || state.releasePending) {
     return;
   }
   const factor = Math.exp(-event.deltaY * 0.0015);
@@ -4100,7 +4329,7 @@ function onCanvasWheel(event) {
 
 /** Reset zoom/pan to 100% and scroll back to the top-left. */
 function resetZoom() {
-  if (canvasGestureActive()) {
+  if (canvasGestureActive() || state.releasePending) {
     return;
   }
   state.view = resetView();
@@ -4130,7 +4359,7 @@ function dismissOverlayDrawersForFit() {
 
 /** Fit the drawn content into the visible canvas with padding, centered and capped. */
 function fitZoom() {
-  if (canvasGestureActive() || !state.frame) {
+  if (canvasGestureActive() || state.releasePending || !state.frame) {
     return;
   }
   dismissOverlayDrawersForFit();
@@ -4164,11 +4393,12 @@ function placeItemAt(item, point, anchor = "center") {
   const next = new Map(state.positions);
   // Pin the items already drawn before the caller's document growth, so the
   // new placement never makes an existing node or variable jump.
-  if (lastScopeLayout && samePath(lastScopeLayout.path, state.path)) {
-    for (const module of lastScopeLayout.layout.modules || []) {
+  const pinLayout = positionedLayout();
+  if (pinLayout) {
+    for (const module of pinLayout.modules || []) {
       next.set(positionKey(state.path, module.kind, module.name), { x: module.x, y: module.y });
     }
-    for (const variable of lastScopeLayout.layout.variables || []) {
+    for (const variable of pinLayout.variables || []) {
       next.set(positionKey(state.path, "variable", variable.name), { x: variable.x, y: variable.y });
     }
   }
@@ -4283,6 +4513,9 @@ function cancelWireDrag() {
 
 /** Capture-phase canvas press: middle button or Space+left starts a pan. */
 function startPan(event) {
+  if (state.releasePending) {
+    return;
+  }
   // A fresh press with no active pan disarms a stale Esc-release gate left by
   // an aborted-then-held pan, so the click of this new press is never swallowed.
   // The Esc release itself is pointerup+click, not a new press, so the gate
@@ -4473,7 +4706,66 @@ function renderGroupControls() {
 }
 
 /**
- * Group the marquee selection into a new subgraph. Validation and boundary
+ * Details actions for the selected subgraph, beside #publish-subgraph. The
+ * selected-subgraph form is hidden, so these stay direct children of the
+ * scope group. Cached HTML without the new buttons is a safe no-op.
+ */
+function renderSubgraphActions() {
+  const selected = selectedSubgraph();
+  const name = selected ? selected.name : "";
+  const visible = Boolean(name);
+  const viewBlocked = documentBusy() || canvasGestureActive() || paletteBodyPress
+    || anyDialogOpen() || state.releasePending;
+  const viewReason = documentBusy() ? busyMessage() : "当前有手势或弹窗进行中，请稍候";
+  const key = name ? JSON.stringify([...state.path, name]) : "";
+  const expanded = visible && state.expandedSubgraphs instanceof Set && state.expandedSubgraphs.has(key);
+  if (els.toggleSubgraph) {
+    els.toggleSubgraph.hidden = !visible;
+    els.toggleSubgraph.disabled = !visible || viewBlocked;
+    els.toggleSubgraph.textContent = expanded ? "收起子图" : "展开子图";
+    els.toggleSubgraph.title = !visible
+      ? "先选中一个子图"
+      : viewBlocked
+        ? viewReason
+        : expanded
+          ? "原地收起此子图的只读预览（不改模型、布局或历史）"
+          : "原地展开此子图的只读预览（不改模型、布局或历史）";
+    els.toggleSubgraph.setAttribute("aria-expanded", expanded ? "true" : "false");
+  }
+  if (els.releaseSubgraph) {
+    els.releaseSubgraph.hidden = !visible;
+    const reason = visible ? releaseReasonFor(name) : "";
+    els.releaseSubgraph.disabled = !visible || viewBlocked || Boolean(reason);
+    els.releaseSubgraph.textContent = "释放到上一级";
+    els.releaseSubgraph.title = !visible
+      ? "先选中一个子图"
+      : viewBlocked
+        ? viewReason
+        : reason
+          ? reason
+          : "只解除这一层：移出内部模块与私有变量，保留嵌套子图";
+  }
+}
+
+function onToggleSubgraphButton() {
+  const selected = selectedSubgraph();
+  if (!selected) {
+    return false;
+  }
+  return requestSubgraphPreview(selected.name, "toggle");
+}
+
+function onReleaseSubgraphButton() {
+  const selected = selectedSubgraph();
+  if (!selected) {
+    return false;
+  }
+  releaseSubgraph(selected.name);
+  return true;
+}
+
+/**
+* Group the marquee selection into a new subgraph. Validation and boundary
  * inference run locally first; only an accepted candidate is sent as one
  * whole-document PUT. The candidate is never adopted before the server
  * accepts it, so a rejected or failed PUT leaves the document, selection,
@@ -4504,7 +4796,7 @@ async function groupSelection() {
   const manualGroup = names.some((moduleName) => (
     state.positions.has(positionKey(path, "module", moduleName))
   ));
-  const groupLayout = manualGroup ? effectiveLayout() : null;
+  const groupLayout = manualGroup ? positionedLayout() : null;
   let next;
   try {
     next = groupModulesIntoSubgraph(state.doc, path, names, name, drafts);
@@ -4564,6 +4856,128 @@ async function groupSelection() {
   }
 }
 
+/**
+ * Release one ordinary subgraph level into its parent scope. Planning and
+ * placement are pure; the confirmation is shown first, then both are rebuilt
+ * from the still-current page state and one whole-document PUT commits the
+ * result. Cancellation, stale state, rejection or failure changes neither the
+ * graph, selection, previews, layout nor history.
+ */
+async function releaseSubgraph(name) {
+  const target = typeof name === "string" ? name : "";
+  if (!state.doc || !target) {
+    return false;
+  }
+  if (anyDialogOpen() || canvasGestureActive() || paletteBodyPress) {
+    return false;
+  }
+  if (documentBusy()) {
+    renderErrors([issue("", busyMessage())]);
+    return false;
+  }
+  const path = [...state.path];
+  const undoBefore = undoSnapshot();
+  const undoEpoch = state.history.epoch;
+  const version = state.docVersion;
+  const blockedReason = releaseReasonFor(target);
+  if (blockedReason) {
+    renderErrors([issue("", blockedReason)]);
+    return false;
+  }
+  let plan = null;
+  try {
+    plan = planReleaseSubgraph(state.doc, path, target, { bindings: state.bindings, drafts: state.drafts });
+  } catch (error) {
+    renderErrors([issue("", "无法释放子图: " + messageOf(error))]);
+    return false;
+  }
+  let confirmed = false;
+  try {
+    confirmed = await confirmRelease({ name: target, plan });
+  } catch {
+    confirmed = false;
+  }
+  if (!confirmed) return false;
+  // A save or concurrent mutation may have started while the dialog was open.
+  if (documentBusy()) {
+    renderErrors([issue("", busyMessage())]);
+    return false;
+  }
+  // The dialog is modal but the document can still be replaced by a load or a
+  // concurrent boundary. Reject stale state before building anything again.
+  if (!state.doc || !samePath(state.path, path)
+      || state.docVersion !== version || state.history.epoch !== undoEpoch) {
+    renderErrors([issue("", "子图状态已变化，请重新选择后再释放")]);
+    return false;
+  }
+  if (anyDialogOpen() || canvasGestureActive() || paletteBodyPress) {
+    return false;
+  }
+  const nextReason = releaseReasonFor(target);
+  if (nextReason) {
+    renderErrors([issue("", nextReason)]);
+    return false;
+  }
+  let placement = null;
+  try {
+    plan = planReleaseSubgraph(state.doc, path, target, { bindings: state.bindings, drafts: state.drafts });
+    placement = releasePlacement(plan, {
+      doc: state.doc,
+      path,
+      name: target,
+      positions: state.positions,
+      edgeStyles: state.edgeStyles,
+      bindings: state.bindings,
+      scopeShapes: previewScopeTables(),
+    });
+  } catch (error) {
+    renderErrors([issue("", "无法释放子图: " + messageOf(error))]);
+    return false;
+  }
+  // Lock scope navigation for the whole PUT flight: a double-click, breadcrumb,
+  // Esc or canvas navigation must not change state.path, docVersion or epoch
+  // and make this function drop a server-accepted reply. Clearing happens in
+  // finally after adoption (or after a failure left everything untouched).
+  state.releasePending = true;
+  try {
+    // Explicit drafts keep the copy contract intact and strip only local draft
+    // nodes before the one release PUT. The reply is merged over the local doc.
+    const payload = await putModel(() => withoutDrafts(plan.doc, state.drafts), "release");
+    if (!accepted(payload)) {
+      renderErrors(payloadErrors(payload, "无法释放子图"));
+      return false;
+    }
+    if (!samePath(state.path, path) || state.docVersion !== version
+        || state.history.epoch !== undoEpoch) {
+      renderErrors([issue("", "释放期间状态已变化，本次释放未应用，请刷新后重试")]);
+      return false;
+    }
+    adoptShapes(payload);
+    // The reply is the server document; unrelated local drafts stay merged in
+    // exactly as before. No draft under the released subtree can reach here.
+    state.doc = withDrafts(payload.doc, state.doc);
+    state.docVersion += 1;
+    state.positions = new Map(placement.positions);
+    state.edgeStyles = new Map(placement.edgeStyles);
+    // The released shell and every expansion key below it disappear with the
+    // preview; nested keys never remain as stale full paths.
+    state.expandedSubgraphs = computePreviewExpanded(
+      state.expandedSubgraphs, state.doc, [...path, target], "close",
+    );
+    renderErrors([]);
+    renderLayoutStatus();
+    setSelection(normalizeSelection(plan.items), "action");
+    recordUndo("释放子图", undoBefore, path, undoEpoch);
+    return true;
+  } catch (error) {
+    renderErrors([issue("", "无法释放子图: " + messageOf(error))]);
+    return false;
+  } finally {
+    state.releasePending = false;
+    renderSubgraphActions();
+  }
+}
+
 /** Whether a pointer target is blank canvas, not a node, mark or wire. */
 function isBlankCanvasTarget(target) {
   return target instanceof Element
@@ -4590,7 +5004,8 @@ function startMarquee(event) {
   if (event.button !== 0 || event.defaultPrevented) {
     return;
   }
-  if (!state.doc || state.wireDrag || state.pointerDrag || state.marqueeDrag || state.panDrag) {
+  if (!state.doc || state.wireDrag || state.pointerDrag || state.marqueeDrag || state.panDrag
+      || state.releasePending) {
     return;
   }
   // A locked read-only scope still allows a plain blank click to close its
@@ -4806,7 +5221,7 @@ function arrangeScope() {
 /** Port hotspots, derived subgraph ports and upgrade hints keep their own clicks. */
 function isPointerDragExcluded(target) {
   return target instanceof Element && target.closest(
-    ".port-group, .port, .port-hit, .port-add, .node-upgrade-hint, .subgraph-port",
+    ".port-group, .port, .port-hit, .port-add, .node-upgrade-hint, .subgraph-port, .sg-toggle",
   ) !== null;
 }
 
@@ -4861,6 +5276,9 @@ function startPointerDrag(event, drag) {
   }
   drag.copy = Boolean(drag.copy || event.ctrlKey || event.metaKey);
   drag.startLayout = effectiveLayout();
+  // Visual maths (ghost, guides, content box) may use the previewed positions,
+  // but the coordinates written to positions/history come from the raw layout.
+  drag.writeLayout = positionedLayout();
   if (!drag.startLayout) {
     cancelPointerDrag();
     return false;
@@ -5030,7 +5448,7 @@ function syncPointerDrag(event, providedPoint) {
       drag.startPositions,
       state.path,
       drag.items,
-      drag.startLayout,
+      drag.writeLayout || drag.startLayout,
       dx,
       dy,
     );
@@ -5107,7 +5525,7 @@ function onPointerDragEnd(event) {
       drag.startPositions,
       state.path,
       drag.items,
-      drag.startLayout,
+      drag.writeLayout || drag.startLayout,
       dx,
       dy,
     );
@@ -5179,7 +5597,7 @@ async function finishCopyDrag(drag, point) {
     renderErrors(appIssues(plan, "无法复制选中项"));
     return;
   }
-  const positions = copyDestinationPositions(items, plan, dx, dy, drag.startLayout);
+  const positions = copyDestinationPositions(items, plan, dx, dy, drag.writeLayout || drag.startLayout);
   const result = await applyCopyPlan(plan, positions);
   if (result.ok) {
     renderErrors([]);
@@ -5268,7 +5686,7 @@ function copyDestinationPositions(sourceItems, plan, dx, dy, baseLayout = null) 
   if (!plan || !plan.ok) {
     return next;
   }
-  const layout = baseLayout || effectiveLayout();
+  const layout = baseLayout || positionedLayout();
   if (!layout) {
     return next;
   }
@@ -7783,9 +8201,13 @@ function clearPendingDrop() {
   state.pendingDrop = null;
 }
 
+function releaseDialogOpen() {
+  return Boolean(els.releaseDialog && els.releaseDialog.open === true);
+}
+
 function anyDialogOpen() {
   return opDialogOpen() || publishDialogOpen() || insertDialogOpen() || upgradeDialogOpen()
-    || operatorDialogOpen() || subgraphCopyDialogOpen();
+    || operatorDialogOpen() || subgraphCopyDialogOpen() || releaseDialogOpen();
 }
 
 /**
@@ -7798,7 +8220,8 @@ function openComponentDialog(item, point) {
     return false;
   }
   if (opDialogOpen() || publishDialogOpen() || insertDialogOpen() || upgradeDialogOpen()
-      || operatorDialogOpen() || subgraphCopyDialogOpen() || state.pendingDrop || state.paletteDrag) {
+      || operatorDialogOpen() || subgraphCopyDialogOpen() || releaseDialogOpen()
+      || state.pendingDrop || state.paletteDrag) {
     setPaletteStatus("请先完成当前弹窗或拖动");
     return false;
   }
@@ -8206,7 +8629,7 @@ async function submitSubgraphCopy(event) {
   // The new subgraph root lands at the drop centre: shift its derived output
   // variables by the same source-root -> target-root world delta so the
   // copied graph keeps its geometry relative to the moved root.
-  const sourceLayout = effectiveLayout();
+  const sourceLayout = positionedLayout();
   const sourceRoot = layoutEntryFor(sourceLayout, { kind: "subgraph", name: source });
   if (sourceRoot) {
     positions = offsetVariablePositions(
@@ -8515,7 +8938,7 @@ async function requestPublishPreview() {
 }
 
 function openPublishDialog() {
-  if (anyDialogOpen() || state.paletteDrag || state.pendingDrop) {
+  if (anyDialogOpen() || state.paletteDrag || state.pendingDrop || state.releasePending) {
     return;
   }
   const selected = selectedSubgraph();
@@ -9091,7 +9514,7 @@ function closeUpgradeDialog(force) {
 }
 
 function openUpgradeDialog(binding) {
-  if (anyDialogOpen()) return;
+  if (anyDialogOpen() || state.releasePending) return;
   const b = binding || currentVersionBinding();
   if (!b) return;
   upgradeUI.ctx = {
@@ -9418,9 +9841,11 @@ function onOuterVariableChange() {
  * painted effective layout rather than recomputing layoutScope on every move.
  */
 function context() {
-  const layout = lastScopeLayout && samePath(lastScopeLayout.path, state.path)
-    ? lastScopeLayout.layout
-    : null;
+  const layout = state.previewRawLayout
+    ? positionedLayout()
+    : (lastScopeLayout && samePath(lastScopeLayout.path, state.path)
+      ? lastScopeLayout.layout
+      : null);
   const selectedEdge = edgeEditor && typeof edgeEditor.selected === "function"
     ? edgeEditor.selected()
     : null;
@@ -9434,11 +9859,13 @@ function context() {
     drafts: state.drafts,
     bindings: state.bindings,
     shapes: currentScopeShapes(),
+    expandedSubgraphs: state.expandedSubgraphs,
+    releaseReason: (name) => releaseReasonFor(name),
     view: state.view,
     selectedEdge: selectedEdge,
     busy: documentBusy(),
     locked: Boolean(isLockedView()),
-    blocked: Boolean(canvasGestureActive() || paletteBodyPress || anyDialogOpen()),
+    blocked: Boolean(canvasGestureActive() || paletteBodyPress || anyDialogOpen() || state.releasePending),
     canPaste: Boolean(state.clipboard && state.clipboard.snapshot),
   };
 }
@@ -9482,6 +9909,9 @@ function dismissCanvasOverlays(event) {
  * owning scope, switch layers when needed, select it, and center its box.
  */
 function locateCanvasItem(item) {
+  if (state.releasePending) {
+    return false;
+  }
   if (!state.doc || !item || typeof item !== "object" || typeof item.name !== "string" || !item.name) {
     return false;
   }
@@ -9569,7 +9999,9 @@ function act(action, data) {
   if (typeof action !== "string" || !action) {
     return false;
   }
-  const blocked = anyDialogOpen() || canvasGestureActive() || paletteBodyPress;
+  // A confirmed release owns the in-flight update; every canvas action waits
+  // until its reply has been adopted (or the failure has settled).
+  const blocked = anyDialogOpen() || canvasGestureActive() || paletteBodyPress || state.releasePending;
   switch (action) {
     case "select": {
       if (blocked) {
@@ -9691,6 +10123,27 @@ function act(action, data) {
       }
       return removePortAt(port);
     }
+    case "toggle-subgraph":
+    case "expand-subtree":
+    case "release-subgraph": {
+      if (blocked) {
+        return false;
+      }
+      const name = typeof data === "string" ? data : (data && typeof data.name === "string" ? data.name : "");
+      if (!name) {
+        return false;
+      }
+      if (action === "release-subgraph") {
+        releaseSubgraph(name);
+        return true;
+      }
+      if (documentBusy()) {
+        notify(busyMessage());
+        return false;
+      }
+      const previewMode = action === "expand-subtree" ? "all" : "toggle";
+      return requestSubgraphPreview(name, previewMode);
+    }
     case "align": {
       if (!state.doc || !alignment) {
         return false;
@@ -9708,7 +10161,15 @@ function act(action, data) {
         return false;
       }
       const mode = typeof data === "string" ? data : "";
-      const nextPositions = alignment.arrange(mode);
+      // Align/distribute are edits: compute from raw coordinates so a preview
+      // avoidance push is never persisted. The visible preview is repainted.
+      let nextPositions = null;
+      state.previewRawLayout = true;
+      try {
+        nextPositions = alignment.arrange(mode);
+      } finally {
+        state.previewRawLayout = false;
+      }
       if (!(nextPositions instanceof Map)) {
         return false;
       }
@@ -9825,7 +10286,13 @@ function onCanvasArrowKey(event) {
     return;
   }
   const step = event.shiftKey ? 10 : 1;
-  const nextPositions = alignment.nudge(delta[0] * step, delta[1] * step);
+  let nextPositions = null;
+  state.previewRawLayout = true;
+  try {
+    nextPositions = alignment.nudge(delta[0] * step, delta[1] * step);
+  } finally {
+    state.previewRawLayout = false;
+  }
   if (!(nextPositions instanceof Map)) {
     clearArrowHold();
     return;
@@ -9880,7 +10347,7 @@ function onCanvasSearchShortcut(event) {
   if (isFormControl(event.target)) {
     return;
   }
-  if (anyDialogOpen() || canvasGestureActive() || paletteBodyPress) {
+  if (anyDialogOpen() || canvasGestureActive() || paletteBodyPress || state.releasePending) {
     return;
   }
   if (event.target instanceof Element && event.target.closest("dialog[open]")) {
@@ -9962,6 +10429,9 @@ if (els.traceToggle) {
 }
 if (els.graphSearch) {
   els.graphSearch.addEventListener("click", () => {
+    if (state.releasePending) {
+      return;
+    }
     if (canvasMenu) canvasMenu.close();
     if (alignment) alignment.clear();
     if (graphNav) graphNav.search();
@@ -9969,6 +10439,9 @@ if (els.graphSearch) {
 }
 if (els.minimapToggle) {
   els.minimapToggle.addEventListener("click", () => {
+    if (state.releasePending) {
+      return;
+    }
     if (canvasMenu) canvasMenu.close();
     if (graphNav) graphNav.toggleMap();
   });
@@ -10108,6 +10581,14 @@ els.subgraphCopyDialog.addEventListener("close", () => {
   restorePaletteReturnFocus();
 });
 els.publishSubgraph.addEventListener("click", openPublishDialog);
+// Cached HTML predating the subgraph detail actions omits these buttons;
+// every read and listener below is guarded so the editor still boots.
+if (els.toggleSubgraph) {
+  els.toggleSubgraph.addEventListener("click", onToggleSubgraphButton);
+}
+if (els.releaseSubgraph) {
+  els.releaseSubgraph.addEventListener("click", onReleaseSubgraphButton);
+}
 els.publishPreview.addEventListener("click", requestPublishPreview);
 els.publishTarget.addEventListener("change", onPublishTargetChange);
 els.publishForm.addEventListener("submit", submitPublish);
