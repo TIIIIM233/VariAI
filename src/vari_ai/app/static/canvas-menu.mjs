@@ -333,6 +333,9 @@ export function createCanvasMenu(api) {
   let alignOpen = false;
   let priorFocus = null;
   let globalAttached = false;
+  // The scroll position the current menu landed on after a synchronous
+  // selection reveal. Only same-position scroll events may be its late echo.
+  let quietScroll = null;
 
   function safeContext() {
     try { const value = context(); return value && typeof value === 'object' ? value : {}; } catch { return {}; }
@@ -575,6 +578,24 @@ export function createCanvasMenu(api) {
     return !!(root && node && typeof root.contains === 'function' && root.contains(node));
   }
 
+  function readCanvasScroll() {
+    if (!canvas) return null;
+    return {
+      left: Number.isFinite(canvas.scrollLeft) ? canvas.scrollLeft : 0,
+      top: Number.isFinite(canvas.scrollTop) ? canvas.scrollTop : 0,
+    };
+  }
+
+  function canvasScrollMoved(before, after) {
+    return !!(before && after && (before.left !== after.left || before.top !== after.top));
+  }
+
+  function quietScrollMatches() {
+    if (!quietScroll || !canvas) return false;
+    const current = readCanvasScroll();
+    return !!current && current.left === quietScroll.left && current.top === quietScroll.top;
+  }
+
   function attachGlobal() {
     if (globalAttached) return;
     const doc = ownerDoc();
@@ -617,6 +638,7 @@ export function createCanvasMenu(api) {
     globalAttached = false;
   }
   function closeAll() {
+    quietScroll = null;
     if (!isOpen && !alignOpen) return false;
     const doc = ownerDoc();
     let shouldRestore = false;
@@ -653,10 +675,16 @@ export function createCanvasMenu(api) {
     return nodeContains(triggerEl, target);
   }
 
-  function showMenu(descriptor, request, clientX, clientY) {
+  function showMenu(descriptor, request, clientX, clientY, scrollBefore) {
     closeAll();
     const el = ensureEl();
     if (!el) return false;
+    const openedScroll = readCanvasScroll();
+    // Selecting while opening can reveal the card synchronously and move the
+    // canvas; the matching scroll event is dispatched a tick later. Remember
+    // that landing position so only this stale echo is ignored, not real
+    // scrolling (which changes the position), wheel, Escape or resize.
+    quietScroll = canvasScrollMoved(scrollBefore, openedScroll) ? openedScroll : null;
     const doc = ownerDoc();
     current = descriptor;
     currentRequest = request;
@@ -752,7 +780,12 @@ export function createCanvasMenu(api) {
 
   function onWindowBlur() { closeAll(); }
   function onWindowResize() { closeAll(); }
-  function onCanvasScroll() { closeAll(); }
+  function onCanvasScroll(event) {
+    // A wheel is always a real user gesture, even at a scroll limit where the
+    // position does not move, so it never gets the delayed-echo exemption.
+    if (event && event.type === 'scroll' && isOpen && quietScrollMatches()) return;
+    closeAll();
+  }
 
   function onGlobalKeyDown(event) {
     if (!event || (!isOpen && !alignOpen)) return;
@@ -866,6 +899,7 @@ export function createCanvasMenu(api) {
     const target = event.target;
     if (!target || typeof target.closest !== 'function') return;
     if (closestMatch(target, GUARD)) return;
+    const scrollBefore = readCanvasScroll();
     let ctx = safeContext();
     const path = Array.isArray(ctx.path) ? ctx.path : [];
     let request = null;
@@ -898,7 +932,7 @@ export function createCanvasMenu(api) {
     if (!descriptor || !descriptor.items.length) return;
     if (event.preventDefault) event.preventDefault();
     if (event.stopPropagation) event.stopPropagation();
-    showMenu(descriptor, request, event.clientX, event.clientY);
+    showMenu(descriptor, request, event.clientX, event.clientY, scrollBefore);
   }
 
   function openPort(event, port) {

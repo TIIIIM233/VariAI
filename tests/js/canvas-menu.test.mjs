@@ -1139,3 +1139,102 @@ test('subgraph menu dispatches expand and release actions with the target name a
   fireKey(env.doc, 'Escape');
   assert.equal(root.hidden, true);
 });
+
+test('a delayed scroll from the selection reveal at the open position keeps the fresh menu open; a moved scroll closes it', async () => {
+  const env = makeEnv();
+  env.canvas.scrollLeft = 22;
+  env.canvas.scrollTop = 0;
+  let selectionValue = [];
+  let lateScroll = null;
+  Object.defineProperty(env.ctx, 'selection', {
+    configurable: true,
+    get: () => selectionValue,
+    set: (value) => {
+      selectionValue = value;
+      if (Array.isArray(value) && value.length) {
+        // Opening the details panel reveals the card: the scroll position
+        // settles synchronously here, but its scroll event is delivered later.
+        env.canvas.scrollLeft = 326;
+        lateScroll = setTimeout(() => {
+          lateScroll = null;
+          dispatchFake(env.canvas, new FakeEvent('scroll'));
+        }, 10);
+      }
+    },
+  });
+  try {
+    const g = addNodeEl(env, 'subgraph', 'g');
+    fireContext(g.child, 150, 180);
+    const root = menuRoot(env);
+    assert.ok(root);
+    assert.equal(root.hidden, false);
+    assert.equal(env.canvas.scrollLeft, 326);
+    assert.deepEqual(env.calls[0], { action: 'select', data: { path: [], kind: 'subgraph', name: 'g' } });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(lateScroll, null, 'the delayed scroll event should have fired');
+    assert.equal(root.hidden, false, 'the late scroll for the reveal position must not dismiss this menu');
+    assert.equal(env.doc.activeElement, root);
+
+    env.canvas.scrollLeft = 364;
+    dispatchFake(env.canvas, new FakeEvent('scroll'));
+    assert.equal(root.hidden, true);
+    assert.equal(env.menu.close(), false);
+  } finally {
+    if (lateScroll) clearTimeout(lateScroll);
+  }
+});
+
+test('wheel and resize still close at the recorded position, and a scroll to new coordinates closes too', () => {
+  const env = makeEnv();
+  env.canvas.scrollLeft = 22;
+  env.canvas.scrollTop = 0;
+  let selectionValue = [];
+  Object.defineProperty(env.ctx, 'selection', {
+    configurable: true,
+    get: () => selectionValue,
+    set: (value) => {
+      selectionValue = value;
+      if (Array.isArray(value) && value.length) env.canvas.scrollLeft = 326;
+    },
+  });
+  const g = addNodeEl(env, 'subgraph', 'g');
+
+  // Wheel is a real gesture even at the exact position the reveal landed on.
+  fireContext(g.child, 150, 180);
+  let root = menuRoot(env);
+  assert.equal(root.hidden, false);
+  assert.equal(env.canvas.scrollLeft, 326);
+  dispatchFake(env.canvas, new FakeEvent('wheel', { deltaY: 40 }));
+  assert.equal(root.hidden, true);
+
+  selectionValue = [];
+  env.canvas.scrollLeft = 22;
+  fireContext(g.child, 150, 180);
+  root = menuRoot(env);
+  assert.equal(root.hidden, false);
+  dispatchFake(env.win, new FakeEvent('resize'));
+  assert.equal(root.hidden, true);
+
+  selectionValue = [];
+  env.canvas.scrollLeft = 22;
+  fireContext(g.child, 150, 180);
+  root = menuRoot(env);
+  assert.equal(root.hidden, false);
+  env.canvas.scrollLeft = 364;
+  dispatchFake(env.canvas, new FakeEvent('scroll'));
+  assert.equal(root.hidden, true);
+});
+
+test('a menu opened without a synchronous reveal scroll has no scroll-echo exemption', () => {
+  const env = makeEnv();
+  env.canvas.scrollLeft = 120;
+  env.canvas.scrollTop = 40;
+  const g = addNodeEl(env, 'subgraph', 'g');
+  env.ctx.selection = [{ path: [], kind: 'subgraph', name: 'g' }];
+  fireContext(g.child, 150, 180);
+  const root = menuRoot(env);
+  assert.equal(root.hidden, false);
+  assert.equal(env.calls.length, 0);
+  dispatchFake(env.canvas, new FakeEvent('scroll'));
+  assert.equal(root.hidden, true);
+});
