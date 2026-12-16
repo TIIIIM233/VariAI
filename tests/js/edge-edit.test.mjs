@@ -47,6 +47,25 @@ test("variable-end reconnect changes only the matched port, even with duplicate 
   assert.deepEqual(doc.modules.m.inputs, ["x", "x"]);
 });
 
+test("module-end swap on duplicate x inputs uses the dragged index, not the first port", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "m", "op", ["x", "x"], [], {});
+  addModule(doc, [], "b", "op", ["y"], [], {});
+  const before = clone(doc);
+
+  // Drag the MODULE end of the second x input (index 1) onto b input 0.
+  const edge = { module: "m", kind: "inputs", index: 1, variable: "x" };
+  const drop = { module: "b", kind: "inputs", index: 0, append: false };
+  const result = planReconnect(doc, [], edge, drop, new Set());
+
+  assert.ok(result);
+  assert.deepEqual(result.edge, { module: "b", kind: "inputs", index: 0, variable: "x" });
+  // index 0 stays x; only index 1 receives y. A first-port bug would write ["y","x"].
+  assert.deepEqual(result.doc.modules.m.inputs, ["x", "y"]);
+  assert.deepEqual(result.doc.modules.b.inputs, ["x"]);
+  assert.deepEqual(doc, before);
+});
+
 test("variable-end reconnect to the same variable is a no-op (null)", () => {
   const doc = baseDoc();
   addModule(doc, [], "a", "op", ["x"], [], {});

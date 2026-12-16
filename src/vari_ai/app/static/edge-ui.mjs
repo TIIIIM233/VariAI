@@ -15,8 +15,10 @@ const HANDLE_R = 5.5;
 const DRAG_THRESHOLD = 4; // 像素，超过才算真拖
 const MID_OVERLAP = 10; // 中点与已有折点重合距离（世界坐标）
 
-export function createEdgeEditor(deps) {
-  const { svg, canvas, point, context, clearItems, paint, changeStyle, reconnect, remove, notify } = deps || {};
+export function createEdgeEditor(deps, hintsArg) {
+  const { svg, canvas, point, context, clearItems, paint, changeStyle, reconnect, remove, notify, hints: hintsDeps } = deps || {};
+  // 可选连线提示实例：第二参数或 deps.hints 传入同一 createWireHints 实例；缺省时控件独立工作。
+  const hints = hintsArg || hintsDeps || null;
 
   // --- 跨重绘保留的选择状态（selectedKey 是 edgeKey 字符串）---
   let registry = new Map(); // key -> { edge, key, baseRoute, styled, style, pathEl, hitEl, handlesGroup }
@@ -79,7 +81,7 @@ export function createEdgeEditor(deps) {
   function safeContext() {
     try { return (typeof context === 'function' && context()) || {}; } catch { return {}; }
   }
-  const styleMap = () => { const c = safeContext(); return c && c.styles; };
+  const styleMap = () => { const c = safeContext(); return c && (c.edgeStyles || c.styles); };
   const pathArr = () => { const c = safeContext(); return Array.isArray(c.path) ? c.path : []; };
   const makeKey = (edge) => edgeKey(pathArr(), edge);
 
@@ -480,6 +482,7 @@ export function createEdgeEditor(deps) {
       gesture = null;
       isDragging = false;
     }
+    try { if (hints && typeof hints.clear === 'function') hints.clear(); } catch { /* noop */ }
     closeMenu();
     hideToolbar();
     removeHandles();
@@ -493,8 +496,15 @@ export function createEdgeEditor(deps) {
   const active = () => Boolean(isDragging || (gesture && gesture.dragging));
   const selected = () => selectedEdge;
 
+  // 缩放/平移/滚动后重新定位浮动工具条与提示，避免浮层漂移或贴出屏幕；供 app 在视图变化时调用。
+  function viewChanged() {
+    try { if (toolbarEl && toolbarEl.classList.contains('is-visible')) positionToolbar(); } catch { /* noop */ }
+    try { if (hints && typeof hints.viewChanged === 'function') hints.viewChanged(); } catch { /* noop */ }
+  }
+
   // ============ 手势 ============
   function releaseGestureVisual(g) {
+    try { if (hints && typeof hints.clear === 'function') hints.clear(); } catch { /* noop */ }
     if (!g) return;
     if (g.handleEl) {
       try { if (g.handleEl.hasPointerCapture && g.handleEl.hasPointerCapture(g.pointerId)) g.handleEl.releasePointerCapture(g.pointerId); } catch { /* 捕获已释放 */ }
@@ -687,6 +697,12 @@ export function createEdgeEditor(deps) {
     if (g.kind === 'variable' || g.kind === 'module') {
       updatePreviewLine(g, world);
       updateDropHover(g, event.clientX, event.clientY, g.kind);
+      // 实时可达性提示：纯附加、try 包住，绝不阻断拖动、旧落点高亮或最终 reconnect 提交。
+      if (hints && typeof hints.show === 'function') {
+        try {
+          hints.show({ edge: g.edge, side: g.kind, variable: g.edge && g.edge.variable, clientX: event.clientX, clientY: event.clientY });
+        } catch { /* 提示层失败不影响连线手势 */ }
+      }
       return;
     }
 
@@ -987,5 +1003,5 @@ export function createEdgeEditor(deps) {
     window.addEventListener('blur', onGestureCancel, false);
   }
 
-  return { draw, clear, active, keydown, selected };
+  return { draw, clear, active, keydown, selected, viewChanged };
 }

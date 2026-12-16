@@ -1,0 +1,77 @@
+/* wire-hints.css — 拖动连线实时可达性提示浮层。wire-hints.mjs 创建 .wire-hint；本文件由菜单/入口组在 index.html 引用，edge-ui 不依赖它。 */
+.wire-hint {
+  position: fixed;
+  z-index: 1000;
+  pointer-events: none;
+  width: max-content;
+  max-width: min(340px, calc(100vw - 24px));
+  padding: 6px 10px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text, #1f2329);
+  background: var(--panel-bg, #ffffff);
+  border: 1px solid var(--border, #dee0e3);
+  border-left-width: 3px;
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(16, 24, 40, 0.16);
+  white-space: normal;
+  word-break: break-word;
+}
+.wire-hint:empty { display: none; }
+
+/* 绿色：可连 / 可改接 / 可追加 */
+.wire-hint.tone-ok {
+  border-left-color: #188038;
+  background: #e6f4ea;
+  border-color: #ceead6;
+  border-left-width: 3px;
+}
+/* 蓝色：替换 / 两端口交换 */
+.wire-hint.tone-replace {
+  border-left-color: var(--accent, #1a73e8);
+  background: var(--accent-soft, #e8f0fe);
+  border-color: var(--accent-soft-border, #d2e3fc);
+  border-left-width: 3px;
+}
+/* 琥珀：结构允许但形状/参数待服务端推导确认 */
+.wire-hint.tone-pending {
+  border-left-color: #b06000;
+  background: #fef3e0;
+  border-color: #f3d9a4;
+  border-left-width: 3px;
+}
+/* 红色：明确非法（方向、草稿混合、输出读者、同模块自读、重复写、追加下标等） */
+.wire-hint.tone-invalid {
+  border-left-color: var(--danger, #d93025);
+  background: var(--error-bg, #fdecec);
+  border-color: var(--error-border, #f3c1bd);
+  border-left-width: 3px;
+}
+/* 灰色：只读（锁定 / 子图边界） */
+.wire-hint.tone-readonly {
+  border-left-color: #9aa0a6;
+  background: #f1f3f4;
+  border-color: var(--border, #dee0e3);
+  border-left-width: 3px;
+  color: var(--text-muted, #5f6368);
+}
+/* 中性：原口无变化 / 已连接 / 空白，不强调 */
+.wire-hint.tone-muted {
+  border-left-color: var(--border-soft, var(--border, #dee0e3));
+  background: var(--panel-bg, #ffffff);
+  color: var(--text-muted, #5f6368);
+}
+
+@media (prefers-color-scheme: dark) {
+  .wire-hint { box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55); }
+  .wire-hint.tone-ok { background: rgba(52, 168, 83, 0.18); border-color: rgba(52, 168, 83, 0.5); border-left-width: 3px; }
+  .wire-hint.tone-replace { background: rgba(26, 115, 232, 0.20); border-left-width: 3px; }
+  .wire-hint.tone-pending { background: rgba(249, 171, 0, 0.16); border-color: rgba(249, 171, 0, 0.5); border-left-width: 3px; }
+  .wire-hint.tone-invalid { background: rgba(217, 48, 37, 0.18); border-left-width: 3px; }
+  .wire-hint.tone-readonly { background: rgba(255, 255, 255, 0.06); border-left-width: 3px; }
+  .wire-hint.tone-muted { background: rgba(255, 255, 255, 0.04); border-left-width: 3px; }
+}
+
+@media (max-width: 560px) {
+  .wire-hint { font-size: 11px; max-width: calc(100vw - 16px); padding: 5px 8px; }
+}
