@@ -33,6 +33,7 @@ export function createEdgeEditor(deps) {
 
   let toolbarEl = null;
   let menuEl = null;
+  let toolbarHiddenForMenu = false;
 
   // ============ 小工具 ============
   const round = (v) => Math.round(v * 10) / 10;
@@ -243,19 +244,41 @@ export function createEdgeEditor(deps) {
 
   function positionToolbar() {
     if (!toolbarEl || !toolbarEl.classList.contains('is-visible')) return;
-    const mid = svg.querySelector('.edge-handle-middle') || svg.querySelector('.edge-handle-point');
-    const r = mid ? mid.getBoundingClientRect() : null;
-    let cx, cy;
-    if (r && (r.width || r.height)) { cx = r.left + r.width / 2; cy = r.top; }
-    else if (selectClient) { cx = selectClient.x; cy = selectClient.y; }
-    else { const b = canvas ? canvas.getBoundingClientRect() : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight }; cx = b.left + b.width / 2; cy = b.top + 60; }
+    const vw = window.innerWidth, vh = window.innerHeight, M = 8, GAP = 10;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity, found = false;
+    svg.querySelectorAll('.edge-handle').forEach((hd) => {
+      const rr = hd.getBoundingClientRect();
+      if (!rr || (!rr.width && !rr.height)) return;
+      found = true;
+      if (rr.left < minX) minX = rr.left;
+      if (rr.top < minY) minY = rr.top;
+      if (rr.right > maxX) maxX = rr.right;
+      if (rr.bottom > maxY) maxY = rr.bottom;
+    });
+    let cx;
+    if (found) {
+      cx = (minX + maxX) / 2;
+    } else if (selectClient) {
+      cx = selectClient.x; minY = maxY = selectClient.y;
+    } else {
+      const b = canvas ? canvas.getBoundingClientRect() : { left: 0, top: 0, width: vw, height: vh };
+      cx = b.left + b.width / 2; minY = maxY = b.top + 60;
+    }
     toolbarEl.style.visibility = 'hidden';
+    toolbarEl.style.maxWidth = (vw - 2 * M) + 'px';
     const h = toolbarEl.offsetHeight || 40;
     const w = toolbarEl.offsetWidth || 240;
-    const left = clamp(cx, w / 2 + 8, window.innerWidth - w / 2 - 8);
-    let top = cy - h - 10;
-    if (top < 8) top = (r && r.bottom ? r.bottom : cy) + 14;
-    top = clamp(top, 8, window.innerHeight - h - 8);
+    const left = clamp(cx, M + w / 2, vw - M - w / 2);
+    const above = minY - h - GAP;
+    const below = maxY + GAP;
+    let top;
+    if (above >= M) top = above;                  // 首选：全部手柄上方
+    else if (below + h <= vh - M) top = below;   // 否则：全部手柄下方
+    else {                                       // 极端：选空间较大一侧并夹进 viewport
+      const freeAbove = minY, freeBelow = vh - maxY;
+      top = freeAbove >= freeBelow ? clamp(above, M, vh - M - h) : clamp(below, M, vh - M - h);
+    }
+    top = clamp(top, M, Math.max(M, vh - M - h));
     toolbarEl.style.left = left + 'px';
     toolbarEl.style.top = top + 'px';
     toolbarEl.style.transform = 'translateX(-50%)';
@@ -280,6 +303,8 @@ export function createEdgeEditor(deps) {
   function openMenu(x, y, opts) {
     ensureMenu();
     opts = opts || {};
+    toolbarHiddenForMenu = !!(toolbarEl && toolbarEl.classList.contains('is-visible'));
+    if (toolbarHiddenForMenu) hideToolbar();
     menuEl._pointIndex = opts.pointIndex != null ? opts.pointIndex : null;
     if (opts.pointIndex != null) activePointIndex = opts.pointIndex;
     updateActionState(registry.get(selectedKey));
@@ -298,6 +323,12 @@ export function createEdgeEditor(deps) {
     menuEl.classList.remove('is-open');
     menuEl.setAttribute('aria-hidden', 'true');
     menuEl._pointIndex = null;
+    const restore = toolbarHiddenForMenu;
+    toolbarHiddenForMenu = false;
+    if (restore && selectedKey) {
+      const entry = registry.get(selectedKey);
+      if (entry) showToolbar(entry);
+    }
   }
 
   // ============ 选中与拖柄 ============
@@ -442,6 +473,7 @@ export function createEdgeEditor(deps) {
 
   // app 在普通选中、导航、撤销时调用；不能每次 redrawGraph 都调用。
   function clear() {
+    toolbarHiddenForMenu = false;
     if (gesture) {
       try { rollbackPreview(gesture); } catch { /* noop */ }
       releaseGestureVisual(gesture);
@@ -545,7 +577,13 @@ export function createEdgeEditor(deps) {
       if (c.blocked) return;
       const edge = edgeFromDataset(hitEl.dataset);
       const ro = readOnlyReason(registry.get(makeKey(edge)));
-      if (ro) { event.preventDefault(); event.stopPropagation(); notify(ro); return; }
+      if (ro) {
+        event.preventDefault(); event.stopPropagation();
+        try { clear(); } catch { /* 清掉旧选线，避免 Delete 误删上一条 */ }
+        if (typeof clearItems === 'function') { try { clearItems(); } catch { /* 清普通节点选区 */ } }
+        notify(ro);
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
       if (typeof clearItems === 'function') { try { clearItems(); } catch { /* 普通选区清理失败不阻断选线 */ } }
@@ -756,14 +794,20 @@ export function createEdgeEditor(deps) {
     if (el.closest('.port-hit, .subgraph-port, .port-group, .variable, [data-port-derived=true]')) return; // 交给 port-context / app
 
     // 锁定 / 子图边界：右键只提示，不弹可用编辑菜单。
-    const edgeTarget = el.closest('[data-edge-handle=point], [data-edge-handle=middle], .edge-hit');
+    const edgeTarget = el.closest('[data-edge-handle=point], [data-edge-handle=middle], [data-edge-handle=variable], [data-edge-handle=module], .edge-hit');
     if (edgeTarget) {
       let roEntry = null;
       const hit0 = el.closest('.edge-hit');
       if (hit0) { const e0 = edgeFromDataset(hit0.dataset); roEntry = registry.get(makeKey(e0)); }
       else if (selectedKey) { roEntry = registry.get(selectedKey); }
       const ro = readOnlyReason(roEntry);
-      if (ro) { event.preventDefault(); event.stopPropagation(); notify(ro); return; }
+      if (ro) {
+        event.preventDefault(); event.stopPropagation();
+        try { clear(); } catch { /* 清掉旧选线，避免 Delete 误删上一条 */ }
+        if (typeof clearItems === 'function') { try { clearItems(); } catch { /* 清普通节点选区 */ } }
+        notify(ro);
+        return;
+      }
     }
 
     const pointHandle = el.closest('[data-edge-handle=point]');
@@ -802,6 +846,18 @@ export function createEdgeEditor(deps) {
       menuWorldPoint = point(event.clientX, event.clientY);
       const entry = registry.get(selectedKey);
       openMenu(event.clientX, event.clientY, { pointIndex: null, hasPoints: !!(entry && entry.style && entry.style.points.length), middle: true });
+    }
+
+    // 端点柄（变量端/模块端）右键：打开当前连线菜单，而不是浏览器系统菜单。
+    const endHandle = el.closest('[data-edge-handle=variable], [data-edge-handle=module]');
+    if (endHandle && svg.contains(endHandle)) {
+      if (!selectedEdge) return;
+      event.preventDefault();
+      event.stopPropagation();
+      menuWorldPoint = null;
+      const endEntry = registry.get(selectedKey);
+      openMenu(event.clientX, event.clientY, { pointIndex: null, hasPoints: !!(endEntry && endEntry.style && endEntry.style.points.length) });
+      return;
     }
     // 其它情况不 preventDefault/stopPropagation，保留浏览器与 app 默认行为。
   }
