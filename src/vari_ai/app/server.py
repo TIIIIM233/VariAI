@@ -26,6 +26,7 @@ from ..document import Document
 from ..errors import DocumentError
 from ..graph import BaseGraph
 from ..shape_ops import ShapeOp, ShapeOpError, installed_shape_ops
+from . import layout_store
 from . import op_store
 from . import subgraph_service
 from .catalog import catalog
@@ -96,6 +97,11 @@ _SUBGRAPH_STATUS = {
     "io": HTTPStatus.INTERNAL_SERVER_ERROR,
     "index-io": HTTPStatus.INTERNAL_SERVER_ERROR,
 }
+
+
+#: Hard cap for the independent layout sidecar POST body (256 KiB).
+_MAX_LAYOUT_BODY = 256 * 1024
+_LAYOUT_PATH = "/api/layout"
 
 
 class LoopbackOnlyError(ValueError):
@@ -250,6 +256,9 @@ class AppState:
     def __init__(self, path: Path, library_dir: "Path | str | None" = None) -> None:
         self.path = Path(path)
         self.ops_path = op_store.ops_path(self.path)
+        # Layout sidecar path only; read on demand so a bad or missing file
+        # never blocks model startup, open or save.
+        self.layout_path = layout_store.layout_path(self.path)
         # Shape ops load before the model: their names must be registered
         # before Document.load rebuilds and infers nodes that reference them.
         self.ops: dict[str, ShapeOp] = op_store.load_ops(self.path)
@@ -391,7 +400,14 @@ class _Handler(BaseHTTPRequestHandler):
             self._respond_missing(self.path)
             return
         if target == "/api/model":
-            self._respond_json(HTTPStatus.OK, self.server.state.payload())
+            self._respond_json(
+                HTTPStatus.OK,
+                self.server.state.payload(),
+                extra_headers={"X-VariAI-Layout": "1"},
+            )
+            return
+        if target == _LAYOUT_PATH:
+            self._handle_layout_get()
             return
         if target == "/api/ops":
             self._respond_ops()
@@ -464,6 +480,9 @@ class _Handler(BaseHTTPRequestHandler):
         if target.startswith(_SUBGRAPH_PREFIX):
             self._handle_subgraph_post(target)
             return
+        if target == _LAYOUT_PATH:
+            self._handle_layout_post(target)
+            return
         if self._read_body() is None:
             return
         if target != "/api/model/save":
@@ -498,6 +517,100 @@ class _Handler(BaseHTTPRequestHandler):
             "model": result.get("model"), "bindings": result.get("bindings")
         }
         self._respond_json(HTTPStatus.OK, payload)
+
+    def _respond_layout_failure(self, message: str) -> None:
+        self._respond_json(
+            HTTPStatus.INTERNAL_SERVER_ERROR,
+            {
+                "ok": False,
+                "warning": message,
+                "errors": [
+                    {"path": _LAYOUT_PATH, "code": "io", "message": message}
+                ],
+            },
+        )
+
+    def _handle_layout_get(self) -> None:
+        """Return the optional layout sidecar; corruption only warns."""
+        state = self.server.state
+        try:
+            data = layout_store.load_layout(state.path, state.text)
+        except Exception as exc:  # a sidecar bug must never drop the request
+            self._respond_layout_failure(f"无法读取布局: {exc}")
+            return
+        self._respond_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "version": data.get("version", layout_store.LAYOUT_VERSION),
+                "model": data.get("model", ""),
+                "positions": data.get("positions", {}),
+                "edgeStyles": data.get("edgeStyles", {}),
+                "warning": data.get("warning", ""),
+            },
+        )
+
+    def _handle_layout_post(self, target: str) -> None:
+        """Bounded, JSON-only, request-headered save of the fixed sidecar."""
+        body = self._read_body(limit=_MAX_LAYOUT_BODY)
+        if body is None:
+            return
+        if not self._is_json_request():
+            self._respond_failure(
+                HTTPStatus.BAD_REQUEST, "", "content-type",
+                "请求必须使用 Content-Type: application/json",
+            )
+            return
+        if self.headers.get("X-VariAI-Request") != "1":
+            self._respond_failure(
+                HTTPStatus.FORBIDDEN, "", "forbidden",
+                "缺少或错误的 X-VariAI-Request 请求头",
+            )
+            return
+        try:
+            payload = json.loads(body)
+        except (ValueError, RecursionError) as exc:
+            self._respond_failure(
+                HTTPStatus.BAD_REQUEST, "", "json",
+                f"布局请求不是合法 JSON: {exc}",
+            )
+            return
+        if not isinstance(payload, dict):
+            self._respond_failure(
+                HTTPStatus.BAD_REQUEST, "", "request",
+                "布局请求体必须是 JSON 对象",
+            )
+            return
+        positions = payload.get("positions")
+        edge_styles = payload.get("edgeStyles")
+        if not isinstance(positions, dict) or not isinstance(edge_styles, dict):
+            self._respond_failure(
+                HTTPStatus.BAD_REQUEST, "", "request",
+                "布局请求体必须包含 positions 和 edgeStyles 对象",
+            )
+            return
+        state = self.server.state
+        try:
+            result = layout_store.save_layout(
+                state.path, state.text, positions, edge_styles
+            )
+        except Exception as exc:  # layout failures never disturb the model
+            self._respond_layout_failure(f"无法保存布局: {exc}")
+            return
+        if not result.get("ok"):
+            message = result.get("warning") or "无法保存布局"
+            self._respond_layout_failure(message)
+            return
+        self._respond_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "saved": bool(result.get("saved")),
+                "cleared": bool(result.get("cleared")),
+                "noop": bool(result.get("noop")),
+                "warning": result.get("warning", ""),
+            },
+        )
 
     def _reject_forbidden(self, *, drain: bool = False) -> bool:
         """Enforce loopback Host, same-origin Origin and Sec-Fetch-Site."""
@@ -778,9 +891,19 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._respond(HTTPStatus.OK, body, content_type)
 
-    def _respond_json(self, status: HTTPStatus, payload: Any) -> None:
+    def _respond_json(
+        self,
+        status: HTTPStatus,
+        payload: Any,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self._respond(status, body, "application/json; charset=utf-8")
+        self._respond(
+            status,
+            body,
+            "application/json; charset=utf-8",
+            extra_headers=extra_headers,
+        )
 
     def _respond_missing(self, target: str) -> None:
         self._respond_json(
@@ -849,12 +972,19 @@ class _Handler(BaseHTTPRequestHandler):
         )
 
     def _respond(
-        self, status: HTTPStatus, body: bytes, content_type: str
+        self,
+        status: HTTPStatus,
+        body: bytes,
+        content_type: str,
+        extra_headers: dict[str, str] | None = None,
     ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for key, value in extra_headers.items():
+                self.send_header(key, value)
         # One request per connection: the server is single-threaded, so an idle
         # keep-alive socket would block a second browser connection forever.
         self.send_header("Connection", "close")
