@@ -4,8 +4,8 @@ import { emptyDoc, addVariable, addModule, addSubgraph } from "../../src/vari_ai
 import { layoutScope } from "../../src/vari_ai/app/static/layout.mjs";
 import { applyPositions, positionKey } from "../../src/vari_ai/app/static/positions.mjs";
 import { boundaryHints } from "../../src/vari_ai/app/static/subgraph.mjs";
-import { graphSignature, planEdgeRoutes } from "../../src/vari_ai/app/static/routing.mjs";
-import { previewLayout, setPreviewExpanded } from "../../src/vari_ai/app/static/subgraph-preview.mjs";
+import { graphSignature, planEdgeRoutes, sampleRoute } from "../../src/vari_ai/app/static/routing.mjs";
+import { planPreviewRoutes, previewLayout, setPreviewExpanded } from "../../src/vari_ai/app/static/subgraph-preview.mjs";
 
 const key = (path) => JSON.stringify(path);
 const sorted = (values) => [...values].sort();
@@ -560,4 +560,217 @@ test("an empty subgraph still produces a readable finite card and no cycles", ()
   assert.ok(result.height >= card.y + card.h + 20 - 1e-6);
   assert.equal(JSON.stringify(result).includes("circular"), false);
   assert.ok(JSON.stringify(result).length > 0);
+});
+
+// --------------------- preview routing reuse / density -------------------
+
+function denseInnerDoc() {
+  const doc = emptyDoc();
+  for (const name of ["x", "b", "out"]) {
+    addVariable(doc, [], name, { dtype: "float32" });
+  }
+  addSubgraph(doc, [], "dense");
+  for (const name of ["v0", "v1", "v2", "v3"]) {
+    addVariable(doc, ["dense"], name, { dtype: "float32" });
+  }
+  addModule(doc, ["dense"], "m0", "mul", ["x", "b"], ["v0"]);
+  addModule(doc, ["dense"], "m1", "mul", ["v0", "x"], ["v1"]);
+  addModule(doc, ["dense"], "m2", "mul", ["v1", "b"], ["v2"]);
+  addModule(doc, ["dense"], "m3", "mul", ["v2", "x"], ["v3"]);
+  addModule(doc, ["dense"], "m4", "mul", ["v3", "b"], ["out"]);
+  return doc;
+}
+
+function routePortShape(route) {
+  return {
+    fromVariable: route.fromVariable,
+    module: route.module.name,
+    side: route.side,
+    index: route.index,
+    total: route.total,
+    variable: route.variable.name,
+    port: route.port,
+  };
+}
+
+function previewCardPoints(preview) {
+  const points = [];
+  for (const route of preview.routePlan.routes) {
+    for (const segment of route.segments) {
+      for (const point of [segment.p0, segment.p1, segment.p2, segment.p3]) {
+        if (point && Number.isFinite(point.x) && Number.isFinite(point.y)) points.push(point);
+      }
+    }
+  }
+  return points;
+}
+
+test("small previews keep the normal router; dense previews use one bounded thumbnail route plan", () => {
+  const smallDoc = blockDoc();
+  const small = previewLayout(layoutScope(smallDoc, []), {
+    doc: smallDoc, path: [], positions: new Map(), bindings: [], scopeShapes: {},
+    expanded: new Set([key(["block"])]),
+  });
+  const smallPreview = small.modules.find((module) => module.name === "block").preview;
+  assert.equal(smallPreview.routePlan.thumbnail, false, "小图不触发缩略布线");
+  assert.deepEqual(
+    smallPreview.routePlan.routes,
+    planEdgeRoutes(smallPreview.layout, smallPreview.nodes, []),
+    "小图必须保留原有布线",
+  );
+  assert.equal(Object.keys(smallPreview).includes("routePlan"), false, "路由详情不进入预览 JSON");
+  const signature = graphSignature({ path: [], layout: small, shapes: {}, pinned: [], ports: [] });
+  assert.equal(signature.includes("\"segments\""), false, "签名里不应出现路由详情");
+  assert.equal(signature.includes("\"routePlan\""), false, "签名里不应出现路由表");
+
+  const denseDoc = denseInnerDoc();
+  const densePositions = new Map([
+    [positionKey(["dense"], "variable", "out"), { x: 20, y: 300 }],
+  ]);
+  const dense = previewLayout(layoutScope(denseDoc, []), {
+    doc: denseDoc, path: [], positions: densePositions, bindings: [], scopeShapes: {},
+    expanded: new Set([key(["dense"])]),
+  });
+  const card = dense.modules.find((module) => module.name === "dense");
+  const preview = card.preview;
+  const plan = preview.routePlan;
+  assert.equal(plan.thumbnail, true, "15 条内层边的密集图应触发低成本缩略布线");
+  assert.strictEqual(plan.layout, preview.layout, "路由表绑定到这一份内层布局");
+  assert.strictEqual(plan.nodes, preview.nodes, "路由表绑定到这一份内层节点表");
+  assert.equal(plan.routes.length, 15);
+  const standard = planEdgeRoutes(preview.layout, preview.nodes, []);
+  assert.deepEqual(
+    plan.routes.map(routePortShape),
+    standard.map(routePortShape),
+    "缩略布线必须逐条保留端口对应与顺序",
+  );
+
+  const innerBoxes = boxesOf(preview.layout);
+  let foldsBackward = false;
+  for (const route of plan.routes) {
+    assert.ok(Array.isArray(route.segments) && route.segments.length > 0);
+    const first = route.segments[0];
+    const last = route.segments[route.segments.length - 1];
+    const variable = route.variable;
+    const centerY = variable.y + variable.h / 2;
+    const towardRight = route.port.x >= variable.x + variable.w / 2;
+    const variableEdgeX = towardRight ? variable.x + variable.w : variable.x;
+    if (route.fromVariable) {
+      assert.equal(first.type, "line");
+      assert.equal(first.p0.x, variableEdgeX, "输入线应从面向端口的变量边缘出发");
+      assert.equal(first.p0.y, centerY);
+      assert.equal(last.type, "line");
+      assert.deepEqual(last.p1, route.port, "输入线应落在声明的端口中心");
+      assert.ok(last.p1.x > last.p0.x, "输入线应以水平向右的进线方向抵达端口");
+    } else {
+      assert.equal(first.type, "line");
+      assert.deepEqual(first.p0, route.port, "输出线应从声明的端口中心出发");
+      assert.ok(first.p1.x > first.p0.x, "输出线应先水平向右离开端口");
+      assert.equal(last.type, "line");
+      assert.equal(last.p1.x, variableEdgeX, "输出线应落在变量朝向端口的边缘");
+      assert.equal(last.p1.y, centerY);
+    }
+    for (const point of sampleRoute(route.segments, 1)) {
+      for (const box of innerBoxes) {
+        const inside = point.x > box.x + 0.5 && point.x < box.x + box.w - 0.5
+          && point.y > box.y + 0.5 && point.y < box.y + box.h - 0.5;
+        assert.equal(inside, false, `${route.module.name} 的缩略线穿过了 ${box.name}`);
+      }
+    }
+    if (route.segments.some((segment) => segment.p1.x < segment.p0.x - 1)) {
+      foldsBackward = true;
+    }
+  }
+  assert.ok(foldsBackward, "移到底部左侧的输出应经回折线返回，而不是硬穿节点");
+
+  const routePoints = previewCardPoints(preview);
+  const left = Math.min(...routePoints.map((point) => point.x));
+  const top = Math.min(...routePoints.map((point) => point.y));
+  const right = Math.max(...routePoints.map((point) => point.x));
+  const bottom = Math.max(...routePoints.map((point) => point.y));
+  assert.ok(preview.content.x <= left + 1e-6 && preview.content.y <= top + 1e-6);
+  assert.ok(preview.content.x + preview.content.w >= right - 1e-6);
+  assert.ok(preview.content.y + preview.content.h >= bottom - 1e-6);
+  for (const point of routePoints) {
+    const x = preview.dx + preview.scale * point.x;
+    const y = preview.dy + preview.scale * point.y;
+    assert.ok(x >= card.x - 1e-6 && x <= card.x + card.w + 1e-6, "回折线横向越出卡片");
+    assert.ok(y >= card.y + 40 + 12 - 1e-6 && y <= card.y + card.h + 1e-6, "回折线纵向越出卡片");
+  }
+  assert.equal(JSON.stringify(dense).includes("routePlan"), false, "缩略路由同样不进入 JSON");
+});
+
+test("dense thumbnail grid/work limits degrade single edges to bounded fallback paths, never the whole layer", () => {
+  const doc = denseInnerDoc();
+  const options = {
+    doc, path: [], positions: new Map(), bindings: [], scopeShapes: {},
+    expanded: new Set([key(["dense"])]),
+  };
+  const dense = previewLayout(layoutScope(doc, []), options);
+  const preview = dense.modules.find((module) => module.name === "dense").preview;
+  const normal = preview.routePlan;
+  assert.equal(normal.thumbnail, true);
+  assert.ok(normal.routes.every((route) => route.fallback === undefined), "正常密集图仍走共享网格");
+  const shapes = normal.routes.map(routePortShape);
+
+  const assertRouteEnds = (routes) => {
+    assert.equal(routes.length, normal.routes.length);
+    assert.deepEqual(routes.map(routePortShape), shapes, "降级路径也必须逐条保留端口对应");
+    for (const route of routes) {
+      const first = route.segments[0];
+      const last = route.segments[route.segments.length - 1];
+      const variable = route.variable;
+      const centerY = variable.y + variable.h / 2;
+      const towardRight = route.port.x >= variable.x + variable.w / 2;
+      const edgeX = towardRight ? variable.x + variable.w : variable.x;
+      if (route.fromVariable) {
+        assert.equal(first.type, "line");
+        assert.equal(first.p0.x, edgeX);
+        assert.equal(first.p0.y, centerY);
+        assert.equal(last.type, "line");
+        assert.deepEqual(last.p1, route.port);
+        assert.ok(last.p1.x > last.p0.x, "降级输入线仍以向右水平切线落入端口");
+      } else {
+        assert.equal(first.type, "line");
+        assert.deepEqual(first.p0, route.port);
+        assert.ok(first.p1.x > first.p0.x, "降级输出线仍水平离开端口");
+        assert.equal(last.type, "line");
+        assert.equal(last.p1.x, edgeX);
+        assert.equal(last.p1.y, centerY);
+      }
+    }
+  };
+
+  const cappedGrid = planPreviewRoutes(preview.layout, preview.nodes, { gridVertices: 1 });
+  assert.equal(cappedGrid.thumbnail, true, "网格超限仍属于缩略布线，不整层回退主路由");
+  assert.ok(cappedGrid.routes.every((route) => route.fallback === true), "超限时每条线各自走有界近似兜底");
+  assertRouteEnds(cappedGrid.routes);
+
+  const noBudget = planPreviewRoutes(preview.layout, preview.nodes, { workBudget: 0 });
+  assert.equal(noBudget.thumbnail, true);
+  assert.ok(noBudget.routes.every((route) => route.fallback === true), "work budget 耗尽后逐条降级");
+  assertRouteEnds(noBudget.routes);
+
+  const partialBudget = planPreviewRoutes(preview.layout, preview.nodes, { workBudget: 1 });
+  assert.equal(partialBudget.thumbnail, true);
+  assert.ok(partialBudget.routes.some((route) => route.fallback === true), "预算紧张时至少未完成线走兜底");
+  assertRouteEnds(partialBudget.routes);
+
+  // Move the shared source variable into another module: its lead start is
+  // inside that node, so the grid cannot accept it and only those wires degrade.
+  const innerBase = layoutScope(doc, ["dense"]);
+  const blocker = innerBase.modules.find((module) => module.name === "m2");
+  const positions = new Map([
+    [positionKey(["dense"], "variable", "x"), { x: blocker.x + 40, y: blocker.y + 20 }],
+  ]);
+  const blocked = previewLayout(layoutScope(doc, []), { ...options, positions });
+  const blockedPreview = blocked.modules.find((module) => module.name === "dense").preview;
+  const blockedPlan = blockedPreview.routePlan;
+  assert.equal(blockedPlan.thumbnail, true);
+  assert.equal(blockedPlan.routes.length, normal.routes.length);
+  assert.deepEqual(blockedPlan.routes.map(routePortShape), shapes, "错位后端口对应不变");
+  const blockedSources = blockedPlan.routes.filter((route) => route.fromVariable && route.variable.name === "x");
+  assert.ok(blockedSources.length > 0);
+  assert.ok(blockedSources.every((route) => route.fallback === true), "起点落入其它节点的线单独降级");
+  assert.ok(blockedPlan.routes.some((route) => route.fallback !== true), "其余仍可由网格布线的线保留正常走线");
 });

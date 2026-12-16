@@ -13,11 +13,11 @@
 import {
   arrowForRoute,
   edgePathData,
-  planEdgeRoutes,
   portY,
   variableCenter,
 } from "./routing.mjs";
 import { chipNameWidth, chipShapeWidth } from "./layout.mjs";
+import { planPreviewRoutes } from "./subgraph-preview.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const HEADER = 40;
@@ -30,6 +30,9 @@ const MINI_OPEN_INSET = 12;
 const MINI_VAR_INSET = 4;
 const OP_CHIP_INSET = 5;
 const WIDTH_SAFETY = 1.04;
+const BOUNDARY_GUTTER = 8;
+const BOUNDARY_ENTRY_GAP = 8;
+const BOUNDARY_CORNER = 4;
 
 // Estimated advances for the preview's own type scale. The base figures come
 // from the same proportional/monospace tables the editor chips use, so a
@@ -181,6 +184,9 @@ function svg(doc, tag, attrs = {}, text) {
 
 function safeLayout(layout) {
   const source = layout && typeof layout === "object" ? layout : {};
+  if (Array.isArray(source.modules) && Array.isArray(source.variables) && Array.isArray(source.edges)) {
+    return source;
+  }
   return {
     ...source,
     modules: Array.isArray(source.modules) ? source.modules : [],
@@ -261,6 +267,103 @@ function boundaryPath(start, end) {
   return `M ${round(start.x)} ${round(start.y)} C ${round(start.x + lead)} ${round(start.y)} ${round(end.x - lead)} ${round(end.y)} ${round(end.x)} ${round(end.y)}`;
 }
 
+function svgMove(point) {
+  return `M ${round(point.x)} ${round(point.y)}`;
+}
+
+function svgLine(point) {
+  return ` L ${round(point.x)} ${round(point.y)}`;
+}
+
+function svgCubic(control1, control2, end) {
+  return ` C ${round(control1.x)} ${round(control1.y)} ${round(control2.x)} ${round(control2.y)} ${round(end.x)} ${round(end.y)}`;
+}
+
+/** A corner turned through a quadratic control point at the corner itself. */
+function svgTurn(from, corner, to) {
+  const control1 = {
+    x: from.x + (2 / 3) * (corner.x - from.x),
+    y: from.y + (2 / 3) * (corner.y - from.y),
+  };
+  const control2 = {
+    x: to.x + (2 / 3) * (corner.x - to.x),
+    y: to.y + (2 / 3) * (corner.y - to.y),
+  };
+  return svgCubic(control1, control2, to);
+}
+
+/** Inner-boundary curve with horizontal tangents; no minimum lead, so near-vertical joins do not wiggle. */
+function smoothBoundaryCubic(from, to) {
+  const dx = to.x - from.x;
+  const sign = dx < 0 ? -1 : 1;
+  const lead = dx === 0 ? 0 : Math.min(36, Math.abs(dx) * 0.42) * sign;
+  return svgCubic(
+    { x: from.x + lead, y: from.y },
+    { x: to.x - lead, y: to.y },
+    to,
+  );
+}
+
+/** Header-band input wire: hug the left gutter, enter the body, then curve to the node. */
+function leftHeaderBoundary(start, end, module) {
+  const gutter = module.x + BOUNDARY_GUTTER;
+  const headerBottom = module.y + HEADER;
+  const entryY = Math.min(headerBottom + BOUNDARY_ENTRY_GAP, Math.max(headerBottom + 2, end.y));
+  const radius = Math.min(BOUNDARY_CORNER, BOUNDARY_GUTTER / 2);
+  let path = svgMove(start);
+  if (gutter - radius > start.x + 1e-6) {
+    const beforeTurn = { x: gutter - radius, y: start.y };
+    path += svgLine(beforeTurn);
+    path += svgTurn(beforeTurn, { x: gutter, y: start.y }, { x: gutter, y: start.y + radius });
+  } else {
+    path += svgLine({ x: gutter, y: start.y });
+  }
+  const downStop = entryY - radius;
+  if (downStop > start.y + radius + 1e-6) {
+    path += svgLine({ x: gutter, y: downStop });
+    path += svgTurn({ x: gutter, y: downStop }, { x: gutter, y: entryY }, { x: gutter + radius, y: entryY });
+    path += smoothBoundaryCubic({ x: gutter + radius, y: entryY }, end);
+  } else {
+    path += svgLine({ x: gutter, y: entryY });
+    path += smoothBoundaryCubic({ x: gutter, y: entryY }, end);
+  }
+  return path;
+}
+
+/** Header-band output wire: leave the node inside the body, hug the right gutter, then reach the port. */
+function rightHeaderBoundary(start, end, module) {
+  const gutter = module.x + module.w - BOUNDARY_GUTTER;
+  const headerBottom = module.y + HEADER;
+  const entryY = Math.min(headerBottom + BOUNDARY_ENTRY_GAP, Math.max(headerBottom + 2, start.y));
+  const radius = Math.min(BOUNDARY_CORNER, BOUNDARY_GUTTER / 2);
+  const hinge = { x: gutter - radius, y: entryY };
+  let path = svgMove(start);
+  path += smoothBoundaryCubic(start, hinge);
+  const cornerEnd = { x: gutter, y: entryY - radius };
+  path += svgTurn(hinge, { x: gutter, y: entryY }, cornerEnd);
+  const upStop = end.y + radius;
+  if (upStop < cornerEnd.y - 1e-6) {
+    path += svgLine({ x: gutter, y: upStop });
+    path += svgTurn({ x: gutter, y: upStop }, { x: gutter, y: end.y }, { x: gutter + radius, y: end.y });
+    path += svgLine(end);
+  } else {
+    path += svgLine({ x: gutter, y: end.y });
+    path += svgLine(end);
+  }
+  return path;
+}
+
+function frameBoundaryPath(start, end, module, side) {
+  const frame = module && [module.x, module.y, module.w, module.h].every(Number.isFinite);
+  if (frame && side === "left" && start.y < module.y + HEADER) {
+    return leftHeaderBoundary(start, end, module);
+  }
+  if (frame && side === "right" && end.y < module.y + HEADER) {
+    return rightHeaderBoundary(start, end, module);
+  }
+  return boundaryPath(start, end);
+}
+
 function boundaryLayer(doc, module, preview, mapPoint) {
   const layer = svg(doc, "g", { class: "sg-preview-boundaries" });
   const variables = new Map();
@@ -280,7 +383,7 @@ function boundaryLayer(doc, module, preview, mapPoint) {
     const end = mapPoint(variableCenter(variable));
     layer.append(svg(doc, "path", {
       class: "sg-mini-edge sg-mini-boundary",
-      d: boundaryPath(start, end),
+      d: frameBoundaryPath(start, end, module, "left"),
     }));
   });
   outputs.forEach((name, index) => {
@@ -292,7 +395,7 @@ function boundaryLayer(doc, module, preview, mapPoint) {
     const end = { x: module.x + module.w, y: portY(module, index, outputs.length) };
     layer.append(svg(doc, "path", {
       class: "sg-mini-edge sg-mini-boundary",
-      d: boundaryPath(start, end),
+      d: frameBoundaryPath(start, end, module, "right"),
     }));
   });
   return layer;
@@ -462,7 +565,7 @@ function drawMiniOpen(doc, parent, module, preview) {
   });
   const layout = safeLayout(preview && preview.layout);
   const nodes = preview && preview.nodes && typeof preview.nodes === "object" ? preview.nodes : {};
-  drawScope(doc, content, layout, nodes);
+  drawScope(doc, content, layout, nodes, preview && preview.routePlan);
   group.append(content);
   if (showHint) {
     group.append(svg(doc, "text", {
@@ -479,11 +582,16 @@ function drawMiniOpen(doc, parent, module, preview) {
   parent.append(group);
 }
 
-function drawScope(doc, container, layout, nodes) {
+function drawScope(doc, container, layout, nodes, routePlan) {
   const edges = svg(doc, "g", { class: "sg-mini-edges" });
   let routes = [];
   try {
-    routes = planEdgeRoutes(layout, nodes, []);
+    if (routePlan && routePlan.layout === layout && routePlan.nodes === nodes
+      && Array.isArray(routePlan.routes)) {
+      routes = routePlan.routes;
+    } else {
+      routes = planPreviewRoutes(layout, nodes).routes;
+    }
   } catch {
     routes = [];
   }
@@ -604,7 +712,7 @@ function buildPreview(doc, group, module, preview) {
   });
   const layout = safeLayout(preview && preview.layout);
   const nodes = preview && preview.nodes && typeof preview.nodes === "object" ? preview.nodes : {};
-  drawScope(doc, content, layout, nodes);
+  drawScope(doc, content, layout, nodes, preview && preview.routePlan);
   root.append(content);
   if (isEmptyLayout(layout)) {
     root.append(emptyHint(doc, module));

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { appendSubgraphView } from "../../src/vari_ai/app/static/subgraph-view.mjs";
-import { portY } from "../../src/vari_ai/app/static/routing.mjs";
+import { planEdgeRoutes, portY } from "../../src/vari_ai/app/static/routing.mjs";
 import { chipNameWidth } from "../../src/vari_ai/app/static/layout.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -651,4 +651,172 @@ test("empty previews show a quiet hint and long nested headers fit their own car
     assert.equal(el.getAttribute("role"), null);
     assert.equal(el.getAttribute("tabindex"), null);
   }
+});
+
+// ------------------------ route plan reuse / stale guard -----------------
+
+test("preview drawing uses a route plan only while it matches the exact inner layout and nodes", () => {
+  const sentinelPath = "M 1 2 L 71 2";
+  const sentinelRoute = {
+    fromVariable: false,
+    variable: { name: "out", x: 0, y: 0, w: 1, h: 1 },
+    module: { name: "sentinel", kind: "module", op: "add", x: 0, y: 0, w: 1, h: 1, inputs: [], outputs: [] },
+    side: "outputs",
+    index: 0,
+    total: 1,
+    port: { x: 0, y: 0 },
+    segments: [{ type: "line", p0: { x: 1, y: 2 }, p1: { x: 71, y: 2 } }],
+  };
+  const edgesOf = (group) => {
+    const content = group.querySelector(".sg-preview-content");
+    const layer = content.children.find((child) => child.classList.contains("sg-mini-edges"));
+    return layer.children.filter((child) => child.classList.contains("sg-mini-edge"));
+  };
+
+  const reusedDoc = new FakeDocument();
+  const reusedModule = expandedFixture();
+  reusedModule.preview.routePlan = {
+    layout: reusedModule.preview.layout,
+    nodes: reusedModule.preview.nodes,
+    routes: [sentinelRoute],
+    thumbnail: true,
+  };
+  const reusedGroup = makeGroup(reusedDoc, reusedModule);
+  appendSubgraphView(reusedGroup, reusedModule, { onToggle: () => {} });
+  const reusedEdges = edgesOf(reusedGroup);
+  assert.equal(reusedEdges.length, 1, "画线直接使用随预览携带的路由表");
+  assert.equal(reusedEdges[0].getAttribute("d"), sentinelPath);
+
+  for (const mismatch of ["layout", "nodes"]) {
+    const staleDoc = new FakeDocument();
+    const staleModule = expandedFixture();
+    const layout = staleModule.preview.layout;
+    const nodes = staleModule.preview.nodes;
+    staleModule.preview.routePlan = {
+      layout: mismatch === "layout" ? { ...layout } : layout,
+      nodes: mismatch === "nodes" ? { ...nodes } : nodes,
+      routes: [sentinelRoute],
+      thumbnail: true,
+    };
+    const staleGroup = makeGroup(staleDoc, staleModule);
+    appendSubgraphView(staleGroup, staleModule, { onToggle: () => {} });
+    const staleEdges = edgesOf(staleGroup);
+    assert.equal(
+      staleEdges.length,
+      planEdgeRoutes(layout, nodes, []).length,
+      `${mismatch} 身份不匹配时必须重新布线，不能复用旧路由`,
+    );
+    assert.ok(
+      staleEdges.every((edge) => edge.getAttribute("d") !== sentinelPath),
+      `${mismatch} 不匹配时不能画出旧路由`,
+    );
+  }
+});
+
+// ------------------- header-safe boundary connectors ---------------------
+
+function sampleSvgPath(d, steps = 28) {
+  const tokens = d.match(/[MLC]|-?\d+(?:\.\d+)?/g) || [];
+  const points = [];
+  let index = 0;
+  let current = null;
+  const number = () => Number(tokens[index++]);
+  while (index < tokens.length) {
+    const command = tokens[index++];
+    if (command === "M") {
+      current = { x: number(), y: number() };
+      points.push(current);
+    } else if (command === "L") {
+      const next = { x: number(), y: number() };
+      for (let step = 1; step <= steps; step += 1) {
+        const t = step / steps;
+        points.push({
+          x: current.x + (next.x - current.x) * t,
+          y: current.y + (next.y - current.y) * t,
+        });
+      }
+      current = next;
+    } else if (command === "C") {
+      const p1 = { x: number(), y: number() };
+      const p2 = { x: number(), y: number() };
+      const next = { x: number(), y: number() };
+      for (let step = 1; step <= steps; step += 1) {
+        const t = step / steps;
+        const u = 1 - t;
+        points.push({
+          x: u * u * u * current.x + 3 * u * u * t * p1.x + 3 * u * t * t * p2.x + t * t * t * next.x,
+          y: u * u * u * current.y + 3 * u * u * t * p1.y + 3 * u * t * t * p2.y + t * t * t * next.y,
+        });
+      }
+      current = next;
+    } else {
+      throw new Error(`unexpected path command ${command}`);
+    }
+  }
+  return points;
+}
+
+test("header-band boundary wires hug the side gutter and turn into content after leaving the title row", () => {
+  const doc = new FakeDocument();
+  const module = expandedFixture();
+  const inner = module.preview.layout.modules.find((entry) => entry.name === "inner");
+  // Two inputs and two outputs put one port on each side inside the 40px header.
+  inner.inputs = ["scaled", "out"];
+  inner.outputs = ["out", "scaled"];
+  const group = makeGroup(doc, module);
+  appendSubgraphView(group, module, { onToggle: () => {} });
+
+  const innerOpen = group.querySelector(".sg-mini-open");
+  assert.ok(innerOpen, "nested expanded card is drawn");
+  const boundaryLayer = innerOpen.children.find((child) => child.classList.contains("sg-preview-boundaries"));
+  assert.ok(boundaryLayer, "the nested card keeps its own boundary layer");
+  const paths = boundaryLayer.children
+    .filter((child) => child.classList.contains("sg-mini-boundary"))
+    .map((child) => ({ d: child.getAttribute("d"), points: sampleSvgPath(child.getAttribute("d")) }));
+  const innerPreview = inner.preview;
+  const mapPoint = (point) => ({ x: innerPreview.dx + innerPreview.scale * point.x, y: innerPreview.dy + innerPreview.scale * point.y });
+  const variableCenter = (variable) => ({ x: variable.x + variable.w / 2, y: variable.y + variable.h / 2 });
+  const variable = (name) => innerPreview.layout.variables.find((entry) => entry.name === name);
+  const headerBottom = inner.y + 40;
+  const titleStart = inner.x + 12;
+  const titleEnd = inner.x + inner.w - 12;
+
+  const inputPath = paths.find(({ points }) => points[0].x === inner.x && points[0].y < headerBottom);
+  assert.ok(inputPath, "expected an input boundary wire whose outer port is in the header");
+  const inputStart = inputPath.points[0];
+  const inputEnd = inputPath.points[inputPath.points.length - 1];
+  const expectedInputEnd = mapPoint(variableCenter(variable("scaled")));
+  assert.deepEqual(inputStart, { x: inner.x, y: portY(inner, 0, 2) }, "外部输入端口不能移动");
+  assert.ok(Math.abs(inputEnd.x - expectedInputEnd.x) < 0.02 && Math.abs(inputEnd.y - expectedInputEnd.y) < 0.02, "仍在变量中心收尾");
+  const inputInHeader = inputPath.points.filter((point) => point.y <= headerBottom + 1e-6);
+  for (const point of inputInHeader) {
+    assert.ok(point.x <= inner.x + 9, `标题区内的入线应贴左侧留白，实际 x=${point.x}`);
+  }
+  assert.ok(inputInHeader.some((point) => point.x > inner.x + 4), "入线应进入侧边留白而不是压在边框上");
+  assert.ok(
+    inputPath.points.some((point) => point.y > headerBottom + 1 && point.x > inner.x + 10),
+    "转入内容区后才向节点引出",
+  );
+  assert.ok(inputInHeader.every((point) => point.x < titleStart), "入线不能穿过标题文字");
+
+  const outputPath = paths.find(({ points }) => {
+    const end = points[points.length - 1];
+    return end.x === inner.x + inner.w && end.y < headerBottom;
+  });
+  assert.ok(outputPath, "expected an output boundary wire whose outer port is in the header");
+  const outputStart = outputPath.points[0];
+  const outputEnd = outputPath.points[outputPath.points.length - 1];
+  const expectedOutputStart = mapPoint(variableCenter(variable("out")));
+  assert.ok(Math.abs(outputStart.x - expectedOutputStart.x) < 0.02 && Math.abs(outputStart.y - expectedOutputStart.y) < 0.02);
+  assert.deepEqual(outputEnd, { x: inner.x + inner.w, y: portY(inner, 0, 2) }, "外部输出端口不能移动");
+  const outputInHeader = outputPath.points.filter((point) => point.y <= headerBottom + 1e-6);
+  for (const point of outputInHeader) {
+    assert.ok(point.x >= inner.x + inner.w - 9, `标题区内的出线应贴右侧留白，实际 x=${point.x}`);
+  }
+  assert.ok(outputInHeader.some((point) => point.x < inner.x + inner.w - 4), "出线应进入侧边留白而不是压在边框上");
+  assert.ok(
+    outputPath.points.some((point) => point.y > headerBottom + 1 && point.x < inner.x + inner.w - 10),
+    "出线从内容区才离开节点",
+  );
+  assert.ok(outputInHeader.every((point) => point.x > titleEnd), "出线不能穿过右侧标题/提示文字");
 });
