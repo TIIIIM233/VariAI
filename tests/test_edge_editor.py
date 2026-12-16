@@ -139,15 +139,22 @@ class EdgeEditorContractTests(unittest.TestCase):
 
     # --- README: short Chinese edge usage note -----------------------------
 
-    def test_readme_documents_edge_editing_and_page_only_styles(self):
-        # Edge selection, waypoint and line-style documentation.
-        for phrase in ("点击连线", "折点", "折线", "曲线", "线型",
-                       "只作用于当前页面"):
+    def test_readme_documents_edge_editing_and_independent_layout(self):
+        # Edge selection, waypoint and line-style documentation stays.
+        for phrase in ("点击连线", "折点", "折线", "曲线", "线型"):
             self.assertIn(phrase, self.readme)
-        # The right-click paragraph documents reconnecting a port that cannot
-        # be removed; guard the concept keywords rather than exact wording.
-        self.assertIn("改接", self.readme)
-        self.assertIn("右键", self.readme)
+        # Styles and positions now persist through the independent layout,
+        # never inside the model or the ordinary save payload.
+        for phrase in ("独立布局", "布局文件", "不写模型", "自动整理"):
+            self.assertIn(phrase, self.readme)
+        self.assertNotIn("只作用于当前页面", self.readme)
+        self.assertNotIn("刷新后恢复自动走线", self.readme)
+        # Right-click on a port opens the shared menu: removal is an explicit
+        # guarded action there, and reconnection remains available by drag or
+        # from the menu. The old immediate-removal wording must be gone.
+        for phrase in ("右键", "移除连接", "改接"):
+            self.assertIn(phrase, self.readme)
+        self.assertNotIn("右键已有端口圆点尝试移除", self.readme)
 
 
 if __name__ == "__main__":
