@@ -454,3 +454,65 @@ test("RED 161: input elbow ends with a horizontal lead into the port, not a wall
     assert.ok(!onWall, "tail must not be a vertical on the module wall: " + JSON.stringify(seg));
   }
 });
+
+test("RED 165: dragged midpoint detours over without folding back along the same segment", () => {
+  // Adjacent collinear segments must not reverse over the same line (the
+  // V-up then V-down T-spike from 005ace1). Same-direction collinear splits are
+  // an aligned retained bend, so only parallel pairs with negative dot fail.
+  const assertNoReverseFoldback = (segs) => {
+    for (let k = 0; k + 1 < segs.length; k += 1) {
+      const a = segs[k];
+      const b = segs[k + 1];
+      const ax = a.p1.x - a.p0.x, ay = a.p1.y - a.p0.y;
+      const bx = b.p1.x - b.p0.x, by = b.p1.y - b.p0.y;
+      if (Math.hypot(ax, ay) < 1e-9 || Math.hypot(bx, by) < 1e-9) continue;
+      const cross = ax * by - ay * bx;
+      const dot = ax * bx + ay * by;
+      assert.ok(
+        !(Math.abs(cross) < 1e-6 && dot < -1e-6),
+        `adjacent reverse-collinear foldback at seg ${k}: ${JSON.stringify(a)} -> ${JSON.stringify(b)}`,
+      );
+    }
+  };
+  const assertOrthogonal = (segs) => {
+    for (const s of segs) {
+      const dx = Math.abs(s.p1.x - s.p0.x);
+      const dy = Math.abs(s.p1.y - s.p0.y);
+      assert.ok(s.type === "line" && (dx < 1e-6 || dy < 1e-6), "elbow segments are H/V lines");
+    }
+  };
+  const isJunction = (segs, p) => segs.some((s) => near(s.p0, p) || near(s.p1, p));
+
+  // (a) the reported forward input: horizontal wire, midpoint dragged above.
+  const s = pt(0, 100), e = pt(200, 100), p = pt(100, 35);
+  const route = makeRoute([line(s, e)], {
+    fromVariable: true, port: e,
+    variable: { name: "v", x: -40, y: 90, w: 40, h: 20 },
+    module: { name: "m", x: 200, y: 80, w: 60, h: 40 },
+  });
+  const segs = styledRoute(route, { mode: "elbow", points: [p] }).segments;
+  assertNoReverseFoldback(segs);
+  assertOrthogonal(segs);
+  assert.ok(Math.abs(segs[0].p1.y - segs[0].p0.y) < 1e-6, "must leave start horizontally");
+  const last = segs[segs.length - 1];
+  assert.ok(Math.abs(last.p1.y - last.p0.y) < 1e-6, "must enter the input port horizontally");
+  assert.ok(near(last.p1, e), "last point is the module port");
+  assert.ok(isJunction(segs, p), "route must pass through the dragged point");
+  assert.ok(near(segs[0].p0, s), "route starts at the variable anchor");
+
+  // (b) staggered levels, dragged past the endpoint y-range: same no-foldback.
+  const s2 = pt(0, 100), e2 = pt(200, 40), p2 = pt(100, 35);
+  const route2 = makeRoute([line(s2, e2)], {
+    fromVariable: true, port: e2,
+    variable: { name: "v", x: -40, y: 90, w: 40, h: 20 },
+    module: { name: "m", x: 200, y: 20, w: 60, h: 40 },
+  });
+  const segs2 = styledRoute(route2, { mode: "elbow", points: [p2] }).segments;
+  assertNoReverseFoldback(segs2);
+  assertOrthogonal(segs2);
+  assert.ok(Math.abs(segs2[0].p1.y - segs2[0].p0.y) < 1e-6, "staggered: horizontal departure");
+  const last2 = segs2[segs2.length - 1];
+  assert.ok(Math.abs(last2.p1.y - last2.p0.y) < 1e-6, "staggered: horizontal input arrival");
+  assert.ok(near(last2.p1, e2), "staggered: ends at the port");
+  assert.ok(isJunction(segs2, p2), "staggered: passes through the dragged point");
+});

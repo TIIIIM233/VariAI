@@ -227,9 +227,11 @@ function buildStraight(start, end) {
  * Orthogonal polyline from start through every waypoint to end. The default
  * order is horizontal then vertical; user waypoints are always kept as vertices
  * (collinear/aligned points are NOT collapsed, so a bend can be dragged out
- * even when everything lines up). Input edges finish vertical-then-horizontal
- * so the arrow gets a horizontal lead into the module port; outputs leave the
- * module horizontally under the default order.
+ * even when everything lines up). For an input edge last approach from a
+ * waypoint offset in both axes, the route is a short H-V-H whose vertical
+ * channel sits at the midpoint x: it leaves any arrival vertical horizontally
+ * (no V-up/V-down retrace spike) and still runs horizontally into the port.
+ * Aligned pairs and outputs use the default horizontal-first order.
  */
 function buildElbow(start, points, end, fromVariable) {
   const verts = [start, ...points, end].filter(isFinitePoint).map(clonePoint);
@@ -244,22 +246,27 @@ function buildElbow(start, points, end, fromVariable) {
   for (let i = 1; i < verts.length; i += 1) {
     const T = verts[i];
     const isLastPair = i === verts.length - 1;
-    if (isInput && isLastPair) {
-      // Final approach to an input port: vertical channel at the current x,
-      // then a horizontal lead into the port so the arrow is not a wall run.
+    const nonCoaxial = Math.abs(T.x - cur.x) > EPS && Math.abs(T.y - cur.y) > EPS;
+    if (isInput && isLastPair && nonCoaxial) {
+      // Last approach to an input port from a waypoint offset in both axes.
+      // Leave horizontally first so a vertical arrival is not retraced as
+      // V-up/V-down; drop the channel at the midpoint x, then run horizontally
+      // into the port: a short horizontal-vertical-horizontal detour.
+      const midX = (cur.x + T.x) / 2;
+      if (Math.abs(midX - cur.x) > EPS) {
+        const h1 = pt(midX, cur.y);
+        segs.push(lineSeg(clonePoint(cur), h1));
+        cur = h1;
+      }
       if (Math.abs(T.y - cur.y) > EPS) {
-        const vEnd = pt(cur.x, T.y);
-        segs.push(lineSeg(clonePoint(cur), vEnd));
-        cur = vEnd;
-      } else {
-        cur = pt(cur.x, T.y);
+        const v = pt(cur.x, T.y);
+        segs.push(lineSeg(clonePoint(cur), v));
+        cur = v;
       }
       if (Math.abs(T.x - cur.x) > EPS) {
-        const hEnd = pt(T.x, cur.y);
-        segs.push(lineSeg(clonePoint(cur), hEnd));
-        cur = hEnd;
-      } else {
-        cur = pt(T.x, cur.y);
+        const h2 = pt(T.x, cur.y);
+        segs.push(lineSeg(clonePoint(cur), h2));
+        cur = h2;
       }
       cur = clonePoint(T);
       continue;
@@ -285,11 +292,6 @@ function buildElbow(start, points, end, fromVariable) {
   return segs;
 }
 
-/**
- * Smooth Catmull-Rom spline through start, every waypoint and end, converted
- * to cubic Beziers. The curve passes through every vertex; endpoint tangents
- * are clamped. Degenerate (coincident) spans are skipped without NaN.
- */
 /**
  * Natural single Bezier for a manual curve with no user waypoints. A clamped
  * Catmull span over just the endpoints is collinear with the chord, which made
@@ -331,6 +333,11 @@ function buildNaturalCurve(start, end, fromVariable) {
   return [cubicSeg(clonePoint(start), c1, c2, clonePoint(end))];
 }
 
+/**
+ * Smooth Catmull-Rom spline through start, every waypoint and end, converted
+ * to cubic Beziers. The curve passes through every vertex; endpoint tangents
+ * are clamped. Degenerate (coincident) spans are skipped without NaN.
+ */
 function buildCurve(start, points, end, fromVariable) {
   const verts = [start, ...points, end].filter(isFinitePoint).map(clonePoint);
   if (verts.length < 2) {
