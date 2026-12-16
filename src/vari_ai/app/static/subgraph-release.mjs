@@ -73,13 +73,31 @@ export function planReleaseSubgraph(doc, path, name, options = {}) {
   const variableOldNames = Object.keys(scope.variables);
   const moduleOldNames = Object.keys(scope.modules);
 
-  // Variables: avoid every name visible at the parent (own and ancestors),
+  // Variables: avoid every name visible at the parent (own and ancestor
+  // declarations plus boundary names sibling subgraphs expose by wiring),
   // every private variable of this subgraph, and any variable declared by a
   // nested scope in this subtree so a descendant shadow can never capture a
-  // rewritten port.
+  // rewritten port. Sibling private/unused declarations are not boundary
+  // names; an unnormalized original may still declare a boundary name locally.
   const visibleVariables = new Set();
   for (const ancestor of target.chain) {
     for (const variableName of Object.keys(ancestor.variables)) {
+      visibleVariables.add(variableName);
+    }
+  }
+  for (const siblingName of Object.keys(target.parent.modules)) {
+    if (siblingName === name) {
+      continue;
+    }
+    const sibling = target.parent.modules[siblingName];
+    if (!isSubgraph(sibling)) {
+      continue;
+    }
+    const boundary = exposedBoundaryNames(sibling);
+    for (const variableName of boundary.inputs) {
+      visibleVariables.add(variableName);
+    }
+    for (const variableName of boundary.outputs) {
       visibleVariables.add(variableName);
     }
   }
@@ -365,7 +383,7 @@ function freshName(base, occupied) {
 /**
  * Pick the first free suffix not occupied at the parent or declared below.
  * Nested scopes are included so a descendant shadow can never capture a port.
- * Occupied names are visible parent/ancestor declarations, direct originals, and chosen names.
+ * Occupied names are visible parent/ancestor/sibling-boundary names, direct originals, and chosen names.
  */
 function safeVariableName(oldName, occupied, descendantVariables) {
   let counter = 2;
@@ -394,6 +412,61 @@ function subtreeDeclaredVariables(scope) {
     }
   }
   return names;
+}
+
+/**
+ * Variable names a subgraph exposes to its parent by wiring, mirroring
+ * graph.py: inputs are names read inside but never written inside; outputs are
+ * names written inside but never read inside. Names both read and written,
+ * and declarations never wired, stay private. Each nested layer is projected
+ * before it is added to its parent. Declarations are ignored: an unnormalized
+ * original may still declare a boundary name locally inside the child.
+ */
+function exposedBoundaryNames(scope) {
+  const reads = new Set();
+  const writes = new Set();
+  for (const key of Object.keys(scope.modules)) {
+    const node = scope.modules[key];
+    if (isSubgraph(node)) {
+      const boundary = exposedBoundaryNames(node);
+      for (const variableName of boundary.inputs) {
+        reads.add(variableName);
+      }
+      for (const variableName of boundary.outputs) {
+        writes.add(variableName);
+      }
+      continue;
+    }
+    for (const kind of PORT_KEYS) {
+      const ports = node[kind];
+      if (!Array.isArray(ports)) {
+        continue;
+      }
+      for (const port of ports) {
+        if (typeof port !== "string") {
+          continue;
+        }
+        if (kind === "inputs") {
+          reads.add(port);
+        } else {
+          writes.add(port);
+        }
+      }
+    }
+  }
+  const inputs = new Set();
+  const outputs = new Set();
+  for (const variableName of reads) {
+    if (!writes.has(variableName)) {
+      inputs.add(variableName);
+    }
+  }
+  for (const variableName of writes) {
+    if (!reads.has(variableName)) {
+      outputs.add(variableName);
+    }
+  }
+  return { inputs, outputs };
 }
 
 /** Rewrite oldName ports in scope, skipping a subtree shadowing oldName. */

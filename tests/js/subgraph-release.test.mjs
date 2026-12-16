@@ -810,3 +810,128 @@ test("撤销链约定：迁移后的来源快照与旧快照独立，撤销和�
   assert.ok(sameSnapshot(beforeSnap, captureSnapshot(historyState(doc, restoredBefore.originHints))));
   assert.ok(sameSnapshot(afterSnap, captureSnapshot(historyState(plan.doc, restoredAfter.originHints))));
 });
+
+test("未规范化原件：兄弟只读边界 c 已外露时，子图私有 c 改名 c_2 并同步端口", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addVariable(doc, [], "out", { dtype: "float32" });
+  addSubgraph(doc, [], "block");
+  addVariable(doc, ["block"], "c", { dtype: "float32", shape: ["B"] });
+  addModule(doc, ["block"], "writeC", "add", ["x", "x"], ["c"], {});
+  addModule(doc, ["block"], "readC", "add", ["c", "c"], ["out"], {});
+  addSubgraph(doc, [], "sibling");
+  addVariable(doc, ["sibling"], "c", { dtype: "float32" });
+  addModule(doc, ["sibling"], "readS", "add", ["c", "c"], ["x"], {});
+  const before = snapshot(doc);
+  const plan = planReleaseSubgraph(doc, [], "block");
+  assert.equal(snapshot(doc), before);
+  assert.deepEqual([...plan.variableNames], [["c", "c_2"]]);
+  assert.deepEqual(plan.renames, [{ kind: "variable", from: "c", to: "c_2" }]);
+  assert.deepEqual(Object.keys(plan.doc.variables), ["x", "out", "c_2"]);
+  assert.equal(Object.hasOwn(plan.doc.variables, "c"), false);
+  assert.deepEqual(plan.doc.variables.c_2, { dtype: "float32", shape: ["B"] });
+  assert.deepEqual(plan.doc.modules.writeC.outputs, ["c_2"]);
+  assert.deepEqual(plan.doc.modules.readC.inputs, ["c_2", "c_2"]);
+  assert.deepEqual(plan.doc.modules.sibling, doc.modules.sibling);
+  assert.deepEqual(plan.items.map((item) => item.name), ["writeC", "readC", "c_2"]);
+});
+
+test("兄弟边界占用 c 与 c_2 时改名 c_3；私有兄弟 c_3 不算边界冲突", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addVariable(doc, [], "out", { dtype: "float32" });
+  addSubgraph(doc, [], "block");
+  addVariable(doc, ["block"], "c", { dtype: "float32" });
+  addModule(doc, ["block"], "writeC", "add", ["x", "x"], ["c"], {});
+  addModule(doc, ["block"], "readC", "add", ["c", "c"], ["out"], {});
+  addSubgraph(doc, [], "siblingRead");
+  addVariable(doc, ["siblingRead"], "c", { dtype: "float32" });
+  addModule(doc, ["siblingRead"], "readS", "add", ["c", "c"], ["x"], {});
+  addSubgraph(doc, [], "siblingWrite");
+  addVariable(doc, ["siblingWrite"], "c_2", { dtype: "float32" });
+  addModule(doc, ["siblingWrite"], "writeS2", "add", ["x", "x"], ["c_2"], {});
+  addSubgraph(doc, [], "siblingPrivate");
+  addVariable(doc, ["siblingPrivate"], "c_3", { dtype: "float32" });
+  addModule(doc, ["siblingPrivate"], "writeP", "add", ["x", "x"], ["c_3"], {});
+  addModule(doc, ["siblingPrivate"], "readP", "add", ["c_3", "c_3"], [], {});
+  const before = snapshot(doc);
+  const plan = planReleaseSubgraph(doc, [], "block");
+  assert.equal(snapshot(doc), before);
+  assert.deepEqual([...plan.variableNames], [["c", "c_3"]]);
+  assert.deepEqual(plan.renames, [{ kind: "variable", from: "c", to: "c_3" }]);
+  assert.deepEqual(Object.keys(plan.doc.variables), ["x", "out", "c_3"]);
+  assert.deepEqual(plan.doc.modules.writeC.outputs, ["c_3"]);
+  assert.deepEqual(plan.doc.modules.readC.inputs, ["c_3", "c_3"]);
+  assert.deepEqual(plan.doc.modules.siblingRead, doc.modules.siblingRead);
+  assert.deepEqual(plan.doc.modules.siblingWrite, doc.modules.siblingWrite);
+  assert.deepEqual(plan.doc.modules.siblingPrivate, doc.modules.siblingPrivate);
+});
+
+test("兄弟私有（写后读）或未用变量不占边界，释放后保留私有 c 原名", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addVariable(doc, [], "out", { dtype: "float32" });
+  addSubgraph(doc, [], "block");
+  addVariable(doc, ["block"], "c", { dtype: "float32" });
+  addModule(doc, ["block"], "writeC", "add", ["x", "x"], ["c"], {});
+  addModule(doc, ["block"], "readC", "add", ["c", "c"], ["out"], {});
+  addSubgraph(doc, [], "siblingPrivate");
+  addVariable(doc, ["siblingPrivate"], "c", { dtype: "float32" });
+  addModule(doc, ["siblingPrivate"], "writeP", "add", ["x", "x"], ["c"], {});
+  addModule(doc, ["siblingPrivate"], "readP", "add", ["c", "c"], [], {});
+  addSubgraph(doc, [], "siblingUnused");
+  addVariable(doc, ["siblingUnused"], "c", { dtype: "float32" });
+  addSubgraph(doc, [], "siblingNestedPrivate");
+  addSubgraph(doc, ["siblingNestedPrivate"], "innerPrivate");
+  addVariable(doc, ["siblingNestedPrivate", "innerPrivate"], "c", { dtype: "float32" });
+  addModule(doc, ["siblingNestedPrivate", "innerPrivate"], "writeNP", "add", ["x", "x"], ["c"], {});
+  addModule(doc, ["siblingNestedPrivate", "innerPrivate"], "readNP", "add", ["c", "c"], [], {});
+  const before = snapshot(doc);
+  const plan = planReleaseSubgraph(doc, [], "block");
+  assert.equal(snapshot(doc), before);
+  assert.deepEqual([...plan.variableNames], [["c", "c"]]);
+  assert.deepEqual(plan.renames, []);
+  assert.deepEqual(Object.keys(plan.doc.variables), ["x", "out", "c"]);
+  assert.deepEqual(plan.doc.variables.c, { dtype: "float32" });
+  assert.deepEqual(plan.doc.modules.writeC.outputs, ["c"]);
+  assert.deepEqual(plan.doc.modules.readC.inputs, ["c", "c"]);
+  assert.deepEqual(plan.doc.modules.siblingPrivate, doc.modules.siblingPrivate);
+  assert.deepEqual(plan.doc.modules.siblingUnused, doc.modules.siblingUnused);
+  assert.deepEqual(plan.doc.modules.siblingNestedPrivate, doc.modules.siblingNestedPrivate);
+});
+
+test("父层不在根且兄弟边界位于更深嵌套时也外露：c 避让 c 与 c_2 改 c_3", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addVariable(doc, [], "out", { dtype: "float32" });
+  addSubgraph(doc, [], "Outer");
+  addSubgraph(doc, ["Outer"], "block");
+  addVariable(doc, ["Outer", "block"], "c", { dtype: "float32" });
+  addModule(doc, ["Outer", "block"], "writeC", "add", ["x", "x"], ["c"], {});
+  addModule(doc, ["Outer", "block"], "readC", "add", ["c", "c"], ["out"], {});
+  addSubgraph(doc, ["Outer"], "siblingRead");
+  addVariable(doc, ["Outer", "siblingRead"], "c", { dtype: "float32" });
+  addSubgraph(doc, ["Outer", "siblingRead"], "innerRead");
+  addModule(doc, ["Outer", "siblingRead", "innerRead"], "deepRead", "add", ["c", "c"], [], {});
+  addSubgraph(doc, ["Outer"], "siblingWrite");
+  addVariable(doc, ["Outer", "siblingWrite"], "c_2", { dtype: "float32" });
+  addSubgraph(doc, ["Outer", "siblingWrite"], "innerWrite");
+  addModule(doc, ["Outer", "siblingWrite", "innerWrite"], "deepWrite", "add", ["x", "x"], ["c_2"], {});
+  const before = snapshot(doc);
+  const plan = planReleaseSubgraph(doc, ["Outer"], "block");
+  assert.equal(snapshot(doc), before);
+  assert.deepEqual([...plan.variableNames], [["c", "c_3"]]);
+  assert.deepEqual(plan.renames, [{ kind: "variable", from: "c", to: "c_3" }]);
+  assert.deepEqual(Object.keys(plan.doc.variables), ["x", "out"]);
+  assert.deepEqual(Object.keys(plan.doc.modules.Outer.variables), ["c_3"]);
+  assert.deepEqual(Object.keys(plan.doc.modules.Outer.modules), ["writeC", "readC", "siblingRead", "siblingWrite"]);
+  assert.deepEqual(plan.doc.modules.Outer.modules.writeC.outputs, ["c_3"]);
+  assert.deepEqual(plan.doc.modules.Outer.modules.readC.inputs, ["c_3", "c_3"]);
+  assert.deepEqual(plan.doc.modules.Outer.modules.siblingRead, doc.modules.Outer.modules.siblingRead);
+  assert.deepEqual(plan.doc.modules.Outer.modules.siblingWrite, doc.modules.Outer.modules.siblingWrite);
+  assert.deepEqual(plan.items, [
+    { kind: "module", path: ["Outer"], name: "writeC" },
+    { kind: "module", path: ["Outer"], name: "readC" },
+    { kind: "variable", path: ["Outer"], name: "c_3" },
+  ]);
+});
