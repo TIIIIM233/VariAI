@@ -149,7 +149,9 @@ import {
 import {
   captureSnapshot,
   createHistory,
+  moveRedoToUndo,
   popUndo,
+  pushRedo,
   pushUndo,
   pushUndoCoalesced,
   rebaseTopAfter,
@@ -157,7 +159,9 @@ import {
   restoreSnapshot,
   sameSnapshot,
   serverDocOf,
+  topRedo,
   topUndo,
+  validateRedo,
   validateUndo,
 } from "./history.mjs";
 import { createEdgeEditor } from "./edge-ui.mjs";
@@ -250,6 +254,10 @@ const state = {
   // Page-only edge routing overrides keyed by edgeKey(path, E); never sent to
   // the v2 model or persisted. An absent key means automatic routing.
   edgeStyles: new Map(),
+  // Independent layout persistence: canonical key of the last loaded/saved
+  // layout and the latest warning. Kept apart from model dirty/save state.
+  layoutSavedKey: "",
+  layoutWarning: "",
   frame: null,
   // Items raised above overlapping marks (last moved/placed/copied), in paint order.
   front: [],
@@ -302,8 +310,10 @@ const els = {
   breadcrumb: document.getElementById("breadcrumb"),
   busy: document.getElementById("busy"),
   dirty: document.getElementById("dirty"),
+  layoutStatus: document.getElementById("layout-status"),
   save: document.getElementById("save"),
   undo: document.getElementById("undo"),
+  redo: document.getElementById("redo"),
   arrange: document.getElementById("arrange"),
   solveToggle: document.getElementById("solve-toggle"),
   opPicker: document.getElementById("op-picker"),
@@ -645,6 +655,30 @@ const edgeEditor = createEdgeEditor({
   notify: edgeNotify,
 });
 
+// --- independent layout persistence ----------------------------------------
+
+// The layout storage module is loaded lazily so an older static bundle never
+// breaks app startup. Layout support is advertised by GET /api/model via a
+// response header; an old server without it never receives layout requests.
+let layoutStoreApi = null;
+let layoutStoreLoading = null;
+let layoutServerSupported = false;
+
+function loadLayoutStore() {
+  if (layoutStoreApi) {
+    return Promise.resolve(layoutStoreApi);
+  }
+  if (!layoutStoreLoading) {
+    layoutStoreLoading = import("./layout-store.mjs")
+      .then((api) => {
+        layoutStoreApi = api;
+        return api;
+      })
+      .catch(() => null);
+  }
+  return layoutStoreLoading;
+}
+
 // --- loading --------------------------------------------------------------
 
 /**
@@ -724,12 +758,57 @@ async function load() {
   }
   renderOpPicker();
   state.positions = new Map();
+  state.edgeStyles = new Map();
+  state.layoutSavedKey = "";
+  state.layoutWarning = "";
   state.frame = null;
   state.view = resetView();
   state.front = [];
   state.clipboard = null;
+  await loadInitialLayout();
+  if (state.layoutWarning) {
+    errors.push(issue("", state.layoutWarning));
+  }
   setSelection(emptySelection(), "load");
   renderErrors(errors);
+}
+
+/**
+ * Load the independent layout for the freshly loaded document. Runs after
+ * state.positions is reset and before the first render, never blocks model
+ * loading on failure and only passes the draft-stripped document.
+ */
+async function loadInitialLayout() {
+  state.layoutSavedKey = "";
+  state.layoutWarning = "";
+  if (!state.doc) {
+    renderLayoutStatus();
+    return;
+  }
+  const doc = withoutDrafts(state.doc);
+  const store = await loadLayoutStore();
+  if (!store) {
+    state.layoutWarning = "布局模块不可用，布局不会保存";
+    renderLayoutStatus();
+    return;
+  }
+  try {
+    const loaded = await store.loadLayout(doc);
+    state.positions = loaded && loaded.positions instanceof Map
+      ? loaded.positions
+      : new Map();
+    state.edgeStyles = loaded && loaded.edgeStyles instanceof Map
+      ? loaded.edgeStyles
+      : new Map();
+    state.layoutWarning = loaded && typeof loaded.warning === "string" ? loaded.warning : "";
+    state.layoutSavedKey = store.layoutKey(doc, state.positions, state.edgeStyles);
+    state.frame = null;
+  } catch (error) {
+    state.positions = new Map();
+    state.edgeStyles = new Map();
+    state.layoutWarning = `无法加载布局: ${messageOf(error)}`;
+  }
+  renderLayoutStatus();
 }
 
 /** One JSON request; a non-JSON body (or a bare non-JSON error) is a failure. */
@@ -743,6 +822,18 @@ async function fetchJson(url, options) {
   }
   if (!response.ok && !(payload && Array.isArray(payload.errors))) {
     throw new Error(`HTTP ${response.status}`);
+  }
+  // The model GET advertises whether this server persists layout sidecars.
+  // Detection is limited to GET so a later PUT reply can never flip it off.
+  const method = options && typeof options.method === "string"
+    ? options.method.toUpperCase()
+    : "GET";
+  if (method === "GET" && url === "/api/model" && response.headers) {
+    layoutServerSupported = response.headers.get("X-VariAI-Layout") === "1";
+    const store = await loadLayoutStore();
+    if (store && typeof store.setLayoutSupport === "function") {
+      store.setLayoutSupport(layoutServerSupported);
+    }
   }
   return payload;
 }
@@ -1464,6 +1555,7 @@ async function saveModel() {
       const count = state.drafts.size;
       warnings.push(issue("", `${count} 个草稿节点尚未保存：连线提升后才能写入文件`));
     }
+    await saveLayoutAfterModelSave(warnings);
     renderErrors(warnings);
     render();
   } finally {
@@ -1490,6 +1582,106 @@ async function saveModel() {
         && (document.activeElement === document.body || document.activeElement === null)) {
       focusedField.focus({ preventScroll: true });
     }
+  }
+}
+
+async function saveLayoutAfterModelSave(warnings) {
+  if (!state.doc) {
+    return;
+  }
+  const doc = withoutDrafts(state.doc);
+  const store = await loadLayoutStore();
+  if (!store) {
+    const message = "布局保存模块不可用，布局未保存；请刷新页面后重试";
+    state.layoutWarning = message;
+    if (Array.isArray(warnings)) {
+      warnings.push(issue("", message));
+    }
+    renderLayoutStatus();
+    return;
+  }
+  let key = null;
+  try {
+    key = store.layoutKey(doc, state.positions, state.edgeStyles);
+  } catch {
+    key = null;
+  }
+  if (!layoutServerSupported) {
+    const changed = key !== null && key !== state.layoutSavedKey;
+    if (changed) {
+      const message = "当前服务不支持布局保存，请重启服务以使用布局保存";
+      state.layoutWarning = message;
+      if (Array.isArray(warnings)) {
+        warnings.push(issue("", message));
+      }
+    } else {
+      state.layoutWarning = "";
+    }
+    renderLayoutStatus();
+    return;
+  }
+  let warning = "";
+  try {
+    const result = await store.saveLayout(doc, state.positions, state.edgeStyles);
+    warning = result && typeof result.warning === "string" ? result.warning : "";
+  } catch (error) {
+    warning = "无法保存布局: " + messageOf(error);
+  }
+  if (warning) {
+    state.layoutWarning = warning;
+    if (Array.isArray(warnings)) {
+      warnings.push(issue("", warning));
+    }
+  } else {
+    state.layoutWarning = "";
+    try {
+      state.layoutSavedKey = store.layoutKey(doc, state.positions, state.edgeStyles);
+    } catch {
+      if (key !== null) {
+        state.layoutSavedKey = key;
+      }
+    }
+  }
+  renderLayoutStatus();
+}
+
+function renderLayoutStatus() {
+  const el = els.layoutStatus;
+  if (!el) {
+    return;
+  }
+  const warning = typeof state.layoutWarning === "string" ? state.layoutWarning : "";
+  let dirty = false;
+  if (!warning && state.doc && layoutStoreApi && state.layoutSavedKey
+      && typeof layoutStoreApi.layoutKey === "function") {
+    const layoutGesture = state.wireDrag || state.pointerDrag || state.panDrag
+      || state.marqueeDrag || state.paletteDrag;
+    if (!layoutGesture) {
+      try {
+        const key = layoutStoreApi.layoutKey(
+          withoutDrafts(state.doc), state.positions, state.edgeStyles,
+        );
+        dirty = key !== state.layoutSavedKey;
+      } catch {
+        dirty = false;
+      }
+    }
+  }
+  if (warning) {
+    el.hidden = false;
+    el.dataset.state = "warning";
+    el.textContent = "布局警告";
+    el.title = warning;
+  } else if (dirty) {
+    el.hidden = false;
+    el.dataset.state = "unsaved";
+    el.textContent = "布局未保存";
+    el.title = "布局已改变，保存模型时会一并保存布局";
+  } else {
+    el.hidden = true;
+    el.dataset.state = "";
+    el.textContent = "";
+    el.title = "";
   }
 }
 
@@ -1569,6 +1761,7 @@ function render() {
   redrawGraph();
   renderArrangeButton();
   renderBusy();
+  renderLayoutStatus();
   renderZoomControls();
   renderVersionPanel();
   renderOuterVariableSelect();
@@ -2095,7 +2288,11 @@ function onGlobalKeydown(event) {
     state.wireDrag || state.pointerDrag || state.panDrag
       || state.marqueeDrag || state.paletteDrag || edgeActive(),
   );
-  if (undoChord && gestureActive && !isFormControl(event.target)
+  const gestureRedoChord = (event.ctrlKey || event.metaKey) && !event.altKey
+    && typeof event.key === "string"
+    && ((event.shiftKey && event.key.toLowerCase() === "z")
+      || (!event.shiftKey && event.key.toLowerCase() === "y"));
+  if ((undoChord || gestureRedoChord) && gestureActive && !isFormControl(event.target)
       && !event.isComposing && event.keyCode !== 229) {
     event.preventDefault();
     return;
@@ -2152,6 +2349,9 @@ function onGlobalKeydown(event) {
   }
   const command = (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey;
   const keyName = typeof event.key === "string" ? event.key.toLowerCase() : "";
+  const redoShiftZ = (event.ctrlKey || event.metaKey) && !event.altKey
+    && event.shiftKey && keyName === "z";
+  const redoY = command && keyName === "y";
   if (command && (keyName === "c" || keyName === "v")) {
     if (isFormControl(event.target)) {
       return;
@@ -2169,10 +2369,28 @@ function onGlobalKeydown(event) {
     }
     return;
   }
+  // Redo: Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y. Reached only after every modal/
+  // gesture early return; form controls keep native text redo, and IME
+  // composition, auto-repeat and active canvas gestures never trigger it.
+  if (redoShiftZ || redoY) {
+    if (isFormControl(event.target)) {
+      return;
+    }
+    if (event.isComposing || event.keyCode === 229 || event.repeat) {
+      return;
+    }
+    if (state.marqueeDrag || state.wireDrag || state.pointerDrag
+        || state.panDrag || state.paletteDrag) {
+      return;
+    }
+    event.preventDefault();
+    redoHistory();
+    return;
+  }
   // Undo: Ctrl/Cmd+Z. Reached only after every modal/gesture early return
   // above (dialogs, wire/pointer/pan/palette drag). Inputs, textareas and
   // contentEditable keep native text undo; IME composition, auto-repeat,
-  // Shift (no redo) and active canvas gestures never trigger graph undo.
+  // Shift+Z (redo) and active canvas gestures never trigger graph undo.
   if (command && keyName === "z") {
     if (isFormControl(event.target)) {
       return;
@@ -5319,19 +5537,27 @@ function resetUndo() {
 
 /** Sync the undo button with the stack, busy/locked state and top label. */
 function renderUndo() {
-  const button = els.undo;
-  if (!button) {
-    return;
-  }
-  const top = topUndo(state.history);
   const busy = documentBusy();
   const locked = Boolean(isLockedView());
-  button.disabled = !state.doc || busy || locked || !top;
-  const label = top && top.label ? top.label : "";
-  const text = label ? `撤销：${label}（Ctrl+Z）` : "撤销（Ctrl+Z）";
-  button.title = text;
-  button.setAttribute("aria-label", text);
-  button.setAttribute("aria-keyshortcuts", "Control+Z");
+  const button = els.undo;
+  if (button) {
+    const top = topUndo(state.history);
+    button.disabled = !state.doc || busy || locked || !top;
+    const label = top && top.label ? top.label : "";
+    const text = label ? `撤销：${label}（Ctrl+Z）` : "撤销（Ctrl+Z）";
+    button.title = text;
+    button.setAttribute("aria-label", text);
+    button.setAttribute("aria-keyshortcuts", "Control+Z");
+  }
+  const redo = topRedo(state.history);
+  if (els.redo) {
+    els.redo.disabled = !state.doc || busy || locked || !redo;
+    const label = redo && redo.label ? redo.label : "";
+    const text = label ? `重做：${label}（Ctrl+Shift+Z）` : "重做（Ctrl+Shift+Z）";
+    els.redo.title = text;
+    els.redo.setAttribute("aria-label", text);
+    els.redo.setAttribute("aria-keyshortcuts", "Control+Shift+Z Control+Y");
+  }
 }
 
 /**
@@ -5406,7 +5632,8 @@ async function undoHistory() {
     if (externalBinding) {
       resetUndo();
     } else {
-      state.history = popUndo(state.history);
+      state.history = pushRedo(popUndo(state.history), entry);
+      state.history = rebaseTopAfter(state.history, undoSnapshot());
     }
     if (Array.isArray(entry.path)) {
       state.path = [...entry.path];
@@ -5418,6 +5645,80 @@ async function undoHistory() {
     renderUndo();
   } catch (error) {
     renderErrors([issue("", `撤销失败: ${messageOf(error)}`)]);
+    renderUndo();
+  }
+}
+
+async function redoHistory() {
+  if (!state.doc) {
+    return;
+  }
+  // Entry-level guard for active gestures and modals; the key handler guards too.
+  if (anyDialogOpen() || state.wireDrag || state.pointerDrag
+      || state.marqueeDrag || state.panDrag || state.paletteDrag || edgeActive()) {
+    return;
+  }
+  const current = undoSnapshot();
+  const result = validateRedo(state.history, current, {
+    busy: documentBusy(),
+    locked: Boolean(isLockedView()),
+  });
+  if (!result.ok) {
+    if (result.code !== "empty") {
+      const message = result.code === "blocked"
+        ? (isLockedView() ? "锁定视图只读，不能重做" : busyMessage())
+        : (result.message || "无法重做");
+      renderErrors([issue("", message)]);
+    }
+    return;
+  }
+  const { entry, target, needsPut } = result;
+  const restored = restoreSnapshot(target);
+  let externalBinding = false;
+  try {
+    if (needsPut) {
+      const payload = await putModel(() => serverDocOf(target), "redo");
+      if (!accepted(payload)) {
+        renderErrors(payloadErrors(payload, "重做失败"));
+        renderUndo();
+        return;
+      }
+      adoptShapes(payload);
+      state.doc = withModules(payload.doc, target.doc, draftRefsFrom(target.drafts));
+      state.drafts = new Set(target.drafts);
+      const replyKey = captureSnapshot({
+        doc: state.doc,
+        drafts: state.drafts,
+        positions: state.positions,
+        originHints: state.originHints,
+        bindings: state.bindings,
+      }).bindingsKey;
+      externalBinding = replyKey !== target.bindingsKey;
+    } else {
+      state.doc = restored.doc;
+      state.drafts = restored.drafts;
+    }
+    state.positions = restored.positions;
+    state.originHints = restored.originHints;
+    state.edgeStyles = restored.edgeStyles instanceof Map ? restored.edgeStyles : new Map();
+    graphCache.signature = null;
+    state.docVersion += 1;
+    if (externalBinding) {
+      resetUndo();
+    } else {
+      state.history = moveRedoToUndo(state.history, entry);
+      state.history = rebaseTopAfter(state.history, undoSnapshot());
+    }
+    if (Array.isArray(entry.path)) {
+      state.path = [...entry.path];
+    }
+    applySelectionState([], "redo");
+    if (edgeEditor && typeof edgeEditor.clear === "function") edgeEditor.clear();
+    renderErrors([]);
+    render();
+    renderUndo();
+  } catch (error) {
+    renderErrors([issue("", `重做失败: ${messageOf(error)}`)]);
     renderUndo();
   }
 }
@@ -9021,6 +9322,9 @@ els.nodeOp.addEventListener("change", () => setPendingOp(els.nodeOp.value));
 els.fieldList.addEventListener("input", applyFieldInput);
 els.save.addEventListener("click", saveModel);
 els.undo.addEventListener("click", undoHistory);
+if (els.redo) {
+  els.redo.addEventListener("click", redoHistory);
+}
 els.solveToggle.addEventListener("change", toggleSolve);
 els.opRegisterOpen.addEventListener("click", openOpDialog);
 els.opExamples.addEventListener("click", (event) => {

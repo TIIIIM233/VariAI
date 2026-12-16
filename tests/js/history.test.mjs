@@ -4,7 +4,9 @@ import {
   HISTORY_LIMIT,
   captureSnapshot,
   createHistory,
+  moveRedoToUndo,
   popUndo,
+  pushRedo,
   pushUndo,
   pushUndoCoalesced,
   rebaseTopAfter,
@@ -12,8 +14,10 @@ import {
   restoreSnapshot,
   sameSnapshot,
   serverDocOf,
+  topRedo,
   topUndo,
   undoNeedsPut,
+  validateRedo,
   validateUndo,
 } from "../../src/vari_ai/app/static/history.mjs";
 
@@ -616,4 +620,136 @@ test("test_edge_style_edit_enters_history_without_server_put", () => {
     mode: "straight",
     points: [],
   });
+});
+
+// --- bounded redo stack (task-170) ----------------------------------------
+
+test("test_redo_is_bounded_symmetric_and_cleared_by_new_edit_or_reset", () => {
+  const before = snap();
+  const afterDoc = makeDoc();
+  afterDoc.modules.modA.op = "sub";
+  const after = snap({ doc: afterDoc });
+  const entry = { epoch: 0, path: [], label: "改算子", before, after };
+
+  let h = createHistory();
+  h = pushUndo(h, entry);
+  assert.deepEqual(h.redo, []);
+  const undone = pushRedo(popUndo(h), entry);
+  assert.equal(undone.entries.length, 0);
+  assert.equal(undone.redo.length, 1);
+  assert.equal(topRedo(undone), entry);
+  assert.equal(topUndo(undone), null);
+
+  // Symmetric success target: redo applies entry.after when current is entry.before.
+  const result = validateRedo(undone, before, {});
+  assert.equal(result.ok, true);
+  assert.equal(result.entry, entry);
+  assert.equal(result.target, after);
+  assert.equal(result.needsPut, true);
+  assert.equal(validateUndo(undone, before, {}).code, "empty");
+
+  // Failures never pop or mutate anything.
+  assert.equal(validateRedo(createHistory(), before, {}).code, "empty");
+  assert.equal(validateRedo(null, before, {}).code, "invalid");
+  assert.equal(validateRedo({ limit: 50, epoch: 0, redo: [{ epoch: 0 }] }, before, {}).code, "invalid");
+  assert.equal(validateRedo(undone, before, { busy: true }).code, "blocked");
+  assert.equal(validateRedo(undone, before, { locked: true }).code, "blocked");
+  assert.equal(validateRedo({ ...undone, epoch: 7 }, before, {}).code, "epoch");
+  assert.equal(validateRedo(undone, after, {}).code, "stale");
+  const goneEntry = { ...entry, path: ["gone"] };
+  const gone = pushRedo(createHistory(), goneEntry);
+  assert.equal(validateRedo(gone, before, {}).code, "missing");
+  assert.equal(undone.redo.length, 1);
+
+  // Redo success pops the redo top and pushes it back on the undo stack.
+  const redone = moveRedoToUndo(undone, entry);
+  assert.equal(redone.redo.length, 0);
+  assert.equal(redone.entries.length, 1);
+  assert.equal(topUndo(redone), entry);
+  assert.equal(validateUndo(redone, after, {}).ok, true);
+  assert.equal(validateRedo(redone, after, {}).code, "empty");
+  // A mismatched redo entry is not popped.
+  assert.equal(moveRedoToUndo(undone, { ...entry, label: "other" }), undone);
+
+  // A new edit clears redo; a hard reset clears both stacks and bumps epoch.
+  const newEntry = { epoch: 0, path: [], label: "新编辑", before: after, after: snap({ doc: afterDoc }) };
+  const edited = pushUndo(undone, newEntry);
+  assert.equal(edited.redo.length, 0);
+  assert.equal(edited.entries.length, 1);
+  const reset = resetHistory(undone);
+  assert.deepEqual(reset.entries, []);
+  assert.deepEqual(reset.redo, []);
+  assert.equal(reset.epoch, 1);
+
+  // Bounded redo stack.
+  let many = createHistory(3);
+  for (let i = 0; i < 5; i += 1) {
+    many = pushRedo(many, { ...entry, label: "redo" + i });
+  }
+  assert.equal(many.redo.length, 3);
+  assert.equal(many.redo[0].label, "redo2");
+  assert.equal(topRedo(many).label, "redo4");
+});
+
+test("test_redo_multistep_draft_local_and_save_normalization", () => {
+  const u0 = snap();
+  const d1 = makeDoc();
+  d1.modules.modA.op = "sub";
+  const u1 = snap({ doc: d1 });
+  const d2 = makeDoc();
+  d2.modules.modA.op = "mul";
+  const u2 = snap({ doc: d2 });
+  const e1 = { epoch: 0, path: [], label: "一", before: u0, after: u1 };
+  const e2 = { epoch: 0, path: [], label: "二", before: u1, after: u2 };
+
+  // Two undos stack redo so the next redo is the most recently undone step.
+  let mh = pushUndo(pushUndo(createHistory(), e1), e2);
+  const undone2 = pushRedo(popUndo(mh), e2);
+  const undone1 = pushRedo(popUndo(undone2), e1);
+  assert.deepEqual(undone1.redo.map((entry) => entry.label), ["二", "一"]);
+  assert.equal(topRedo(undone1).label, "一");
+  assert.equal(validateRedo(undone1, u0, {}).ok, true);
+  assert.equal(validateRedo(undone1, u1, {}).code, "stale");
+
+  // Save normalization on the canonical current keeps redo usable: both the
+  // top undo after and the top redo before become the canonical snapshot.
+  const canonicalDoc = makeDoc();
+  canonicalDoc.modules.modA.op = "sub";
+  canonicalDoc.modules.modA.outputs.inferred = "float";
+  const canonical1 = snap({ doc: canonicalDoc });
+  const rebased = rebaseTopAfter(undone2, canonical1);
+  assert.equal(rebased.entries.length, 1);
+  assert.equal(rebased.redo.length, 1);
+  assert.ok(sameSnapshot(topUndo(rebased).after, canonical1));
+  assert.ok(sameSnapshot(topRedo(rebased).before, canonical1));
+  assert.equal(validateRedo(rebased, canonical1, {}).ok, true);
+  const redone = moveRedoToUndo(rebased, topRedo(rebased));
+  assert.equal(redone.redo.length, 0);
+  assert.equal(validateUndo(redone, u2, {}).ok, true);
+  assert.ok(sameSnapshot(topUndo(redone).after, u2));
+
+  // Local-only draft redo requires no PUT and never leaks drafts into serverDocOf.
+  const draftBefore = snap({ doc: makeDoc(), drafts: new Set() });
+  const draftDoc = makeDoc();
+  draftDoc.modules.draftX = { op: "add", inputs: {}, outputs: {} };
+  const draftAfter = snap({ doc: draftDoc, drafts: new Set([draftKey([], "draftX")]) });
+  const draftEntry = { epoch: 0, path: [], label: "新建节点", before: draftBefore, after: draftAfter };
+  const dh = pushRedo(createHistory(), draftEntry);
+  const draftRedo = validateRedo(dh, draftBefore, {});
+  assert.equal(draftRedo.ok, true);
+  assert.equal(draftRedo.needsPut, false);
+  assert.equal(Object.hasOwn(serverDocOf(draftRedo.target).modules, "draftX"), false);
+
+  // A net-zero coalesced edit keeps redo; a real new edit clears it.
+  const pre = draftFieldSnap("");
+  const s1 = draftFieldSnap("1");
+  let zh = pushRedo(createHistory(), draftEntry);
+  const netZero = {
+    before: pre, after: pre, at: 100, epoch: 0, path: [], label: "编辑草稿参数",
+    coalesce: { kind: "draft-field", path: [], name: "d1", field: "axis" },
+  };
+  zh = pushUndoCoalesced(zh, netZero, { windowMs: 200 });
+  assert.equal(zh.redo.length, 1, "net-zero push keeps redo");
+  zh = pushUndoCoalesced(zh, { ...netZero, after: s1 }, { windowMs: 200 });
+  assert.equal(zh.redo.length, 0, "real new edit clears redo");
 });

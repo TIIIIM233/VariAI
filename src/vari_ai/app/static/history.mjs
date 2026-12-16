@@ -116,7 +116,7 @@ function walkScope(doc, path) {
 // --- history container ------------------------------------------------------
 
 export function createHistory(limit = HISTORY_LIMIT) {
-  return { limit: positiveLimit(limit), epoch: 0, entries: [] };
+  return { limit: positiveLimit(limit), epoch: 0, entries: [], redo: [] };
 }
 
 function asHistory(history) {
@@ -125,6 +125,7 @@ function asHistory(history) {
       limit: positiveLimit(history.limit),
       epoch: Number.isFinite(history.epoch) ? history.epoch : 0,
       entries: history.entries,
+      redo: Array.isArray(history.redo) ? history.redo : [],
     };
   }
   return null;
@@ -133,7 +134,7 @@ function asHistory(history) {
 /** Hard boundary: a new epoch invalidates every in-flight old-epoch entry. */
 export function resetHistory(history) {
   const h = asHistory(history) || createHistory();
-  return { limit: h.limit, epoch: h.epoch + 1, entries: [] };
+  return { limit: h.limit, epoch: h.epoch + 1, entries: [], redo: [] };
 }
 
 /** Append one entry; stale-epoch entries and malformed histories are ignored. */
@@ -149,7 +150,7 @@ export function pushUndo(history, entry) {
   const kept = entries.length > h.limit
     ? entries.slice(entries.length - h.limit)
     : entries;
-  return { limit: h.limit, epoch: h.epoch, entries: kept };
+  return { limit: h.limit, epoch: h.epoch, entries: kept, redo: [] };
 }
 
 /**
@@ -185,11 +186,16 @@ export function pushUndoCoalesced(history, entry, options = {}) {
   }
   if (sameKey && adjacent && inWindow) {
     if (sameSnapshot(top.before, entry.after)) {
-      return { limit: h.limit, epoch: h.epoch, entries: h.entries.slice(0, -1) };
+      return {
+        limit: h.limit,
+        epoch: h.epoch,
+        entries: h.entries.slice(0, -1),
+        redo: [],
+      };
     }
     const merged = h.entries.slice();
     merged[merged.length - 1] = { ...top, after: entry.after, at: entry.at };
-    return { limit: h.limit, epoch: h.epoch, entries: merged };
+    return { limit: h.limit, epoch: h.epoch, entries: merged, redo: [] };
   }
   if (sameSnapshot(entry.before, entry.after)) {
     return h;
@@ -205,26 +211,105 @@ export function topUndo(history) {
   return h.entries[h.entries.length - 1];
 }
 
+/** Newest redo entry, or null when the redo stack is empty. */
+export function topRedo(history) {
+  const h = asHistory(history);
+  if (!h || h.redo.length === 0) {
+    return null;
+  }
+  return h.redo[h.redo.length - 1];
+}
+
 /** Remove the top entry after a successful undo; always returns a new object. */
 export function popUndo(history) {
   const h = asHistory(history) || createHistory();
-  return { limit: h.limit, epoch: h.epoch, entries: h.entries.slice(0, -1) };
+  return {
+    limit: h.limit,
+    epoch: h.epoch,
+    entries: h.entries.slice(0, -1),
+    redo: h.redo,
+  };
 }
 
 /**
- * After a successful save, replace only the top after-snapshot with the
- * server-adopted canonical state so later validation does not go stale. Adds
- * no step and keeps label, epoch, path and before snapshot.
+ * Append one redo entry after a successful undo. The redo stack shares the
+ * bounded HISTORY_LIMIT capacity; stale-epoch entries are ignored.
+ */
+export function pushRedo(history, entry) {
+  const h = asHistory(history);
+  if (!h) {
+    return history;
+  }
+  if (!entry || typeof entry !== "object" || entry.epoch !== h.epoch) {
+    return history;
+  }
+  const redo = h.redo.concat(entry);
+  const kept = redo.length > h.limit
+    ? redo.slice(redo.length - h.limit)
+    : redo;
+  return { limit: h.limit, epoch: h.epoch, entries: h.entries, redo: kept };
+}
+
+/** Remove the top redo entry after a successful redo; always returns a new object. */
+export function popRedo(history) {
+  const h = asHistory(history) || createHistory();
+  return {
+    limit: h.limit,
+    epoch: h.epoch,
+    entries: h.entries,
+    redo: h.redo.slice(0, -1),
+  };
+}
+
+/**
+ * After a successful redo, pop the top redo entry and push it back onto the
+ * undo stack (bounded by the same limit). If an explicit entry is passed it
+ * must be the current top; anything else is ignored without mutating state.
+ */
+export function moveRedoToUndo(history, entry) {
+  const h = asHistory(history);
+  if (!h || h.redo.length === 0) {
+    return history;
+  }
+  const top = h.redo[h.redo.length - 1];
+  if (entry !== undefined && entry !== top) {
+    return history;
+  }
+  const moved = entry === undefined ? top : entry;
+  if (!moved || typeof moved !== "object" || moved.epoch !== h.epoch) {
+    return history;
+  }
+  const entries = h.entries.concat(moved);
+  const kept = entries.length > h.limit
+    ? entries.slice(entries.length - h.limit)
+    : entries;
+  return {
+    limit: h.limit,
+    epoch: h.epoch,
+    entries: kept,
+    redo: h.redo.slice(0, -1),
+  };
+}
+
+/**
+ * After a successful save, replace the top undo after-snapshot and the top
+ * redo before-snapshot with the server-adopted canonical state so later
+ * validation does not go stale. Adds no step and never clears either stack;
+ * label, epoch, path and the other snapshots stay untouched.
  */
 export function rebaseTopAfter(history, after) {
   const h = asHistory(history) || createHistory();
-  if (h.entries.length === 0) {
-    return { limit: h.limit, epoch: h.epoch, entries: [] };
-  }
   const entries = h.entries.slice();
-  const index = entries.length - 1;
-  entries[index] = { ...entries[index], after };
-  return { limit: h.limit, epoch: h.epoch, entries };
+  if (entries.length > 0) {
+    const index = entries.length - 1;
+    entries[index] = { ...entries[index], after };
+  }
+  const redo = h.redo.slice();
+  if (redo.length > 0) {
+    const index = redo.length - 1;
+    redo[index] = { ...redo[index], before: after };
+  }
+  return { limit: h.limit, epoch: h.epoch, entries, redo };
 }
 
 // --- snapshots --------------------------------------------------------------
@@ -388,3 +473,52 @@ export function validateUndo(history, current, options = {}) {
   const needsPut = undoNeedsPut(target, current);
   return { ok: true, entry, target, needsPut };
 }
+
+/**
+ * Validate a redo without mutating anything. This is the exact mirror of
+ * validateUndo: after the matching undo the live state is entry.before, and a
+ * successful redo restores entry.after. The same codes apply:
+ * empty | invalid | epoch | blocked | stale | missing.
+ */
+export function validateRedo(history, current, options = {}) {
+  const busy = options.busy === true;
+  const locked = options.locked === true;
+  const fail = (code, message) => ({ ok: false, code, message });
+
+  const h = asHistory(history);
+  if (!h) {
+    return fail("invalid", "重做历史不可用");
+  }
+  if (h.redo.length === 0) {
+    return fail("empty", "没有可重做的操作");
+  }
+
+  const entry = h.redo[h.redo.length - 1];
+  if (!entry || typeof entry !== "object" || !entry.before || !entry.after) {
+    return fail("invalid", "重做记录已损坏");
+  }
+  if (entry.epoch !== h.epoch) {
+    return fail("epoch", "历史已因外部操作重置，无法重做旧操作");
+  }
+  if (busy || locked) {
+    return fail(
+      "blocked",
+      locked ? "锁定视图只读，不能重做" : "正在同步修改，暂时不能重做",
+    );
+  }
+  if (!sameSnapshot(current, entry.before)) {
+    return fail("stale", "文档已变化，最近的操作无法重做");
+  }
+
+  const target = entry.after;
+  if (!walkScope(target.doc, entry.path)) {
+    return fail("missing", "操作所在的作用域已不存在，无法重做");
+  }
+  if (!draftRefsMatch(target)) {
+    return fail("missing", "草稿节点与记录不一致，无法重做到该状态");
+  }
+
+  const needsPut = undoNeedsPut(target, current);
+  return { ok: true, entry, target, needsPut };
+}
+
