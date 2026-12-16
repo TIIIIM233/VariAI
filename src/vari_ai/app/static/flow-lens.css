@@ -1,0 +1,70 @@
+/* flow-lens.css — 上下游追踪、连线悬停提示、服务器错误标记与跨层定位提示；仅 flow-lens.mjs 使用，不改 style.css。 */
+
+/* 上游蓝、下游绿；:not 排除选中/子图实例，绝不覆盖 selected/is-selected/锁定样式。 */
+.graph path.edge.lens-up:not(.is-selected):not(.selected),
+.graph path.edge-arrow.lens-up:not(.is-selected):not(.selected) { stroke: var(--lens-up, #2563eb); }
+.graph path.edge.lens-down:not(.is-selected):not(.selected),
+.graph path.edge-arrow.lens-down:not(.is-selected):not(.selected) { stroke: var(--lens-down, #15803d); }
+.graph path.edge.lens-up:not(.is-selected):not(.selected),
+.graph path.edge.lens-down:not(.is-selected):not(.selected) { stroke-width: 2.3; }
+.graph .lens-dim { opacity: .14; }
+
+.graph g.variable.lens-up:not(.selected) .chip { stroke: var(--lens-up, #2563eb); stroke-width: 1.8; }
+.graph g.variable.lens-down:not(.selected) .chip { stroke: var(--lens-down, #15803d); stroke-width: 1.8; }
+.graph g.node.lens-up:not(.selected):not([data-bound=true]) .node-box { stroke: var(--lens-up, #2563eb); }
+.graph g.node.lens-down:not(.selected):not([data-bound=true]) .node-box { stroke: var(--lens-down, #15803d); }
+
+/* 服务器错误：来源强红，关联链路红色虚线；同样避开选中/锁定实例。 */
+.graph path.edge.lens-error-source:not(.is-selected):not(.selected) { stroke: var(--danger, #d93025); stroke-width: 2.6; opacity: 1; }
+.graph path.edge.lens-error-related:not(.is-selected):not(.selected) { stroke: var(--error-border, #d93025); stroke-width: 2; stroke-dasharray: 5 3; opacity: .95; }
+.graph path.edge-arrow.lens-error-source:not(.is-selected):not(.selected) { stroke: var(--danger, #d93025); opacity: 1; }
+.graph path.edge-arrow.lens-error-related:not(.is-selected):not(.selected) { stroke: var(--error-border, #d93025); stroke-dasharray: 5 3; opacity: .95; }
+.graph g.variable.lens-error-source:not(.selected) .chip,
+.graph g.node.lens-error-source:not(.selected):not([data-bound=true]) .node-box { stroke: var(--danger, #d93025); stroke-width: 2; opacity: 1; }
+.graph g.variable.lens-error-related:not(.selected) .chip,
+.graph g.node.lens-error-related:not(.selected):not([data-bound=true]) .node-box { stroke: var(--error-border, #d93025); stroke-width: 1.6; opacity: 1; }
+
+/* 悬停连线提示：挂在 #canvas-area，pointer-events:none 不抢点击，z-index 低于连线工具条(1000)。 */
+.lens-tooltip {
+  position: absolute; z-index: 900; pointer-events: none;
+  min-width: 168px; max-width: 280px; padding: 8px 10px;
+  display: flex; flex-direction: column; gap: 3px;
+  font-size: 12px; line-height: 1.45; color: var(--text);
+  background: var(--panel-bg); border: 1px solid var(--border); border-radius: 9px;
+  box-shadow: 0 8px 24px rgba(16, 24, 40, .16);
+}
+.lens-tooltip[hidden] { display: none; }
+.lens-tip-title { font-weight: 600; color: var(--text); }
+.lens-tip-row { display: flex; gap: 6px; min-width: 0; }
+.lens-tip-label { flex: none; color: var(--muted); }
+.lens-tip-value { min-width: 0; overflow-wrap: anywhere; }
+
+/* 跨子图层级链与定位按钮：少量浮层，不做右侧面板。 */
+.lens-cross-bar {
+  position: absolute; left: 12px; bottom: 12px; z-index: 900;
+  display: flex; flex-direction: column; gap: 6px;
+  max-width: min(420px, calc(100% - 24px));
+}
+.lens-cross-bar[hidden] { display: none; }
+.lens-cross-item {
+  display: flex; align-items: center; gap: 8px; padding: 6px 8px;
+  background: var(--panel-bg); border: 1px solid var(--border); border-radius: 9px;
+  box-shadow: 0 6px 18px rgba(16, 24, 40, .12); font-size: 12px;
+}
+.lens-cross-text { min-width: 0; overflow-wrap: anywhere; color: var(--text); }
+.lens-cross-btn {
+  flex: none; appearance: none; padding: 3px 10px; white-space: nowrap;
+  border: 1px solid var(--accent-soft-border, var(--border));
+  background: var(--accent-soft, var(--panel-bg)); color: var(--accent-deep, var(--accent));
+  border-radius: 7px; font-size: 12px; cursor: pointer;
+}
+.lens-cross-btn:hover { border-color: var(--accent); }
+
+@media (prefers-color-scheme: dark) {
+  .lens-tooltip, .lens-cross-item { box-shadow: 0 10px 28px rgba(0, 0, 0, .55); }
+}
+
+@media (max-width: 560px) {
+  .lens-tooltip { max-width: min(240px, calc(100vw - 32px)); font-size: 11px; }
+  .lens-cross-bar { max-width: calc(100% - 16px); left: 8px; bottom: 8px; }
+}
