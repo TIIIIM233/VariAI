@@ -239,10 +239,67 @@ class PortRemovalContractTests(StaticTestCase):
     def test_ports_can_be_removed_from_the_context_menu(self) -> None:
         app = (self.root / "app.mjs").read_text(encoding="utf-8")
         doc = (self.root / "doc.mjs").read_text(encoding="utf-8")
+        menu = (self.root / "canvas-menu.mjs").read_text(encoding="utf-8")
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
         self.assertIn("export function removePort", doc)
         self.assertIn("removePort,", app)
-        self.assertIn('addEventListener("contextmenu"', app)
-        self.assertIn("右键移除", app)
+        # Ordinary editable ports open the shared port menu on right-click;
+        # they no longer call removePortAt directly or show the old title.
+        self.assertIn('import { createCanvasMenu } from "./canvas-menu.mjs"', app)
+        self.assertIn("canvasMenu = createCanvasMenu(api)", app)
+        port = function_body(app, "portHotspot")
+        self.assertIn("右键打开菜单，选择移除连接", port)
+        self.assertNotIn("右键移除", app)
+        self.assertIn('hit.addEventListener("contextmenu", (event) => {', port)
+        handler = port[port.index('hit.addEventListener("contextmenu"'):]
+        for fragment in (
+            "event.preventDefault()",
+            "event.stopPropagation()",
+            "const port = { module: module.name, kind, index };",
+            "canvasMenu.openPort(event, port)",
+        ):
+            self.assertIn(fragment, handler, fragment)
+        self.assertNotIn("removePortAt", handler)
+        self.assertNotIn("removePort(", handler)
+        self.assertNotIn('act("remove-port"', handler)
+        # Locked views stay read-only: they explain why before any menu opens.
+        locked = handler[handler.index("if (isLockedView())"):handler.index("if (canvasMenu")]
+        for fragment in ("renderErrors", "锁定", "只读", "编辑副本"):
+            self.assertIn(fragment, locked, fragment)
+        self.assertLess(handler.index("if (isLockedView())"), handler.index("if (canvasMenu"))
+        # The menu's explicit removal item is the only path from the port menu
+        # into removePortAt: shared action -> normalize -> guarded helper.
+        for fragment in (
+            "item('port-remove', '移除连接', 'remove-port'",
+            "item('port-connect'",
+            "'改接为「'",
+            "item('port-source', '查看来源', 'locate'",
+        ):
+            self.assertIn(fragment, menu, fragment)
+        self.assertIn("function openPort(event, port)", menu)
+        self.assertIn("return { render, close, openPort };", menu)
+        action = app[app.index('case "remove-port":'):app.index('case "align":')]
+        for fragment in ("if (blocked)", "normalizeCanvasPort(data)", "removePortAt(port)"):
+            self.assertIn(fragment, action, fragment)
+        self.assertEqual(
+            app.count("removePortAt("), 2,
+            "removePortAt must be reachable only through the shared remove-port action",
+        )
+        # Edge deletion is wired through the same shared action, not a direct call.
+        edge = function_body(app, "edgeRemove")
+        self.assertIn('act("remove-port"', edge)
+        for fragment in ("module: edge.module", "kind: edge.kind", "index: edge.index"):
+            self.assertIn(fragment, edge, fragment)
+        self.assertNotIn("removePortAt", edge)
+        # README: right-click opens the menu; only "移除连接" attempts removal.
+        for phrase in (
+            "右键端口", "不再直接删除", "打开端口菜单",
+            "选「移除连接」才会尝试移除", "锁定视图的端口右键只给原因",
+            "右键不会直接删端口",
+        ):
+            self.assertIn(phrase, readme, phrase)
+        self.assertNotIn("**右键**已有端口圆点尝试移除", readme)
+        self.assertNotIn("右键移除", readme)
         self.assertIn("function removePortAt", app)
         remove = function_body(app, "removePortAt")
         self.assertIn("removePort(", remove)
@@ -2668,21 +2725,37 @@ class DirectCanvasTask4ContractTests(StaticTestCase):
         readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
         for keyword in (
             "直接操作", "Ctrl+C", "Ctrl+V", "Ctrl+拖动", "自动整理", "组件",
-            "详情", "只在本页", "组合模块", "未连线草稿", "锁定", "ScaleBlock",
-            "由选区建子图", "编辑副本", "解除关联", "拖到画布，或点击添加",
+            "详情", "选区、视图偏移和剪贴板只在本页保存", "组合模块", "未连线草稿",
+            "锁定", "ScaleBlock", "由选区建子图", "编辑副本", "解除关联",
+            "拖到画布，或点击添加", "独立布局", "不写进模型 JSON", "重载或刷新后会读回",
         ):
             self.assertIn(keyword, readme, keyword)
+        # "只在本页" is now scoped to selection/view/clipboard only. Positions,
+        # line styles and waypoints persist in the independent layout; the old
+        # page-only-position claims must stay gone.
+        for stale in (
+            "框选、移动、视图偏移和剪贴板只在本页保存",
+            "位置只存在本次打开的图里",
+            "保存并重载或刷新后位置回自动布局",
+            "只作用于当前页面",
+            "刷新后恢复自动走线",
+        ):
+            self.assertNotIn(stale, readme, stale)
         match = re.search(r"^## 直接操作画布\s*$.*?(?=^## |\Z)", readme, re.S | re.M)
         self.assertIsNotNone(match, "README section 直接操作画布 missing")
         section = match.group(0).strip().splitlines()
         self.assertLessEqual(len(section), 30, f"section is {len(section)} lines")
         text = "\n".join(section)
         for keyword in (
-            "Ctrl+C", "Ctrl+V", "Ctrl+拖动", "自动整理", "只在本页", "未连线草稿",
+            "Ctrl+C", "Ctrl+V", "Ctrl+拖动", "自动整理",
+            "选区、视图偏移和剪贴板只在本页保存", "未连线草稿",
             "组合模块", "详情", "锁定", "保存", "ScaleBlock", "由选区建子图",
+            "独立布局", "不写进模型 JSON", "重载或刷新后会读回",
         ):
             self.assertIn(keyword, text, keyword)
         self.assertIn("视图偏移", text)
+        self.assertIn("视图偏移不写模型或布局，刷新回默认", text)
+        self.assertIn("节点位置、线型与折点改由独立布局保存，不写进模型 JSON", text)
         self.assertIn("错误浮层", readme)
         self.assertNotIn("右侧错误列表", readme)
         self.assertNotIn("`Esc` 退出作用域（根作用域下取消选择）", readme)
