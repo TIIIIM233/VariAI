@@ -71,6 +71,7 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 4px;
+  width: max-content; /* 固定定位 shrink-to-fit 会随 left 压窄换行、变高盖住端点；max-content 保持单行，max-width 仍约束窄屏折行 */
   max-width: calc(100vw - 24px);
   padding: 5px 6px;
 }
