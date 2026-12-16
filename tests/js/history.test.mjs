@@ -1,0 +1,408 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  HISTORY_LIMIT,
+  captureSnapshot,
+  createHistory,
+  popUndo,
+  pushUndo,
+  rebaseTopAfter,
+  resetHistory,
+  restoreSnapshot,
+  sameSnapshot,
+  serverDocOf,
+  topUndo,
+  undoNeedsPut,
+  validateUndo,
+} from "../../src/vari_ai/app/static/history.mjs";
+
+// --- fixtures --------------------------------------------------------------
+
+function makeDoc() {
+  return {
+    version: 2,
+    variables: { rootVar: { dtype: "float", shape: [1] } },
+    modules: {
+      modA: { op: "add", inputs: { a: null }, outputs: { out: null } },
+      sub1: {
+        variables: { innerVar: { dtype: "int", shape: [] } },
+        modules: {
+          innerMod: { op: "mul", inputs: {}, outputs: {} },
+        },
+      },
+    },
+  };
+}
+
+function draftKey(path, name) {
+  return JSON.stringify([...path, name]);
+}
+
+function makeState(overrides = {}) {
+  return {
+    doc: overrides.doc || makeDoc(),
+    drafts: overrides.drafts || new Set(),
+    positions: overrides.positions || new Map(),
+    originHints: overrides.originHints || new Map(),
+    bindings: overrides.bindings || [],
+    // Page/session-only fields that captureSnapshot must ignore entirely:
+    selection: [{ kind: "module", name: "modA" }],
+    view: { zoom: 2, panX: 10, panY: 20 },
+    path: ["sub1"],
+    focus: "node-name",
+  };
+}
+
+function snap(overrides = {}) {
+  return captureSnapshot(makeState(overrides));
+}
+
+function pushEntry(history, { epoch = 0, path = [], label = "修改", before, after }) {
+  const b = before || snap();
+  const a = after || b;
+  return pushUndo(history, { epoch, path, label, before: b, after: a });
+}
+
+// --- tests -----------------------------------------------------------------
+
+test("test_history_caps_at_fifty_and_ignores_stale_epoch", () => {
+  let h = createHistory();
+  assert.equal(h.limit, HISTORY_LIMIT);
+  assert.equal(h.limit, 50);
+  assert.equal(h.epoch, 0);
+  assert.deepEqual(h.entries, []);
+
+  const s = snap();
+  for (let i = 0; i < 55; i += 1) {
+    h = pushUndo(h, { epoch: 0, path: [], label: "op" + i, before: s, after: s });
+  }
+  assert.equal(h.entries.length, 50);
+  assert.equal(h.entries[0].label, "op5");
+  assert.equal(h.entries[49].label, "op54");
+
+  // An entry from an old epoch is ignored without mutating the history.
+  const stale = pushUndo(h, { epoch: 99, path: [], label: "stale", before: s, after: s });
+  assert.equal(stale, h);
+  assert.equal(h.entries.length, 50);
+
+  // Reset bumps the epoch and clears the stack.
+  const reset = resetHistory(h);
+  assert.equal(reset.epoch, 1);
+  assert.deepEqual(reset.entries, []);
+  assert.equal(reset.limit, 50);
+
+  // In-flight completion from the old epoch cannot enter the reset history.
+  const late = pushUndo(reset, { epoch: 0, path: [], label: "late", before: s, after: s });
+  assert.equal(late, reset);
+  assert.equal(reset.entries.length, 0);
+
+  // Current-epoch entries are still accepted.
+  const accepted = pushUndo(reset, { epoch: 1, path: [], label: "new", before: s, after: s });
+  assert.equal(accepted.entries.length, 1);
+
+  // The original history was never mutated by push/reset.
+  assert.equal(h.entries.length, 50);
+  assert.equal(h.epoch, 0);
+});
+
+test("test_snapshot_deep_copies_and_ignores_selection_view_focus", () => {
+  const doc = makeDoc();
+  const drafts = new Set([draftKey([], "draft1")]);
+  const positions = new Map([["z", { x: 9, y: 9 }], ["a", { x: 1, y: 2 }]]);
+  const originHints = new Map([["h2", { moduleName: "B" }], ["h1", { moduleName: "A" }]]);
+  const state = makeState({
+    doc,
+    drafts,
+    positions,
+    originHints,
+    bindings: [{ id: "b1", version: 1 }],
+  });
+  const a = captureSnapshot(state);
+
+  // Mutate every input after capture; the snapshot must be a detached copy.
+  doc.variables.rootVar.dtype = "int";
+  doc.modules.modA.op = "changed";
+  drafts.add(draftKey([], "draft2"));
+  positions.set("a", { x: 999, y: 999 });
+  positions.set("new", { x: 0, y: 0 });
+  originHints.clear();
+  state.selection.push({ kind: "variable", name: "x" });
+  state.view.zoom = 0.5;
+  state.path = [];
+
+  assert.equal(a.doc.variables.rootVar.dtype, "float");
+  assert.equal(a.doc.modules.modA.op, "add");
+  assert.deepEqual(a.drafts, [draftKey([], "draft1")]);
+  assert.equal(a.positions.length, 2);
+  assert.equal(a.positions[0][0], "a");
+  assert.deepEqual(a.positions[0][1], { x: 1, y: 2 });
+  assert.equal(a.positions[1][0], "z");
+  assert.equal(a.originHints[0][0], "h1");
+  assert.equal(a.originHints[1][0], "h2");
+  assert.ok(a.bindingsKey.includes("b1"));
+
+  // Selection / view / path / focus are not part of the snapshot.
+  for (const key of ["selection", "view", "path", "focus"]) {
+    assert.equal(Object.hasOwn(a, key), false, key);
+  }
+
+  // Map/Set insertion order does not affect the stable fingerprint.
+  const positions2 = new Map([["a", { x: 1, y: 2 }], ["z", { x: 9, y: 9 }]]);
+  const hints2 = new Map([["h1", { moduleName: "A" }], ["h2", { moduleName: "B" }]]);
+  const b = snap({
+    doc: makeDoc(),
+    drafts: new Set([draftKey([], "draft1")]),
+    positions: positions2,
+    originHints: hints2,
+    bindings: [{ id: "b1", version: 1 }],
+  });
+  assert.ok(sameSnapshot(a, b));
+
+  // restoreSnapshot returns detached Set/Map and never restores bindings.
+  const restored = restoreSnapshot(a);
+  assert.ok(restored.drafts instanceof Set);
+  assert.ok(restored.positions instanceof Map);
+  assert.ok(restored.originHints instanceof Map);
+  assert.equal(restored.drafts.size, 1);
+  assert.equal(restored.positions.get("a").x, 1);
+  restored.drafts.add("x");
+  restored.positions.set("a", { x: 50, y: 50 });
+  assert.equal(a.drafts.length, 1);
+  assert.equal(a.positions[0][1].x, 1);
+  assert.equal(Object.hasOwn(restored, "bindings"), false);
+  assert.equal(Object.hasOwn(restored, "bindingsKey"), false);
+});
+
+test("test_rebase_after_save_keeps_history_and_updates_top_after", () => {
+  const before = snap({ doc: makeDoc() });
+  const editedDoc = makeDoc();
+  editedDoc.modules.modA.op = "sub";
+  const after = snap({ doc: editedDoc });
+
+  let h = createHistory();
+  h = pushUndo(h, { epoch: 0, path: [], label: "改算子", before, after });
+  assert.equal(h.entries.length, 1);
+
+  // Before save, a server-normalized canonical current differs from top.after,
+  // so validation would be stale.
+  const canonicalDoc = JSON.parse(JSON.stringify(editedDoc));
+  canonicalDoc.modules.modA.outputs.out = "float"; // server inferred a shape
+  const canonical = snap({ doc: canonicalDoc });
+  assert.equal(validateUndo(h, canonical, {}).code, "stale");
+
+  // Save rebases only the top after-snapshot; no step is added or removed.
+  const rebased = rebaseTopAfter(h, canonical);
+  assert.equal(rebased.entries.length, 1);
+  const top = topUndo(rebased);
+  assert.equal(top.label, "改算子");
+  assert.equal(top.epoch, 0);
+  assert.equal(top.before, before);
+  assert.ok(sameSnapshot(top.after, canonical));
+
+  // Now the canonical current validates and undo still needs a PUT.
+  const result = validateUndo(rebased, canonical, {});
+  assert.equal(result.ok, true);
+  assert.equal(result.needsPut, true);
+  assert.equal(result.target, before);
+
+  // Rebasing an empty history is a no-op that adds no step.
+  const emptyRebased = rebaseTopAfter(createHistory(), canonical);
+  assert.deepEqual(emptyRebased.entries, []);
+});
+
+test("test_validate_rejects_busy_locked_stale_missing_and_epoch", () => {
+  const before = snap({ doc: makeDoc() });
+  const editedDoc = makeDoc();
+  editedDoc.modules.modA.op = "x";
+  const after = snap({ doc: editedDoc });
+
+  let h = createHistory();
+  h = pushUndo(h, { epoch: 0, path: [], label: "编辑", before, after });
+  const current = after;
+
+  let r = validateUndo(h, current, { busy: true });
+  assert.equal(r.ok, false);
+  assert.equal(r.code, "blocked");
+
+  r = validateUndo(h, current, { locked: true });
+  assert.equal(r.ok, false);
+  assert.equal(r.code, "blocked");
+
+  const epochHistory = { ...h, epoch: 5 };
+  r = validateUndo(epochHistory, current, {});
+  assert.equal(r.ok, false);
+  assert.equal(r.code, "epoch");
+
+  const other = snap({ doc: makeDoc() });
+  r = validateUndo(h, other, {});
+  assert.equal(r.ok, false);
+  assert.equal(r.code, "stale");
+
+  // Recorded scope path no longer exists in the target snapshot.
+  const gone = snap({ doc: makeDoc() });
+  let missingHistory = createHistory();
+  missingHistory = pushUndo(missingHistory, {
+    epoch: 0, path: ["gone"], label: "旧操作", before: gone, after: gone,
+  });
+  r = validateUndo(missingHistory, gone, {});
+  assert.equal(r.ok, false);
+  assert.equal(r.code, "missing");
+  assert.equal(missingHistory.entries.length, 1);
+
+  r = validateUndo(createHistory(), current, {});
+  assert.equal(r.ok, false);
+  assert.equal(r.code, "empty");
+
+  const malformed = { limit: 50, epoch: 0, entries: [{ epoch: 0, path: [] }] };
+  r = validateUndo(malformed, current, {});
+  assert.equal(r.ok, false);
+  assert.equal(r.code, "invalid");
+
+  r = validateUndo(null, current, {});
+  assert.equal(r.ok, false);
+  assert.equal(r.code, "invalid");
+
+  // Failures never pop or mutate; once busy clears the same top is retryable.
+  assert.equal(h.entries.length, 1);
+  const retry = validateUndo(h, current, { busy: false, locked: false });
+  assert.equal(retry.ok, true);
+  assert.equal(retry.entry, h.entries[0]);
+  assert.equal(retry.target, before);
+  assert.equal(retry.needsPut, true);
+});
+
+test("test_draft_undo_needs_no_put_and_promotion_needs_put", () => {
+  const rootDraft = draftKey([], "draft1");
+
+  // Draft create: the draft exists only locally and is stripped from the PUT doc.
+  const beforeCreate = snap({ doc: makeDoc(), drafts: new Set() });
+  const docWithDraft = makeDoc();
+  docWithDraft.modules.draft1 = { op: "add", inputs: {}, outputs: {} };
+  const afterCreate = snap({ doc: docWithDraft, drafts: new Set([rootDraft]) });
+  assert.equal(undoNeedsPut(beforeCreate, afterCreate), false);
+  const stripped = serverDocOf(afterCreate);
+  assert.equal(Object.hasOwn(stripped.modules, "draft1"), false);
+  assert.ok(Object.hasOwn(stripped.modules, "modA"));
+
+  // Draft-only edit/wire/delete stay local: stripping drafts makes both equal.
+  assert.equal(undoNeedsPut(afterCreate, afterCreate), false);
+
+  // Nested draft path is stripped inside the subgraph scope.
+  const nestedDraft = draftKey(["sub1"], "innerDraft");
+  const docNested = makeDoc();
+  docNested.modules.sub1.modules.innerDraft = { op: "mul", inputs: {}, outputs: {} };
+  const afterNested = snap({ doc: docNested, drafts: new Set([nestedDraft]) });
+  const beforeNested = snap({ doc: makeDoc(), drafts: new Set() });
+  assert.equal(undoNeedsPut(beforeNested, afterNested), false);
+  const strippedNested = serverDocOf(afterNested);
+  assert.equal(Object.hasOwn(strippedNested.modules.sub1.modules, "innerDraft"), false);
+  assert.ok(Object.hasOwn(strippedNested.modules.sub1.modules, "innerMod"));
+
+  // Promotion: a local draft became a real wired server module.
+  const beforePromoteDoc = makeDoc();
+  beforePromoteDoc.modules.draft1 = { op: "add", inputs: {}, outputs: {} };
+  const beforePromote = snap({
+    doc: beforePromoteDoc,
+    drafts: new Set([rootDraft]),
+  });
+  const afterPromoteDoc = makeDoc();
+  afterPromoteDoc.modules.draft1 = {
+    op: "add", inputs: { a: "rootVar" }, outputs: {},
+  };
+  const afterPromote = snap({ doc: afterPromoteDoc, drafts: new Set() });
+  assert.equal(undoNeedsPut(beforePromote, afterPromote), true);
+  // The PUT target is the non-draft document: the promoted draft is absent.
+  const targetServer = serverDocOf(beforePromote);
+  assert.equal(Object.hasOwn(targetServer.modules, "draft1"), false);
+  // The current server document still carries the real module.
+  const currentServer = serverDocOf(afterPromote);
+  assert.ok(Object.hasOwn(currentServer.modules, "draft1"));
+
+  // A normal real-document edit also needs a PUT.
+  const realBefore = snap({ doc: makeDoc() });
+  const realAfterDoc = makeDoc();
+  realAfterDoc.modules.modA.op = "sub";
+  const realAfter = snap({ doc: realAfterDoc });
+  assert.equal(undoNeedsPut(realBefore, realAfter), true);
+});
+
+test("test_scope_paths_and_after_snapshot_prevent_wrong_graph_rollback", () => {
+  const subBefore = snap({ doc: makeDoc() });
+  const subAfterDoc = makeDoc();
+  subAfterDoc.modules.sub1.variables.innerVar.dtype = "float";
+  const subAfter = snap({ doc: subAfterDoc });
+
+  let h = createHistory();
+  h = pushUndo(h, {
+    epoch: 0, path: ["sub1"], label: "子图内修改变量", before: subBefore, after: subAfter,
+  });
+
+  // Global stack records the nested path; validation does not filter by the
+  // currently drilled scope and returns the recorded path/target.
+  let r = validateUndo(h, subAfter, {});
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.entry.path, ["sub1"]);
+  assert.equal(r.target, subBefore);
+  assert.equal(h.entries.length, 1);
+
+  // An old entry whose scope was removed cannot be restored.
+  const gone = snap({ doc: makeDoc() });
+  let hGone = createHistory();
+  hGone = pushUndo(hGone, {
+    epoch: 0, path: ["deletedSub"], label: "旧操作", before: gone, after: gone,
+  });
+  r = validateUndo(hGone, gone, {});
+  assert.equal(r.ok, false);
+  assert.equal(r.code, "missing");
+  assert.equal(hGone.entries.length, 1);
+
+  // A current document that is not the top after-snapshot is stale; no pop.
+  const otherCurrent = snap({ doc: makeDoc() });
+  r = validateUndo(h, otherCurrent, {});
+  assert.equal(r.ok, false);
+  assert.equal(r.code, "stale");
+  assert.equal(h.entries.length, 1);
+  assert.equal(topUndo(h).label, "子图内修改变量");
+});
+
+test("test_binding_change_or_reset_are_hard_boundaries_and_failed_undo_keeps_entry", () => {
+  const doc0 = makeDoc();
+  const before = snap({ doc: doc0, bindings: [{ id: "b1", version: 1 }] });
+  const doc1 = makeDoc();
+  doc1.modules.modA.op = "sub";
+  const after = snap({ doc: doc1, bindings: [{ id: "b1", version: 1 }] });
+
+  let h = createHistory();
+  h = pushUndo(h, { epoch: 0, path: [], label: "编辑", before, after });
+  assert.equal(validateUndo(h, after, {}).ok, true);
+
+  // External binding change makes the current snapshot stale.
+  const changedBindings = snap({ doc: doc1, bindings: [{ id: "b1", version: 2 }] });
+  let r = validateUndo(h, changedBindings, {});
+  assert.equal(r.ok, false);
+  assert.equal(r.code, "stale");
+  assert.equal(h.entries.length, 1);
+  assert.equal(topUndo(h).label, "编辑");
+
+  // Hard boundary reset clears and bumps the epoch; stale in-flight push ignored.
+  const reset = resetHistory(h);
+  assert.equal(reset.epoch, 1);
+  assert.deepEqual(reset.entries, []);
+  const late = pushUndo(reset, { epoch: 0, path: [], label: "迟到", before, after });
+  assert.equal(late, reset);
+  assert.equal(reset.entries.length, 0);
+
+  // A blocked undo does not pop; it stays retryable against the unchanged current.
+  let h2 = createHistory();
+  h2 = pushUndo(h2, { epoch: 0, path: [], label: "可重试", before, after });
+  const blocked = validateUndo(h2, after, { busy: true });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.code, "blocked");
+  assert.equal(h2.entries.length, 1);
+
+  const retry = validateUndo(h2, after, { busy: false, locked: false });
+  assert.equal(retry.ok, true);
+  const popped = popUndo(h2);
+  assert.equal(popped.entries.length, 0);
+  assert.equal(h2.entries.length, 1); // popUndo is immutable
+});

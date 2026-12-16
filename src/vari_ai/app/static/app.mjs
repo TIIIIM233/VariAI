@@ -146,6 +146,19 @@ import {
   zoomAt,
   zoomPercent,
 } from "./viewport.mjs";
+import {
+  captureSnapshot,
+  createHistory,
+  popUndo,
+  pushUndo,
+  rebaseTopAfter,
+  resetHistory,
+  restoreSnapshot,
+  sameSnapshot,
+  serverDocOf,
+  topUndo,
+  validateUndo,
+} from "./history.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -248,6 +261,9 @@ const state = {
   bindings: [],
   library: { available: false, modules: [], warning: null },
   originHints: new Map(),
+  // Bounded whole-graph undo stack (page-only, never persisted). The epoch
+  // bumps on hard external boundaries so stale in-flight completions cannot push.
+  history: createHistory(),
   // Left component palette and drop-dialog state (page-only, never in the doc).
   paletteOpen: true,
   paletteQuery: "",
@@ -281,6 +297,7 @@ const els = {
   busy: document.getElementById("busy"),
   dirty: document.getElementById("dirty"),
   save: document.getElementById("save"),
+  undo: document.getElementById("undo"),
   arrange: document.getElementById("arrange"),
   solveToggle: document.getElementById("solve-toggle"),
   opPicker: document.getElementById("op-picker"),
@@ -457,6 +474,9 @@ async function load() {
       state.originHints.clear();
       state.doc = payload.doc;
       adoptShapes(payload);
+      // A freshly loaded model is a hard boundary: old undo steps refer to a
+      // different document and binding set, so drop the stack and bump epoch.
+      resetUndo();
       const subWarnings = payload && payload.subgraphs && payload.subgraphs.warnings;
       if (Array.isArray(subWarnings)) {
         for (const warning of subWarnings) {
@@ -974,6 +994,7 @@ async function registerShapeOp(event) {
   renderOpPicker();
   renderPalette();
   closeOpDialog();
+  resetUndo();
   showOpStatus(
     name
       ? `已注册算子 ${name}，可直接在算子下拉中使用。`
@@ -1234,6 +1255,10 @@ async function saveModel() {
     adoptShapes(payload);
     state.doc = withDrafts(payload.doc, state.doc);
     state.docVersion += 1;
+    // Save normalizes the document server-side; rebase the top undo after-state
+    // to this canonical snapshot so validation does not go stale. No step is
+    // added and saving never clears the history stack.
+    state.history = rebaseTopAfter(state.history, undoSnapshot());
     state.dirty = false;
     state.savedAt = new Date();
     const warnings = [];
@@ -1287,6 +1312,9 @@ async function toggleSolve() {
     renderSolveToggle();
     return;
   }
+  const undoBefore = undoSnapshot();
+  const undoEpoch = state.history.epoch;
+  const undoPath = [...state.path];
   const enabled = els.solveToggle.checked;
   const previous = snapshotLocal();
   const draft = cloneDoc(state.doc);
@@ -1313,6 +1341,7 @@ async function toggleSolve() {
     }
     renderErrors([]);
     render();
+    recordUndo("切换解方程", undoBefore, undoPath, undoEpoch);
   } catch (error) {
     failSolveToggle(previous, solveVersion, [
       issue("", `无法切换 solve: ${messageOf(error)}`),
@@ -1649,6 +1678,7 @@ function renderBusy() {
   renderModuleControls();
   renderVariableControls();
   renderHeader();
+  renderUndo();
   renderSolveToggle();
   renderArrangeButton();
   if (!busy && state.pendingJump !== null) {
@@ -1853,6 +1883,22 @@ function onSpaceBlur() {
  * selection (multi-select explains why it does nothing).
  */
 function onGlobalKeydown(event) {
+  // Mid-gesture text-undo guard: an active drag owns the pointer. Swallow the
+  // browser Ctrl/Cmd+Z in a non-editing area so native text undo cannot steal
+  // focus back into a field (e.g. the palette search) and strand the gesture;
+  // do not run app undo or move focus here. Form controls and IME keep their
+  // native text operations, and the Escape cancellation blocks stay untouched.
+  const undoChord = (event.ctrlKey || event.metaKey) && !event.altKey
+    && typeof event.key === "string" && event.key.toLowerCase() === "z";
+  const gestureActive = Boolean(
+    state.wireDrag || state.pointerDrag || state.panDrag
+      || state.marqueeDrag || state.paletteDrag,
+  );
+  if (undoChord && gestureActive && !isFormControl(event.target)
+      && !event.isComposing && event.keyCode !== 229) {
+    event.preventDefault();
+    return;
+  }
   if (event.defaultPrevented || state.wireDrag) {
     return;
   }
@@ -1910,6 +1956,25 @@ function onGlobalKeydown(event) {
     if (!event.repeat) {
       run();
     }
+    return;
+  }
+  // Undo: Ctrl/Cmd+Z. Reached only after every modal/gesture early return
+  // above (dialogs, wire/pointer/pan/palette drag). Inputs, textareas and
+  // contentEditable keep native text undo; IME composition, auto-repeat,
+  // Shift (no redo) and active canvas gestures never trigger graph undo.
+  if (command && keyName === "z") {
+    if (isFormControl(event.target)) {
+      return;
+    }
+    if (event.isComposing || event.keyCode === 229 || event.repeat) {
+      return;
+    }
+    if (state.marqueeDrag || state.wireDrag || state.pointerDrag
+        || state.panDrag || state.paletteDrag) {
+      return;
+    }
+    event.preventDefault();
+    undoHistory();
     return;
   }
   if (event.key === "Escape") {
@@ -3659,6 +3724,20 @@ function cancelPanDrag(reason) {
   }
 }
 
+/**
+ * A brand-new press anywhere, including a toolbar control outside #canvas,
+ * retires a stale post-pan click gate. The trailing click of an aborted pan
+ * release has no new pointerdown (it belongs to the original press), so it
+ * stays armed and is still swallowed by onPanClickCapture; this only frees
+ * presses after that gesture fully ended, so the next real click is never eaten.
+ */
+function onGlobalPointerDown() {
+  if (!state.panDrag && (state.panSuppressClick || state.ignoreClick)) {
+    state.panSuppressClick = false;
+    state.ignoreClick = false;
+  }
+}
+
 /** Capture click/auxclick right after a pan so the release never selects. */
 function onPanClickCapture(event) {
   if (!state.panSuppressClick) {
@@ -3747,6 +3826,8 @@ async function groupSelection() {
     return;
   }
   const path = [...state.path];
+  const undoBefore = undoSnapshot();
+  const undoEpoch = state.history.epoch;
   const info = groupSelectionInfo(state.selection, state.doc, path, state.drafts);
   const names = [...info.names];
   if (names.length === 0) {
@@ -3815,6 +3896,7 @@ async function groupSelection() {
     } else {
       render();
     }
+    recordUndo("选区成组", undoBefore, path, undoEpoch);
   } catch (error) {
     renderErrors([issue("", "无法由选区建子图: " + messageOf(error))]);
   }
@@ -4046,11 +4128,15 @@ function arrangeScope() {
   if (editBlocked() && !isLockedView()) {
     return;
   }
+  const undoBefore = undoSnapshot();
+  const undoEpoch = state.history.epoch;
+  const undoPath = [...state.path];
   state.positions = clearScopePositions(state.positions, state.path);
   state.frame = null;
   render();
   els.canvas.scrollLeft = 0;
   els.canvas.scrollTop = 0;
+  recordUndo("自动整理", undoBefore, undoPath, undoEpoch);
 }
 
 // --- pointer gestures: move and Ctrl/Cmd copy -----------------------------
@@ -4077,6 +4163,8 @@ function startItemDrag(event, item) {
     active: false,
     copy: Boolean(event.ctrlKey || event.metaKey),
     item: { kind: item.kind, path: [...state.path], name: item.name },
+    undoBefore: undoSnapshot(),
+    undoEpoch: state.history.epoch,
     startClient: { x: event.clientX, y: event.clientY },
     startPoint,
     currentPoint: startPoint,
@@ -4341,6 +4429,7 @@ function onPointerDragEnd(event) {
     } else {
       revealSelectionIfClipped();
     }
+    recordUndo("移动", drag.undoBefore, drag.item.path, drag.undoEpoch);
   }
 }
 
@@ -4565,7 +4654,7 @@ function pasteClipboardAt(names = {}) {
  * locally without a PUT or dirty marker. Any rejection, throw or stale reply
  * restores doc, drafts, docVersion, positions, originHints and selection.
  */
-async function applyCopyPlan(plan, positions = new Map()) {
+async function applyCopyPlan(plan, positions = new Map(), label = "复制或粘贴") {
   if (!plan || plan.ok !== true) {
     const issues = appIssues(plan, "无法复制选中项");
     renderErrors(issues);
@@ -4576,6 +4665,9 @@ async function applyCopyPlan(plan, positions = new Map()) {
     renderErrors(issues);
     return { ok: false, issues };
   }
+  const undoBefore = undoSnapshot();
+  const undoEpoch = state.history.epoch;
+  const undoPath = [...state.path];
   const previous = {
     doc: state.doc,
     drafts: new Set(state.drafts),
@@ -4636,6 +4728,7 @@ async function applyCopyPlan(plan, positions = new Map()) {
     state.positions = merged;
     setSelection(plan.selection, "action");
     renderErrors([]);
+    recordUndo(label, undoBefore, undoPath, undoEpoch);
     return { ok: true, payload, issues: [] };
   } catch (error) {
     const issues = [issue("", `无法复制选中项: ${messageOf(error)}`)];
@@ -4789,6 +4882,155 @@ function postAction(url, body, kind) {
   });
   state.putChain = run.then(() => undefined, () => undefined);
   return run;
+}
+
+// --- bounded undo -----------------------------------------------------------
+
+/** Whole-graph snapshot of the undo-relevant page state (never selection/view). */
+function undoSnapshot() {
+  return captureSnapshot({
+    doc: state.doc,
+    drafts: state.drafts,
+    positions: state.positions,
+    originHints: state.originHints,
+    bindings: state.bindings,
+  });
+}
+
+/**
+ * Record one completed mutation as a single undo step. `before` is the snapshot
+ * taken before the first state change; `startEpoch` drops the push when a hard
+ * boundary reset happened while an async mutation was in flight. No net change
+ * or a changed epoch pushes nothing.
+ */
+function recordUndo(label, before, path, startEpoch) {
+  if (!before || !state.doc) {
+    return;
+  }
+  const epoch = state.history.epoch;
+  if (startEpoch !== undefined && startEpoch !== epoch) {
+    renderUndo();
+    return;
+  }
+  const after = undoSnapshot();
+  if (sameSnapshot(before, after)) {
+    return;
+  }
+  const entryPath = Array.isArray(path) ? path : [...state.path];
+  state.history = pushUndo(state.history, {
+    epoch,
+    path: entryPath,
+    label: label || "修改",
+    before,
+    after,
+  });
+  renderUndo();
+}
+
+/** Hard external boundary: drop every undo step and bump the epoch. */
+function resetUndo() {
+  state.history = resetHistory(state.history);
+  renderUndo();
+}
+
+/** Sync the undo button with the stack, busy/locked state and top label. */
+function renderUndo() {
+  const button = els.undo;
+  if (!button) {
+    return;
+  }
+  const top = topUndo(state.history);
+  const busy = documentBusy();
+  const locked = Boolean(isLockedView());
+  button.disabled = !state.doc || busy || locked || !top;
+  const label = top && top.label ? top.label : "";
+  const text = label ? `撤销：${label}（Ctrl+Z）` : "撤销（Ctrl+Z）";
+  button.title = text;
+  button.setAttribute("aria-label", text);
+  button.setAttribute("aria-keyshortcuts", "Control+Z");
+}
+
+/**
+ * Undo the top step. Validates first (busy/locked/stale/missing/epoch); a
+ * rejected validation changes nothing. Pure local/draft steps restore without
+ * a PUT; real document and draft-promotion steps send one whole-document PUT
+ * through the serialized chain. The entry is popped only after a local restore
+ * or an accepted, adopted reply. This never writes the save file and never
+ * restores bindings from a snapshot.
+ */
+async function undoHistory() {
+  if (!state.doc) {
+    return;
+  }
+  // Entry-level guard for active gestures and modals; the key handler guards too.
+  if (anyDialogOpen() || state.wireDrag || state.pointerDrag
+      || state.marqueeDrag || state.panDrag || state.paletteDrag) {
+    return;
+  }
+  const current = undoSnapshot();
+  const result = validateUndo(state.history, current, {
+    busy: documentBusy(),
+    locked: Boolean(isLockedView()),
+  });
+  if (!result.ok) {
+    if (result.code !== "empty") {
+      const message = result.code === "blocked"
+        ? (isLockedView() ? "锁定视图只读，不能撤销" : busyMessage())
+        : (result.message || "无法撤销");
+      renderErrors([issue("", message)]);
+    }
+    return;
+  }
+  const { entry, target, needsPut } = result;
+  const restored = restoreSnapshot(target);
+  let externalBinding = false;
+  try {
+    if (needsPut) {
+      const payload = await putModel(() => serverDocOf(target), "undo");
+      if (!accepted(payload)) {
+        renderErrors(payloadErrors(payload, "撤销失败"));
+        renderUndo();
+        return;
+      }
+      adoptShapes(payload);
+      state.doc = withModules(payload.doc, target.doc, draftRefsFrom(target.drafts));
+      state.drafts = new Set(target.drafts);
+      // A reply binding fingerprint that no longer matches the target is an
+      // external boundary: adopt the server result and clear the old stack in
+      // the shared success tail below.
+      const replyKey = captureSnapshot({
+        doc: state.doc,
+        drafts: state.drafts,
+        positions: state.positions,
+        originHints: state.originHints,
+        bindings: state.bindings,
+      }).bindingsKey;
+      externalBinding = replyKey !== target.bindingsKey;
+    } else {
+      state.doc = restored.doc;
+      state.drafts = restored.drafts;
+    }
+    // Shared success tail: restore page state, bump the version once, then
+    // either clear the stack (external binding boundary) or pop the undone step.
+    state.positions = restored.positions;
+    state.originHints = restored.originHints;
+    state.docVersion += 1;
+    if (externalBinding) {
+      resetUndo();
+    } else {
+      state.history = popUndo(state.history);
+    }
+    if (Array.isArray(entry.path)) {
+      state.path = [...entry.path];
+    }
+    applySelectionState([], "undo");
+    renderErrors([]);
+    render();
+    renderUndo();
+  } catch (error) {
+    renderErrors([issue("", `撤销失败: ${messageOf(error)}`)]);
+    renderUndo();
+  }
 }
 
 /**
@@ -4979,6 +5221,10 @@ function adoptFieldPayload(payload, version) {
     renderErrors([]);
     redrawGraph();
     renderBusy();
+    if (state.fieldUndoBefore) {
+      recordUndo("编辑模块参数", state.fieldUndoBefore, state.fieldUndoPath, state.fieldUndoEpoch);
+      state.fieldUndoBefore = null;
+    }
     return "adopted";
   }
   // A newer edit is pending. Keep the newer local document and make the
@@ -5072,13 +5318,20 @@ function applyFieldInput(event) {
   }
   if (isDraft(state.path, selected.name)) {
     // R7: edits to a local draft stay local until Task 9 promotes it.
+    const undoBefore = undoSnapshot();
+    const undoEpoch = state.history.epoch;
+    const undoPath = [...state.path];
     state.doc = draft;
     renderErrors([]);
+    recordUndo("编辑草稿参数", undoBefore, undoPath, undoEpoch);
     return;
   }
   if (state.editBase === null) {
     state.editBase = snapshotLocal();
     state.fieldTarget = { path: [...state.path], name: selected.name };
+    state.fieldUndoBefore = undoSnapshot();
+    state.fieldUndoEpoch = state.history.epoch;
+    state.fieldUndoPath = [...state.path];
   }
   state.doc = draft;
   state.docVersion += 1;
@@ -5127,6 +5380,9 @@ async function createNode() {
   if (!flushed || !state.doc) {
     return;
   }
+  const undoBefore = undoSnapshot();
+  const undoEpoch = state.history.epoch;
+  const undoPath = [...state.path];
   const name = els.nodeName.value.trim();
   const op = els.nodeOp.value || state.pendingOp;
   let draft;
@@ -5150,6 +5406,7 @@ async function createNode() {
   setPendingOp(op);
   renderErrors([]);
   setSelection([{ kind: "module", path: [...state.path], name }], "action");
+  recordUndo("新建节点", undoBefore, undoPath, undoEpoch);
 }
 
 /** A subgraph name unused in the current scope: subgraph, subgraph2, ... */
@@ -5216,6 +5473,8 @@ async function addSubgraphFromForm(event) {
     return;
   }
   const path = [...state.path];
+  const undoBefore = undoSnapshot();
+  const undoEpoch = state.history.epoch;
   const name = els.subgraphName.value.trim() || nextSubgraphName();
   try {
     addSubgraph(cloneDoc(state.doc), path, name);
@@ -5245,6 +5504,7 @@ async function addSubgraphFromForm(event) {
       merged.set(key, value);
     }
     state.positions = merged;
+    recordUndo("新建子图", undoBefore, path, undoEpoch);
     els.subgraphName.value = "";
     els.subgraphName.blur();
     // Enter the new scope unless the user navigated away while saving.
@@ -5288,6 +5548,9 @@ async function deleteSelectedModule() {
   ) {
     return;
   }
+  const undoBefore = undoSnapshot();
+  const undoEpoch = state.history.epoch;
+  const undoPath = [...state.path];
   const deletedPath = [...state.path, selected.name];
   const previous = snapshotLocal();
   const previousVersion = state.docVersion;
@@ -5308,6 +5571,7 @@ async function deleteSelectedModule() {
     forgetPositionsForDelete(state.path, selected.name, selected.kind);
     state.doc = draft;
     setSelection(emptySelection(), "delete");
+    recordUndo("删除草稿", undoBefore, undoPath, undoEpoch);
     return;
   }
   state.doc = draft;
@@ -5329,6 +5593,7 @@ async function deleteSelectedModule() {
       state.docVersion += 1;
     }
     render();
+    recordUndo("删除节点", undoBefore, undoPath, undoEpoch);
   } catch (error) {
     restoreAfterFailedDelete(previous, selected, deleteVersion, previousPositions);
     renderErrors([issue("", `无法删除节点: ${messageOf(error)}`)]);
@@ -5383,6 +5648,9 @@ async function deleteSelectedVariable() {
   if (!selected || selected.name !== initial.name) {
     return;
   }
+  const undoBefore = undoSnapshot();
+  const undoEpoch = state.history.epoch;
+  const undoPath = [...state.path];
   const previous = snapshotLocal();
   const previousVersion = state.docVersion;
   const previousPositions = new Map(state.positions);
@@ -5414,6 +5682,7 @@ async function deleteSelectedVariable() {
       state.docVersion += 1;
     }
     render();
+    recordUndo("删除变量", undoBefore, undoPath, undoEpoch);
   } catch (error) {
     restoreAfterFailedVariableDelete(previous, selected, deleteVersion, previousPositions);
     renderErrors([issue("", `无法删除变量: ${messageOf(error)}`)]);
@@ -5465,6 +5734,9 @@ async function applyVariableEdit(event) {
     renderErrors([issue("", messageOf(error))]);
     return;
   }
+  const undoBefore = undoSnapshot();
+  const undoEpoch = state.history.epoch;
+  const undoPath = [...state.path];
   state.varSaving = true;
   renderErrors([]);
   renderBusy();
@@ -5482,6 +5754,7 @@ async function applyVariableEdit(event) {
     state.doc = withDrafts(payload.doc, state.doc);
     state.docVersion += 1;
     render();
+    recordUndo("修改变量", undoBefore, undoPath, undoEpoch);
   } catch (error) {
     renderErrors([issue("", `无法更新模型: ${messageOf(error)}`)]);
   } finally {
@@ -5501,6 +5774,9 @@ async function wireVariable(variableName, target) {
     renderBusy();
     return;
   }
+  const undoBefore = undoSnapshot();
+  const undoEpoch = state.history.epoch;
+  const undoPath = [...state.path];
   const previous = snapshotLocal();
   let draft;
   try {
@@ -5516,6 +5792,7 @@ async function wireVariable(variableName, target) {
     // R7: draft-targeted wiring is local until promotion accepts it.
     render();
     await promoteDraft(target.module);
+    recordUndo("连线", undoBefore, undoPath, undoEpoch);
     return;
   }
   state.docVersion += 1;
@@ -5533,6 +5810,7 @@ async function wireVariable(variableName, target) {
       state.docVersion += 1;
     }
     render();
+    recordUndo("连线", undoBefore, undoPath, undoEpoch);
   } catch (error) {
     restoreAfterFailedWire(previous, wireVersion, [issue("", `无法连线: ${messageOf(error)}`)]);
   }
@@ -5558,6 +5836,9 @@ async function removePortAt(target) {
     renderBusy();
     return;
   }
+  const undoBefore = undoSnapshot();
+  const undoEpoch = state.history.epoch;
+  const undoPath = [...state.path];
   const previous = snapshotLocal();
   let draft;
   try {
@@ -5574,6 +5855,7 @@ async function removePortAt(target) {
     // R7: draft-targeted edits stay local until promotion accepts them.
     render();
     await promoteDraft(target.module);
+    recordUndo("移除端口", undoBefore, undoPath, undoEpoch);
     return;
   }
   const removeVersion = state.docVersion;
@@ -5590,6 +5872,7 @@ async function removePortAt(target) {
       state.docVersion += 1;
     }
     render();
+    recordUndo("移除端口", undoBefore, undoPath, undoEpoch);
   } catch (error) {
     restoreAfterFailedWire(previous, removeVersion, [
       issue("", `无法移除端口: ${messageOf(error)}`),
@@ -5651,6 +5934,9 @@ async function addVariableFromForm(event) {
   if (!state.doc || editBlocked()) {
     return;
   }
+  const undoBefore = undoSnapshot();
+  const undoEpoch = state.history.epoch;
+  const undoPath = [...state.path];
   const name = els.newVarName.value.trim();
   let draft;
   try {
@@ -5667,7 +5953,10 @@ async function addVariableFromForm(event) {
   els.newVarName.value = "";
   renderErrors([]);
   setSelection([{ kind: "variable", path: [...state.path], name }], "action");
-  await pushVariableChange(previous, previousSelection, state.docVersion, "无法新建变量");
+  const undoOk = await pushVariableChange(previous, previousSelection, state.docVersion, "无法新建变量");
+  if (undoOk) {
+    recordUndo("新建变量", undoBefore, undoPath, undoEpoch);
+  }
 }
 
 /** Rename the selected variable (declaration plus visible port references). */
@@ -5686,6 +5975,9 @@ async function renameSelectedVariable(event) {
     renderErrors([issue("", "外层变量只能在外层作用域修改")]);
     return;
   }
+  const undoBefore = undoSnapshot();
+  const undoEpoch = state.history.epoch;
+  const undoPath = [...state.path];
   const newName = els.varNewName.value.trim();
   let draft;
   try {
@@ -5711,7 +6003,10 @@ async function renameSelectedVariable(event) {
   els.varNewName.value = "";
   renderErrors([]);
   setSelection([{ kind: "variable", path: [...state.path], name: newName }], "action");
-  await pushVariableChange(previous, previousSelection, state.docVersion, "无法重命名变量", previousPositions);
+  const undoOk = await pushVariableChange(previous, previousSelection, state.docVersion, "无法重命名变量", previousPositions);
+  if (undoOk) {
+    recordUndo("重命名变量", undoBefore, undoPath, undoEpoch);
+  }
 }
 
 /** Send the local variable declaration change and adopt or revert the reply. */
@@ -5720,7 +6015,7 @@ async function pushVariableChange(previous, previousSelection, version, fallback
     const payload = await putModel(() => withoutDrafts(state.doc), "variable");
     if (!accepted(payload)) {
       failVariableChange(previous, previousSelection, version, payloadErrors(payload, fallback), previousPositions);
-      return;
+      return false;
     }
     adoptShapes(payload);
     if (state.docVersion === version) {
@@ -5728,10 +6023,12 @@ async function pushVariableChange(previous, previousSelection, version, fallback
       state.docVersion += 1;
     }
     render();
+    return true;
   } catch (error) {
     failVariableChange(previous, previousSelection, version, [
       issue("", `${fallback}: ${messageOf(error)}`),
     ], previousPositions);
+    return false;
   }
 }
 
@@ -6823,6 +7120,9 @@ function submitOperatorDialog(event) {
     showOperatorErrors(result.issues.map((entry) => issue(entry.field, entry.message)));
     return;
   }
+  const undoBefore = undoSnapshot();
+  const undoEpoch = state.history.epoch;
+  const undoPath = [...state.path];
   const draft = cloneDoc(state.doc);
   try {
     addModule(draft, state.path, name, ctx.op, [], [], result.values);
@@ -6841,6 +7141,7 @@ function submitOperatorDialog(event) {
   closeOperatorDialog(true);
   renderErrors([]);
   selectAndLocate(item);
+  recordUndo("新建节点", undoBefore, undoPath, undoEpoch);
 }
 
 // --- ordinary subgraph drop dialog ------------------------------------------
@@ -7012,6 +7313,8 @@ async function submitSubgraphCopy(event) {
       showSubgraphCopyErrors(payloadErrors(payload, "无法新建子图"));
       return;
     }
+    const undoBefore = undoSnapshot();
+    const undoEpoch = state.history.epoch;
     adoptShapes(payload);
     if (state.docVersion === version) {
       state.doc = withDrafts(payload.doc, state.doc);
@@ -7023,6 +7326,7 @@ async function submitSubgraphCopy(event) {
     closeSubgraphCopyDialog(true);
     renderErrors([]);
     selectAndLocate(item);
+    recordUndo("新建空白子图", undoBefore, path, undoEpoch);
     return;
   }
 
@@ -7438,6 +7742,7 @@ async function submitPublish(event) {
   }
   state.originHints.delete(originKey(ctx.path, ctx.name));
   closePublishDialog(true);
+  resetUndo();
   renderErrors([]);
 }
 
@@ -7740,6 +8045,7 @@ async function submitInsert(event) {
   const drop = ctx.drop;
   const dropPath = [...(ctx.path || state.path)];
   adoptApplied(payload);
+  resetUndo();
   if (drop && applied.name) {
     placeItemAt({ kind: "subgraph", path: dropPath, name: applied.name }, drop, "center");
   }
@@ -7835,6 +8141,7 @@ async function editCopy() {
   }
   const copy = payload.copy || {};
   adoptApplied(payload);
+  resetUndo();
   const copyHint = originHintFrom(copy.origin, libraryModules(), binding.moduleName);
   if (copyHint) {
     state.originHints.set(originKey(copy.path || [], copy.name), copyHint);
@@ -7866,6 +8173,7 @@ async function detachBinding() {
     return;
   }
   adoptApplied(payload);
+  resetUndo();
   const origin = payload.detached && payload.detached.origin;
   const originHint = originHintFrom(origin, libraryModules(), binding.moduleName);
   if (originHint) {
@@ -8197,6 +8505,7 @@ async function submitUpgrade() {
     return;
   }
   adoptApplied(payload);
+  resetUndo();
   closeUpgradeDialog(true);
   renderErrors([]);
   render();
@@ -8291,6 +8600,7 @@ els.opPicker.addEventListener("change", () => setPendingOp(els.opPicker.value));
 els.nodeOp.addEventListener("change", () => setPendingOp(els.nodeOp.value));
 els.fieldList.addEventListener("input", applyFieldInput);
 els.save.addEventListener("click", saveModel);
+els.undo.addEventListener("click", undoHistory);
 els.solveToggle.addEventListener("change", toggleSolve);
 els.opRegisterOpen.addEventListener("click", openOpDialog);
 els.opExamples.addEventListener("click", (event) => {
@@ -8352,6 +8662,7 @@ window.addEventListener("keydown", onGlobalKeydown);
 window.addEventListener("keydown", onSpaceKeydown);
 window.addEventListener("keyup", onSpaceKeyup);
 window.addEventListener("blur", onSpaceBlur);
+window.addEventListener("pointerdown", onGlobalPointerDown, true);
 window.addEventListener("click", onPanClickCapture, true);
 window.addEventListener("auxclick", onPanClickCapture, true);
 els.canvas.addEventListener("wheel", onCanvasWheel, { passive: false });

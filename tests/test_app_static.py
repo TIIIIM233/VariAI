@@ -2986,5 +2986,140 @@ class CanvasNavigationContractTests(StaticTestCase):
             for fragment in ("...state.view", "panX: 0", "panY: 0", "scrollLeft = 0", "scrollTop = 0"):
                 self.assertIn(fragment, body, name + ": " + fragment)
 
+class UndoHistoryContractTests(StaticTestCase):
+    """Bounded whole-graph undo: pure history module, wiring, keyboard and docs."""
+
+    def _app(self):
+        return (self.root / "app.mjs").read_text(encoding="utf-8")
+
+    def _html(self):
+        return (self.root / "index.html").read_text(encoding="utf-8")
+
+    def _css(self):
+        return (self.root / "style.css").read_text(encoding="utf-8")
+
+    def _history(self):
+        return (self.root / "history.mjs").read_text(encoding="utf-8")
+
+    def _readme(self):
+        repo = Path(__file__).resolve().parents[1]
+        return (repo / "README.md").read_text(encoding="utf-8")
+
+    def test_undo_history_is_wired_without_direct_saves(self):
+        app = self._app()
+        history_src = self._history()
+        for symbol in (
+            "HISTORY_LIMIT", "createHistory", "resetHistory", "captureSnapshot",
+            "restoreSnapshot", "serverDocOf", "sameSnapshot", "pushUndo",
+            "popUndo", "rebaseTopAfter", "undoNeedsPut", "validateUndo",
+        ):
+            self.assertIn(symbol, history_src, symbol)
+        self.assertIn('from "./history.mjs"', app)
+        for symbol in (
+            "captureSnapshot", "createHistory", "pushUndo", "resetHistory",
+            "popUndo", "rebaseTopAfter", "restoreSnapshot", "serverDocOf",
+            "validateUndo", "topUndo", "sameSnapshot",
+        ):
+            self.assertIn(symbol, app, symbol)
+        self.assertIn("history: createHistory()", app)
+        for fn in ("undoSnapshot", "recordUndo", "resetUndo", "renderUndo", "undoHistory"):
+            self.assertIn("function " + fn, app, fn)
+        self.assertIn("renderUndo()", function_body(app, "renderBusy"))
+        self.assertIn('els.undo.addEventListener("click", undoHistory)', app)
+
+        undo = function_body(app, "undoHistory")
+        for fragment in (
+            "validateUndo(state.history, current",
+            "serverDocOf(target)",
+            'putModel(() => serverDocOf(target), "undo")',
+            "adoptShapes(payload)",
+            "withModules(payload.doc, target.doc, draftRefsFrom(target.drafts))",
+            "restoreSnapshot(target)",
+            "popUndo(state.history)",
+            'applySelectionState([], "undo")',
+        ):
+            self.assertIn(fragment, undo, fragment)
+        # Undo writes only through the serialized PUT chain; never the save file,
+        # and never restores server bindings from a local snapshot.
+        self.assertNotIn("/api/model/save", undo)
+        self.assertNotIn("state.bindings =", undo)
+
+        save = function_body(app, "saveModel")
+        self.assertIn("rebaseTopAfter(state.history, undoSnapshot())", save)
+        self.assertNotIn("resetUndo()", save)
+
+        # Hard external boundaries clear the stack only after a successful action.
+        self.assertGreaterEqual(app.count("resetUndo()"), 8)
+        for fn in ("load", "registerShapeOp", "submitPublish", "submitInsert",
+                   "editCopy", "detachBinding", "submitUpgrade"):
+            self.assertIn("resetUndo()", function_body(app, fn), fn)
+
+    def test_undo_keyboard_guards_and_gesture_z_contract(self):
+        app, html, css = self._app(), self._html(), self._css()
+        self.assertIn('id="undo"', html)
+        self.assertIn("aria-keyshortcuts", html)
+        self.assertIn("Ctrl+Z", html)
+        self.assertTrue(css_rule(css, "#undo"))
+        self.assertTrue(css_rule(css, "#undo:disabled"))
+
+        key = function_body(app, "onGlobalKeydown")
+        # Active-gesture text-undo guard: swallow Ctrl/Cmd+Z mid-drag in a
+        # non-editing area, before the wireDrag early return; no app undo/focus move.
+        self.assertIn("const undoChord", key)
+        self.assertIn("const gestureActive", key)
+        self.assertIn("state.wireDrag || state.pointerDrag || state.panDrag", key)
+        self.assertIn("state.marqueeDrag || state.paletteDrag", key)
+        self.assertIn("!isFormControl(event.target)", key)
+        self.assertIn("event.isComposing", key)
+        self.assertIn("event.keyCode !== 229", key)
+        guard = key[key.index("const undoChord"):key.index("if (event.defaultPrevented || state.wireDrag)")]
+        self.assertIn("event.preventDefault()", guard)
+        self.assertIn("return;", guard)
+        self.assertLess(key.index("const undoChord"), key.index("if (event.defaultPrevented || state.wireDrag)"))
+        # Existing Escape cancellation for every gesture stays intact.
+        for fragment in ('cancelPanDrag("esc")', "cancelPointerDrag()", "cancelPaletteDrag()"):
+            self.assertIn(fragment, key, fragment)
+
+        # Normal (non-gesture) Ctrl/Cmd+Z runs app undo after the modal/gesture guards.
+        z_start = key.index('keyName === "z"')
+        self.assertLess(key.index("if (state.panDrag)"), z_start)
+        branch = key[z_start:]
+        self.assertLess(branch.index("isFormControl(event.target)"), branch.index("event.preventDefault()"))
+        self.assertIn("event.repeat", branch)
+        self.assertIn("undoHistory()", branch)
+        self.assertIn("!event.shiftKey", key)
+
+        # Esc-abort stale click gate: any new press anywhere disarms it, while the
+        # aborted gesture's own trailing click (no new pointerdown) stays swallowed.
+        self.assertIn("function onGlobalPointerDown", app)
+        self.assertIn('window.addEventListener("pointerdown", onGlobalPointerDown, true)', app)
+        disarm = function_body(app, "onGlobalPointerDown")
+        self.assertIn("!state.panDrag", disarm)
+        self.assertIn("state.panSuppressClick = false", disarm)
+        self.assertIn("state.ignoreClick = false", disarm)
+
+    def test_undo_transactions_gap_regressions_and_readme_contract(self):
+        app, readme = self._app(), self._readme()
+        # One recorded step per completed mutation category (Chinese labels).
+        for label in (
+            "切换解方程", "自动整理", "移动", "复制或粘贴", "编辑模块参数",
+            "编辑草稿参数", "新建节点", "新建子图", "新建空白子图", "删除草稿",
+            "删除节点", "删除变量", "修改变量", "连线", "移除端口", "新建变量",
+            "重命名变量", "选区成组",
+        ):
+            self.assertIn(label, app, label)
+        # Lead-found regressions: real before-snapshot + record after the change lands.
+        self.assertIn('recordUndo("编辑草稿参数"', app)
+        self.assertIn("addModule(draft, state.path, name, ctx.op, [], [], result.values)", app)
+        self.assertIn("closeOperatorDialog(true)", app)
+        self.assertIn("closeSubgraphCopyDialog(true)", app)
+        self.assertIn('recordUndo("新建空白子图"', app)
+        # Save rebase never clears; pure local undo sends no save (covered in wiring).
+        for word in ("插孔", "中键", "空格", "滚轮", "撤销", "Ctrl+Z", "50", "版本"):
+            self.assertIn(word, readme, word)
+        self.assertIn("tests/js/history.test.mjs", readme)
+        self.assertIn("tests/js/viewport.test.mjs", readme)
+
+
 if __name__ == "__main__":
     unittest.main()
