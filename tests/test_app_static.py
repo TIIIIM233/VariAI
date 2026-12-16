@@ -3109,7 +3109,17 @@ class UndoHistoryContractTests(StaticTestCase):
         ):
             self.assertIn(label, app, label)
         # Lead-found regressions: real before-snapshot + record after the change lands.
-        self.assertIn('recordUndo("编辑草稿参数"', app)
+        # Draft field edits coalesce per path+module+field within a short window.
+        self.assertIn("recordDraftFieldUndo(", app)
+        self.assertIn("pushUndoCoalesced", app)
+        self.assertIn('kind: "draft-field"', app)
+        self.assertIn("FIELD_DEBOUNCE_MS", app)
+        draft_fn = function_body(app, "applyFieldInput")
+        self.assertIn("recordDraftFieldUndo(fieldName, selected.name,", draft_fn)
+        self.assertNotIn('recordUndo("编辑草稿参数"', draft_fn)
+        # Minor1: the mid-gesture undo chord must not swallow Shift+Z (redo chord).
+        chord = app[app.index("const undoChord"):app.index("const gestureActive")]
+        self.assertIn("!event.shiftKey", chord)
         self.assertIn("addModule(draft, state.path, name, ctx.op, [], [], result.values)", app)
         self.assertIn("closeOperatorDialog(true)", app)
         self.assertIn("closeSubgraphCopyDialog(true)", app)

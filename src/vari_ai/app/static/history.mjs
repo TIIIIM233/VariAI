@@ -152,6 +152,51 @@ export function pushUndo(history, entry) {
   return { limit: h.limit, epoch: h.epoch, entries: kept };
 }
 
+/**
+ * Append a draft field-edit entry, coalescing rapid adjacent edits to the
+ * same scope/module/field within windowMs into one undo step. The earliest
+ * before snapshot is retained while after tracks the latest value. A strict
+ * top.after === entry.before adjacency, equal coalesce key/label, current
+ * epoch and the time window are all required. If the burst reverts to its
+ * starting snapshot the whole top step is dropped. Anything else falls back
+ * to a normal push; a net-zero standalone entry is not added.
+ */
+export function pushUndoCoalesced(history, entry, options = {}) {
+  const h = asHistory(history);
+  if (!h) {
+    return history;
+  }
+  if (!entry || typeof entry !== "object" || entry.epoch !== h.epoch) {
+    return history;
+  }
+  const windowMs = Number.isFinite(options.windowMs) && options.windowMs > 0 ? options.windowMs : 0;
+  const top = h.entries.length > 0 ? h.entries[h.entries.length - 1] : null;
+  const sameKey = Boolean(
+    top && entry.coalesce && top.coalesce && top.label === entry.label
+      && stableStringify(top.coalesce) === stableStringify(entry.coalesce),
+  );
+  const adjacent = sameKey && sameSnapshot(top.after, entry.before);
+  let inWindow = true;
+  if (windowMs > 0) {
+    const timed = Number.isFinite(entry.at) && Number.isFinite(top && top.at);
+    if (timed) {
+      inWindow = entry.at - top.at <= windowMs;
+    }
+  }
+  if (sameKey && adjacent && inWindow) {
+    if (sameSnapshot(top.before, entry.after)) {
+      return { limit: h.limit, epoch: h.epoch, entries: h.entries.slice(0, -1) };
+    }
+    const merged = h.entries.slice();
+    merged[merged.length - 1] = { ...top, after: entry.after, at: entry.at };
+    return { limit: h.limit, epoch: h.epoch, entries: merged };
+  }
+  if (sameSnapshot(entry.before, entry.after)) {
+    return h;
+  }
+  return pushUndo(h, entry);
+}
+
 export function topUndo(history) {
   const h = asHistory(history);
   if (!h || h.entries.length === 0) {

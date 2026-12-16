@@ -151,6 +151,7 @@ import {
   createHistory,
   popUndo,
   pushUndo,
+  pushUndoCoalesced,
   rebaseTopAfter,
   resetHistory,
   restoreSnapshot,
@@ -1888,7 +1889,7 @@ function onGlobalKeydown(event) {
   // focus back into a field (e.g. the palette search) and strand the gesture;
   // do not run app undo or move focus here. Form controls and IME keep their
   // native text operations, and the Escape cancellation blocks stay untouched.
-  const undoChord = (event.ctrlKey || event.metaKey) && !event.altKey
+  const undoChord = (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey
     && typeof event.key === "string" && event.key.toLowerCase() === "z";
   const gestureActive = Boolean(
     state.wireDrag || state.pointerDrag || state.panDrag
@@ -4927,6 +4928,35 @@ function recordUndo(label, before, path, startEpoch) {
   renderUndo();
 }
 
+/**
+ * Record a local draft field edit. Rapid adjacent edits to the same
+ * scope/module/field coalesce into one undo step via the pure history helper;
+ * the synchronous local document write and later draft promotion are unchanged.
+ */
+function recordDraftFieldUndo(field, moduleName, before, path, startEpoch) {
+  if (!before || !state.doc) {
+    return;
+  }
+  const epoch = state.history.epoch;
+  if (startEpoch !== undefined && startEpoch !== epoch) {
+    renderUndo();
+    return;
+  }
+  const after = undoSnapshot();
+  const entryPath = Array.isArray(path) ? path : [...state.path];
+  const entry = {
+    epoch,
+    path: entryPath,
+    label: "编辑草稿参数",
+    before,
+    after,
+    coalesce: { kind: "draft-field", path: entryPath, name: moduleName, field },
+    at: Date.now(),
+  };
+  state.history = pushUndoCoalesced(state.history, entry, { windowMs: FIELD_DEBOUNCE_MS });
+  renderUndo();
+}
+
 /** Hard external boundary: drop every undo step and bump the epoch. */
 function resetUndo() {
   state.history = resetHistory(state.history);
@@ -5323,7 +5353,7 @@ function applyFieldInput(event) {
     const undoPath = [...state.path];
     state.doc = draft;
     renderErrors([]);
-    recordUndo("编辑草稿参数", undoBefore, undoPath, undoEpoch);
+    recordDraftFieldUndo(fieldName, selected.name, undoBefore, undoPath, undoEpoch);
     return;
   }
   if (state.editBase === null) {

@@ -6,6 +6,7 @@ import {
   createHistory,
   popUndo,
   pushUndo,
+  pushUndoCoalesced,
   rebaseTopAfter,
   resetHistory,
   restoreSnapshot,
@@ -405,4 +406,108 @@ test("test_binding_change_or_reset_are_hard_boundaries_and_failed_undo_keeps_ent
   const popped = popUndo(h2);
   assert.equal(popped.entries.length, 0);
   assert.equal(h2.entries.length, 1); // popUndo is immutable
+});
+
+// --- draft field edit coalescing (task-148) --------------------------------
+
+function draftFieldDoc(value) {
+  const doc = makeDoc();
+  doc.modules.d1 = { op: "add", inputs: {}, outputs: {}, axis: value };
+  return doc;
+}
+
+function draftFieldSnap(value) {
+  return snap({ doc: draftFieldDoc(value), drafts: new Set([draftKey([], "d1")]) });
+}
+
+function fieldEntry({ before, after, at, field = "axis", name = "d1", path = [], epoch = 0 }) {
+  return {
+    epoch, path, label: "编辑草稿参数", before, after, at,
+    coalesce: { kind: "draft-field", path, name, field },
+  };
+}
+
+test("test_coalesces_rapid_draft_field_edits_keeping_earliest_before", () => {
+  let h = createHistory();
+  const pre = draftFieldSnap("");
+  h = pushUndo(h, { epoch: 0, path: [], label: "新建节点", before: snap(), after: pre });
+  const s1 = draftFieldSnap("1");
+  h = pushUndoCoalesced(h, fieldEntry({ before: pre, after: s1, at: 100 }), { windowMs: 200 });
+  assert.equal(h.entries.length, 2);
+  const s12 = draftFieldSnap("12");
+  h = pushUndoCoalesced(h, fieldEntry({ before: s1, after: s12, at: 118 }), { windowMs: 200 });
+  assert.equal(h.entries.length, 2, "rapid same-field edits merge into one step");
+  const burst = h.entries[1];
+  assert.equal(burst.before, pre, "earliest before snapshot is retained");
+  assert.ok(sameSnapshot(burst.after, s12));
+  assert.equal(burst.at, 118);
+});
+
+test("test_pause_beyond_window_opens_new_burst_then_merges_rapid_keys", () => {
+  let h = createHistory();
+  const pre = draftFieldSnap("");
+  h = pushUndo(h, { epoch: 0, path: [], label: "新建节点", before: snap(), after: pre });
+  const s1 = draftFieldSnap("1");
+  h = pushUndoCoalesced(h, fieldEntry({ before: pre, after: s1, at: 100 }), { windowMs: 200 });
+  const s12 = draftFieldSnap("12");
+  h = pushUndoCoalesced(h, fieldEntry({ before: s1, after: s12, at: 118 }), { windowMs: 200 });
+  // 340ms pause, then "3": outside the 200ms window -> a new burst/step.
+  const s123 = draftFieldSnap("123");
+  h = pushUndoCoalesced(h, fieldEntry({ before: s12, after: s123, at: 460 }), { windowMs: 200 });
+  assert.equal(h.entries.length, 3, "pause starts a separate step");
+  // "4" 18ms later merges into the second burst.
+  const s1234 = draftFieldSnap("1234");
+  h = pushUndoCoalesced(h, fieldEntry({ before: s123, after: s1234, at: 478 }), { windowMs: 200 });
+  assert.equal(h.entries.length, 3);
+  assert.ok(sameSnapshot(h.entries[2].before, s12), "second burst starts from 12");
+  assert.ok(sameSnapshot(h.entries[2].after, s1234));
+});
+
+test("test_different_field_or_module_key_does_not_coalesce", () => {
+  let h = createHistory();
+  const pre = draftFieldSnap("");
+  const s1 = draftFieldSnap("1");
+  h = pushUndoCoalesced(h, fieldEntry({ before: pre, after: s1, at: 100, field: "axis" }), { windowMs: 200 });
+  const s1t = draftFieldSnap("1-t");
+  h = pushUndoCoalesced(h, fieldEntry({ before: s1, after: s1t, at: 118, field: "title" }), { windowMs: 200 });
+  assert.equal(h.entries.length, 2, "different field is a separate step");
+  const s1o = draftFieldSnap("1-o");
+  h = pushUndoCoalesced(h, fieldEntry({ before: s1t, after: s1o, at: 130, field: "axis", name: "other" }), { windowMs: 200 });
+  assert.equal(h.entries.length, 3, "different module is a separate step");
+});
+
+test("test_broken_adjacency_does_not_coalesce_even_in_window", () => {
+  let h = createHistory();
+  const pre = draftFieldSnap("");
+  const s1 = draftFieldSnap("1");
+  h = pushUndoCoalesced(h, fieldEntry({ before: pre, after: s1, at: 100 }), { windowMs: 200 });
+  // An intervening operation means the new before is not the top after.
+  const s12 = draftFieldSnap("12");
+  const s12x = draftFieldSnap("12x");
+  h = pushUndoCoalesced(h, fieldEntry({ before: s12, after: s12x, at: 118 }), { windowMs: 200 });
+  assert.equal(h.entries.length, 2, "strict after===before adjacency required");
+});
+
+test("test_revert_to_starting_value_drops_the_whole_burst", () => {
+  let h = createHistory();
+  const pre = draftFieldSnap("");
+  h = pushUndo(h, { epoch: 0, path: [], label: "新建节点", before: snap(), after: pre });
+  const s1 = draftFieldSnap("1");
+  h = pushUndoCoalesced(h, fieldEntry({ before: pre, after: s1, at: 100 }), { windowMs: 200 });
+  const s12 = draftFieldSnap("12");
+  h = pushUndoCoalesced(h, fieldEntry({ before: s1, after: s12, at: 118 }), { windowMs: 200 });
+  assert.equal(h.entries.length, 2);
+  // Backspace to empty within the same burst: latest after equals earliest before.
+  h = pushUndoCoalesced(h, fieldEntry({ before: s12, after: draftFieldSnap(""), at: 136 }), { windowMs: 200 });
+  assert.equal(h.entries.length, 1, "net-zero burst is removed");
+  assert.equal(h.entries[0].label, "新建节点");
+});
+
+test("test_coalesced_entry_stale_epoch_is_ignored", () => {
+  const h = createHistory();
+  const stale = fieldEntry({ before: draftFieldSnap(""), after: draftFieldSnap("1"), at: 1 });
+  stale.epoch = 9;
+  const ret = pushUndoCoalesced(h, stale, { windowMs: 200 });
+  assert.equal(ret, h);
+  assert.equal(h.entries.length, 0);
 });
