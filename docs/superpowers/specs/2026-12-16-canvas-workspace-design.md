@@ -12,9 +12,10 @@
 
 ### 独立布局、接口与兼容
 
-- 布局是页面视图态：位置 `positions`（世界坐标）与连线样式 `edgeStyles` 按模型另存服务端可选的同目录 `model.layout.json`（v1，含模型结构指纹、`positions`、`edgeStyles`）。缺失即空布局且无警告；损坏、版本不兼容或读取失败回退空布局并给非空中文 warning，绝不阻止打开或保存模型。只应用当前模型仍有效的键（`positionKey`、`edgeKey`/`pruneEdgeStyles`），过期条目安全丢弃；空布局清除已有文件，无变化或从未保存不创建空文件；不接受客户端路径，不写入草稿、选区、缩放、绑定或模型内容。
-- 独立接口：新增 `GET /api/layout`、`POST /api/layout`（仅保存时），复用既有同源/请求头/长度上限/安全 JSON 与原子替换防护；`GET /api/model` 成功响应带 `X-VariAI-Layout: 1` 才表示支持。前端 `setLayoutSupport(enabled)`；`fetchJson` 在 `GET /api/model` 检测该响应头。旧服务没有此头时不请求布局 API；有改变的布局待保存时只提示「需重启服务以使用布局保存」，不阻塞模型编辑或保存。新服务才读取/写入独立布局。
-- `src/vari_ai/app/static/layout-store.mjs` 导出 `loadLayout(doc)→{positions:Map,edgeStyles:Map,warning}`、`saveLayout(doc,positions,edgeStyles)→{warning}`、`layoutKey(doc,positions,edgeStyles)→string`、`setLayoutSupport(enabled)`；doc 均为已去草稿纯模型。每个 document 初次载入在 `state.positions` 重置后 `await loadLayout(doc)`；载入属硬边界，重置历史。显式保存时，仅模型 dirty 才走原 `PUT`；模型保存成功后且布局 dirty 才 `await saveLayout`，模型失败不存布局，布局失败保留模型结果并显示 warning，不得谎报“布局已保存”。`layoutKey` 规范化比较有效键并排除过期项，不做逐帧整图序列化。`#layout-status` 单独显示布局未保存态，与模型 dirty、草稿和 warning 分开；布局保存不产生额外 PUT、历史条目或签名变化。
+- 布局是页面视图态：位置 `positions`（世界坐标）与连线样式 `edgeStyles` 按模型另存服务端可选的同目录 `model.layout.json`（v1，含模型结构指纹、`positions`、`edgeStyles`）。缺失即空布局且无警告；损坏、版本不兼容、读取失败或模型结构指纹不匹配时回退空布局并给非空中文 warning，绝不阻止打开或保存模型。只应用当前模型仍有效的键（`positionKey`、`edgeKey`/`pruneEdgeStyles`），过期条目安全丢弃；空布局只清除已有的有效布局文件（不删除无法识别或不可读的文件，给 warning），无变化或从未保存不创建空文件；不接受客户端路径，不写入草稿、选区、缩放、绑定或模型内容。
+- 独立接口：新增 `GET /api/layout`、`POST /api/layout`（不随编辑或拖拽发送，只在显式保存模型成功后的独立布局步骤调用），复用既有同源/请求头/长度上限/安全 JSON 与原子替换防护；`GET /api/model` 成功响应带 `X-VariAI-Layout: 1` 才表示支持。前端 `setLayoutSupport(enabled)`；`fetchJson` 在 `GET /api/model` 检测该响应头。旧服务没有此头时不请求布局 API；有改变的布局待保存时只提示「当前服务不支持布局保存，请重启服务以使用布局保存」，不阻塞模型编辑或保存。新服务才读取/写入独立布局。
+- `src/vari_ai/app/static/layout-store.mjs` 导出 `loadLayout(doc)→{positions:Map,edgeStyles:Map,warning}`、`saveLayout(doc,positions,edgeStyles)→{warning}`、`layoutKey(doc,positions,edgeStyles)→string`、`setLayoutSupport(enabled)`；doc 均为已去草稿纯模型。每个 document 初次载入在 `state.positions` 重置后 `await loadLayout(doc)`；载入属硬边界，重置历史。`layoutKey` 规范化比较有效键并排除过期项，不做逐帧整图序列化；布局保存不发模型 PUT、不产生历史条目或签名变化。
+- 显式保存（`#save` / `Ctrl/Cmd+S`）先走既有模型保存路径：待写字段按原机制冲刷，随后调用 `POST /api/model/save`；不以模型 dirty 为前提，也不保证点击保存一定产生 `PUT`（待提交字段等原路径仍可能先发 PUT）。模型保存失败时不进入布局保存。成功后，新服务每次都会调用 `saveLayoutAfterModelSave → saveLayout(doc, positions, edgeStyles)`，不以布局 dirty 为条件：即使坐标未变、只是模型结构（变量、端口等）变了，也要同步布局文件中的新结构指纹；若与已有有效布局内容及指纹相同，后端返回 no-op 不重写文件。布局保存失败保留模型保存结果并显示 warning，不得谎报“布局已保存”。布局读取不可靠（warning 或请求失败）时记录基线；若布局仍未变或回退为空，保存跳过 POST 并提示保留旧文件，避免误删已有布局；确有布局改动时才继续尝试保存。`#layout-status` 有 warning 时显示「布局警告」（title 为原因），否则仅在有效布局 key 与已保存 key 不同时显示「布局未保存」，干净时隐藏；它不替代模型 dirty 或草稿提示。
 
 ### 吸附、排列与方向键
 
@@ -41,7 +42,7 @@
 - 统一菜单：`createCanvasMenu(api)→{render,close,openPort}`。右键空白、普通节点、变量、子图打开同一套浮层（挂 `#canvas-area` 内、限界不溢出）；右键未选项先选中它，右键已选项保留多选。条目只通过 `act` 调 `select/copy/paste/delete/details/locate/enter/arrange/fit/zoom-reset/align(mode)` 等真实动作；对齐仅对 ≥2 个可选节点出现、分布仅 ≥3，其余禁用并用中文说明原因；无选区、只读、忙或有手势时按实际禁用或关闭。Esc、点击外部、忙/阻塞与 `render()` 同步关闭，`close()` 返回此前是否打开。边菜单仍归 `edge-ui`；不改拖拽、表单、弹窗、锁定或子图边界只读解释。
 - 端口右键：原普通可编辑端口的 contextmenu 处理器在 `stopPropagation/preventDefault` 后调用 `openPort(event,port)`，取代直接移除。菜单按输入/输出、1 基序号与当前变量生成标题，明确危险项「移除连接」（无连接、锁定或忙时禁用并解释），以及用已选变量「改接为…」和输入口「查看来源」；真正动作由 `act("remove-port",port)`、`act("connect",port)`、`act("locate",item)` 执行。普通子图内部端口同样适用；只读子图边界与锁定实例不弹该菜单，保留原只读提示与进入子图入口。
 - 数据流追踪：`createFlowLens(api)→{render,viewChanged,errors,toggle}`。默认开启，`#trace-toggle` 的 `aria-pressed` 与状态同步。单选当前层变量时多跳追踪上下游：蓝色为汇入它的生产链（writer 模块及其输入），绿色为读取它的消耗链（reader 模块及其输出），无关项视觉淡化，选区与原有样式不被覆盖。循环终止；重复端口保留各 index 的边；同名变量按最近声明遮蔽；子图边界/继承变量产生层级链提示条，可点目标经 `act("locate",item)` 进入内部来源或定位外层读者。非单选变量、换层或清选时清除追踪。
-- 悬停未选中连线时显示不抢点击的浮层：变量名、dtype（若有）、推导 shape、来源与去向（含端口序号）；避让容器与工具条，指针按下、离开或视图变化时隐藏。`errors(issues)` 接收 `renderErrors` 传来的 `{path,message,...}[]`，把含子图的错误 path 映射到对应层的错误来源、关联节点/变量/边（来源红强调，关联路径红虚线），清空列表后还原；不覆盖 selected/locked/draft 样式，未知/过期 path 容错处理。关闭追踪时隐藏追踪与错误高亮，但保留已收错误列表，重新开启或下次 `errors` 后按当前状态恢复。追踪只读，不写模型、不发 PUT；`render`/`viewChanged` 缓存后应用，DOM 用 `textContent`。
+- 悬停未选中连线时显示不抢点击的浮层：变量名、dtype（若有）、推导 shape、来源与去向（含端口序号）；避让容器与工具条，指针按下、离开或视图变化时隐藏。`errors(issues)` 接收 `renderErrors` 传来的 `{path,message,...}[]`，把含子图的错误 path 映射到对应层的错误来源、关联节点/变量/边（来源红强调，关联路径红虚线），清空列表后还原；不覆盖 selected/locked/draft 样式，未知/过期 path 容错处理。关闭追踪只隐藏蓝绿上下游与跨层提示，不隐藏由 `errors(issues)` 驱动的错误来源/关联高亮或已收错误列表；`issues` 清空后红标消失，重新开启追踪恢复上下游。追踪与错误高亮只读，不写模型、不发 PUT；`render`/`viewChanged` 缓存后应用，DOM 用 `textContent`。
 
 ## 阶段四 全局搜索、小地图与分级缩放
 

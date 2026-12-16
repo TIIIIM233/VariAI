@@ -13,14 +13,14 @@
 ## Global Constraints
 
 - 只写本任务列出的文件；不碰真实模型/图库与其它分支、样例文件；验收只用临时模型副本、临时库和随机端口；不合并、不推送。
-- 布局、草稿、选区、视口、绑定不进模型，模型保存不额外发 PUT；模型保存状态、布局脏状态与 warning 分开，旧服务不自动重启；只读边界与锁定规则不放松。
+- 布局、草稿、选区、视口、绑定不进模型，布局保存不触发模型 PUT；模型保存状态、布局脏状态与 warning 分开，旧服务不自动重启；只读边界与锁定规则不放松。
 - 沿用既有原生 JS/CSS/DOM 与 Python 标准库，不新增依赖；中文界面、既有浅色小控件/蓝色强调、明暗主题、窄屏可用、原按钮 id 与可访问契约保留。
 - 输入框/textarea/contentEditable、IME 组合、弹窗、活动手势、锁定视图优先于任何画布快捷键；只读实例与外层子图边界保留原因和进入子图入口。
 - 先红后绿，只跑定向测试（不跑整套），不删既有断言、只按已确认新语义修改冲突断言；提交只 `git add` 任务列出的具体文件。
 
 ## Review Focus
 
-- 旧服务与保存失败：无 `X-VariAI-Layout` 零 `/api/layout` 请求，有布局改动时提示重启且模型仍可保存；模型成功/布局失败不谎报已保存。→ Task 1 的 JSON/服务测试，Task 6 双服务验收。
+- 旧服务与布局保存：无 `X-VariAI-Layout` 零 `/api/layout` 请求，有布局改动时提示重启且模型仍可保存；新服务在显式模型保存成功后调用独立布局保存（不靠布局 dirty）；相同有效 payload 后端 no-op，模型结构变化也要同步指纹；读取不可靠时未变或空回退跳过 POST 以保留旧文件；模型成功/布局失败不谎报已保存。→ Task 1 的 JS/服务测试，Task 6 双服务与保存顺序验证。
 - 重做分叉与失败：撤销后新编辑清重做；净零、失败、保存不清；校验或 PUT 失败不弹栈；硬边界清两栈、旧 epoch 无效。→ Task 2 `history.test.mjs` 重做用例，Task 6 接线契约。
 - 重复端口与避障：`x*x` 两条线按 index 各自命中/编辑互不影响；手工直线与折点不被自动避障改写；子图端口不塌缩。→ Task 3 `routing.test.mjs`、`edge-path.test.mjs`。
 - 拖线提示边界：形状未知绝不绿灯；同口、同模块自读、草稿混合、方向错、只读按规则着色；Esc、失焦、换层清空；最终以服务端校验为准。→ Task 3 `wire-hints.test.mjs`，Task 6 浏览器验收。
@@ -31,9 +31,9 @@
 ### Task 1: 独立布局存储与旧服务兼容
 
 **Files:** 新建 `src/vari_ai/app/layout_store.py`、`src/vari_ai/app/static/layout-store.mjs`、`tests/js/layout-store.test.mjs`、`tests/test_layout_store.py`；修改 `src/vari_ai/app/server.py`。
-**Interfaces:** 消费 `GET /api/model` 的 `fetchJson`、既有同源/请求头/长度/JSON/原子替换守卫、`positionKey`/`edgeKey`/`pruneEdgeStyles`。产出 `layout_store.py`（版本、模型指纹、清洗、原子保存、空布局清除）；`GET /api/model` 响应头 `X-VariAI-Layout: 1`；`GET/POST /api/layout`；`layout-store.mjs` 导出 `loadLayout(doc)`、`saveLayout(doc,positions,edgeStyles)`、`layoutKey(doc,positions,edgeStyles)`、`setLayoutSupport(enabled)`（doc 为纯模型；旧服务零请求；`saveLayout` 返回可见 warning；请求体由本任务自洽约定，不含布局以外数据）。
-- [ ] **Step 1 — 红测：** JS 覆盖未支持零请求、脏布局重启提示、支持时 GET/POST、清洗/过期/告警/失败不抛；Python 覆盖缺失/损坏/版本/过期丢弃/空清文件/安全头/上限/原子写；运行 `node --test tests/js/layout-store.test.mjs` 与 `$env:PYTHONPATH='src'; python -m unittest tests.test_layout_store -v`，应红。
-- [ ] **Step 2 — 实现：** 服务端与 `layout-store.mjs`；`layoutKey` 只算有效键并规范化顺序；读取/保存失败返回 warning 不抛，旧服务不 fetch。
+**Interfaces:** 消费 `GET /api/model` 的 `fetchJson`、既有同源/请求头/长度/JSON/原子替换守卫、`positionKey`/`edgeKey`/`pruneEdgeStyles`。产出 `layout_store.py`（版本、模型指纹、清洗、原子保存、空布局清除与相同 payload 的 no-op）；`GET /api/model` 响应头 `X-VariAI-Layout: 1`；`GET/POST /api/layout`；`layout-store.mjs` 导出 `loadLayout(doc)`、`saveLayout(doc,positions,edgeStyles)`、`layoutKey(doc,positions,edgeStyles)`、`setLayoutSupport(enabled)`（doc 为纯模型；旧服务零请求；`saveLayout` 返回可见 warning；读取不可靠时未变或空回退的保存跳过 POST 并提示保留旧文件；请求体由本任务自洽约定，不含布局以外数据）。
+- [ ] **Step 1 — 红测：** JS 覆盖未支持零请求、脏布局重启提示、支持时 GET/POST、清洗/过期/告警/失败不抛、不可靠读取下未变或空回退跳过且改动后可保存；Python 覆盖缺失/损坏/版本/过期丢弃/空清有效文件/安全头/上限/原子写、相同 payload no-op 与模型结构变更后的指纹同步；运行 `node --test tests/js/layout-store.test.mjs` 与 `$env:PYTHONPATH='src'; python -m unittest tests.test_layout_store -v`，应红。
+- [ ] **Step 2 — 实现：** 服务端与 `layout-store.mjs`；`layoutKey` 只算有效键并规范化顺序；读取/保存失败返回 warning 不抛，旧服务不 fetch；读取不可靠时记录基线，未变或空回退跳过保存，相同有效 payload 后端 no-op。
 - [ ] **Step 3 — 绿与提交：** 回归 `node --test tests/js/layout-store.test.mjs tests/js/positions.test.mjs tests/js/edge-edit.test.mjs`、`$env:PYTHONPATH='src'; python -m unittest tests.test_layout_store tests.test_app_server -v`；提交仅本任务文件，不碰 `app.mjs`。
 
 ### Task 2: 有界重做、吸附与排列
@@ -63,8 +63,8 @@
 ### Task 5: 追踪、全局搜索、小地图与分级缩放
 
 **Files:** 修改 `src/vari_ai/app/static/flow-lens.mjs`、`src/vari_ai/app/static/flow-lens.css`、`src/vari_ai/app/static/graph-nav.mjs`、`src/vari_ai/app/static/graph-nav.css`、`tests/js/flow-lens.test.mjs`、`tests/js/graph-nav.test.mjs`。
-**Interfaces:** 消费只读上下文（doc/path/selection/shapes/view/layout）、`act("locate",item)`/`act("center",{x,y})`、`renderErrors` 的 `{path,message,...}[]` 与 `#trace-toggle`/`#graph-search`/`#minimap-toggle`。产出 `createFlowLens(api)→{render,viewChanged,errors,toggle}`（默认开，同步 `aria-pressed`）；`createGraphNav(api)→{render,viewChanged,search,toggleMap,close}`（同步 `aria-expanded`/`aria-pressed`）；`lodLevel(zoom)` 与 `data-gnav-lod=far|normal|near`（边界 0.75/1.5）；搜索最多 50 条并用面包屑区分同名跨层。
-- [ ] **Step 1 — 红测：** 多跳上下游蓝/绿、循环、重复端口 index、子图遮蔽/跨层、错误映射与清除、toggle；搜索全层/中文/正则特殊字符/同名跨层/键盘、小地图负坐标与居中换算、LOD 档位与默认折叠；运行 `node --test` 两文件应红。
+**Interfaces:** 消费只读上下文（doc/path/selection/shapes/view/layout）、`act("locate",item)`/`act("center",{x,y})`、`renderErrors` 的 `{path,message,...}[]` 与 `#trace-toggle`/`#graph-search`/`#minimap-toggle`。产出 `createFlowLens(api)→{render,viewChanged,errors,toggle}`（默认开，同步 `aria-pressed`）；`createGraphNav(api)→{render,viewChanged,search,toggleMap,close}`（同步 `aria-expanded`/`aria-pressed`）；`lodLevel(zoom)` 与 `data-gnav-lod=far|normal|near`（边界 0.75/1.5）；搜索最多 50 条并用面包屑区分同名跨层；错误高亮由 `errors(issues)` 独立驱动，不随 `toggle` 隐藏。
+- [ ] **Step 1 — 红测：** 多跳上下游蓝/绿、循环、重复端口 index、子图遮蔽/跨层、错误映射与清除、错误高亮独立于 toggle；搜索全层/中文/正则特殊字符/同名跨层/键盘、小地图负坐标与居中换算、LOD 档位与默认折叠；运行 `node --test` 两文件应红。
 - [ ] **Step 2 — 实现：** 追踪与悬停提示/错误样式、全局搜索与 ARIA/焦点恢复、可收起小地图与 LOD CSS；只读、定位不写历史/模型、不改命中与几何。
 - [ ] **Step 3 — 绿与提交：** `node --test tests/js/flow-lens.test.mjs tests/js/graph-nav.test.mjs` 与两模块 `node --check`；提交仅本任务文件。
 
@@ -72,7 +72,7 @@
 
 **Files:** 修改 `src/vari_ai/app/static/app.mjs`、`README.md`；新增 `tests/test_canvas_tools.py`；仅当旧说明/旧端口断言与新语义明确冲突时修改 `tests/test_edge_editor.py`、`tests/test_app_static.py` 的对应断言并保持等强验证。
 **Interfaces:** 消费 Task 1–5 产物与既有 `state`、`fetchJson`、`putModel`、`adoptShapes`、`undoSnapshot/recordUndo`、`canvasPointFromClient/svgPoint`、`settleViewAnchor`、`renderErrors`、`removePortAt`、`isFormControl`、`documentBusy`、`isLockedView`。产出唯一共享 `api={svg,canvas,context,point,notify,act}`；`context()` 只读字段 `doc/path/layout/selection/positions/edgeStyles/drafts/bindings/shapes/view/selectedEdge/busy/locked/blocked/canPaste`；`act(action,data?)` 支持 select、locate、enter、center、fit、zoom-reset、arrange、copy、paste、delete、details、group、undo、redo、connect、remove-port、align、trace、search、minimap，全部进入既有真实业务并守 busy/lock/block。
-- [ ] **Step 1 — 红合同：** `tests/test_canvas_tools.py` 覆盖工厂 import 与生命周期、context/act、`loadLayout` 在 positions 重置后、保存顺序与零额外 PUT、重做键/按钮、Ctrl/Cmd+F 守卫、hints 传参、openPort 替换直接删除、render/viewChanged；运行 `$env:PYTHONPATH='src'; python -m unittest tests.test_canvas_tools -v` 应红。
-- [ ] **Step 2 — 接线：** 布局 load/save（`X-VariAI-Layout`、`setLayoutSupport`、旧服务提示、`#layout-status` 与 warning 独立）；history 重做/撤销/方向键/快捷键及锁、草稿、IME 守卫；新线 hints.show/clear、`createEdgeEditor(..., hints)`、`openPort`、只读边界原提示、`renderErrors`→`lens.errors`；缓存/全量重绘都触发各 render，`viewChanged` 覆盖缩放、平移、滚动、侧栏变化；关浮层优先于选区/手势。
+- [ ] **Step 1 — 红合同：** `tests/test_canvas_tools.py` 覆盖工厂 import 与生命周期、context/act、`loadLayout` 在 positions 重置后、显式保存路径与布局调用顺序（`POST /api/model/save` 不以 dirty 为前提、成功后新服务总调布局保存、相同 payload 后端 no-op、读取不可靠时未变/空回退跳过、不额外发模型 PUT）、重做键/按钮、Ctrl/Cmd+F 守卫、hints 传参、openPort 替换直接删除、render/viewChanged；运行 `$env:PYTHONPATH='src'; python -m unittest tests.test_canvas_tools -v` 应红。
+- [ ] **Step 2 — 接线：** 布局 load/save（`X-VariAI-Layout`、`setLayoutSupport`；文档载入后 `loadLayout`；显式保存成功后新服务总调 `saveLayoutAfterModelSave → saveLayout`，不靠布局 dirty，模型结构变化也同步指纹，相同 payload 后端 no-op，读取不可靠时未变/空回退跳过并提示；旧服务零布局请求、有改动提示重启；`#layout-status` 区分布局警告与未保存）；history 重做/撤销/方向键/快捷键及锁、草稿、IME 守卫；新线 hints.show/clear、`createEdgeEditor(..., hints)`、`openPort`、只读边界原提示、`renderErrors`→`lens.errors`；缓存/全量重绘都触发各 render，`viewChanged` 覆盖缩放、平移、滚动、侧栏变化；关浮层优先于选区/手势。
 - [ ] **Step 3 — 说明与绿测：** 更新 `README.md`（模型与布局各自显式保存、旧服务需重启提示、重做、重复端口、右键菜单、吸附与排列、即时提示只是本地可达性、蓝绿追踪/错误、Ctrl+F、小地图与 LOD、只读边界）；跑 `tests.test_canvas_tools` 与受影响静态/服务测试。
 - [ ] **Step 4 — 独立验收与提交：** 临时模型副本 + 随机端口 headless Edge，在明暗与窄屏验证新/旧服务、重启提示、布局重载、重做分叉、`x*x` 分别编辑、拖接、菜单/移除连接、追踪/错误、跨层搜索定位、小地图居中、LOD 与 25–300% 命中、无未捕获错误；跑任务 1–5 定向列表，提交仅本任务文件。
