@@ -284,6 +284,11 @@ const state = {
   // Bounded whole-graph undo stack (page-only, never persisted). The epoch
   // bumps on hard external boundaries so stale in-flight completions cannot push.
   history: createHistory(),
+  // Held-arrow nudge coalescing: one fresh token per continuous keydown run,
+  // reused only by that same key's event.repeat events until release, blur
+  // or undo. Never persisted and never shared with other undo operations.
+  arrowHold: null,
+  arrowHoldSeq: 0,
   // Left component palette and drop-dialog state (page-only, never in the doc).
   paletteOpen: true,
   paletteQuery: "",
@@ -570,6 +575,9 @@ function edgeChangeStyle(edge, style) {
   graphCache.signature = null;
   redrawGraph();
   recordUndo(isAuto ? "恢复自动走线" : "修改连线线型", before, path, epoch);
+  // Edge styles live in the independent layout, so this local-only change must
+  // refresh its dirty badge now (restoring auto clears it) without a model PUT.
+  renderLayoutStatus();
 }
 
 async function edgeReconnect(edge, drop) {
@@ -5587,9 +5595,11 @@ function undoSnapshot() {
  * Record one completed mutation as a single undo step. `before` is the snapshot
  * taken before the first state change; `startEpoch` drops the push when a hard
  * boundary reset happened while an async mutation was in flight. No net change
- * or a changed epoch pushes nothing.
+ * or a changed epoch pushes nothing. When `coalesce` is supplied (a held-key
+ * nudge burst), the step joins only an adjacent entry with the identical
+ * coalesce identity; elapsed time is deliberately never part of the test.
  */
-function recordUndo(label, before, path, startEpoch) {
+function recordUndo(label, before, path, startEpoch, coalesce = null) {
   if (!before || !state.doc) {
     return;
   }
@@ -5603,13 +5613,21 @@ function recordUndo(label, before, path, startEpoch) {
     return;
   }
   const entryPath = Array.isArray(path) ? path : [...state.path];
-  state.history = pushUndo(state.history, {
+  const entry = {
     epoch,
     path: entryPath,
     label: label || "修改",
     before,
     after,
-  });
+  };
+  if (coalesce && typeof coalesce === "object") {
+    entry.coalesce = coalesce;
+    // Zero window: continuity comes from the hold token, never from elapsed
+    // time, so two quick independent presses can never merge into one step.
+    state.history = pushUndoCoalesced(state.history, entry, { windowMs: 0 });
+  } else {
+    state.history = pushUndo(state.history, entry);
+  }
   renderUndo();
 }
 
@@ -5644,6 +5662,7 @@ function recordDraftFieldUndo(field, moduleName, before, path, startEpoch) {
 
 /** Hard external boundary: drop every undo step and bump the epoch. */
 function resetUndo() {
+  clearArrowHold();
   state.history = resetHistory(state.history);
   renderUndo();
 }
@@ -5685,6 +5704,7 @@ async function undoHistory() {
   if (!state.doc) {
     return;
   }
+  clearArrowHold();
   // Entry-level guard for active gestures and modals; the key handler guards too.
   if (anyDialogOpen() || state.wireDrag || state.pointerDrag
       || state.marqueeDrag || state.panDrag || state.paletteDrag || edgeActive()) {
@@ -5766,6 +5786,7 @@ async function redoHistory() {
   if (!state.doc) {
     return;
   }
+  clearArrowHold();
   // Entry-level guard for active gestures and modals; the key handler guards too.
   if (anyDialogOpen() || state.wireDrag || state.pointerDrag
       || state.marqueeDrag || state.panDrag || state.paletteDrag || edgeActive()) {
@@ -9730,12 +9751,31 @@ function act(action, data) {
   }
 }
 
-/** Arrow-key nudge: world steps of 1 or 10, only while the canvas owns focus. */
+/**
+ * Drop the active held-arrow burst identity. The next keydown (a fresh press,
+ * or a repeat after focus loss, undo or release) then starts a new undo step
+ * instead of extending a stale one. There is no pending transaction to flush.
+ */
+function clearArrowHold() {
+  state.arrowHold = null;
+}
+
+/**
+ * Arrow-key nudge: world steps of 1 or 10, only while the canvas owns focus.
+ * One continuous hold (the first non-repeat keydown plus its same-key repeats)
+ * coalesces into one "移动" step. Each first keydown gets a fresh hold token,
+ * so separate presses stay separate steps even within the same tick.
+ */
 function onCanvasArrowKey(event) {
-  if (!event || event.defaultPrevented || event.isComposing || event.keyCode === 229) {
+  if (!event) {
+    return;
+  }
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) {
+    clearArrowHold();
     return;
   }
   if (event.ctrlKey || event.metaKey || event.altKey) {
+    clearArrowHold();
     return;
   }
   const delta = {
@@ -9745,49 +9785,84 @@ function onCanvasArrowKey(event) {
     ArrowDown: [0, 1],
   }[event.key];
   if (!delta) {
+    clearArrowHold();
     return;
   }
   if (!state.doc || anyDialogOpen()) {
+    clearArrowHold();
     return;
   }
   if (isFormControl(event.target)) {
+    clearArrowHold();
     return;
   }
   if (event.target instanceof Element
       && event.target.closest("button, a, summary, dialog, [role='menuitem'], [role='combobox'], [contenteditable='true']")) {
+    clearArrowHold();
     return;
   }
   const active = document.activeElement;
   if (active && active !== document.body && active !== document.documentElement && !els.canvas.contains(active)) {
+    clearArrowHold();
     return;
   }
   if (state.selection.length === 0 || canvasGestureActive() || paletteBodyPress) {
+    clearArrowHold();
     return;
   }
   if (documentBusy()) {
+    clearArrowHold();
     notify(busyMessage());
     return;
   }
   if (isLockedView()) {
+    clearArrowHold();
     notify("锁定视图只读，不能移动");
     return;
   }
   if (!alignment) {
+    clearArrowHold();
     return;
   }
   const step = event.shiftKey ? 10 : 1;
   const nextPositions = alignment.nudge(delta[0] * step, delta[1] * step);
   if (!(nextPositions instanceof Map)) {
+    clearArrowHold();
     return;
   }
   const before = undoSnapshot();
   const epoch = state.history.epoch;
   const path = [...state.path];
+  const selection = state.selection.map((item) => selectionKey(item)).sort();
+  const continuingHold = event.repeat === true && Boolean(state.arrowHold)
+    && state.arrowHold.key === event.key
+    && state.arrowHold.shiftKey === (event.shiftKey === true);
+  const hold = continuingHold ? state.arrowHold : {
+    token: ++state.arrowHoldSeq,
+    key: event.key,
+    shiftKey: event.shiftKey === true,
+  };
+  state.arrowHold = hold;
   state.positions = nextPositions;
   alignment.clear();
   render();
-  recordUndo("移动", before, path, epoch);
+  recordUndo("移动", before, path, epoch, {
+    kind: "arrow-hold",
+    hold: hold.token,
+    key: event.key,
+    step,
+    path,
+    selection,
+  });
   event.preventDefault();
+}
+
+/** Releasing the held arrow key ends its coalescing identity. */
+function onCanvasArrowKeyUp(event) {
+  if (!event || !state.arrowHold || event.key !== state.arrowHold.key) {
+    return;
+  }
+  clearArrowHold();
 }
 
 /** Global search shortcut: let inputs, modals and active gestures keep native keys. */
@@ -9959,6 +10034,7 @@ els.errorList.addEventListener("click", onSubgraphHintClick);
 window.addEventListener("keydown", onGlobalKeydown);
 window.addEventListener("keydown", onSpaceKeydown);
 window.addEventListener("keydown", onCanvasArrowKey);
+window.addEventListener("keyup", onCanvasArrowKeyUp);
 window.addEventListener("keydown", onCanvasSearchShortcut);
 window.addEventListener("keyup", onSpaceKeyup);
 window.addEventListener("blur", onSpaceBlur);
@@ -10065,6 +10141,7 @@ els.insertDialog.addEventListener("close", () => {
 window.addEventListener("resize", viewChanged);
 window.addEventListener("blur", () => {
   if (alignment) alignment.clear();
+  clearArrowHold();
 });
 if (typeof ResizeObserver === "function") {
   const canvasResizeObserver = new ResizeObserver(() => viewChanged());
