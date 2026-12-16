@@ -249,6 +249,31 @@ class PortRemovalContractTests(StaticTestCase):
         self.assertIn("withoutDrafts", remove)
         self.assertIn("restoreAfterFailedWire", remove)
 
+    def test_rejected_removal_appends_actionable_rewire_hint(self) -> None:
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        remove = function_body(app, "removePortAt")
+        # Server validation rejection keeps the located payload errors and the
+        # restore path, appending a rewire hint instead of replacing them.
+        self.assertIn(
+            'withPortRewireHint(payloadErrors(payload, "无法移除端口"))',
+            remove,
+        )
+        hint = function_body(app, "withPortRewireHint")
+        self.assertIn("连接已保留", hint)
+        self.assertIn("蓝色圆点", hint)
+        self.assertIn("改接", hint)
+        # The in-use output local rejection keeps the reader reason and adds
+        # the rewire-the-reader guidance.
+        self.assertIn("messageOf(error)", remove)
+        self.assertIn("请先改接读取它的输入端口", remove)
+        # Locked/busy right-click is refused without writing and explains why.
+        self.assertIn("editBlocked", remove)
+        self.assertIn("isLockedView", remove)
+        self.assertIn("编辑副本", remove)
+        # The network/exception branch keeps its real failure wording rather
+        # than claiming a port-count or validation limit.
+        self.assertIn("无法移除端口:", remove)
+
 
 class FactoryDefaultContractTests(StaticTestCase):
     def test_factory_defaults_are_omitted_not_substituted(self) -> None:
@@ -338,6 +363,49 @@ class GraphFlowContractTests(StaticTestCase):
         # No new subgraph-port editor form was added to the page.
         self.assertNotIn("subgraph-port", html)
         self.assertNotRegex(html, r'id="[^"]*port[^"]*"')
+
+    def test_subgraph_boundary_right_click_is_delegated_and_readonly(self):
+        app = (self.root / "app.mjs").read_text(encoding="utf-8")
+        # One delegated contextmenu listener handles the pointer-transparent
+        # derived boundary dots; the dots themselves keep no listener.
+        self.assertIn('svg.addEventListener("contextmenu", onGraphContextMenu, true)', app)
+        handler = function_body(app, "onGraphContextMenu")
+        self.assertIn("hitDerivedSubgraphPort", handler)
+        self.assertIn("preventDefault", handler)
+        # Capture phase gives a derived boundary dot priority over an overlapping
+        # edge hit area; the editable .port-hit guard keeps its own remove menu.
+        self.assertIn("stopPropagation", handler)
+        self.assertIn(".port-hit", handler)
+        self.assertNotIn("removePortAt", handler)
+        self.assertNotIn("putModel", handler)
+        hit = function_body(app, "hitDerivedSubgraphPort")
+        self.assertIn("getBoundingClientRect", hit)
+        self.assertIn(".subgraph-port", hit)
+        # The hint explains the derived boundary and offers an explicit enter
+        # action; it is read-only (no write, history or auto navigation).
+        show = function_body(app, "showSubgraphPortHint")
+        self.assertIn("由内部连线决定", show)
+        self.assertIn("进入子图", show)
+        self.assertIn("data-subgraph-enter", show)
+        self.assertIn("isLockedView", show)
+        self.assertIn("bindingAt(state.bindings", show)
+        self.assertIn("JSON.stringify", show)
+        self.assertIn("编辑副本", show)
+        self.assertNotIn("putModel", show)
+        self.assertNotIn("recordUndo", show)
+        # The enter action validates layer path and target before navigating.
+        click = function_body(app, "onSubgraphHintClick")
+        self.assertIn("samePath(state.path", click)
+        self.assertIn("currentScope()", click)
+        self.assertIn("isSubgraph", click)
+        self.assertIn("enterSubgraph", click)
+        self.assertIn("JSON.parse", click)
+        # The transient button is destroyed on every layer change.
+        for name in ("enterSubgraph", "exitScope", "goToDepth"):
+            self.assertIn("dismissSubgraphPortHint", function_body(app, name))
+        # Derived port painting still carries no listener of its own.
+        port_body = function_body(app, "subgraphPort")
+        self.assertNotIn("addEventListener", port_body)
 
     def test_python_op_registration_entry_and_dialog_replace_help(self):
         html = (self.root / "index.html").read_text(encoding="utf-8")

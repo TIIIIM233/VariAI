@@ -1012,7 +1012,11 @@ async function registerShapeOp(event) {
  * button carrying `data-path`; every other issue stays plain text (a file
  * path, `version`, or an unknown top-level field has nowhere to jump to).
  */
+let subgraphPortHintEl = null;
+
 function renderErrors(errors) {
+  // A full error-list render replaces any transient boundary hint button.
+  subgraphPortHintEl = null;
   const items = errors.map((error) => {
     const item = document.createElement("li");
     item.className = "error";
@@ -1784,6 +1788,7 @@ function isLocalVariable(name) {
 
 /** Enter the subgraph node named by a box in the current scope. */
 function enterSubgraph(name) {
+  dismissSubgraphPortHint();
   const scope = currentScope();
   if (scope === null || !Object.hasOwn(scope.modules, name)) {
     return;
@@ -1801,6 +1806,7 @@ function enterSubgraph(name) {
 
 /** Leave the current scope for its parent; the root scope stays put. */
 function exitScope() {
+  dismissSubgraphPortHint();
   if (state.path.length === 0) {
     return;
   }
@@ -1814,6 +1820,7 @@ function exitScope() {
 
 /** Jump to a breadcrumb depth (0 is the root scope). */
 function goToDepth(depth) {
+  dismissSubgraphPortHint();
   if (!Number.isInteger(depth) || depth < 0 || depth >= state.path.length) {
     return;
   }
@@ -3328,6 +3335,139 @@ function subgraphPort(module, x, y, kind, index, name) {
   title.textContent = `边界${kind === "inputs" ? "输入" : "输出"} ${label}（只读，双击子图进入）`;
   circle.append(title);
   return circle;
+}
+
+/**
+ * Right-click on a read-only derived subgraph boundary dot. The dots are
+ * pointer-transparent (CSS pointer-events:none) and carry no listeners, so the
+ * contextmenu event falls through to the svg; here we hit-test the painted
+ * circles in screen coordinates (zoom/scroll/transform aware, including the
+ * outer half that sticks out of the module box). Blank canvas and other
+ * targets are left untouched so the default menu and existing gestures survive.
+ */
+const DERIVED_PORT_HIT_PAD = 7;
+
+function hitDerivedSubgraphPort(clientX, clientY) {
+  if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) {
+    return null;
+  }
+  let best = null;
+  let bestDistance = Infinity;
+  for (const circle of svg.querySelectorAll(".subgraph-port")) {
+    const rect = circle.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      continue;
+    }
+    const centerX = rect.left + rect.width / 2;
+    const centerY = rect.top + rect.height / 2;
+    const grabRadius = Math.max(rect.width, rect.height) / 2 + DERIVED_PORT_HIT_PAD;
+    const distance = Math.hypot(clientX - centerX, clientY - centerY);
+    if (distance <= grabRadius && distance < bestDistance) {
+      bestDistance = distance;
+      best = {
+        name: circle.getAttribute("data-port-module") || "",
+        kind: circle.getAttribute("data-port-kind") || "inputs",
+        index: Number(circle.getAttribute("data-port-index")),
+        label: circle.getAttribute("data-port-label") || "",
+      };
+    }
+  }
+  return best;
+}
+
+function onGraphContextMenu(event) {
+  if (event.defaultPrevented) {
+    return;
+  }
+  const target = event.target instanceof Element ? event.target : null;
+  // Editable port hotspots own their own context menu and stop propagation;
+  // the append "+" circle and variable wire sockets keep their default menu.
+  if (target && target.closest(".port-hit, .port-add, .wire-handle-hit")) {
+    return;
+  }
+  const hit = hitDerivedSubgraphPort(event.clientX, event.clientY);
+  if (!hit || !hit.name) {
+    return;
+  }
+  // Only swallow the browser menu for an actual derived boundary dot.
+  event.preventDefault();
+  event.stopPropagation();
+  showSubgraphPortHint(hit);
+}
+
+function dismissSubgraphPortHint() {
+  if (subgraphPortHintEl) {
+    subgraphPortHintEl.remove();
+    subgraphPortHintEl = null;
+  }
+  if (els.errors && els.errors.children.length === 0) {
+    els.errorList.hidden = true;
+  }
+}
+
+function showSubgraphPortHint(hit) {
+  dismissSubgraphPortHint();
+  const scopePath = [...state.path];
+  const li = document.createElement("li");
+  li.className = "error error-locatable subgraph-boundary-hint";
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "error-jump";
+  button.setAttribute("data-subgraph-enter", hit.name);
+  button.setAttribute("data-scope-path", JSON.stringify(scopePath));
+  const message = document.createElement("span");
+  message.className = "error-message";
+  const direction = hit.kind === "inputs" ? "输入" : "输出";
+  // At the root isLockedView() is null, but a bound subgraph node is itself a
+  // locked instance: entering it is view-only unless the user edits a copy.
+  const locked = isLockedView() || Boolean(bindingAt(state.bindings, state.path, hit.name));
+  let text;
+  if (locked) {
+    text = `子图边界的${direction}端口由内部连线决定，不能直接删除或改接。该子图是锁定的版本实例，进入后只能查看；如需修改请使用「编辑副本」。`;
+  } else {
+    text = `子图边界的${direction}端口由内部连线决定，不能直接删除或改接。要调整，请进入子图修改内部连线。`;
+  }
+  message.textContent = text;
+  const action = document.createElement("span");
+  action.className = "error-action";
+  action.textContent = "进入子图 →";
+  button.append(message, action);
+  li.append(button);
+  els.errors.append(li);
+  els.errorList.hidden = false;
+  subgraphPortHintEl = li;
+}
+
+function onSubgraphHintClick(event) {
+  const btn = event.target instanceof Element
+    ? event.target.closest("[data-subgraph-enter]")
+    : null;
+  if (!btn || !els.errorList.contains(btn)) {
+    return;
+  }
+  const name = btn.getAttribute("data-subgraph-enter") || "";
+  let scopePath = [];
+  try {
+    const parsed = JSON.parse(btn.getAttribute("data-scope-path") || "[]");
+    if (Array.isArray(parsed)) {
+      scopePath = parsed;
+    }
+  } catch {
+    scopePath = [];
+  }
+  dismissSubgraphPortHint();
+  // The button is valid only for the exact layer where the dot was right
+  // clicked and a subgraph that still exists there; never navigate across a
+  // stale layer or into a target that is no longer a subgraph.
+  if (!state.doc || !samePath(state.path, scopePath)) {
+    return;
+  }
+  const scope = currentScope();
+  const node = scope && Object.hasOwn(scope.modules, name) ? scope.modules[name] : null;
+  if (!node || !isSubgraph(node)) {
+    return;
+  }
+  enterSubgraph(name);
 }
 
 /**
@@ -5856,6 +5996,23 @@ function restoreAfterFailedWire(previous, failedVersion, errors) {
 }
 
 /**
+ * A rejected port removal keeps the port and its wire because the local
+ * snapshot is restored. Append one actionable rewire sentence to each located
+ * validation error without replacing its reason, path or jump target. Network
+ * or exception failures do not go through this helper, so they are never
+ * described as a port-count or validation limit.
+ */
+function withPortRewireHint(errors) {
+  const hint = "连接已保留。要改接，请从新变量的蓝色圆点拖到原端口。";
+  return (Array.isArray(errors) ? errors : []).map((error) => {
+    if (!error || typeof error.message !== "string" || error.message.includes("连接已保留")) {
+      return error;
+    }
+    return { ...error, message: `${error.message} ${hint}` };
+  });
+}
+
+/**
  * Right-click one existing port circle to remove that port. A local draft
  * keeps the change local and re-promotes (R7); a real module goes through the
  * same serialized PUT path as wiring, reverting to the snapshot if the server
@@ -5863,7 +6020,13 @@ function restoreAfterFailedWire(previous, failedVersion, errors) {
  */
 async function removePortAt(target) {
   if (!state.doc || editBlocked()) {
-    renderBusy();
+    // A locked bound instance is read-only: say why instead of silently
+    // returning. A genuinely busy mutation chain keeps the in-flight status.
+    if (state.doc && isLockedView() && !documentBusy()) {
+      renderErrors([issue("", "当前为锁定的版本视图，端口只读，不能移除；如需修改请使用「编辑副本」。")]);
+    } else {
+      renderBusy();
+    }
     return;
   }
   const undoBefore = undoSnapshot();
@@ -5875,7 +6038,13 @@ async function removePortAt(target) {
     draft = cloneDoc(state.doc);
     removePort(draft, state.path, target.module, target.kind, target.index);
   } catch (error) {
-    renderErrors([issue("", messageOf(error))]);
+    const message = messageOf(error);
+    // Removing an output still read by another module is refused locally; keep
+    // the reader reason and add the one rewire step that unblocks it.
+    const readerHint = target.kind === "outputs" && /仍被模块|读取/.test(message)
+      ? " 请先改接读取它的输入端口，再移除该输出端口。"
+      : "";
+    renderErrors([issue("", message + readerHint)]);
     return;
   }
   state.doc = draft;
@@ -5893,7 +6062,7 @@ async function removePortAt(target) {
   try {
     const payload = await putModel(() => withoutDrafts(state.doc), "port");
     if (!accepted(payload)) {
-      restoreAfterFailedWire(previous, removeVersion, payloadErrors(payload, "无法移除端口"));
+      restoreAfterFailedWire(previous, removeVersion, withPortRewireHint(payloadErrors(payload, "无法移除端口")));
       return;
     }
     adoptShapes(payload);
@@ -8688,6 +8857,7 @@ els.errorList.addEventListener("click", (event) => {
   }
   jumpToError(jump.dataset.path);
 });
+els.errorList.addEventListener("click", onSubgraphHintClick);
 window.addEventListener("keydown", onGlobalKeydown);
 window.addEventListener("keydown", onSpaceKeydown);
 window.addEventListener("keyup", onSpaceKeyup);
@@ -8696,6 +8866,7 @@ window.addEventListener("pointerdown", onGlobalPointerDown, true);
 window.addEventListener("click", onPanClickCapture, true);
 window.addEventListener("auxclick", onPanClickCapture, true);
 els.canvas.addEventListener("wheel", onCanvasWheel, { passive: false });
+svg.addEventListener("contextmenu", onGraphContextMenu, true);
 els.canvas.addEventListener("pointerdown", startPan, true);
 els.canvas.addEventListener("pointerdown", startMarquee);
 els.zoomOut.addEventListener("click", () => {
