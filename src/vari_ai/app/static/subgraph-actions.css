@@ -1,0 +1,223 @@
+/* subgraph-actions: inspector subgraph entries and the release confirmation
+   dialog. Reuses the existing .op-dialog frame and light/dark theme tokens. */
+
+#toggle-subgraph,
+#release-subgraph {
+  width: 100%;
+  margin-top: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  background: var(--button-bg);
+  border-color: var(--button-border);
+  border-radius: 8px;
+}
+
+#toggle-subgraph:not(:disabled):hover,
+#release-subgraph:not(:disabled):hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+#toggle-subgraph:focus-visible,
+#release-subgraph:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+#release-subgraph:disabled {
+  opacity: 0.5;
+}
+
+.release-dialog {
+  width: min(520px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+}
+
+.release-dialog .op-dialog-inner {
+  max-height: calc(100dvh - 24px);
+}
+
+.release-dialog .op-dialog-body {
+  gap: 10px;
+}
+
+.release-target {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  padding: 8px 10px;
+  background: var(--accent-softer);
+  border: 1px solid var(--accent-soft-border);
+  border-radius: 8px;
+}
+
+.release-target .field-label {
+  flex: none;
+}
+
+.release-target strong {
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.release-summary {
+  margin: 0;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text);
+  background: var(--canvas-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+
+.release-renames-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.release-section-title {
+  margin: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.01em;
+}
+
+.release-renames {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 120px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+}
+
+.release-renames:empty {
+  display: none;
+}
+
+.release-rename {
+  padding: 5px 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text);
+  background: var(--control-bg);
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+
+.release-rename-none {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.release-rename-none[hidden] {
+  display: none;
+}
+
+.release-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.release-note::before {
+  content: "↶ ";
+  color: var(--accent);
+}
+
+.release-dialog .op-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 2px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.release-dialog .op-actions button {
+  min-width: 72px;
+}
+
+.release-dialog .release-confirm {
+  font-weight: 600;
+  color: var(--save-fg);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.release-dialog .release-confirm:not(:disabled):hover {
+  filter: brightness(1.06);
+  border-color: var(--accent);
+}
+
+.release-dialog .release-confirm:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.release-dialog #release-cancel {
+  background: var(--button-bg);
+}
+
+@media (max-width: 560px) {
+  .release-dialog {
+    width: calc(100vw - 16px);
+    max-height: calc(100dvh - 16px);
+    border-radius: 10px;
+  }
+
+  .release-dialog .op-dialog-inner {
+    max-height: calc(100dvh - 16px);
+  }
+
+  .release-dialog .op-dialog-head {
+    padding: 12px 12px 9px;
+  }
+
+  .release-dialog .op-dialog-body {
+    gap: 8px;
+    padding: 10px 12px 12px;
+  }
+
+  .release-dialog .op-actions {
+    gap: 6px;
+  }
+
+  .release-dialog .op-actions button {
+    flex: 1 1 120px;
+    min-width: 0;
+  }
+}
+
+@media (max-width: 380px) {
+  .release-dialog .op-dialog-head h2 {
+    font-size: 14px;
+  }
+
+  .release-target {
+    padding: 7px 8px;
+  }
+
+  .release-dialog .release-note {
+    font-size: 11.5px;
+  }
+}

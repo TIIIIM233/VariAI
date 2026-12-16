@@ -130,6 +130,18 @@ function mutReasonOf(input) {
   return '';
 }
 
+// The release planner owns the real blocking reason. A missing or throwing
+// callback must never make the menu unusable; it just means "no extra block".
+function safeReleaseReason(fn, name) {
+  if (typeof fn !== 'function') return '';
+  try {
+    const value = fn(name);
+    return typeof value === 'string' ? value.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
 function tidySeparators(items) {
   const out = [];
   for (const it of items) {
@@ -184,6 +196,19 @@ export function buildCanvasMenu(input) {
   const detailsItem = item('details', '详情', 'details', { disabled: noSelection || busy || blocked, reason: noSelection ? '没有可查看的选中项' : ((busy || blocked) ? mutReason : '') });
   const locateItem = target ? item('locate', '定位', 'locate', { data: target }) : null;
   const enterItem = (menu === 'subgraph' && target) ? item('enter', '进入子图', 'enter', { data: target.name }) : null;
+  const viewBlockReason = busy ? BUSY_REASON : (blocked ? BLOCKED_REASON : '');
+  const subgraphActions = [];
+  if (menu === 'subgraph' && target && typeof target.name === 'string' && target.name) {
+    const expandedKey = JSON.stringify([...path, target.name]);
+    const expanded = !!(cfg.expandedSubgraphs && typeof cfg.expandedSubgraphs.has === 'function' && cfg.expandedSubgraphs.has(expandedKey));
+    const specificReleaseReason = safeReleaseReason(cfg.releaseReason, target.name);
+    const releaseReason = [mutReason, specificReleaseReason].filter(Boolean).join('；');
+    subgraphActions.push(
+      item('toggle-subgraph', expanded ? '收起子图' : '展开子图', 'toggle-subgraph', { data: target.name, disabled: !!viewBlockReason, reason: viewBlockReason }),
+      item('expand-subtree', '递归展开', 'expand-subtree', { data: target.name, disabled: !!viewBlockReason, reason: viewBlockReason }),
+      item('release-subgraph', '释放到上一级', 'release-subgraph', { data: target.name, disabled: mut || !!specificReleaseReason, reason: releaseReason }),
+    );
+  }
   const arrangeItem = item('arrange', '自动整理', 'arrange', { disabled: mut, reason: mutReason });
   const fitItem = item('fit', '适应内容', 'fit');
   const zoomResetItem = item('zoom-reset', '重置缩放', 'zoom-reset');
@@ -224,7 +249,9 @@ export function buildCanvasMenu(input) {
     if (alignGroup.length) items.push(sep(), ...alignGroup);
   } else if (menu === 'subgraph') {
     title = target ? target.name : '子图';
-    if (enterItem) items.push(enterItem, sep());
+    if (enterItem) items.push(enterItem);
+    if (subgraphActions.length) items.push(sep(), ...subgraphActions);
+    items.push(sep());
     items.push(copyItem, pasteItem, deleteItem, sep(), detailsItem);
     if (locateItem) items.push(locateItem);
     if (alignGroup.length) items.push(sep(), ...alignGroup);
@@ -477,6 +504,7 @@ export function createCanvasMenu(api) {
     const common = {
       selection, path,
       locked: !!c.locked, busy: !!c.busy, blocked: !!c.blocked, canPaste: !!c.canPaste,
+      expandedSubgraphs: c.expandedSubgraphs, releaseReason: c.releaseReason,
     };
     if (request.kind === 'port') {
       return buildCanvasMenu({

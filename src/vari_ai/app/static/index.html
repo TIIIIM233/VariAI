@@ -12,6 +12,8 @@
   <link rel="stylesheet" href="/flow-lens.css">
   <link rel="stylesheet" href="/graph-nav.css">
   <link rel="stylesheet" href="/canvas-menu.css">
+  <link rel="stylesheet" href="/subgraph-view.css">
+  <link rel="stylesheet" href="/subgraph-actions.css">
 </head>
 <body>
   <header id="toolbar">
@@ -230,6 +232,8 @@
           </fieldset>
         </form>
         <button id="publish-subgraph" class="publish-entry" type="button" disabled aria-haspopup="dialog" aria-controls="publish-dialog">保存为组合模块</button>
+        <button id="toggle-subgraph" type="button" class="publish-entry subgraph-action-entry" hidden disabled>展开子图</button>
+        <button id="release-subgraph" type="button" class="publish-entry subgraph-action-entry" hidden disabled>释放到上一级</button>
       </section>
     </aside>
   </main>
@@ -446,6 +450,32 @@
             <button id="subgraph-copy-submit" type="submit">创建子图</button>
           </div>
         </form>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="release-dialog" class="op-dialog subgraph-dialog release-dialog" aria-labelledby="release-dialog-title" aria-describedby="release-lead">
+    <div class="op-dialog-inner">
+      <header class="op-dialog-head">
+        <h2 id="release-dialog-title">释放到上一级</h2>
+        <button id="release-close" type="button" class="op-close" aria-label="关闭对话框">×</button>
+      </header>
+      <div class="op-dialog-body">
+        <p id="release-lead" class="op-dialog-lead">只解除这一层子图：内部模块与私有变量移到上一级；嵌套子图保留，不递归拆解。</p>
+        <div class="release-target">
+          <span class="field-label">要释放的子图</span>
+          <strong id="release-name"></strong>
+        </div>
+        <p id="release-summary" class="release-summary" role="status" aria-live="polite"></p>
+        <div class="release-renames-wrap">
+          <h3 id="release-renames-title" class="release-section-title">自动改名</h3>
+          <p id="release-rename-none" class="release-rename-none" hidden>没有名称冲突，无需自动改名。</p>
+          <ul id="release-renames" class="release-renames"></ul>
+        </div>
+        <p id="release-undo-note" class="release-note">确认释放后可用工具栏「撤销」恢复；取消则不会改动模型、布局或历史。</p>
+        <div class="op-actions form-actions">
+          <button id="release-cancel" type="button">取消</button>
+          <button id="release-confirm" type="button" class="release-confirm">释放到上一级</button>
+        </div>
       </div>
     </div>
   </dialog>

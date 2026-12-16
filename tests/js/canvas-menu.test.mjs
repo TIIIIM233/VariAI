@@ -18,6 +18,7 @@ const it = (kind, name, path = []) => ({ kind, name, path });
 const base = (over = {}) => ({
   menu: 'blank', target: null, selection: [], path: [], locked: false, busy: false,
   blocked: false, canPaste: true, port: null, portVariable: '', selectedVariableName: '',
+  expandedSubgraphs: new Set(), releaseReason: () => '',
   ...over,
 });
 const itemById = (d, id) => d.items.find((x) => x.type === 'item' && x.id === id);
@@ -138,6 +139,104 @@ test('subgraph menu leads with enter(name) and keeps node actions', () => {
   assert.ok(actions(d).includes('delete'));
   assert.ok(actions(d).includes('details'));
   assert.ok(actions(d).includes('locate'));
+});
+
+test('subgraph menu adds view-only expand actions and gated release for the target only', () => {
+  const t = it('subgraph', 'g');
+  const asked = [];
+  const releaseReason = (name) => { asked.push(name); return ''; };
+  const d = buildCanvasMenu(base({ menu: 'subgraph', target: t, selection: [t], releaseReason }));
+  assert.deepEqual(asked, ['g']);
+  assert.equal(d.items[0].action, 'enter');
+  assert.equal(itemById(d, 'enter').data, 'g');
+
+  const toggle = itemById(d, 'toggle-subgraph');
+  assert.equal(toggle.action, 'toggle-subgraph');
+  assert.equal(toggle.label, '展开子图');
+  assert.equal(toggle.data, 'g');
+  assert.equal(toggle.disabled, false);
+
+  const expand = itemById(d, 'expand-subtree');
+  assert.equal(expand.action, 'expand-subtree');
+  assert.equal(expand.label, '递归展开');
+  assert.equal(expand.data, 'g');
+  assert.equal(expand.disabled, false);
+
+  const release = itemById(d, 'release-subgraph');
+  assert.equal(release.action, 'release-subgraph');
+  assert.equal(release.label, '释放到上一级');
+  assert.equal(release.data, 'g');
+  assert.equal(release.disabled, false);
+
+  const expanded = buildCanvasMenu(base({
+    menu: 'subgraph', target: t, selection: [t], path: ['outer'],
+    expandedSubgraphs: new Set([JSON.stringify(['outer', 'g'])]),
+  }));
+  assert.equal(itemById(expanded, 'toggle-subgraph').label, '收起子图');
+  assert.equal(itemById(expanded, 'toggle-subgraph').action, 'toggle-subgraph');
+  assert.equal(itemById(expanded, 'toggle-subgraph').data, 'g');
+
+  const anotherScope = buildCanvasMenu(base({
+    menu: 'subgraph', target: t, selection: [t], path: ['outer'],
+    expandedSubgraphs: new Set([JSON.stringify(['g'])]),
+  }));
+  assert.equal(itemById(anotherScope, 'toggle-subgraph').label, '展开子图');
+
+  const locked = buildCanvasMenu(base({ menu: 'subgraph', target: t, selection: [t], locked: true }));
+  assert.equal(itemById(locked, 'enter').disabled, false);
+  assert.equal(itemById(locked, 'toggle-subgraph').disabled, false);
+  assert.equal(itemById(locked, 'expand-subtree').disabled, false);
+  assert.equal(itemById(locked, 'release-subgraph').disabled, true);
+  assert.match(itemById(locked, 'release-subgraph').reason, /只读/);
+
+  const busy = buildCanvasMenu(base({ menu: 'subgraph', target: t, selection: [t], busy: true }));
+  assert.equal(itemById(busy, 'toggle-subgraph').disabled, true);
+  assert.match(itemById(busy, 'toggle-subgraph').reason, /正在处理/);
+  assert.equal(itemById(busy, 'expand-subtree').disabled, true);
+  assert.equal(itemById(busy, 'release-subgraph').disabled, true);
+
+  const blank = buildCanvasMenu(base({ selection: [t] }));
+  for (const id of ['toggle-subgraph', 'expand-subtree', 'release-subgraph']) {
+    assert.equal(itemById(blank, id), undefined, id);
+  }
+});
+
+test('release reason explains the actual block for the target and only gates release', () => {
+  const t = it('subgraph', 'g');
+  const reason = '子图内有未保存草稿，暂不能释放';
+  const d = buildCanvasMenu(base({
+    menu: 'subgraph', target: t, selection: [it('subgraph', 'other'), t],
+    releaseReason: (name) => (name === 'g' ? reason : '不该问其它子图'),
+  }));
+  const release = itemById(d, 'release-subgraph');
+  assert.equal(release.disabled, true);
+  assert.equal(release.reason, reason);
+  assert.equal(itemById(d, 'toggle-subgraph').disabled, false);
+  assert.equal(itemById(d, 'expand-subtree').disabled, false);
+
+  const locked = buildCanvasMenu(base({
+    menu: 'subgraph', target: t, selection: [t], locked: true, releaseReason: () => reason,
+  }));
+  assert.equal(itemById(locked, 'release-subgraph').disabled, true);
+  assert.match(itemById(locked, 'release-subgraph').reason, /只读/);
+  assert.match(itemById(locked, 'release-subgraph').reason, /草稿/);
+  assert.equal(itemById(locked, 'toggle-subgraph').disabled, false);
+
+  const thrower = buildCanvasMenu(base({
+    menu: 'subgraph', target: t, selection: [t], releaseReason: () => { throw new Error('boom'); },
+  }));
+  assert.equal(itemById(thrower, 'release-subgraph').disabled, false);
+  assert.equal(itemById(thrower, 'release-subgraph').reason, '');
+
+  const asked = [];
+  const node = buildCanvasMenu(base({
+    menu: 'node', target: it('module', 'g'), selection: [it('module', 'g')],
+    releaseReason: (name) => { asked.push(name); return '不该调用'; },
+  }));
+  assert.deepEqual(asked, []);
+  for (const id of ['toggle-subgraph', 'expand-subtree', 'release-subgraph']) {
+    assert.equal(itemById(node, id), undefined, id);
+  }
 });
 
 test('variable menu supports edit/view/paste; multi-selection keeps align actions and blocks batch delete', () => {
@@ -500,6 +599,7 @@ function makeEnv(over = {}) {
   const ctx = {
     doc: model, path: [], layout: null, selection: [], positions: null, edgeStyles: null,
     drafts: new Set(), bindings: null, shapes: {}, view: { zoom: 1 },
+    expandedSubgraphs: new Set(), releaseReason: () => '',
     selectedEdge: null, busy: false, locked: false, blocked: false, canPaste: true,
     ...over,
   };
@@ -976,5 +1076,66 @@ test('arrow keys move focus inside an open menu and Home/End wrap to edges', () 
   assert.equal(env.doc.activeElement.dataset.cmId, 'copy');
   const esc = fireKey(env.doc, 'Escape');
   assert.equal(esc.defaultPrevented, true);
+  assert.equal(root.hidden, true);
+});
+
+test('subgraph menu dispatches expand and release actions with the target name and refreshes from context', () => {
+  const env = makeEnv();
+  env.ctx.expandedSubgraphs = new Set([JSON.stringify(['g'])]);
+  let release = '';
+  const releaseNames = [];
+  env.ctx.releaseReason = (name) => { releaseNames.push(name); return release; };
+  const g = addNodeEl(env, 'subgraph', 'g');
+  fireContext(g.child, 150, 180);
+  const root = menuRoot(env);
+  assert.equal(root.hidden, false);
+  assert.equal(menuButton(env, 'enter').disabled, false);
+  assert.equal(menuButton(env, 'toggle-subgraph').children[0].textContent, '收起子图');
+  assert.equal(menuButton(env, 'expand-subtree').disabled, false);
+  assert.equal(menuButton(env, 'release-subgraph').disabled, false);
+
+  clickEl(menuButton(env, 'toggle-subgraph'));
+  assert.deepEqual(env.calls[env.calls.length - 1], { action: 'toggle-subgraph', data: 'g' });
+  assert.equal(root.hidden, true);
+
+  fireContext(g.child, 150, 180);
+  clickEl(menuButton(env, 'expand-subtree'));
+  assert.deepEqual(env.calls[env.calls.length - 1], { action: 'expand-subtree', data: 'g' });
+  assert.equal(root.hidden, true);
+
+  fireContext(g.child, 150, 180);
+  clickEl(menuButton(env, 'release-subgraph'));
+  assert.deepEqual(env.calls[env.calls.length - 1], { action: 'release-subgraph', data: 'g' });
+  assert.equal(typeof env.calls[env.calls.length - 1].data, 'string');
+  assert.equal(root.hidden, true);
+
+  fireContext(g.child, 150, 180);
+  env.ctx.expandedSubgraphs.delete(JSON.stringify(['g']));
+  env.menu.render();
+  assert.equal(root.hidden, false);
+  assert.equal(menuButton(env, 'toggle-subgraph').children[0].textContent, '展开子图');
+  release = '嵌套子图不支持在这里释放';
+  env.menu.render();
+  const blocked = menuButton(env, 'release-subgraph');
+  assert.equal(blocked.disabled, true);
+  assert.match(blocked.title, /嵌套子图不支持在这里释放/);
+  const before = env.calls.length;
+  clickEl(blocked);
+  assert.equal(env.calls.length, before);
+  assert.equal(root.hidden, false);
+
+  env.ctx.locked = true;
+  env.menu.render();
+  assert.equal(root.hidden, false);
+  assert.equal(menuButton(env, 'toggle-subgraph').disabled, false);
+  assert.equal(menuButton(env, 'expand-subtree').disabled, false);
+  assert.equal(menuButton(env, 'enter').disabled, false);
+  const lockedRelease = menuButton(env, 'release-subgraph');
+  assert.equal(lockedRelease.disabled, true);
+  assert.match(lockedRelease.title, /只读/);
+  assert.match(lockedRelease.title, /嵌套子图/);
+  assert.ok(releaseNames.every((name) => name === 'g'));
+  assert.ok(releaseNames.length >= 3);
+  fireKey(env.doc, 'Escape');
   assert.equal(root.hidden, true);
 });
