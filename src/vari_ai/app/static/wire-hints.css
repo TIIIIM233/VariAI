@@ -21,38 +21,38 @@
 
 /* 绿色：可连 / 可改接 / 可追加 */
 .wire-hint.tone-ok {
-  border-left-color: #188038;
   background: #e6f4ea;
   border-color: #ceead6;
   border-left-width: 3px;
+  border-left-color: #188038;
 }
 /* 蓝色：替换 / 两端口交换 */
 .wire-hint.tone-replace {
-  border-left-color: var(--accent, #1a73e8);
   background: var(--accent-soft, #e8f0fe);
   border-color: var(--accent-soft-border, #d2e3fc);
   border-left-width: 3px;
+  border-left-color: var(--accent, #1a73e8);
 }
 /* 琥珀：结构允许但形状/参数待服务端推导确认 */
 .wire-hint.tone-pending {
-  border-left-color: #b06000;
   background: #fef3e0;
   border-color: #f3d9a4;
   border-left-width: 3px;
+  border-left-color: #b06000;
 }
 /* 红色：明确非法（方向、草稿混合、输出读者、同模块自读、重复写、追加下标等） */
 .wire-hint.tone-invalid {
-  border-left-color: var(--danger, #d93025);
   background: var(--error-bg, #fdecec);
   border-color: var(--error-border, #f3c1bd);
   border-left-width: 3px;
+  border-left-color: var(--danger, #d93025);
 }
 /* 灰色：只读（锁定 / 子图边界） */
 .wire-hint.tone-readonly {
-  border-left-color: #9aa0a6;
   background: #f1f3f4;
   border-color: var(--border, #dee0e3);
   border-left-width: 3px;
+  border-left-color: #9aa0a6;
   color: var(--text-muted, #5f6368);
 }
 /* 中性：原口无变化 / 已连接 / 空白，不强调 */
@@ -62,14 +62,43 @@
   color: var(--text-muted, #5f6368);
 }
 
+/* 拖动中命中目标：只读附加 data-wire-tone，移开或 clear 时移除，绝不改业务。 */
+.port-group[data-wire-tone],
+.port[data-wire-tone],
+.variable[data-wire-tone],
+.chip[data-wire-tone],
+.subgraph-port[data-wire-tone] {
+  --wire-tone-color: var(--accent, #1a73e8);
+  --wire-tone-glow: rgba(26, 115, 232, 0.45);
+}
+[data-wire-tone="ok"] { --wire-tone-color: #188038; --wire-tone-glow: rgba(24, 128, 56, 0.45); }
+[data-wire-tone="replace"] { --wire-tone-color: var(--accent, #1a73e8); }
+[data-wire-tone="pending"] { --wire-tone-color: #b06000; --wire-tone-glow: rgba(176, 96, 0, 0.45); }
+[data-wire-tone="invalid"] { --wire-tone-color: var(--danger, #d93025); --wire-tone-glow: rgba(217, 48, 37, 0.45); }
+[data-wire-tone="readonly"], [data-wire-tone="muted"] { --wire-tone-color: #9aa0a6; --wire-tone-glow: rgba(154, 160, 166, 0.4); }
+.port-group[data-wire-tone] .port-halo,
+.port[data-wire-tone],
+.subgraph-port[data-wire-tone] {
+  stroke: var(--wire-tone-color);
+  stroke-width: 2.5px;
+  stroke-opacity: 1;
+}
+.port[data-wire-tone],
+.chip[data-wire-tone],
+.variable[data-wire-tone] .chip {
+  stroke: var(--wire-tone-color);
+  stroke-width: 2.5px;
+  filter: drop-shadow(0 0 4px var(--wire-tone-glow));
+}
+
 @media (prefers-color-scheme: dark) {
   .wire-hint { box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55); }
-  .wire-hint.tone-ok { background: rgba(52, 168, 83, 0.18); border-color: rgba(52, 168, 83, 0.5); border-left-width: 3px; }
-  .wire-hint.tone-replace { background: rgba(26, 115, 232, 0.20); border-left-width: 3px; }
-  .wire-hint.tone-pending { background: rgba(249, 171, 0, 0.16); border-color: rgba(249, 171, 0, 0.5); border-left-width: 3px; }
-  .wire-hint.tone-invalid { background: rgba(217, 48, 37, 0.18); border-left-width: 3px; }
-  .wire-hint.tone-readonly { background: rgba(255, 255, 255, 0.06); border-left-width: 3px; }
-  .wire-hint.tone-muted { background: rgba(255, 255, 255, 0.04); border-left-width: 3px; }
+  .wire-hint.tone-ok { background: rgba(52, 168, 83, 0.18); border-color: rgba(52, 168, 83, 0.5); border-left-width: 3px; border-left-color: #34a853; }
+  .wire-hint.tone-replace { background: rgba(26, 115, 232, 0.20); border-left-width: 3px; border-left-color: #8ab4f8; }
+  .wire-hint.tone-pending { background: rgba(249, 171, 0, 0.16); border-color: rgba(249, 171, 0, 0.5); border-left-width: 3px; border-left-color: #f9ab00; }
+  .wire-hint.tone-invalid { background: rgba(217, 48, 37, 0.18); border-left-width: 3px; border-left-color: #f28b82; }
+  .wire-hint.tone-readonly { background: rgba(255, 255, 255, 0.06); border-left-width: 3px; border-left-color: #9aa0a6; }
+  .wire-hint.tone-muted { background: rgba(255, 255, 255, 0.04); border-width: 1px; border-left-width: 3px; border-left-color: #5f6368; }
 }
 
 @media (max-width: 560px) {

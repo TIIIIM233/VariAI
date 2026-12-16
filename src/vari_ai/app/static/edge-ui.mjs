@@ -36,6 +36,7 @@ export function createEdgeEditor(deps, hintsArg) {
   let toolbarEl = null;
   let menuEl = null;
   let toolbarHiddenForMenu = false;
+  let menuAnchor = null;
 
   // ============ 小工具 ============
   const round = (v) => Math.round(v * 10) / 10;
@@ -316,6 +317,17 @@ export function createEdgeEditor(deps, hintsArg) {
     const mh = menuEl.offsetHeight || 260;
     const left = clamp(x, 8, window.innerWidth - mw - 8);
     const top = clamp(y, 8, window.innerHeight - mh - 8);
+    menuAnchor = { x, y };
+    menuEl.style.left = left + 'px';
+    menuEl.style.top = top + 'px';
+  }
+
+  function positionMenu() {
+    if (!menuEl || !menuEl.classList.contains('is-open') || !menuAnchor) return;
+    const mw = menuEl.offsetWidth || 180;
+    const mh = menuEl.offsetHeight || 260;
+    const left = clamp(menuAnchor.x, 8, Math.max(8, window.innerWidth - mw - 8));
+    const top = clamp(menuAnchor.y, 8, Math.max(8, window.innerHeight - mh - 8));
     menuEl.style.left = left + 'px';
     menuEl.style.top = top + 'px';
   }
@@ -325,6 +337,7 @@ export function createEdgeEditor(deps, hintsArg) {
     menuEl.classList.remove('is-open');
     menuEl.setAttribute('aria-hidden', 'true');
     menuEl._pointIndex = null;
+    menuAnchor = null;
     const restore = toolbarHiddenForMenu;
     toolbarHiddenForMenu = false;
     if (restore && selectedKey) {
@@ -496,9 +509,10 @@ export function createEdgeEditor(deps, hintsArg) {
   const active = () => Boolean(isDragging || (gesture && gesture.dragging));
   const selected = () => selectedEdge;
 
-  // 缩放/平移/滚动后重新定位浮动工具条与提示，避免浮层漂移或贴出屏幕；供 app 在视图变化时调用。
+  // 缩放/平移/滚动后重新定位浮动工具条、连线菜单与提示，避免浮层漂移或贴出屏幕；供 app 在视图变化时调用。
   function viewChanged() {
     try { if (toolbarEl && toolbarEl.classList.contains('is-visible')) positionToolbar(); } catch { /* noop */ }
+    try { positionMenu(); } catch { /* noop */ }
     try { if (hints && typeof hints.viewChanged === 'function') hints.viewChanged(); } catch { /* noop */ }
   }
 

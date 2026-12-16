@@ -62,6 +62,49 @@ function readPortVariable(doc, path, target) {
   return list[target.index];
 }
 
+// ---- 内置算子硬约束：与 Python 端 _Elementwise / Concat / Split 保持一致 ----
+// 自定义算子不在此表，保持保守：结构合法时交由服务端推导校验。
+const BUILTIN_LIMITS = {
+  add: { label: "Add", inputs: { min: 2, max: 2 }, outputs: { min: 1, max: 1 }, elementwise: true },
+  sub: { label: "Sub", inputs: { min: 2, max: 2 }, outputs: { min: 1, max: 1 }, elementwise: true },
+  mul: { label: "Mul", inputs: { min: 2, max: 2 }, outputs: { min: 1, max: 1 }, elementwise: true },
+  div: { label: "Div", inputs: { min: 2, max: 2 }, outputs: { min: 1, max: 1 }, elementwise: true },
+  concat: { label: "Concat", inputs: { min: 2, max: null }, outputs: { min: 1, max: 1 }, derived: true },
+  split: { label: "Split", inputs: { min: 1, max: 1 }, outputs: { min: 1, max: null }, derived: true },
+};
+
+function builtinLimits(node) {
+  if (!node || typeof node.op !== "string") return null;
+  const key = node.op.trim().toLowerCase();
+  const spec = Object.prototype.hasOwnProperty.call(BUILTIN_LIMITS, key) ? BUILTIN_LIMITS[key] : null;
+  return spec ? { key, ...spec } : null;
+}
+
+
+function writersOf(scope, variable, exclude) {
+  const hits = [];
+  for (const [name, node] of Object.entries((scope && scope.modules) || {})) {
+    if (isSubgraph(node)) continue;
+    const outputs = Array.isArray(node.outputs) ? node.outputs : [];
+    outputs.forEach((value, index) => {
+      if (value !== variable) return;
+      if (exclude && exclude.module === name && exclude.index === index) return;
+      hits.push({ module: name, index });
+    });
+  }
+  return hits;
+}
+
+function readersOf(scope, variable, excludeModule) {
+  const hits = [];
+  for (const [name, node] of Object.entries((scope && scope.modules) || {})) {
+    if (name === excludeModule || isSubgraph(node)) continue;
+    const inputs = Array.isArray(node.inputs) ? node.inputs : [];
+    if (inputs.includes(variable)) hits.push(name);
+  }
+  return hits;
+}
+
 // ---- 新连线（无既有 edge）：输出/变量 -> 输入端口 ----
 
 function classifyNew({ variable, target, ctx }) {
@@ -69,12 +112,13 @@ function classifyNew({ variable, target, ctx }) {
   if (!sourceVar) return { tone: MUTED, label: "" };
   if (!target || target.kind !== "port") return { tone: MUTED, label: "" };
 
-  // 新连线沿 写者->读者 方向：输出端只能落到输入端口。
   if (target.portKind === "outputs") {
-    return { tone: INVALID, label: "输出端不能接到输出端口：新连线请放到输入端口" };
+    // 新建草稿的输出正是这样填的：普通变量没有固定方向，可绑定为输出写入者；
+    // 只有改接既有连线端点时才要求输入/输出同向（由 planReconnect 判定）。
+    return classifyNewOutput({ sourceVar, target, ctx });
   }
   if (target.portKind !== "inputs") {
-    return { tone: INVALID, label: "只能连接到同向的输入端口" };
+    return { tone: INVALID, label: "只能连接到模块的输入或输出端口" };
   }
 
   const doc = ctx.doc;
@@ -103,6 +147,7 @@ function classifyNew({ variable, target, ctx }) {
   const idx = target.index;
   const append = target.append === true;
 
+  const spec = builtinLimits(node);
   if (!append) {
     if (!Number.isInteger(idx) || idx < 0 || idx >= inputs.length) {
       return { tone: INVALID, label: "目标端口下标非法或不是已有端口" };
@@ -111,12 +156,26 @@ function classifyNew({ variable, target, ctx }) {
     if (current === sourceVar) {
       return { tone: MUTED, label: "该端口已连接此变量，无需改动" };
     }
+    if (spec) {
+      if (spec.inputs.max != null && inputs.length > spec.inputs.max) {
+        return { tone: INVALID, label: `模块 "${target.module}"（${spec.label}）最多 ${spec.inputs.max} 个输入，当前已有 ${inputs.length} 个` };
+      }
+      if (spec.inputs.min != null && inputs.length < spec.inputs.min) {
+        return {
+          tone: PENDING,
+          label: `模块 "${target.module}"（${spec.label}）至少需要 ${spec.inputs.min} 个输入，当前仅 ${inputs.length} 个，替换后仍待补齐`,
+        };
+      }
+    }
     // 落到已占用输入口：新线替换旧连接（蓝色替换），形状未知/不一致则降级琥珀。
     if (!shapesKnown(ctx.shapes, sourceVar, current)) {
       return { tone: PENDING, label: "将替换该端口原有连接，形状待服务端推导确认" };
     }
     if (!shapesEqual(ctx.shapes, sourceVar, current)) {
       return { tone: PENDING, label: "将替换连接，但两端形状不一致，待服务端推导确认" };
+    }
+    if (spec && spec.derived) {
+      return { tone: PENDING, label: "结构可替换连接，拼接/拆分的形状与轴兼容待服务端推导确认" };
     }
     return { tone: REPLACE, label: "将替换该端口的原有连接" };
   }
@@ -126,10 +185,131 @@ function classifyNew({ variable, target, ctx }) {
   if (!Number.isInteger(idx) || idx !== expectedCount) {
     return { tone: INVALID, label: `追加端口下标非法：追加位应在第 ${expectedCount} 个端口后` };
   }
+  if (spec) {
+    const afterCount = inputs.length + 1;
+    if (spec.inputs.max != null && afterCount > spec.inputs.max) {
+      return {
+        tone: INVALID,
+        label: `模块 "${target.module}"（${spec.label}）最多 ${spec.inputs.max} 个输入，当前已有 ${inputs.length} 个，不能再追加`,
+      };
+    }
+    if (spec.inputs.min != null && afterCount < spec.inputs.min) {
+      return {
+        tone: PENDING,
+        label: `可追加该输入，但模块 "${target.module}"（${spec.label}）至少需要 ${spec.inputs.min} 个输入，追加后仍只有 ${afterCount} 个，待补齐后由服务端推导`,
+      };
+    }
+    if (spec.derived) {
+      return { tone: PENDING, label: "结构可追加连接，拼接/拆分的形状与轴兼容待服务端推导确认" };
+    }
+    if (spec.elementwise) {
+      const after = [...inputs, sourceVar];
+      if (after.some((name) => !shapeOneKnown(ctx.shapes, name))) {
+        return { tone: PENDING, label: "可追加连接，输入形状待服务端推导确认" };
+      }
+      const first = normShape(ctx.shapes[after[0]]);
+      if (after.some((name) => normShape(ctx.shapes[name]) !== first)) {
+        return { tone: PENDING, label: "可追加连接，但输入形状不一致，待服务端推导确认" };
+      }
+    }
+  }
   if (!shapeOneKnown(ctx.shapes, sourceVar)) {
     return { tone: PENDING, label: "可追加连接，形状待服务端推导确认" };
   }
   return { tone: OK, label: "可以连接到追加端口" };
+}
+
+// ---- 新连线的输出端口绑定（变量无固定方向；新建草稿的输出由此填入） ----
+function classifyNewOutput({ sourceVar, target, ctx }) {
+  const doc = ctx.doc;
+  if (!doc) {
+    return { tone: PENDING, label: "可放置，输出绑定与形状待服务端推导确认" };
+  }
+  const path = Array.isArray(ctx.path) ? ctx.path : [];
+  const scope = safeScope(doc, path);
+  const node = scope && scope.modules ? scope.modules[target.module] : null;
+  if (!node) {
+    return { tone: INVALID, label: `当前图层不存在目标模块 "${target.module}"` };
+  }
+  if (isSubgraph(node)) {
+    return { tone: READONLY, label: "子图边界端口由专门的端口交互处理" };
+  }
+  const inputs = Array.isArray(node.inputs) ? node.inputs : [];
+  // 同模块自读：该模块已读取此变量，再把它作为输出写入会同时读写同一变量。
+  if (inputs.indexOf(sourceVar) !== -1) {
+    return { tone: INVALID, label: "该模块的输入已读取此变量，不能再作为同模块输出（同模块自读会形成回路）" };
+  }
+  const outputs = Array.isArray(node.outputs) ? node.outputs : [];
+  const idx = target.index;
+  const append = target.append === true;
+  const spec = builtinLimits(node);
+
+  if (!append) {
+    if (!Number.isInteger(idx) || idx < 0 || idx >= outputs.length) {
+      return { tone: INVALID, label: "目标输出端口下标非法或不是已有端口" };
+    }
+    const current = outputs[idx];
+    if (current === sourceVar) {
+      return { tone: MUTED, label: "该输出端口已写入此变量，无需改动" };
+    }
+    // 已有写者：同一变量在全层只能有一个写入者。
+    const otherWriters = writersOf(scope, sourceVar, { module: target.module, index: idx });
+    if (otherWriters.length > 0) {
+      return { tone: INVALID, label: `变量 "${sourceVar}" 已有写入者（模块 "${otherWriters[0].module}"），不能重复写入` };
+    }
+    // 输出读者：换掉旧写入变量前，确认没有其他模块还读取它。
+    const readers = readersOf(scope, current, target.module);
+    if (readers.length > 0) {
+      return { tone: INVALID, label: `变量 "${current}" 仍被模块 "${readers[0]}" 读取，替换该输出端口会使其失去写入者` };
+    }
+    if (spec) {
+      if (spec.outputs.max != null && outputs.length > spec.outputs.max) {
+        return { tone: INVALID, label: `模块 "${target.module}"（${spec.label}）最多 ${spec.outputs.max} 个输出，当前已有 ${outputs.length} 个` };
+      }
+      if (spec.outputs.min != null && outputs.length < spec.outputs.min) {
+        return { tone: PENDING, label: `模块 "${target.module}"（${spec.label}）至少需要 ${spec.outputs.min} 个输出，当前仅 ${outputs.length} 个，替换后仍待补齐` };
+      }
+    }
+    if (!shapesKnown(ctx.shapes, sourceVar, current)) {
+      return { tone: PENDING, label: "将替换该输出端口的写入变量，形状待服务端推导确认" };
+    }
+    if (!shapesEqual(ctx.shapes, sourceVar, current)) {
+      return { tone: PENDING, label: "将替换输出端口的写入变量，但两端形状不一致，待服务端推导确认" };
+    }
+    if (spec && spec.derived) {
+      return { tone: PENDING, label: "结构可替换输出，运算形状与轴兼容待服务端推导确认" };
+    }
+    return { tone: REPLACE, label: `将用变量 "${sourceVar}" 替换该输出端口原有的写入变量 "${current}"` };
+  }
+
+  // 追加（+）输出空位：index 必须等于输出端口原数。
+  const expected = outputs.length;
+  if (!Number.isInteger(idx) || idx !== expected) {
+    return { tone: INVALID, label: `追加端口下标非法：追加位应在第 ${expected} 个输出端口后` };
+  }
+  const existingWriters = writersOf(scope, sourceVar, null);
+  if (existingWriters.length > 0) {
+    return { tone: INVALID, label: `变量 "${sourceVar}" 已有写入者（模块 "${existingWriters[0].module}"），不能重复写入` };
+  }
+  if (spec) {
+    const afterCount = outputs.length + 1;
+    if (spec.outputs.max != null && afterCount > spec.outputs.max) {
+      return {
+        tone: INVALID,
+        label: `模块 "${target.module}"（${spec.label}）最多 ${spec.outputs.max} 个输出，当前已有 ${outputs.length} 个，不能再追加`,
+      };
+    }
+    if (spec.outputs.min != null && afterCount < spec.outputs.min) {
+      return {
+        tone: PENDING,
+        label: `可追加该输出，但模块 "${target.module}"（${spec.label}）至少需要 ${spec.outputs.min} 个输出，追加后仍只有 ${afterCount} 个，待补齐后由服务端推导`,
+      };
+    }
+  }
+  if (!shapeOneKnown(ctx.shapes, sourceVar)) {
+    return { tone: PENDING, label: "可追加输出连接，形状待服务端推导确认" };
+  }
+  return { tone: OK, label: "可以连接到该输出端口（作为新的写入者）" };
 }
 
 // ---- 改接已有边：复用 planReconnect 做唯一结构校验 ----
@@ -240,6 +420,8 @@ export function createWireHints(api) {
   let lastKey = null;
   let lastResult = null;
   let lastPayload = null;
+  let lastTarget = null;
+  let marked = [];
 
   function ctxNow() {
     try {
@@ -279,10 +461,18 @@ export function createWireHints(api) {
       node = null;
     }
     if (!node || !node.closest) return { kind: "none" };
-    if (node.closest(".subgraph-port, [data-port-derived=true]")) return { kind: "subgraph" };
+    const boundary = node.closest(".subgraph-port, [data-port-derived=true]");
+    if (boundary) return { kind: "subgraph", el: boundary };
 
     const v = node.closest(".variable[data-name]");
-    if (v && (!svg || svg.contains(v))) return { kind: "variable", name: v.dataset.name };
+    if (v && (!svg || svg.contains(v))) {
+      return {
+        kind: "variable",
+        name: v.dataset.name,
+        el: v,
+        chipEl: v.querySelector ? v.querySelector(".chip") : null,
+      };
+    }
 
     const p = node.closest(".port-hit[data-port-module][data-port-kind][data-port-index][data-port-append]");
     if (p && (!svg || svg.contains(p))) {
@@ -292,6 +482,11 @@ export function createWireHints(api) {
         portKind: p.dataset.portKind,
         index: Number(p.dataset.portIndex),
         append: p.dataset.portAppend === "true",
+        hitEl: p,
+        groupEl: p.closest(".port-group"),
+        portEl: (p.closest(".port-group") && p.closest(".port-group").querySelector)
+          ? p.closest(".port-group").querySelector(".port")
+          : p.closest(".port"),
       };
     }
     return { kind: "none" };
@@ -308,17 +503,56 @@ export function createWireHints(api) {
     } else if (target.kind === "subgraph") {
       targetPart = "sub";
     }
-    return payload.side + "|" + edgePart + "|" + targetPart;
+    const pathTag = JSON.stringify(path);
+    const lockTag = c && c.locked ? "locked" : "open";
+    return payload.side + "|" + pathTag + "|" + lockTag + "|" + edgePart + "|" + targetPart;
   }
 
-  function render(result, clientX, clientY) {
+  // 临时描边/光晕：只写 data-wire-tone 属性，绝不改 classList/落点/业务状态。
+  function dropHighlights() {
+    for (const node of marked) {
+      try { if (node && node.removeAttribute) node.removeAttribute("data-wire-tone"); } catch { /* noop */ }
+    }
+    marked = [];
+    if (svg && typeof svg.querySelectorAll === "function") {
+      try {
+        for (const node of svg.querySelectorAll("[data-wire-tone]")) node.removeAttribute("data-wire-tone");
+      } catch { /* noop */ }
+    }
+  }
+
+  function mark(node, tone) {
+    if (!node || !node.setAttribute) return;
+    node.setAttribute("data-wire-tone", tone);
+    marked.push(node);
+  }
+
+  function highlightTarget(target, tone) {
+    dropHighlights();
+    if (!target || target.kind === "none" || !tone) return;
+    if (target.kind === "port") {
+      mark(target.groupEl, tone);
+      mark(target.portEl, tone);
+    } else if (target.kind === "variable") {
+      mark(target.el, tone);
+      mark(target.chipEl, tone);
+    } else if (target.kind === "subgraph") {
+      mark(target.el, tone);
+    }
+  }
+
+  function render(result, clientX, clientY, target) {
     const box = ensureEl();
-    if (!box) return;
     if (!result || !result.label) {
-      box.style.display = "none";
-      box.textContent = "";
+      dropHighlights();
+      if (box) {
+        box.style.display = "none";
+        box.textContent = "";
+      }
       return;
     }
+    highlightTarget(target, result.tone);
+    if (!box) return;
     box.textContent = result.label;
     box.className = "wire-hint tone-" + result.tone;
     box.style.display = "block";
@@ -360,13 +594,16 @@ export function createWireHints(api) {
       lastKey = key;
       lastResult = result;
     }
-    render(result, p.clientX, p.clientY);
+    lastTarget = target;
+    render(result, p.clientX, p.clientY, target);
   }
 
   function clear() {
     lastKey = null;
     lastResult = null;
     lastPayload = null;
+    lastTarget = null;
+    dropHighlights();
     if (el) {
       el.style.display = "none";
       el.textContent = "";
@@ -376,7 +613,7 @@ export function createWireHints(api) {
   // 缩放/平移/滚动后由 edge-ui.viewChanged 或 app 调用，按最后光标位置重新夹取定位。
   function viewChanged() {
     if (el && el.style.display !== "none" && lastPayload && lastPayload.clientX != null) {
-      render(lastResult, lastPayload.clientX, lastPayload.clientY);
+      render(lastResult, lastPayload.clientX, lastPayload.clientY, lastTarget);
     }
   }
 
