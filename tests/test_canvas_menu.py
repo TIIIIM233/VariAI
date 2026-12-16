@@ -1,4 +1,4 @@
-"""Static and entry contracts for the unified canvas context menu (task 176)."""
+"""Static and entry contracts for the unified canvas context menu."""
 
 from __future__ import annotations
 
@@ -180,7 +180,82 @@ class CanvasMenuEntryTests(unittest.TestCase):
         self.assertNotIn("from './app.mjs'", mjs)
         self.assertNotIn("document.write", mjs)
 
+    def test_menu_items_auto_height_and_soft_container_focus(self):
+        css = self.read("canvas-menu.css")
+        item_start = css.index(".cm-item {")
+        item = css[item_start:css.index("}", item_start)]
+        self.assertIn("height: auto;", item)
+        self.assertIn("min-height: 32px;", item)
+        self.assertIn(".cm-menu:focus {", css)
+        self.assertIn("outline: none;", css)
+        focus_start = css.index(".cm-menu:focus-visible {")
+        focus = css[focus_start:css.index("}", focus_start)]
+        self.assertIn("outline: 2px solid var(--accent);", focus)
+        self.assertIn("outline-offset: 2px;", focus)
+        grid_start = css.index(".cm-grid .cm-grid-btn {")
+        grid = css[grid_start:css.index("}", grid_start)]
+        self.assertIn("align-items: center;", grid)
+        self.assertNotIn("height: auto", grid)
+        align_start = css.index(".cm-align-item {")
+        align = css[align_start:css.index("}", align_start)]
+        self.assertIn("min-height: 34px;", align)
+
+    def test_toolbar_wrapped_history_group_aligns_right_without_hairline(self):
+        style = self.read("style.css")
+        media = re.search(r"@media \(min-width: 901px\) and \(max-width: 1135px\)\s*\{(.*?)\n\}", style, re.S)
+        self.assertIsNotNone(media, "wrapped toolbar media rule missing")
+        block = media.group(1)
+        self.assertIn(".toolbar-primary { margin-left: auto; }", block)
+        self.assertIn(".toolbar-divider-primary { display: none; }", block)
+        self.assertIn(".toolbar-divider-primary { display: none; }", style)
+
+    def test_narrow_inspector_open_controls_stay_in_left_strip(self):
+        style = self.read("style.css")
+        menu = self.read("canvas-menu.css")
+        nav = self.read("graph-nav.css")
+        selector = "#shell:not(.palette-open):has(#inspector:not([hidden]))"
+        for fragment in (
+            "@media (max-width: 480px)",
+            selector + " #zoom-controls {",
+            "width: min(168px, calc(100% - 280px));",
+            "flex-wrap: wrap;",
+            "right: auto;",
+            selector + " #zoom-controls .zoom-divider { display: none; }",
+            "@media (max-width: 374px)",
+        ):
+            self.assertIn(fragment, style, fragment)
+        for fragment in (
+            "@media (max-width: 480px)",
+            selector + " #graph-minimap.gnav-map {",
+            "width: min(168px, calc(100% - 280px));",
+            "bottom: 88px;",
+            selector + " .gnav-map-title {",
+            "text-overflow: ellipsis;",
+            selector + " .gnav-map-close { flex: none; }",
+            selector + " .gnav-map-body { padding: 4px; }",
+            "@media (max-width: 374px)",
+            "bottom: 150px;",
+        ):
+            self.assertIn(fragment, nav, fragment)
+        self.assertIn("width: 100%;", nav)
+        for fragment in (
+            selector + " #canvas-tools {",
+            "left: 8px;",
+            "right: auto;",
+            "z-index: 38;",
+            "@media (max-width: 374px)",
+            "flex-direction: column;",
+            "width: 34px;",
+        ):
+            self.assertIn(fragment, menu, fragment)
+        self.assertIn("#error-list { top: 102px; }", style)
+
+    def test_no_temporary_task_numbers_in_owned_assets(self):
+        for name in ("canvas-menu.css", "canvas-menu.mjs", "style.css", "graph-nav.css"):
+            self.assertNotRegex(self.read(name), r"(?i)task\s*176", name)
+        source = Path(__file__).read_text(encoding="utf-8")
+        self.assertNotRegex(source, r"(?i)task\s*176")
+
 
 if __name__ == "__main__":
     unittest.main()
-

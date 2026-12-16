@@ -1,4 +1,4 @@
-// Unified canvas context menu, port menu and alignment popover (task 176).
+// Unified canvas context menu, port menu and alignment popover.
 // Pure menu model + thin DOM factory. Business actions go through api.act;
 // read-only state comes from api.context(). This module never imports app.mjs
 // and never mutates the document, selection or clipboard itself.
@@ -905,29 +905,3 @@ export function createCanvasMenu(api) {
 
   return { render, close, openPort };
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

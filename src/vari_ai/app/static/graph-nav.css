@@ -272,3 +272,32 @@
   #graph-minimap.gnav-map { right: 10px; bottom: 58px; width: 168px; }
   #graph-search-panel.gnav-search { top: 8px; width: calc(100% - 20px); }
 }
+
+/* 极窄屏 + 详情打开 + 组件库收起：小地图放进左侧空隙；标题可收缩，关闭按钮不被遮挡。 */
+@media (max-width: 480px) {
+  #shell:not(.palette-open):has(#inspector:not([hidden])) #graph-minimap.gnav-map {
+    left: 8px;
+    right: auto;
+    bottom: 88px;
+    width: min(168px, calc(100% - 280px));
+    max-width: calc(100% - 280px);
+  }
+  #shell:not(.palette-open):has(#inspector:not([hidden])) .gnav-map-head {
+    gap: 4px;
+    padding: 4px 4px 4px 8px;
+  }
+  #shell:not(.palette-open):has(#inspector:not([hidden])) .gnav-map-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  #shell:not(.palette-open):has(#inspector:not([hidden])) .gnav-map-close { flex: none; }
+  #shell:not(.palette-open):has(#inspector:not([hidden])) .gnav-map-body { padding: 4px; }
+}
+
+/* At 360px the wrapped zoom bar becomes four rows; lift the minimap clear of it. */
+@media (max-width: 374px) {
+  #shell:not(.palette-open):has(#inspector:not([hidden])) #graph-minimap.gnav-map { bottom: 150px; }
+}

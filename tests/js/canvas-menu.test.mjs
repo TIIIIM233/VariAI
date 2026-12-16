@@ -978,26 +978,3 @@ test('arrow keys move focus inside an open menu and Home/End wrap to edges', () 
   assert.equal(esc.defaultPrevented, true);
   assert.equal(root.hidden, true);
 });
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

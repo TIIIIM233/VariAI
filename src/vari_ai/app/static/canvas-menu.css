@@ -20,6 +20,17 @@
   display: none;
 }
 
+/* The menu root is programmatically focused while open; replace the UA black
+   ring with the quiet brand focus cue for keyboard users. */
+.cm-menu:focus {
+  outline: none;
+}
+
+.cm-menu:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .cm-title {
   padding: 4px 10px 6px;
   margin-bottom: 4px;
@@ -48,6 +59,8 @@
   align-items: stretch;
   gap: 2px;
   width: 100%;
+  height: auto;
+  min-height: 32px;
   padding: 7px 10px;
   border: 0;
   border-radius: 7px;
@@ -211,7 +224,7 @@
   #canvas-tools .canvas-tool-btn { width: 26px; height: 26px; }
 }
 
-/* --- task 176 refinements: compact menus, alignment popover, narrow screens. */
+/* --- compact menus, alignment popover, narrow screens. */
 .cm-menu {
   min-width: min(188px, calc(100% - 12px));
   overflow-x: hidden;
@@ -327,3 +340,23 @@
   #shell.palette-open #canvas-tools { display: none; }
 }
 
+/* Very narrow screens with the details drawer open and palette collapsed:
+   move the floating tool cluster into the left strip instead of under the
+   right drawer. 375/390/430px keep all three buttons reachable. */
+@media (max-width: 480px) {
+  #shell:not(.palette-open):has(#inspector:not([hidden])) #canvas-tools {
+    left: 8px;
+    right: auto;
+    top: 8px;
+    z-index: 38;
+  }
+}
+
+/* 360px: wrap the tool cluster into a single column so it stays inside the left strip. */
+@media (max-width: 374px) {
+  #shell:not(.palette-open):has(#inspector:not([hidden])) #canvas-tools {
+    flex-direction: column;
+    align-items: center;
+    width: 34px;
+  }
+}

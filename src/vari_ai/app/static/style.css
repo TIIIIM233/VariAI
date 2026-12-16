@@ -2430,7 +2430,7 @@ body.palette-dragging { user-select: none; cursor: grabbing; }
     box-shadow: 0 12px 32px rgb(0 0 0 / 0.24);
   }
 
-  /* Unified toolbar grouping and narrow-screen wrapping (task 176). */
+  /* Unified toolbar grouping and narrow-screen wrapping. */
   .toolbar-primary {
     flex: 1 0 100%;
     justify-content: flex-end;
@@ -2444,7 +2444,7 @@ body.palette-dragging { user-select: none; cursor: grabbing; }
   #zoom-hint { display: none; }
 }
 
-/* Narrow-screen toolbar wrapping (task 176). */
+/* Narrow-screen toolbar wrapping. */
 @media (max-width: 680px) {
   #toolbar { column-gap: 6px; row-gap: 4px; }
   .toolbar-controls { flex: 1 1 auto; margin-inline: 0; }
@@ -2456,4 +2456,37 @@ body.palette-dragging { user-select: none; cursor: grabbing; }
   .toolbar-history { gap: 3px; }
   #op-picker { max-width: 88px; }
   #add-node, #remove-node, #arrange, #align-toggle, #details-toggle, #undo, #redo, #save { padding-left: 6px; padding-right: 6px; }
+}
+
+/* Medium widths: the history/file group may wrap onto its own line. Keep it
+   flush right and drop its leading hairline while it is alone on that line;
+   single-row desktop widths above this range are untouched. */
+@media (min-width: 901px) and (max-width: 1135px) {
+  .toolbar-primary { margin-left: auto; }
+  .toolbar-divider-primary { display: none; }
+}
+
+/* Very narrow screens with the details drawer open and the palette collapsed:
+   the usable strip is the left gap. Keep floating tools inside it so they stay
+   reachable at 375-480px, while 640/840/1280 layouts remain unchanged. */
+@media (max-width: 480px) {
+  #shell:not(.palette-open):has(#inspector:not([hidden])) #zoom-controls {
+    left: 8px;
+    right: auto;
+    bottom: 10px;
+    width: min(168px, calc(100% - 280px));
+    flex-wrap: wrap;
+    justify-content: center;
+    row-gap: 3px;
+  }
+  #shell:not(.palette-open):has(#inspector:not([hidden])) #zoom-controls .zoom-divider { display: none; }
+  #shell:not(.palette-open):has(#inspector:not([hidden])) #error-list {
+    top: 46px;
+    left: 8px;
+    max-width: calc(100% - 280px);
+  }
+}
+
+@media (max-width: 374px) {
+  #shell:not(.palette-open):has(#inspector:not([hidden])) #error-list { top: 102px; }
 }

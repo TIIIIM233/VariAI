@@ -521,4 +521,3 @@ export function validateRedo(history, current, options = {}) {
   const needsPut = undoNeedsPut(target, current);
   return { ok: true, entry, target, needsPut };
 }
-
