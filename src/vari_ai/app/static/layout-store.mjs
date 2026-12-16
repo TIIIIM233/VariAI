@@ -16,9 +16,23 @@ const STYLE_MODES = new Set(["straight", "elbow", "curve"]);
 
 let layoutSupported = false;
 
+// Per-document load reliability.  Only canonical layout keys and booleans are
+// tracked here; the model document and layout entries are never cached.
+let loadUnreliable = false;
+let loadBaselineKey = null;
+
+function resetLoadState() {
+  loadUnreliable = false;
+  loadBaselineKey = null;
+}
+
 /** Enable layout requests only after GET /api/model advertised support. */
 export function setLayoutSupport(enabled) {
-  layoutSupported = enabled === true;
+  const next = enabled === true;
+  if (!next || next !== layoutSupported) {
+    resetLoadState();
+  }
+  layoutSupported = next;
 }
 
 function isPlainObject(value) {
@@ -252,6 +266,12 @@ export async function loadLayout(doc) {
   if (!layoutSupported) {
     return emptyResult("");
   }
+  const failed = (warning) => {
+    const result = emptyResult(warning);
+    loadUnreliable = true;
+    loadBaselineKey = layoutKey(doc, result.positions, result.edgeStyles);
+    return result;
+  };
   try {
     const response = await fetch(LAYOUT_URL, {
       method: "GET",
@@ -261,14 +281,11 @@ export async function loadLayout(doc) {
     if (!response || response.ok === false) {
       const data = response ? await readJson(response) : null;
       const detail = payloadWarning(data);
-      return emptyResult(detail || `无法读取布局${statusDetail(response)}`);
+      return failed(detail || `无法读取布局${statusDetail(response)}`);
     }
     const data = await readJson(response);
-    if (!isPlainObject(data)) {
-      return emptyResult("无法读取布局：服务响应不是合法 JSON 对象");
-    }
-    if (data.ok === false) {
-      return emptyResult(payloadWarning(data) || "无法读取布局");
+    if (!isPlainObject(data) || data.ok !== true) {
+      return failed(payloadWarning(data) || "无法读取布局：服务响应格式不正确");
     }
     const parts = [];
     if (typeof data.warning === "string" && data.warning !== "") {
@@ -277,13 +294,14 @@ export async function loadLayout(doc) {
     if (!isPlainObject(data.positions) || !isPlainObject(data.edgeStyles)) {
       parts.push("布局服务响应缺少 positions 或 edgeStyles 对象，已忽略无效部分");
     }
-    return {
-      positions: cleanPositions(doc, isPlainObject(data.positions) ? data.positions : {}),
-      edgeStyles: cleanStyles(doc, isPlainObject(data.edgeStyles) ? data.edgeStyles : {}),
-      warning: parts.join("；"),
-    };
+    const positions = cleanPositions(doc, isPlainObject(data.positions) ? data.positions : {});
+    const edgeStyles = cleanStyles(doc, isPlainObject(data.edgeStyles) ? data.edgeStyles : {});
+    const warning = parts.join("；");
+    loadUnreliable = warning !== "";
+    loadBaselineKey = layoutKey(doc, positions, edgeStyles);
+    return { positions, edgeStyles, warning };
   } catch (error) {
-    return emptyResult("无法读取布局：" + errorDetail(error));
+    return failed("无法读取布局：" + errorDetail(error));
   }
 }
 
@@ -301,6 +319,14 @@ export async function saveLayout(doc, positions, edgeStyles) {
       return { warning: "" };
     }
     return { warning: "当前服务不支持独立布局保存；重启服务后即可保存位置与连线线型。" };
+  }
+  if (loadUnreliable) {
+    const pendingKey = layoutKey(doc, cleanPositionsMap, cleanStylesMap);
+    const isFallbackEmpty = cleanPositionsMap.size === 0 && cleanStylesMap.size === 0;
+    const unchanged = loadBaselineKey !== null && pendingKey === loadBaselineKey;
+    if (isFallbackEmpty || unchanged) {
+      return { warning: "上次布局读取未成功，无法确认服务器上已有的布局；已保留已有布局并跳过本次保存。请恢复布局服务或刷新页面后重试。" };
+    }
   }
   try {
     const body = JSON.stringify({
@@ -322,7 +348,12 @@ export async function saveLayout(doc, positions, edgeStyles) {
       const detail = payloadWarning(data);
       return { warning: detail || "无法保存布局：服务响应格式不正确" };
     }
-    return { warning: typeof data.warning === "string" ? data.warning : "" };
+    const warning = typeof data.warning === "string" ? data.warning : "";
+    if (warning === "") {
+      loadUnreliable = false;
+      loadBaselineKey = layoutKey(doc, cleanPositionsMap, cleanStylesMap);
+    }
+    return { warning };
   } catch (error) {
     return { warning: "无法保存布局：" + errorDetail(error) };
   }

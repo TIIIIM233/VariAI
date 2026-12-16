@@ -292,3 +292,216 @@ test("loadLayout keeps subgraph, inherited-variable and boundary-edge layout ent
   assert.deepEqual(result.edgeStyles.get(edgeA1), { mode: "curve", points: [{ x: 1, y: 2 }] });
   assert.equal(result.edgeStyles.has(edgeA0), false, "invalid style dropped");
 });
+
+test("unreliable load then empty fallback save skips POST with an explicit preserve warning", async () => {
+  const badJson = {
+    ok: true,
+    status: 200,
+    headers: { get: () => null },
+    json: async () => { throw new SyntaxError("not json"); },
+  };
+  const cases = [
+    ["HTTP 503", () => mockJson({ ok: false, errors: [{ message: "layout unavailable" }] }, { ok: false, status: 503 })],
+    ["network failure", () => { throw new Error("network down"); }],
+    ["invalid JSON response", () => badJson],
+    ["protocol failure", () => mockJson({ ok: false, errors: [{ message: "not ready" }] })],
+    ["missing layout fields", () => mockJson({ ok: true, warning: "", positions: {} })],
+    ["server warning", () => mockJson({ ok: true, warning: "布局文件版本不兼容，已忽略保存的布局", positions: {}, edgeStyles: {} })],
+  ];
+  for (const [name, makeResponse] of cases) {
+    setLayoutSupport(false);
+    setLayoutSupport(true);
+    const doc = makeDoc();
+    const calls = installFetch(async (url, options) => {
+      if (options && options.method === "GET") {
+        return makeResponse();
+      }
+      throw new Error("unexpected POST during " + name);
+    });
+    const loaded = await loadLayout(doc);
+    assert.ok(loaded.warning.length > 0, name + " warns on load");
+    const saved = await saveLayout(doc, new Map(), new Map());
+    assert.match(saved.warning, /保留/, name + " preserves existing layout");
+    assert.match(saved.warning, /跳过|未保存/, name + " does not claim success");
+    assert.equal(calls.length, 1, name + " must not POST");
+  }
+});
+
+
+test("after an unreliable load, an actively changed non-empty layout still saves", async () => {
+  setLayoutSupport(true);
+  const doc = makeDoc();
+  const calls = installFetch(async (url, options) => {
+    if (options && options.method === "GET") {
+      return mockJson({ ok: false, errors: [{ message: "layout unavailable" }] }, { ok: false, status: 503 });
+    }
+    return mockJson({ ok: true, saved: true });
+  });
+  const loaded = await loadLayout(doc);
+  assert.ok(loaded.warning.length > 0);
+  const positions = new Map([[keyA, { x: 12, y: -34 }]]);
+  const edges = new Map([[edgeA0, { mode: "elbow", points: [{ x: 1, y: 2 }] }]]);
+  const saved = await saveLayout(doc, positions, edges);
+  assert.equal(saved.warning, "");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].options.method, "POST");
+  const body = JSON.parse(calls[1].options.body);
+  assert.deepEqual(body.positions[keyA], { x: 12, y: -34 });
+  assert.deepEqual(body.edgeStyles[edgeA0], { mode: "elbow", points: [{ x: 1, y: 2 }] });
+});
+
+
+test("a successful reload restores trusted state so an explicit empty clear POSTs again", async () => {
+  setLayoutSupport(true);
+  const doc = makeDoc();
+  let failGet = true;
+  const calls = installFetch(async (url, options) => {
+    if (options && options.method === "GET") {
+      if (failGet) {
+        return mockJson({ ok: false, errors: [{ message: "down" }] }, { ok: false, status: 503 });
+      }
+      return mockJson({ ok: true, positions: {}, edgeStyles: {}, warning: "" });
+    }
+    return mockJson({ ok: true, cleared: true });
+  });
+  const failed = await loadLayout(doc);
+  assert.ok(failed.warning.length > 0);
+  const blocked = await saveLayout(doc, new Map(), new Map());
+  assert.match(blocked.warning, /保留/);
+  assert.equal(calls.length, 1);
+  failGet = false;
+  const reloaded = await loadLayout(doc);
+  assert.equal(reloaded.warning, "");
+  assert.equal(reloaded.positions.size, 0);
+  assert.equal(calls.length, 2);
+  const cleared = await saveLayout(doc, new Map(), new Map());
+  assert.equal(cleared.warning, "");
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].options.method, "POST");
+  assert.deepEqual(JSON.parse(calls[2].options.body), { positions: {}, edgeStyles: {} });
+});
+
+test("a normal successful empty load still allows an explicit empty clear POST", async () => {
+  setLayoutSupport(true);
+  const doc = makeDoc();
+  const calls = installFetch(async (url, options) => {
+    if (options && options.method === "GET") {
+      return mockJson({ ok: true, positions: {}, edgeStyles: {}, warning: "" });
+    }
+    return mockJson({ ok: true, cleared: true });
+  });
+  const loaded = await loadLayout(doc);
+  assert.equal(loaded.warning, "");
+  const cleared = await saveLayout(doc, new Map(), new Map());
+  assert.equal(cleared.warning, "");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].options.method, "POST");
+  assert.deepEqual(JSON.parse(calls[1].options.body), { positions: {}, edgeStyles: {} });
+});
+
+
+test("a partial warning load records its own baseline and is not overwritten unchanged", async () => {
+  setLayoutSupport(true);
+  const doc = makeDoc();
+  let loadCount = 0;
+  const calls = installFetch(async (url, options) => {
+    if (options && options.method === "GET") {
+      loadCount += 1;
+      if (loadCount === 1) {
+        return mockJson({ ok: true, positions: { [keyA]: { x: 5, y: 6 } }, edgeStyles: {}, warning: "" });
+      }
+      return mockJson({ ok: true, warning: "布局部分读取", positions: { [keyA]: { x: 1, y: 2 } }, edgeStyles: {} });
+    }
+    return mockJson({ ok: true, saved: true });
+  });
+  const first = await loadLayout(doc);
+  assert.equal(first.warning, "");
+  const partial = await loadLayout(doc);
+  assert.ok(partial.warning.length > 0);
+  assert.deepEqual(partial.positions.get(keyA), { x: 1, y: 2 });
+  const skipped = await saveLayout(doc, partial.positions, partial.edgeStyles);
+  assert.match(skipped.warning, /保留/);
+  assert.equal(calls.filter((call) => call.options.method === "POST").length, 0);
+  const changed = new Map([[keyA, { x: 9, y: 9 }]]);
+  const saved = await saveLayout(doc, changed, new Map());
+  assert.equal(saved.warning, "");
+  const posts = calls.filter((call) => call.options.method === "POST");
+  assert.equal(posts.length, 1);
+  assert.deepEqual(JSON.parse(posts[0].options.body).positions, { [keyA]: { x: 9, y: 9 } });
+});
+
+
+test("a failed load without data resets the previous success baseline", async () => {
+  setLayoutSupport(true);
+  const doc = makeDoc();
+  let fail = false;
+  const calls = installFetch(async (url, options) => {
+    if (options && options.method === "GET") {
+      if (!fail) {
+        return mockJson({ ok: true, positions: { [keyA]: { x: 1, y: 2 } }, edgeStyles: {}, warning: "" });
+      }
+      return mockJson({ ok: false, errors: [{ message: "down" }] }, { ok: false, status: 503 });
+    }
+    return mockJson({ ok: true, saved: true });
+  });
+  const first = await loadLayout(doc);
+  assert.equal(first.warning, "");
+  fail = true;
+  const failed = await loadLayout(doc);
+  assert.ok(failed.warning.length > 0);
+  const result = await saveLayout(doc, first.positions, first.edgeStyles);
+  assert.equal(result.warning, "");
+  const posts = calls.filter((call) => call.options.method === "POST");
+  assert.equal(posts.length, 1);
+  assert.deepEqual(JSON.parse(posts[0].options.body).positions, { [keyA]: { x: 1, y: 2 } });
+});
+
+
+test("a failed save is not poisoned and the next save retries the POST", async () => {
+  setLayoutSupport(true);
+  const doc = makeDoc();
+  let postCount = 0;
+  const calls = installFetch(async (url, options) => {
+    if (options && options.method === "GET") {
+      return mockJson({ ok: false, errors: [{ message: "down" }] }, { ok: false, status: 503 });
+    }
+    postCount += 1;
+    if (postCount === 1) {
+      return mockJson({ ok: false, errors: [{ message: "post failed" }] }, { ok: false, status: 503 });
+    }
+    return mockJson({ ok: true, saved: true });
+  });
+  const loaded = await loadLayout(doc);
+  assert.ok(loaded.warning.length > 0);
+  const positions = new Map([[keyA, { x: 3, y: 4 }]]);
+  const first = await saveLayout(doc, positions, new Map());
+  assert.ok(first.warning.length > 0);
+  const retry = await saveLayout(doc, positions, new Map());
+  assert.equal(retry.warning, "");
+  assert.equal(calls.filter((call) => call.options.method === "POST").length, 2);
+});
+
+
+test("setLayoutSupport resets failure tracking only when support is disabled", async () => {
+  setLayoutSupport(true);
+  const doc = makeDoc();
+  const calls = installFetch(async (url, options) => {
+    if (options && options.method === "GET") {
+      return mockJson({ ok: false, errors: [{ message: "down" }] }, { ok: false, status: 503 });
+    }
+    return mockJson({ ok: true, saved: true });
+  });
+  await loadLayout(doc);
+  const blocked = await saveLayout(doc, new Map(), new Map());
+  assert.match(blocked.warning, /保留/);
+  setLayoutSupport(true);
+  const stillBlocked = await saveLayout(doc, new Map(), new Map());
+  assert.match(stillBlocked.warning, /保留/);
+  assert.equal(calls.filter((call) => call.options.method === "POST").length, 0);
+  setLayoutSupport(false);
+  setLayoutSupport(true);
+  const allowed = await saveLayout(doc, new Map(), new Map());
+  assert.equal(allowed.warning, "");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].options.method, "POST");
+});
