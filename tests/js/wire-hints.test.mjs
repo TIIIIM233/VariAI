@@ -473,3 +473,128 @@ test("createWireHints marks hovered targets and clears on move/clear/blur", () =
     if (savedWin === undefined) delete globalThis.window; else globalThis.window = savedWin;
   }
 });
+
+function appendGraphDoc() {
+  const doc = baseDoc();
+  addVariable(doc, [], "gain", { dtype: "float32" });
+  addVariable(doc, [], "b", { dtype: "float32" });
+  addVariable(doc, [], "scaled", { dtype: "float32" });
+  addModule(doc, [], "scale", "mul", ["x", "gain"], ["scaled"], {});
+  addModule(doc, [], "join", "concat", ["x", "b", "scaled"], ["y"], {});
+  return doc;
+}
+
+function appendGraphCtx(doc, overrides) {
+  return ctx(doc, Object.assign({
+    shapes: { x: "float32", y: "float32", z: "float32", gain: "float32", b: "float32", scaled: "float32" },
+  }, overrides || {}));
+}
+
+test("append reconnect: moving join b to scale.inputs+ would make a 3-input Mul (red)", () => {
+  const doc = appendGraphDoc();
+  const edge = { module: "join", kind: "inputs", index: 1, variable: "b" };
+  const target = portTarget("scale", "inputs", 2, true);
+  const r = classifyWireHint({ side: "module", edge, variable: "b", target, ctx: appendGraphCtx(doc) });
+  assert.equal(r.tone, "invalid");
+  assert.match(r.label, /Mul|最多|超出|上限/);
+  const plan = planReconnect(doc, [], edge, { module: "scale", kind: "inputs", index: 2, append: true }, new Set());
+  assert.ok(plan);
+  assert.deepEqual(plan.doc.modules.scale.inputs, ["x", "gain", "b"]);
+});
+
+test("append reconnect: moving scale x to join.inputs+ leaves a 1-input Mul source (red)", () => {
+  const doc = appendGraphDoc();
+  const edge = { module: "scale", kind: "inputs", index: 0, variable: "x" };
+  const target = portTarget("join", "inputs", 3, true);
+  const r = classifyWireHint({ side: "module", edge, variable: "x", target, ctx: appendGraphCtx(doc) });
+  assert.equal(r.tone, "invalid");
+  assert.match(r.label, /Mul|至少|只剩|低于|不足/);
+  const plan = planReconnect(doc, [], edge, { module: "join", kind: "inputs", index: 3, append: true }, new Set());
+  assert.ok(plan);
+  assert.deepEqual(plan.doc.modules.scale.inputs, ["gain"]);
+});
+
+test("append reconnect: same-module Mul reorder stays green", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "m", "mul", ["x", "y"], ["z"], {});
+  const edge = { module: "m", kind: "inputs", index: 0, variable: "x" };
+  const target = portTarget("m", "inputs", 2, true);
+  const r = classifyWireHint({ side: "module", edge, variable: "x", target, ctx: ctx(doc) });
+  assert.equal(r.tone, "ok");
+  assert.match(r.label, /迁移|追加/);
+});
+
+test("append reconnect: incomplete draft reorder is conservative amber pending, not red", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "d", "mul", ["x", "y"], [], {});
+  const drafts = new Set([dkey([], "d")]);
+  const edge = { module: "d", kind: "inputs", index: 0, variable: "x" };
+  const target = portTarget("d", "inputs", 2, true);
+  const r = classifyWireHint({ side: "module", edge, variable: "x", target, ctx: ctx(doc, { drafts }) });
+  assert.equal(r.tone, "pending");
+  assert.match(r.label, /缺少|至少|补齐|待/);
+});
+
+test("append reconnect: derived Concat target stays amber pending", () => {
+  const doc = baseDoc();
+  addVariable(doc, [], "out", { dtype: "float32" });
+  addModule(doc, [], "src", "op", ["x", "y"], [], {});
+  addModule(doc, [], "cat", "concat", ["x", "y"], ["out"], {});
+  const edge = { module: "src", kind: "inputs", index: 0, variable: "x" };
+  const target = portTarget("cat", "inputs", 2, true);
+  const r = classifyWireHint({ side: "module", edge, variable: "x", target, ctx: ctx(doc) });
+  assert.equal(r.tone, "pending");
+  assert.match(r.label, /推导|兼容|服务端/);
+});
+
+test("append reconnect: valid custom append stays green only with known shapes", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "src", "op", ["x", "y"], [], {});
+  addModule(doc, [], "dst", "op", ["y"], [], {});
+  const edge = { module: "src", kind: "inputs", index: 0, variable: "x" };
+  const target = portTarget("dst", "inputs", 1, true);
+  const known = classifyWireHint({ side: "module", edge, variable: "x", target, ctx: ctx(doc) });
+  assert.equal(known.tone, "ok");
+  const unknown = classifyWireHint({ side: "module", edge, variable: "x", target, ctx: ctx(doc, { shapes: {} }) });
+  assert.equal(unknown.tone, "pending");
+  assert.match(unknown.label, /形状|推导|服务端/);
+});
+
+test("swap reconnect on a builtin with same shapes stays blue replace; variable reconnect stays green", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "m", "mul", ["x", "y"], ["z"], {});
+  const swap = classifyWireHint({
+    side: "module", edge: { module: "m", kind: "inputs", index: 0, variable: "x" }, variable: "x",
+    target: portTarget("m", "inputs", 1, false), ctx: ctx(doc),
+  });
+  assert.equal(swap.tone, "replace");
+  const move = classifyWireHint({
+    side: "variable", edge: { module: "m", kind: "inputs", index: 0, variable: "x" }, variable: "x",
+    target: varTarget("y"), ctx: ctx(doc),
+  });
+  assert.equal(move.tone, "ok");
+});
+
+test("new connection: Split output append is derived and must stay amber pending", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "s", "split", ["x"], [], {});
+  const r = classifyWireHint({
+    side: "new", edge: null, variable: "y",
+    target: portTarget("s", "outputs", 0, true), ctx: ctx(doc),
+  });
+  assert.equal(r.tone, "pending");
+  assert.match(r.label, /推导|兼容|服务端/);
+});
+
+test("append reconnect: cross-draft append is refused as draft mixing, not blamed on a builtin minimum", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "src", "mul", ["x", "y"], [], {});
+  addModule(doc, [], "dst", "op", ["y"], [], {});
+  const drafts = new Set([dkey([], "src"), dkey([], "dst")]);
+  const edge = { module: "src", kind: "inputs", index: 0, variable: "x" };
+  const target = portTarget("dst", "inputs", 1, true);
+  const r = classifyWireHint({ side: "module", edge, variable: "x", target, ctx: ctx(doc, { drafts }) });
+  assert.equal(r.tone, "invalid");
+  assert.match(r.label, /草稿/);
+  assert.doesNotMatch(r.label, /至少需要|低于下限|服务端会拒绝/);
+});

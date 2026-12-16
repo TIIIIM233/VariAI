@@ -105,6 +105,94 @@ function readersOf(scope, variable, excludeModule) {
   return hits;
 }
 
+function portKindText(kind) {
+  return kind === "inputs" ? "输入" : "输出";
+}
+
+// Append reconnect can move a port between modules or reorder within one module.
+// Classify the builtin hard limits from the FINAL planned document, not the target
+// drop alone: moving into Mul may exceed max, removing from Mul may drop below min.
+function appendMoveVerdict({ doc, planned, path, edge, target, drafts, shapes }) {
+  if (!planned || !planned.doc) return null;
+  const beforeScope = safeScope(doc, path);
+  const finalScope = safeScope(planned.doc, path);
+  if (!finalScope || !finalScope.modules) return null;
+  const sourceName = edge.module;
+  const targetName = target.module;
+  const sameModule = sourceName === targetName;
+  const draftSet = drafts instanceof Set ? drafts : new Set(Array.isArray(drafts) ? drafts : []);
+  const changedSet = new Set(Array.isArray(planned.changed) ? planned.changed : []);
+  const names = (sameModule ? [targetName] : [sourceName, targetName])
+    .filter((name) => changedSet.size === 0 || changedSet.has(name));
+  // 上限：最终模块的输入/输出数（同一模块只检查一次）。
+  for (const name of names) {
+    const node = finalScope.modules[name];
+    if (!node || isSubgraph(node)) continue;
+    const spec = builtinLimits(node);
+    if (!spec) continue;
+    for (const kind of ["inputs", "outputs"]) {
+      const list = Array.isArray(node[kind]) ? node[kind] : [];
+      const max = spec[kind] && spec[kind].max;
+      if (max != null && list.length > max) {
+        return {
+          tone: INVALID,
+          label: `模块 "${name}"（${spec.label}）最多 ${max} 个${portKindText(kind)}，迁移后会有 ${list.length} 个，超出上限，服务端会拒绝`,
+        };
+      }
+    }
+  }
+  // 下限：原本合规正式源被移走端口后少于下限为红；草稿、仍缺端口、同模块重排保守待补齐。
+  for (const name of names) {
+    const node = finalScope.modules[name];
+    if (!node || isSubgraph(node)) continue;
+    const spec = builtinLimits(node);
+    if (!spec) continue;
+    const beforeNode = beforeScope && beforeScope.modules ? beforeScope.modules[name] : null;
+    const isDraft = draftSet.has(JSON.stringify([...path, name]));
+    for (const kind of ["inputs", "outputs"]) {
+      const list = Array.isArray(node[kind]) ? node[kind] : [];
+      const min = spec[kind] && spec[kind].min;
+      if (min == null || list.length >= min) continue;
+      const beforeList = beforeNode && Array.isArray(beforeNode[kind]) ? beforeNode[kind] : [];
+      const decreased = beforeList.length > list.length;
+      if (!sameModule && !isDraft && name === sourceName && decreased && beforeList.length >= min) {
+        return {
+          tone: INVALID,
+          label: `源模块 "${name}"（${spec.label}）至少需要 ${min} 个${portKindText(kind)}，移走该端口后只剩 ${list.length} 个，低于下限，服务端会拒绝`,
+        };
+      }
+      const prefix = isDraft ? "草稿模块" : "模块";
+      return {
+        tone: PENDING,
+        label: `${prefix} "${name}"（${spec.label}）仍缺少${portKindText(kind)}端口（至少 ${min} 个，当前 ${list.length} 个），待补齐后由服务端校验`,
+      };
+    }
+  }
+  // 形状与派生：追加改接在 derived 或未知/不一致形状前不假装成功。
+  let derivedLabel = null;
+  let inputsUncertain = false;
+  for (const name of names) {
+    const node = finalScope.modules[name];
+    if (!node || isSubgraph(node)) continue;
+    const spec = builtinLimits(node);
+    if (spec && spec.derived && !derivedLabel) derivedLabel = spec.label;
+    const inputs = Array.isArray(node.inputs) ? node.inputs : [];
+    if (inputs.some((item) => !shapeOneKnown(shapes, item))) {
+      inputsUncertain = true;
+    } else if (spec && spec.elementwise) {
+      const first = normShape(shapes[inputs[0]]);
+      if (inputs.some((item) => normShape(shapes[item]) !== first)) inputsUncertain = true;
+    }
+  }
+  if (derivedLabel) {
+    return { tone: PENDING, label: `结构可迁移，但 ${derivedLabel} 的拼接/拆分形状与轴兼容待服务端推导确认` };
+  }
+  if (inputsUncertain) {
+    return { tone: PENDING, label: "结构可迁移，但输入形状尚未确定或不一致，待服务端推导确认" };
+  }
+  return null;
+}
+
 // ---- 新连线（无既有 edge）：输出/变量 -> 输入端口 ----
 
 function classifyNew({ variable, target, ctx }) {
@@ -306,6 +394,9 @@ function classifyNewOutput({ sourceVar, target, ctx }) {
       };
     }
   }
+  if (spec && spec.derived) {
+    return { tone: PENDING, label: "结构可追加输出连接，拆分/拼接的形状与轴兼容待服务端推导确认" };
+  }
   if (!shapeOneKnown(ctx.shapes, sourceVar)) {
     return { tone: PENDING, label: "可追加输出连接，形状待服务端推导确认" };
   }
@@ -355,6 +446,14 @@ function classifyReconnect({ side, edge, target, ctx }) {
 
   const movedVar = edge.variable;
   const isSwap = side === "module" && target.kind === "port" && target.append !== true;
+
+  // 追加改接（含跨模块/同模块重排）：以 planned.doc 最终端口数和 changed 模块判定内置硬约束与推导不确定性。
+  if (side === "module" && target.kind === "port" && target.append === true) {
+    const appendVerdict = appendMoveVerdict({
+      doc, planned, path, edge, target, drafts, shapes: ctx.shapes,
+    });
+    if (appendVerdict) return appendVerdict;
+  }
 
   // 结构合法后的形状置信度：无法确定就给琥珀，不直接承诺绿色/蓝色成功。
   let shapeOk = true;
