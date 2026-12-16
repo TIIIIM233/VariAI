@@ -628,3 +628,50 @@ test("bound subgraph uses portHints order and labels only when consistent", () =
   const threeArg = layoutScope(grouped, [], {}).modules.find((m) => m.name === "subgraph");
   assert.deepEqual(threeArg.inputs, ["x", "gain"]);
 });
+
+test("duplicate internal ports stay logical in layout edges and ordered on both boundaries", () => {
+  const doc = emptyDoc();
+  for (const name of ["x", "b", "scaled", "y"]) addVariable(doc, [], name, { dtype: "float32" });
+  addSubgraph(doc, [], "block");
+  addModule(doc, ["block"], "inner", "add", ["x", "b", "x"], ["scaled"], {});
+  addModule(doc, [], "join", "concat", ["x", "scaled"], ["y"], { axis: 0 });
+  // Inner scope: the leaf still declares x, b, x; layout.edges stay logical.
+  const inner = layoutScope(doc, ["block"]);
+  const innerNodes = getScope(doc, ["block"]).modules;
+  assert.deepEqual(innerNodes.inner.inputs, ["x", "b", "x"]);
+  assert.deepEqual(inner.edges, [
+    { from: { kind: "variable", name: "x" }, to: { kind: "module", name: "inner", port: "x" } },
+    { from: { kind: "variable", name: "b" }, to: { kind: "module", name: "inner", port: "b" } },
+    { from: { kind: "module", name: "inner", port: "scaled" }, to: { kind: "variable", name: "scaled" } },
+  ]);
+  const xChip = find(inner, "x");
+  const bChip = find(inner, "b");
+  assert.ok(cy(xChip) < cy(bChip), "first x occurrence anchors above b");
+  assertNoOverlap(inner);
+  // Outer scope: derived boundary keeps first-occurrence order; logical edges stay deduplicated.
+  const outer = layoutScope(doc, []);
+  const block = outer.modules.find((module) => module.name === "block");
+  assert.deepEqual(block.inputs, ["x", "b"]);
+  assert.deepEqual(block.outputs, ["scaled"]);
+  assert.deepEqual(outer.edges, [
+    { from: { kind: "variable", name: "x" }, to: { kind: "module", name: "block", port: "x" } },
+    { from: { kind: "variable", name: "b" }, to: { kind: "module", name: "block", port: "b" } },
+    { from: { kind: "module", name: "block", port: "scaled" }, to: { kind: "variable", name: "scaled" } },
+    { from: { kind: "variable", name: "x" }, to: { kind: "module", name: "join", port: "x" } },
+    { from: { kind: "variable", name: "scaled" }, to: { kind: "module", name: "join", port: "scaled" } },
+    { from: { kind: "module", name: "join", port: "y" }, to: { kind: "variable", name: "y" } },
+  ]);
+  assertNoOverlap(outer);
+  // A consistent boundary hint reorders outside ports while inner declarations stay intact.
+  const hints = { block: { inputs: [{ variable: "b", label: "B" }, { variable: "x", label: "X" }], outputs: [{ variable: "scaled", label: "S" }] } };
+  const hinted = layoutScope(doc, [], {}, hints);
+  const hintedBlock = hinted.modules.find((module) => module.name === "block");
+  assert.deepEqual(hintedBlock.inputs, ["b", "x"]);
+  assert.deepEqual(hintedBlock.inputLabels, ["B", "X"]);
+  assert.equal(hinted.edges[0].from.name, "b");
+  assert.equal(hinted.edges[0].to.port, "b");
+  assert.equal(hinted.edges[1].from.name, "x");
+  assert.equal(hinted.edges[1].to.port, "x");
+  assertNoOverlap(hinted);
+  assert.deepEqual(getScope(doc, ["block"]).modules.inner.inputs, ["x", "b", "x"]);
+});

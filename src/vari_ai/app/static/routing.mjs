@@ -5,12 +5,16 @@
  * path segments. Every edge keeps a horizontal 24px lead at both ends: at the
  * module port and at the variable chip edge facing it. Local links are one
  * straight horizontal line or one gentle S curve (horizontal tangents, x
- * monotonic); blocked or multi-column links use a bounded orthogonal channel
- * route over a free vertical band and the top/bottom bus. `portY` is the one
+ * monotonic); blocked or multi-column links first try bounded channel routes
+ * over free vertical bands and the top/bottom bus, then a local grid search
+ * over inflated obstacles. Clean zero-clash routes skip the grid; every grid
+ * candidate still keeps its horizontal port lead. `portY` is the one
  * source of truth for port geometry. `arrowForRoute` derives the open chevron
  * drawn 4px outside an input port, on its horizontal lead. Subgraph edges bind
  * to the read-only boundary ports that `layoutScope` derives on the layout
- * entry. Nothing here touches the DOM, so `node --test` can check it.
+ * entry; ordered declarations (duplicates included) expand to one route per
+ * real port slot and every route shares one `obstacles` reference. Nothing
+ * here touches the DOM, so `node --test` can check it.
  */
 
 export const PORT_RADIUS = 5;
@@ -37,6 +41,14 @@ const BAND_EDGE_INSET = 0.5;
 // leaves the full PORT_APPROACH lead intact.
 const LEAD = PORT_APPROACH + ROUTE_CORNER;
 const CURVE_SCAN_LIMIT = 900;
+const GRID_CLEARANCE = 3;
+const GRID_PORT_PAD = 0;
+const GRID_CORNER = 2;
+const GRID_MAX_CELLS = 30000;
+const GRID_BEND_COST = 24;
+const CLASH_STEP = 4;
+const CLASH_OVERLAP = 2.2;
+const CLASH_CROSS = 110;
 const PORT_INSET = 16;
 
 // --- port geometry --------------------------------------------------------
@@ -159,24 +171,103 @@ export function graphSignature({ path, layout, shapes, pinned, ports }) {
 export function planEdgeRoutes(layout, nodes, textBoxes) {
   const modules = new Map(layout.modules.map((module) => [module.name, module]));
   const variables = new Map(layout.variables.map((variable) => [variable.name, variable]));
+  // Shared obstacle references for the manual-path avoidance pass: one object
+  // per repaint, the exact layout arrays, never copies.
+  const sharedObstacles = { modules: layout.modules, variables: layout.variables };
   const inputTotals = new Map();
   const outputTotals = new Map();
-  for (const edge of layout.edges) {
-    if (edge.to.kind === "module") {
-      inputTotals.set(edge.to.name, (inputTotals.get(edge.to.name) ?? 0) + 1);
+  const wiredInputs = new Map();
+  const wiredOutputs = new Map();
+  const wire = (table, moduleName, portName, variableName) => {
+    if (!table.has(moduleName)) {
+      table.set(moduleName, new Map());
     }
-    if (edge.from.kind === "module") {
+    if (!table.get(moduleName).has(portName)) {
+      table.get(moduleName).set(portName, variableName);
+    }
+  };
+  for (const edge of layout.edges) {
+    if (edge.from.kind === "variable" && edge.to.kind === "module") {
+      inputTotals.set(edge.to.name, (inputTotals.get(edge.to.name) ?? 0) + 1);
+      if (modules.has(edge.to.name) && variables.has(edge.from.name)) {
+        wire(wiredInputs, edge.to.name, edge.to.port, edge.from.name);
+      }
+    }
+    if (edge.from.kind === "module" && edge.to.kind === "variable") {
       outputTotals.set(edge.from.name, (outputTotals.get(edge.from.name) ?? 0) + 1);
+      if (modules.has(edge.from.name) && variables.has(edge.to.name)) {
+        wire(wiredOutputs, edge.from.name, edge.from.port, edge.to.name);
+      }
     }
   }
 
-  // A wire lands on the first declared port with its variable name: duplicate
-  // inputs (for example two x inputs) are still two circles, so totals and
-  // indices come from the declared port list rather than the deduplicated
-  // edge list.
-  const inputSeen = new Map();
+  const devices = new Map(layout.modules.map((module) => [module.name, {
+    inputs: declaredPorts(module, nodes, "inputs"),
+    outputs: declaredPorts(module, nodes, "outputs"),
+  }]));
   const outputSeen = new Map();
   const specs = [];
+  const emitInput = (module, declared, index, variableName) => {
+    const variable = variables.get(variableName);
+    if (!variable) {
+      return;
+    }
+    const total = Math.max(declared.length, inputTotals.get(module.name) ?? 0);
+    specs.push({
+      fromVariable: true,
+      variable,
+      module,
+      side: "inputs",
+      index,
+      total,
+      port: { x: module.x, y: portY(module, index, total) },
+    });
+  };
+  const emitOutput = (module, declared, index, variableName) => {
+    const variable = variables.get(variableName);
+    if (!variable) {
+      return;
+    }
+    const total = Math.max(declared.length, outputTotals.get(module.name) ?? 0);
+    specs.push({
+      fromVariable: false,
+      variable,
+      module,
+      side: "outputs",
+      index,
+      total,
+      port: { x: module.x + module.w, y: portY(module, index, total) },
+    });
+  };
+
+  // Walk each module's ordered declaration once: every occurrence of x in
+  // x*x (or x,b,x) becomes its own route at that occurrence's port index.
+  // layout.edges stays logically deduplicated, and walking declarations (not
+  // the edge list) means already-expanded edge lists are not expanded twice.
+  for (const module of layout.modules) {
+    const declared = devices.get(module.name);
+    const inputs = wiredInputs.get(module.name);
+    if (inputs) {
+      declared.inputs.forEach((name, index) => {
+        if (inputs.has(name)) {
+          emitInput(module, declared.inputs, index, inputs.get(name));
+        }
+      });
+    }
+    const outputs = wiredOutputs.get(module.name);
+    if (outputs) {
+      declared.outputs.forEach((name, index) => {
+        if (outputs.has(name)) {
+          emitOutput(module, declared.outputs, index, outputs.get(name));
+        }
+      });
+    }
+  }
+
+  // Preserve the old fallback for malformed/manual layouts whose edges do not
+  // name a declared port: one route per unmatched edge using the next free
+  // index. Normal layouts never reach this loop.
+  const inputSeen = new Map();
   for (const edge of layout.edges) {
     if (edge.from.kind === "variable" && edge.to.kind === "module") {
       const variable = variables.get(edge.from.name);
@@ -184,51 +275,40 @@ export function planEdgeRoutes(layout, nodes, textBoxes) {
       if (!variable || !module) {
         continue;
       }
-      const declared = declaredPorts(module, nodes, "inputs");
-      let index = declared.indexOf(edge.to.port);
-      if (index < 0) {
-        index = takePort(inputSeen, edge.to.name);
+      const declared = devices.get(module.name).inputs;
+      if (declared.includes(edge.to.port)) {
+        continue;
       }
-      const total = Math.max(declared.length, inputTotals.get(module.name) ?? 0);
-      specs.push({
-        fromVariable: true,
-        variable,
-        module,
-        side: "inputs",
-        index,
-        total,
-        port: { x: module.x, y: portY(module, index, total) },
-      });
+      emitInput(module, declared, takePort(inputSeen, module.name), edge.from.name);
     } else if (edge.from.kind === "module" && edge.to.kind === "variable") {
       const module = modules.get(edge.from.name);
       const variable = variables.get(edge.to.name);
       if (!module || !variable) {
         continue;
       }
-      const declared = declaredPorts(module, nodes, "outputs");
-      let index = declared.indexOf(edge.from.port);
-      if (index < 0) {
-        index = takePort(outputSeen, edge.from.name);
+      const declared = devices.get(module.name).outputs;
+      if (declared.includes(edge.from.port)) {
+        continue;
       }
-      const total = Math.max(declared.length, outputTotals.get(module.name) ?? 0);
-      specs.push({
-        fromVariable: false,
-        variable,
-        module,
-        side: "outputs",
-        index,
-        total,
-        port: { x: module.x + module.w, y: portY(module, index, total) },
-      });
+      emitOutput(module, declared, takePort(outputSeen, module.name), edge.to.name);
     }
   }
 
   const obstacles = edgeObstacles(layout, nodes, textBoxes);
   const channels = routeChannels(obstacles);
-  return specs.map((spec) => ({
-    ...spec,
-    segments: routeForEdge(spec, obstacles, channels),
-  }));
+  const planned = [];
+  const routes = [];
+  for (const spec of specs) {
+    const segments = routeForEdge(spec, obstacles, channels, planned);
+    const route = {
+      ...spec,
+      obstacles: sharedObstacles,
+      segments,
+    };
+    routes.push(route);
+    planned.push(route);
+  }
+  return routes;
 }
 
 /** Everything a route must avoid, gathered once per repaint. */
@@ -344,8 +424,384 @@ function routeChannels(obstacles) {
   };
 }
 
+function leadDirections(start, end, fromVariable, variable, port) {
+  const rightHalf = port.x >= variable.x + variable.w / 2;
+  const startLead = fromVariable ? (rightHalf ? 1 : -1) : 1;
+  const endLead = fromVariable ? 1 : (rightHalf ? -1 : 1);
+  const startDistance = (fromVariable ? VARIABLE_LEAD : MODULE_OUTPUT_LEAD) + GRID_CORNER;
+  const endDistance = (fromVariable ? PORT_APPROACH : VARIABLE_LEAD) + GRID_CORNER;
+  return { start: startLead, end: endLead, startDistance: startDistance, endDistance: endDistance };
+}
+
+function planningRects(blockers, extras = [], pad = GRID_CLEARANCE) {
+  const rects = [];
+  const add = (box) => rects.push({ x: box.x - pad, y: box.y - pad, w: box.w + 2 * pad, h: box.h + 2 * pad });
+  for (const text of blockers.texts) add(text);
+  for (const module of blockers.modules) add(module);
+  for (const variable of blockers.variables) add(variable);
+  for (const extra of extras) add(extra);
+  return rects;
+}
+
+function portPlanRect(port) {
+  const half = port.r + ROUTE_MARGIN + GRID_PORT_PAD;
+  return { x: port.x - half, y: port.y - half, w: 2 * half, h: 2 * half };
+}
+
+function strictlyInside(x, y, rects) {
+  for (const rect of rects) {
+    if (x <= rect.x + 1e-6) continue;
+    if (x >= rect.x + rect.w - 1e-6) continue;
+    if (y <= rect.y + 1e-6) continue;
+    if (y >= rect.y + rect.h - 1e-6) continue;
+    return true;
+  }
+  return false;
+}
+
+function uniqueSorted(values) {
+  const sorted = values.slice().sort((a, b) => a - b);
+  const out = [];
+  for (const value of sorted) {
+    if (out.length === 0 || value - out[out.length - 1] > 1e-9) out.push(value);
+  }
+  return out;
+}
+
+function nearestIndex(values, target) {
+  let low = 0;
+  let high = values.length - 1;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (values[mid] < target) low = mid + 1;
+    else high = mid;
+  }
+  if (low > 0 && Math.abs(values[low - 1] - target) < Math.abs(values[low] - target)) return low - 1;
+  return low;
+}
+
+function astarPath(a, b, leads, rects) {
+  const samePoint = Math.abs(a.x - b.x) < 0.01 && Math.abs(a.y - b.y) < 0.01;
+  if (samePoint) {
+    if (leads.start === -leads.end) return null;
+    return [{ x: a.x, y: a.y }];
+  }
+  const xs = uniqueSorted([a.x, b.x].concat(rects.map((r) => r.x), rects.map((r) => r.x + r.w)));
+  const ys = uniqueSorted([a.y, b.y].concat(rects.map((r) => r.y), rects.map((r) => r.y + r.h)));
+  const nx = xs.length;
+  const ny = ys.length;
+  if (nx * ny > GRID_MAX_CELLS) return null;
+  const ia = nearestIndex(xs, a.x);
+  const ja = nearestIndex(ys, a.y);
+  const ib = nearestIndex(xs, b.x);
+  const jb = nearestIndex(ys, b.y);
+  if (strictlyInside(xs[ia], ys[ja], rects)) return null;
+  if (strictlyInside(xs[ib], ys[jb], rects)) return null;
+  const hBlocked = new Uint8Array((nx - 1) * ny);
+  for (let ix = 0; ix < nx - 1; ix += 1) {
+    const mx = (xs[ix] + xs[ix + 1]) / 2;
+    for (let iy = 0; iy < ny; iy += 1) {
+      if (strictlyInside(mx, ys[iy], rects)) hBlocked[ix * ny + iy] = 1;
+    }
+  }
+  const vBlocked = new Uint8Array(nx * (ny - 1));
+  for (let ix = 0; ix < nx; ix += 1) {
+    for (let iy = 0; iy < ny - 1; iy += 1) {
+      const my = (ys[iy] + ys[iy + 1]) / 2;
+      if (strictlyInside(xs[ix], my, rects)) vBlocked[ix * (ny - 1) + iy] = 1;
+    }
+  }
+  const dirs = [[1, 0], [0, 1], [-1, 0], [0, -1]];
+  const startDir = leads.start > 0 ? 0 : 2;
+  const endDir = leads.end > 0 ? 0 : 2;
+  const startId = ((ia * ny + ja) * 4) + startDir;
+  const dist = new Float64Array(nx * ny * 4);
+  dist.fill(Infinity);
+  const prev = new Int32Array(nx * ny * 4);
+  prev.fill(-1);
+  dist[startId] = 0;
+  const heap = [];
+  const less = (a, b) => a[0] < b[0] - 1e-9 || (Math.abs(a[0] - b[0]) <= 1e-9 && a[1] < b[1]);
+  const push = (f, id) => {
+    let i = heap.length;
+    heap.push([f, id]);
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (!less(heap[i], heap[p])) break;
+      const tmp = heap[p];
+      heap[p] = heap[i];
+      heap[i] = tmp;
+      i = p;
+    }
+  };
+  const pop = () => {
+    const top = heap[0];
+    const last = heap.pop();
+    if (heap.length > 0) {
+      heap[0] = last;
+      let i = 0;
+      for (;;) {
+        const l = i * 2 + 1;
+        const r = l + 1;
+        let m = i;
+        if (l < heap.length && less(heap[l], heap[m])) m = l;
+        if (r < heap.length && less(heap[r], heap[m])) m = r;
+        if (m === i) break;
+        const tmp = heap[i];
+        heap[i] = heap[m];
+        heap[m] = tmp;
+        i = m;
+      }
+    }
+    return top;
+  };
+  const heuristic = (ix, iy) => Math.abs(xs[ix] - b.x) + Math.abs(ys[iy] - b.y);
+  push(heuristic(ia, ja), startId);
+  let explored = 0;
+  const limit = Math.min(400000, nx * ny * 8);
+  while (heap.length > 0) {
+    const top = pop();
+    const state = top[1];
+    const cell = state >> 2;
+    const dir = state & 3;
+    const ix = Math.floor(cell / ny);
+    const iy = cell - ix * ny;
+    if (top[0] > dist[state] + heuristic(ix, iy) + 1e-6) continue;
+    if (ix === ib && iy === jb) {
+      const nodes = [];
+      let cursor = state;
+      while (cursor !== -1) {
+        const c = cursor >> 2;
+        const cx = Math.floor(c / ny);
+        const cy = c - cx * ny;
+        nodes.push({ x: xs[cx], y: ys[cy] });
+        cursor = prev[cursor];
+      }
+      nodes.reverse();
+      return simplifyPath(nodes);
+    }
+    explored += 1;
+    if (explored > limit) return null;
+    for (let d = 0; d < 4; d += 1) {
+      if (d === (dir + 2) % 4) continue;
+      const dx = dirs[d][0];
+      const dy = dirs[d][1];
+      const nix = ix + dx;
+      const niy = iy + dy;
+      if (nix < 0 || nix >= nx || niy < 0 || niy >= ny) continue;
+      let blocked = 0;
+      if (dx === 1) blocked = hBlocked[ix * ny + iy];
+      else if (dx === -1) blocked = hBlocked[(ix - 1) * ny + iy];
+      else if (dy === 1) blocked = vBlocked[ix * (ny - 1) + iy];
+      else blocked = vBlocked[ix * (ny - 1) + (iy - 1)];
+      if (blocked) continue;
+      let step = 0;
+      if (dx !== 0) step = Math.abs(xs[nix] - xs[ix]);
+      else step = Math.abs(ys[niy] - ys[iy]);
+      let cost = dist[state] + step;
+      if (d !== dir) cost += GRID_BEND_COST;
+      const goal = nix === ib && niy === jb;
+      if (goal) {
+        if (d === (endDir + 2) % 4) continue;
+        if (d !== endDir) cost += GRID_BEND_COST;
+      }
+      const nextState = ((nix * ny + niy) * 4) + d;
+      if (cost < dist[nextState] - 1e-9) {
+        dist[nextState] = cost;
+        prev[nextState] = state;
+        push(cost + heuristic(nix, niy), nextState);
+      }
+    }
+  }
+  return null;
+}
+
+function simplifyPath(points) {
+  const clean = [];
+  for (const point of points) {
+    const last = clean[clean.length - 1];
+    if (last && Math.abs(last.x - point.x) < 1e-6 && Math.abs(last.y - point.y) < 1e-6) {
+      continue;
+    }
+    clean.push({ x: point.x, y: point.y });
+  }
+  const out = [];
+  for (const point of clean) {
+    while (out.length >= 2) {
+      const prev = out[out.length - 2];
+      const last = out[out.length - 1];
+      const sameX = Math.abs(prev.x - last.x) < 1e-6 && Math.abs(last.x - point.x) < 1e-6;
+      const sameY = Math.abs(prev.y - last.y) < 1e-6 && Math.abs(last.y - point.y) < 1e-6;
+      if (!sameX && !sameY) break;
+      out.pop();
+    }
+    out.push({ x: point.x, y: point.y });
+  }
+  return out;
+}
+
+function gridRouteFor(start, end, leads, blockers, extras = [], relaxed = false) {
+  const first = { x: start.x + leads.start * leads.startDistance, y: start.y };
+  const last = { x: end.x - leads.end * leads.endDistance, y: end.y };
+  const baseRects = planningRects(blockers, extras, relaxed ? 0 : GRID_CLEARANCE);
+  const extraRects = [];
+  const added = new Set();
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    const rects = extraRects.length === 0 ? baseRects : baseRects.concat(extraRects);
+    const path = astarPath(first, last, leads, rects);
+    if (path === null) return null;
+    const cornerRadius = relaxed ? 0 : GRID_CORNER;
+    const segments = orthoRoute([start, ...path, end], cornerRadius);
+    if (relaxed) {
+      return routeEntersBoxes(segments, blockers) ? null : segments;
+    }
+    const portHits = blockers.ports.filter((port) => {
+      const onlyPort = { texts: [], modules: [], variables: [], ports: [port] };
+      return orthoBlocked(segments, onlyPort);
+    });
+    const onlyBoxes = { texts: blockers.texts, modules: blockers.modules, variables: blockers.variables, ports: [] };
+    const boxHit = orthoBlocked(segments, onlyBoxes);
+    if (!boxHit && portHits.length === 0) return segments;
+    if (boxHit) return null;
+    let progress = false;
+    for (const port of portHits) {
+      const key = [port.module, port.kind, port.index, port.append].join("|");
+      if (!added.has(key)) {
+        added.add(key);
+        extraRects.push(portPlanRect(port));
+        progress = true;
+      }
+    }
+    if (!progress) return null;
+  }
+  return null;
+}
+
+function sideOf(point, a, b) {
+  return (b.x - a.x) * (point.y - a.y) - (b.y - a.y) * (point.x - a.x);
+}
+
+function properCross(a, b, c, d) {
+  const d1 = sideOf(c, a, b);
+  const d2 = sideOf(d, a, b);
+  const d3 = sideOf(a, c, d);
+  const d4 = sideOf(b, c, d);
+  const first = (d1 > 1e-6 && d2 < -1e-6) || (d1 < -1e-6 && d2 > 1e-6);
+  const second = (d3 > 1e-6 && d4 < -1e-6) || (d3 < -1e-6 && d4 > 1e-6);
+  return first && second;
+}
+function clashPenalty(segments, planned) {
+  if (!segments || segments.length === 0) return 0;
+  if (!planned || planned.length === 0) return 0;
+  const points = sampleRoute(segments, CLASH_STEP);
+  if (points.length < 2) return 0;
+  const box = routeBounds(segments);
+  const selfEnds = [points[0], points[points.length - 1]];
+  let penalty = 0;
+  for (const other of planned) {
+    if (!other.segments || other.segments.length === 0) continue;
+    const otherBox = routeBounds(other.segments);
+    if (otherBox.right < box.left || otherBox.left > box.right) continue;
+    if (otherBox.bottom < box.top || otherBox.top > box.bottom) continue;
+    const otherPoints = sampleRoute(other.segments, CLASH_STEP);
+    if (otherPoints.length < 2) continue;
+    const otherEnds = [otherPoints[0], otherPoints[otherPoints.length - 1]];
+    const shared = [];
+    for (const p of selfEnds) {
+      for (const q of otherEnds) {
+        if (Math.hypot(p.x - q.x, p.y - q.y) < 0.5) shared.push(p);
+      }
+    }
+    const nearShared = (point) => {
+      for (const s of shared) {
+        if (Math.hypot(point.x - s.x, point.y - s.y) <= 16) return true;
+      }
+      return false;
+    };
+    const buckets = new Map();
+    for (const q of otherPoints) {
+      const key = Math.floor(q.x / CLASH_STEP) + "," + Math.floor(q.y / CLASH_STEP);
+      if (!buckets.has(key)) buckets.set(key, []);
+      buckets.get(key).push(q);
+    }
+    for (const p of points) {
+      if (nearShared(p)) continue;
+      const cx = Math.floor(p.x / CLASH_STEP);
+      const cy = Math.floor(p.y / CLASH_STEP);
+      let found = false;
+      for (let dx = -1; dx <= 1 && !found; dx += 1) {
+        for (let dy = -1; dy <= 1 && !found; dy += 1) {
+          const bucket = buckets.get((cx + dx) + "," + (cy + dy));
+          if (!bucket) continue;
+          for (const q of bucket) {
+            if (Math.hypot(p.x - q.x, p.y - q.y) <= CLASH_OVERLAP) {
+              found = true;
+              break;
+            }
+          }
+        }
+      }
+      if (found) penalty += CLASH_STEP;
+    }
+    for (let i = 0; i < points.length - 1; i += 1) {
+      const a = points[i];
+      const b = points[i + 1];
+      if (Math.hypot(a.x - b.x, a.y - b.y) < 1e-6) continue;
+      for (let j = 0; j < otherPoints.length - 1; j += 1) {
+        const c = otherPoints[j];
+        const d = otherPoints[j + 1];
+        if (Math.hypot(c.x - d.x, c.y - d.y) < 1e-6) continue;
+        if (!properCross(a, b, c, d)) continue;
+        const mid = { x: (a.x + b.x + c.x + d.x) / 4, y: (a.y + b.y + c.y + d.y) / 4 };
+        if (nearShared(mid)) continue;
+        penalty += CLASH_CROSS;
+      }
+    }
+  }
+  return penalty;
+}
+
+function routeHitsOwn(segments, spec) {
+  const points = sampleRoute(segments, ROUTE_STEP);
+  const module = spec.module;
+  const variable = spec.variable;
+  for (const point of points) {
+    if (point.x > module.x + 1 && point.x < module.x + module.w - 1
+      && point.y > module.y + 1 && point.y < module.y + module.h - 1) return true;
+    if (point.x > variable.x + 1 && point.x < variable.x + variable.w - 1
+      && point.y > variable.y + 1 && point.y < variable.y + variable.h - 1) return true;
+  }
+  return false;
+}
+
+function insideBoxBy(point, box, inset) {
+  return point.x > box.x + inset && point.x < box.x + box.w - inset
+    && point.y > box.y + inset && point.y < box.y + box.h - inset;
+}
+
+function routeEntersBoxes(segments, blockers) {
+  for (const point of sampleRoute(segments, ROUTE_STEP)) {
+    for (const text of blockers.texts) if (insideBoxBy(point, text, 0.02)) return true;
+    for (const module of blockers.modules) if (insideBoxBy(point, module, 0.02)) return true;
+    for (const variable of blockers.variables) if (insideBoxBy(point, variable, 0.02)) return true;
+  }
+  return false;
+}
+
+function candidateBaseScore(segments) {
+  let bends = 0;
+  for (const segment of segments) {
+    if (segment.type === "cubic") bends += 1;
+  }
+  return routeLength(segments) + bends * GRID_BEND_COST;
+}
+
+function candidateScore(segments, planned) {
+  return candidateBaseScore(segments) + clashPenalty(segments, planned);
+}
+
 /** Route one edge: straight or soft S first, then bounded channel routes. */
-function routeForEdge(spec, obstacles, channels) {
+function routeForEdge(spec, obstacles, channels, planned = []) {
   const { variable, port, fromVariable } = spec;
   const anchor = chipAnchor(variable, port);
   // Path direction: variable -> module for inputs, module -> variable for outputs.
@@ -363,7 +819,7 @@ function routeForEdge(spec, obstacles, channels) {
     )),
   };
   const cleanCurve = (segments) => routeLength(segments) <= CURVE_SCAN_LIMIT
-    && !routeBlocked(segments, blockers);
+    && !routeBlocked(segments, blockers) && !routeHitsOwn(segments, spec);
 
   // 1. Horizontal straight line, or one gentle S with horizontal tangents.
   //    Only the arrow (input port) end is pinned to 24px; the variable end and
@@ -379,20 +835,58 @@ function routeForEdge(spec, obstacles, channels) {
   } else if (dx >= startLead + endLead + MIN_CURVE_SPAN) {
     smooth.push(smoothRoute(start, end, startLead, endLead));
   }
-  for (const segments of smooth) {
-    if (cleanCurve(segments)) {
+  const cleanSmooth = smooth.filter((segments) => cleanCurve(segments));
+  for (const segments of cleanSmooth) {
+    if (clashPenalty(segments, planned) <= 0) {
       return segments;
     }
   }
 
-  // 2. Bounded orthogonal routes: one shared free vertical band (a Z), or the
-  //    top/bottom bus through two free bands. Cost does not depend on length.
-  const candidates = busCandidates(spec, start, end, fromVariable, channels);
+  // 2. Bounded orthogonal routes: shared free bands remain the simplest
+  //    option; the local grid search covers staggered obstacles that leave
+  //    no global corridor. Choose by bends plus clashes with planned routes.
+  //    A clean fast route with no clash skips the grid search entirely.
+  const leads = leadDirections(start, end, fromVariable, variable, port);
+  const candidates = busCandidates(spec, start, end, fromVariable, channels, 3, leads);
   let best = null;
+  let bestScore = Infinity;
+  let safeBus = null;
+  let safeBusScore = Infinity;
   for (const candidate of candidates) {
-    if (!orthoBlocked(candidate, blockers)) {
-      if (best === null || routeLength(candidate) < routeLength(best) - 1e-6) {
-        best = candidate;
+    if (orthoBlocked(candidate, blockers) || routeHitsOwn(candidate, spec)) continue;
+    const clash = clashPenalty(candidate, planned);
+    const score = candidateBaseScore(candidate) + clash;
+    if (best === null || score < bestScore - 1e-9) {
+      best = candidate;
+      bestScore = score;
+    }
+    if (clash <= 0 && (safeBus === null || score < safeBusScore)) {
+      safeBus = candidate;
+      safeBusScore = score;
+    }
+  }
+  if (safeBus !== null) {
+    return safeBus;
+  }
+  for (const segments of cleanSmooth) {
+    const score = candidateScore(segments, planned);
+    if (best === null || score < bestScore - 1e-9) {
+      best = segments;
+      bestScore = score;
+    }
+  }
+  const grid = gridRouteFor(start, end, leads, blockers, [spec.module, spec.variable]);
+  if (grid !== null) {
+    candidates.push(grid);
+    if (!orthoBlocked(grid, blockers) && !routeHitsOwn(grid, spec)) {
+      const clash = clashPenalty(grid, planned);
+      const score = candidateBaseScore(grid) + clash;
+      if (clash <= 0) {
+        return grid;
+      }
+      if (best === null || score < bestScore - 1e-9) {
+        best = grid;
+        bestScore = score;
       }
     }
   }
@@ -400,30 +894,42 @@ function routeForEdge(spec, obstacles, channels) {
     return best;
   }
 
+
+
   // 3. A long, unblocked soft S (only reached when every channel failed).
   for (const segments of smooth) {
-    if (!routeBlocked(segments, blockers)) {
+    if (!routeBlocked(segments, blockers) && !routeHitsOwn(segments, spec)) {
       return segments;
     }
   }
-  // 4. No clean candidate: never fall back to "shortest" blindly (that could
-  //    cut straight through a node or chip). Widen the channel search, score
-  //    every candidate by how many obstacle samples it hits, and keep the
-  //    least-colliding route; length only breaks ties.
-  const widened = busCandidates(spec, start, end, fromVariable, channels, 8);
+  // 4. No clean candidate. First try the relaxed grid: boxes (including our own)
+  //    are hard with zero padding, while small port dots may be grazed; touching
+  //    a port is better than crossing a node. Otherwise score the pool by box
+  //    collisions first, then port collisions, own-box hits and bends.
+  const relaxedGrid = gridRouteFor(start, end, leads, blockers, [spec.module, spec.variable], true);
+  if (relaxedGrid !== null && !routeHitsOwn(relaxedGrid, spec)) {
+    return relaxedGrid;
+  }
+  const widened = busCandidates(spec, start, end, fromVariable, channels, 8, leads);
   let fallback = null;
   let fallbackPenalty = Infinity;
-  let fallbackLength = Infinity;
+  let fallbackScore = Infinity;
+  const noPorts = { texts: blockers.texts, modules: blockers.modules, variables: blockers.variables, ports: [] };
+  const onlyPorts = { texts: [], modules: [], variables: [], ports: blockers.ports };
   for (const candidate of [...candidates, ...widened]) {
-    const penalty = routePenalty(candidate, blockers);
-    const length = routeLength(candidate);
+    const selfHit = routeHitsOwn(candidate, spec) ? 1000000 : 0;
+    const boxPenalty = routePenalty(candidate, noPorts) * 1000;
+    const portPenalty = routePenalty(candidate, onlyPorts);
+    const penalty = boxPenalty + portPenalty + selfHit;
+    const score = candidateScore(candidate, planned);
     if (penalty < fallbackPenalty - 1e-9
-      || (Math.abs(penalty - fallbackPenalty) <= 1e-9 && length < fallbackLength)) {
+      || (Math.abs(penalty - fallbackPenalty) <= 1e-9 && score < fallbackScore - 1e-9)) {
       fallback = candidate;
       fallbackPenalty = penalty;
-      fallbackLength = length;
+      fallbackScore = score;
     }
   }
+
   if (fallback !== null) {
     return fallback;
   }
@@ -436,15 +942,15 @@ function routeForEdge(spec, obstacles, channels) {
  * channel moves hidden behind a rounded corner; `LEAD` keeps the visible
  * horizontal tail at least PORT_APPROACH long.
  */
-function busCandidates(spec, start, end, fromVariable, channels, channelLimit = 3) {
+function busCandidates(spec, start, end, fromVariable, channels, channelLimit = 3, leadInfo = null) {
   if (channels.bands.length === 0) {
     return [];
   }
   const forward = end.x >= start.x;
   // Input edges enter their port from the left; output edges leave their port
   // to the right; chip leads leave/arrive on the chip side facing the port.
-  const startLead = fromVariable ? (forward ? 1 : -1) : 1;
-  const endLead = fromVariable ? 1 : (forward ? 1 : -1);
+  const startLead = leadInfo ? leadInfo.start : (fromVariable ? (forward ? 1 : -1) : 1);
+  const endLead = leadInfo ? leadInfo.end : (fromVariable ? 1 : (forward ? 1 : -1));
   const sourceXs = pickChannelXs(channels.bands, start.x, startLead, channelLimit);
   const targetXs = pickChannelXs(channels.bands, end.x, -endLead, channelLimit);
   const candidates = [];

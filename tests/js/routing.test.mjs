@@ -149,7 +149,10 @@ function assertEndpoints(route, nodes) {
   const node = nodes[module.name];
   const declared = side === "inputs" ? node.inputs : node.outputs;
   assert.equal(total, declared.length, `${module.name}.${side} total`);
-  assert.equal(index, declared.indexOf(variable.name), `${module.name}.${side} index for ${variable.name}`);
+  // Duplicate names (x*x) occupy several slots: the route index must be one
+  // of that variable's declared occurrences, not always the first indexOf hit.
+  assert.ok(declared.indexOf(variable.name) >= 0, `${module.name}.${side} declares ${variable.name}`);
+  assert.equal(declared[index], variable.name, `${module.name}.${side} port ${index} must bind ${variable.name}`);
   assert.equal(port.x, side === "inputs" ? module.x : module.x + module.w);
   assert.equal(port.y, portY(module, index, declared.length));
   const points = sampleRoute(segments, 1);
@@ -268,6 +271,48 @@ function routeBy(routes, variable, module) {
   return found;
 }
 
+function routeAt(routes, variable, module, index) {
+  const found = routes.find((route) => route.variable.name === variable
+    && route.module.name === module && route.index === index);
+  assert.ok(found, `route ${variable}->${module}@${index} missing`);
+  return found;
+}
+
+/** Variable name -> sorted input port indices, keeping duplicate wires apart. */
+function inputIndicesByVariable(routes, moduleName) {
+  const byVariable = new Map();
+  for (const route of routes) {
+    if (route.module.name !== moduleName || route.side !== "inputs") {
+      continue;
+    }
+    if (!byVariable.has(route.variable.name)) {
+      byVariable.set(route.variable.name, []);
+    }
+    byVariable.get(route.variable.name).push(route.index);
+  }
+  for (const indices of byVariable.values()) {
+    indices.sort((left, right) => left - right);
+  }
+  return byVariable;
+}
+
+function mulXXDoc() {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addVariable(doc, [], "y", { dtype: "float32" });
+  addModule(doc, [], "mul", "mul", ["x", "x"], ["y"], {});
+  return doc;
+}
+
+function xbxDoc() {
+  const doc = emptyDoc();
+  for (const name of ["x", "b", "y"]) {
+    addVariable(doc, [], name, { dtype: "float32" });
+  }
+  addModule(doc, [], "m", "add", ["x", "b", "x"], ["y"], {});
+  return doc;
+}
+
 function segmentLength(segment) {
   return Math.hypot(segment.p1.x - segment.p0.x, segment.p1.y - segment.p0.y);
 }
@@ -333,40 +378,109 @@ test("ordered duplicate input ports are part of the repaint signature", () => {
   assert.notEqual(signatureFirst, graphSignature({ path: [], layout: first.layout, shapes, pinned: ["x"], ports: portsFirst }));
 });
 
-test("edges bind to the first matching ordered port and move when bindings change", () => {
+test("ordered duplicate ports expand into independent wires and stay stable when one binding changes", () => {
+  // ["x","scaled","scaled"]: the single logical scaled edge expands to both
+  // declared scaled slots (indices 1 and 2); the x edge binds the first x slot.
   const first = planFor(joinDoc(["x", "scaled", "scaled"]));
-  const firstJoin = Object.fromEntries(
-    first.routes.filter((route) => route.module.name === "join" && route.side === "inputs")
-      .map((route) => [route.variable.name, route]),
-  );
-  assert.equal(firstJoin.x.index, 0);
-  assert.equal(firstJoin.x.total, 3);
-  assert.equal(firstJoin.scaled.index, 1);
-  assert.equal(firstJoin.scaled.total, 3);
+  const firstIndices = inputIndicesByVariable(first.routes, "join");
+  assert.deepEqual(firstIndices.get("x"), [0]);
+  assert.deepEqual(firstIndices.get("scaled"), [1, 2]);
+  assert.equal(first.routes.filter((route) => route.module.name === "join" && route.side === "inputs").length, 3);
+  assert.equal(routeAt(first.routes, "x", "join", 0).total, 3);
+  assert.equal(routeAt(first.routes, "scaled", "join", 1).total, 3);
+  assert.equal(routeAt(first.routes, "scaled", "join", 2).total, 3);
   for (const route of first.routes) {
     assertEndpoints(route, first.nodes);
     assertLeads(route);
     assert.deepEqual(routeViolations(route, first.layout, first.textBoxes), [], `${route.variable.name}->${route.module.name}`);
   }
 
-  // Rebinding the second input to x gives [x, x, scaled]: the scaled wire must
-  // move to port 2, while the single x wire keeps the first matching port.
+  // Rebinding the second input from scaled to x gives [x, x, scaled]: the two x
+  // slots (0 and 1) are two independent wires and scaled keeps slot 2. The
+  // unchanged slots (x@0 and scaled@2) keep their port positions; only slot 1
+  // changes from a scaled wire to an x wire.
   const second = planFor(joinDoc(["x", "x", "scaled"]));
-  const secondJoin = Object.fromEntries(
-    second.routes.filter((route) => route.module.name === "join" && route.side === "inputs")
-      .map((route) => [route.variable.name, route]),
-  );
+  const secondIndices = inputIndicesByVariable(second.routes, "join");
+  assert.deepEqual(secondIndices.get("x"), [0, 1]);
+  assert.deepEqual(secondIndices.get("scaled"), [2]);
+  assert.equal(second.routes.filter((route) => route.module.name === "join" && route.side === "inputs").length, 3);
   const join = second.layout.modules.find((module) => module.name === "join");
-  assert.equal(secondJoin.x.index, 0);
-  assert.equal(secondJoin.x.total, 3);
-  assert.equal(secondJoin.scaled.index, 2);
-  assert.equal(secondJoin.scaled.total, 3);
-  assert.equal(secondJoin.scaled.port.y, portY(join, 2, 3));
-  assert.notEqual(firstJoin.scaled.port.y, secondJoin.scaled.port.y);
+  const x0 = routeAt(second.routes, "x", "join", 0);
+  const x1 = routeAt(second.routes, "x", "join", 1);
+  const scaled2 = routeAt(second.routes, "scaled", "join", 2);
+  assert.equal(x0.total, 3);
+  assert.equal(x1.total, 3);
+  assert.equal(scaled2.total, 3);
+  assert.equal(x0.port.y, portY(join, 0, 3));
+  assert.equal(x1.port.y, portY(join, 1, 3));
+  assert.equal(scaled2.port.y, portY(join, 2, 3));
+  // First-route bindings are preserved.
+  assert.equal(x0.index, 0);
+  assert.equal(routeAt(first.routes, "scaled", "join", 1).index, 1);
+  // Stability: unchanged slots keep the same port y after the rebind.
+  assert.equal(x0.port.y, routeAt(first.routes, "x", "join", 0).port.y);
+  assert.equal(scaled2.port.y, routeAt(first.routes, "scaled", "join", 2).port.y);
+  // The two x wires end on distinct ports and are keyed apart by index.
+  assert.notEqual(x0.port.y, x1.port.y);
+  assert.notEqual(x0.segments, x1.segments);
   for (const route of second.routes) {
     assertEndpoints(route, second.nodes);
     assertLeads(route);
     assert.deepEqual(routeViolations(route, second.layout, second.textBoxes), [], `${route.variable.name}->${route.module.name}`);
+  }
+});
+
+test("x*x draws two independently selectable wires from one chip to both declared ports", () => {
+  const { layout, nodes, textBoxes, routes } = planFor(mulXXDoc());
+  const mul = layout.modules.find((module) => module.name === "mul");
+  const xWires = routes.filter((route) => route.variable.name === "x"
+    && route.module.name === "mul" && route.side === "inputs");
+  assert.equal(xWires.length, 2);
+  assert.deepEqual(xWires.map((route) => route.index).sort((a, b) => a - b), [0, 1]);
+  const ys = xWires.map((route) => route.port.y).sort((a, b) => a - b);
+  assert.equal(ys[0], portY(mul, 0, 2));
+  assert.equal(ys[1], portY(mul, 1, 2));
+  assert.notEqual(ys[0], ys[1]);
+  for (const route of xWires) {
+    assert.equal(route.total, 2);
+    assert.equal(route.port.x, mul.x);
+    assertEndpoints(route, nodes);
+    assertLeads(route);
+    assert.deepEqual(routeViolations(route, layout, textBoxes), [], "x->mul");
+    assert.ok(arrowForRoute(route), "each x wire carries its own input arrow");
+  }
+  // Shared obstacle reference for the separate manual-path avoidance group:
+  // one object per repaint, the same arrays on every route (never per-route copies).
+  assert.ok(routes.length >= 3);
+  const ref = routes[0].obstacles;
+  assert.ok(ref && Array.isArray(ref.modules) && Array.isArray(ref.variables));
+  assert.equal(ref.modules, layout.modules);
+  assert.equal(ref.variables, layout.variables);
+  for (const route of routes) {
+    assert.equal(route.obstacles, ref, "every route shares one obstacles reference");
+    assert.equal(route.obstacles.modules, layout.modules);
+    assert.equal(route.obstacles.variables, layout.variables);
+  }
+});
+
+test("x,b,x binds the two x occurrences to slots 0 and 2 with b between them", () => {
+  const { layout, nodes, textBoxes, routes } = planFor(xbxDoc());
+  const m = layout.modules.find((module) => module.name === "m");
+  const indices = inputIndicesByVariable(routes, "m");
+  assert.deepEqual(indices.get("x"), [0, 2]);
+  assert.deepEqual(indices.get("b"), [1]);
+  assert.equal(routes.filter((route) => route.module.name === "m" && route.side === "inputs").length, 3);
+  const x0 = routeAt(routes, "x", "m", 0);
+  const x2 = routeAt(routes, "x", "m", 2);
+  const b1 = routeAt(routes, "b", "m", 1);
+  assert.equal(x0.port.y, portY(m, 0, 3));
+  assert.equal(b1.port.y, portY(m, 1, 3));
+  assert.equal(x2.port.y, portY(m, 2, 3));
+  assert.notEqual(x0.port.y, x2.port.y);
+  for (const route of [x0, x2, b1]) {
+    assertEndpoints(route, nodes);
+    assertLeads(route);
+    assert.deepEqual(routeViolations(route, layout, textBoxes), [], `${route.variable.name}->m`);
   }
 });
 
@@ -775,7 +889,9 @@ test("five, six and eight-port merge modules keep every circle, lead and route c
     { label: "5-unique", inputs: ["a", "b", "c", "d", "e"], declared: 5, height: 112, routes: 6 },
     { label: "6-unique", inputs: ["a", "b", "c", "d", "e", "f"], declared: 6, height: 132, routes: 7 },
     { label: "8-unique", inputs: ["a", "b", "c", "d", "e", "f", "g", "h"], declared: 8, height: 172, routes: 9 },
-    { label: "6-dup", inputs: ["a", "b", "c", "a", "b", "c"], declared: 6, height: 132, routes: 4 },
+    // 6 declared inputs (a,b,c,a,b,c) are six independent wires, plus the
+    // single output wire: 7 routes, not 4 deduplicated logical edges.
+    { label: "6-dup", inputs: ["a", "b", "c", "a", "b", "c"], declared: 6, height: 132, routes: 7 },
   ];
   for (const item of cases) {
     const { layout, nodes, textBoxes, routes } = planFor(mergeDoc(item.inputs));
@@ -856,4 +972,190 @@ test("eight-output modules grow downward and fan out cleanly", () => {
       assert.equal(arrowForRoute(route), null);
     }
   }
+});
+
+
+function duplicatedSubgraphDoc() {
+  const doc = emptyDoc();
+  for (const name of ["x", "b", "scaled", "y"]) addVariable(doc, [], name, { dtype: "float32" });
+  addSubgraph(doc, [], "block");
+  addModule(doc, ["block"], "inner", "add", ["x", "b", "x"], ["scaled"], {});
+  addModule(doc, [], "join", "concat", ["x", "scaled"], ["y"], { axis: 0 });
+  return doc;
+}
+
+test("duplicate ports inside and outside a subgraph follow ordered declarations", () => {
+  const doc = duplicatedSubgraphDoc();
+  const innerLayout = layoutScope(doc, ["block"]);
+  const innerNodes = getScope(doc, ["block"]).modules;
+  const innerText = textBoxesFor(innerLayout);
+  const innerRoutes = planEdgeRoutes(innerLayout, innerNodes, innerText);
+  assert.deepEqual(inputIndicesByVariable(innerRoutes, "inner").get("x"), [0, 2]);
+  assert.deepEqual(inputIndicesByVariable(innerRoutes, "inner").get("b"), [1]);
+  assert.equal(innerRoutes.filter((route) => route.module.name === "inner" && route.side === "inputs").length, 3);
+  for (const route of innerRoutes) {
+    assertEndpoints(route, innerNodes);
+    assertLeads(route);
+    assert.deepEqual(routeViolations(route, innerLayout, innerText), [], `${route.variable.name}->inner`);
+  }
+  const outerLayout = layoutScope(doc, []);
+  const outerNodes = getScope(doc, []).modules;
+  const outerText = textBoxesFor(outerLayout);
+  const outerRoutes = planEdgeRoutes(outerLayout, outerNodes, outerText);
+  const block = outerLayout.modules.find((module) => module.name === "block");
+  assert.deepEqual(block.inputs, ["x", "b"]);
+  assert.deepEqual(inputIndicesByVariable(outerRoutes, "block").get("x"), [0]);
+  assert.deepEqual(inputIndicesByVariable(outerRoutes, "block").get("b"), [1]);
+  for (const route of outerRoutes) {
+    const label = `${route.variable.name}->${route.module.name}`;
+    assertLeads(route);
+    assert.deepEqual(routeViolations(route, outerLayout, outerText), [], label);
+    if (route.module.name !== "block") {
+      assertEndpoints(route, outerNodes);
+    } else if (route.side === "inputs") {
+      assert.equal(route.total, 2);
+      assert.equal(route.index, route.variable.name === "x" ? 0 : 1);
+      assert.equal(route.port.x, block.x);
+      assert.equal(route.port.y, portY(block, route.index, 2));
+    }
+  }
+  const hints = { block: { inputs: [{ variable: "b", label: "B" }, { variable: "x", label: "X" }], outputs: [{ variable: "scaled", label: "S" }] } };
+  const hintedLayout = layoutScope(doc, [], {}, hints);
+  const hintedNodes = getScope(doc, []).modules;
+  const hintedText = textBoxesFor(hintedLayout);
+  const hintedRoutes = planEdgeRoutes(hintedLayout, hintedNodes, hintedText);
+  const hintedBlock = hintedLayout.modules.find((module) => module.name === "block");
+  assert.deepEqual(hintedBlock.inputs, ["b", "x"]);
+  assert.deepEqual(inputIndicesByVariable(hintedRoutes, "block").get("b"), [0]);
+  assert.deepEqual(inputIndicesByVariable(hintedRoutes, "block").get("x"), [1]);
+  for (const route of hintedRoutes) {
+    const label = `hinted:${route.variable.name}->${route.module.name}`;
+    assertLeads(route);
+    assert.deepEqual(routeViolations(route, hintedLayout, hintedText), [], label);
+    if (route.module.name !== "block") assertEndpoints(route, hintedNodes);
+  }
+});
+
+test("changing one duplicate binding keeps the unchanged wires identical", () => {
+  const changed = planFor(joinDoc(["x", "scaled", "x"]));
+  const original = planFor(joinDoc(["x", "scaled", "scaled"]));
+  assert.deepEqual(changed.layout, original.layout);
+  assert.deepEqual(changed.layout.edges, original.layout.edges);
+  const x0Changed = routeAt(changed.routes, "x", "join", 0);
+  const x0Original = routeAt(original.routes, "x", "join", 0);
+  const s1Changed = routeAt(changed.routes, "scaled", "join", 1);
+  const s1Original = routeAt(original.routes, "scaled", "join", 1);
+  assert.deepEqual(x0Changed.segments, x0Original.segments);
+  assert.deepEqual(s1Changed.segments, s1Original.segments);
+  assert.equal(x0Changed.index, 0);
+  assert.equal(s1Changed.index, 1);
+  assert.deepEqual(inputIndicesByVariable(changed.routes, "join").get("x"), [0, 2]);
+  assert.deepEqual(inputIndicesByVariable(original.routes, "join").get("scaled"), [1, 2]);
+  for (const route of changed.routes) {
+    assertEndpoints(route, changed.nodes);
+    assertLeads(route);
+  }
+  for (const route of original.routes) {
+    assertEndpoints(route, original.nodes);
+    assertLeads(route);
+  }
+});
+
+function manualLayout(modules, variables, edges) {
+  return { width: 900, height: 500, modules, variables, edges };
+}
+
+test("auto routes detour around a node moved onto the path and a label", () => {
+  const variable = { name: "x", x: 80, y: 100, w: 80, h: 30 };
+  const target = { name: "m", kind: "module", x: 400, y: 80, w: 135, h: 72 };
+  const wall = { name: "wall", kind: "module", x: 250, y: 95, w: 60, h: 40 };
+  const edge = { from: { kind: "variable", name: "x" }, to: { kind: "module", name: "m", port: "x" } };
+  const nodes = {
+    m: { op: "add", inputs: ["x"], outputs: [] },
+    wall: { op: "add", inputs: [], outputs: [] },
+  };
+  const moved = planEdgeRoutes(manualLayout([target, wall], [variable], [edge]), nodes, []);
+  assert.equal(moved.length, 1);
+  assertEndpoints(moved[0], nodes);
+  assertLeads(moved[0]);
+  assert.deepEqual(routeViolations(moved[0], manualLayout([target, wall], [variable], [edge]), []), []);
+  assert.ok(moved[0].segments.length > 1, "the moved node should force a detour");
+  assert.ok(moved[0].segments.length <= 16, `moved-node detour complexity ${moved[0].segments.length}`);
+  const cleanLayout = manualLayout([target], [variable], [edge]);
+  const label = { x: 240, y: 98, w: 70, h: 34, cls: "node-name", owner: "note" };
+  const labeled = planEdgeRoutes(cleanLayout, nodes, [label]);
+  assert.equal(labeled.length, 1);
+  assertEndpoints(labeled[0], nodes);
+  assertLeads(labeled[0]);
+  assert.deepEqual(routeViolations(labeled[0], cleanLayout, [label]), []);
+  assert.ok(labeled[0].segments.length > 1, "the label should force a detour");
+  const baseline = planEdgeRoutes(cleanLayout, nodes, []);
+  assert.ok(baseline[0].segments.length <= 3, "an unobstructed short gap stays a gentle S");
+});
+
+test("reverse input routes loop to the port-facing lead without crossing marks", () => {
+  const variable = { name: "x", x: 560, y: 130, w: 80, h: 30 };
+  const target = { name: "m", kind: "module", x: 300, y: 100, w: 135, h: 72 };
+  const wall = { name: "wall", kind: "module", x: 440, y: 80, w: 70, h: 90 };
+  const edge = { from: { kind: "variable", name: "x" }, to: { kind: "module", name: "m", port: "x" } };
+  const nodes = {
+    m: { op: "add", inputs: ["x"], outputs: [] },
+    wall: { op: "add", inputs: [], outputs: [] },
+  };
+  const layout = manualLayout([target, wall], [variable], [edge]);
+  const routes = planEdgeRoutes(layout, nodes, []);
+  assert.equal(routes.length, 1);
+  const route = routes[0];
+  assertEndpoints(route, nodes);
+  assertLeads(route);
+  assert.deepEqual(routeViolations(route, layout, []), []);
+  assert.ok(route.segments.length > 1, "the reverse wire must loop around the wall");
+  assert.ok(route.segments.length <= 16, `reverse detour complexity ${route.segments.length}`);
+});
+
+test("staggered overlapping-column obstacles stay clear with bounded local detours", () => {
+  const size = 12;
+  let state = 453;
+  const rnd = () => ((state = Math.imul(state, 1664525) + 1013904223 >>> 0) / 4294967296);
+  let maxSegments = 0;
+  let count = 0;
+  for (let tt = 0; tt < 24; tt += 1) {
+    const free = Array.from({ length: size * 4 }, (_, index) => index).sort(() => rnd() - 0.5);
+    const n = free.pop();
+    const l = free.pop();
+    const x = { x: 190 * (n % size), y: 130 * Math.floor(n / size), w: 80, h: 30, name: "x" };
+    const m = { x: 190 * (l % size), y: 130 * Math.floor(l / size), w: 135, h: 72, kind: "module", name: "m" };
+    const walls = free.slice(0, 29).map((i) => ({
+      x: 190 * (i % size) + rnd() * 44 - 22,
+      y: 130 * Math.floor(i / size) + rnd() * 42 - 21,
+      w: 135, h: 72, name: `w${i}`, kind: "module",
+    }));
+    const parts = [m, ...walls];
+    const nodes = Object.fromEntries(parts.map((part) => [part.name, { op: "mul", inputs: ["x", "k"], outputs: ["y"] }]));
+    const layout = {
+      variables: [x], modules: parts,
+      edges: [{ from: { kind: "variable", name: "x" }, to: { kind: "module", name: "m", port: "x" } }],
+    };
+    const routes = planEdgeRoutes(layout, nodes, []);
+    assert.equal(routes.length, 1, `case ${tt} routes`);
+    const route = routes[0];
+    assert.ok(route.segments.length > 0, `case ${tt} incomplete`);
+    assert.ok(route.segments.length <= 18, `case ${tt} complexity ${route.segments.length}`);
+    assertEndpoints(route, nodes);
+    assertLeads(route);
+    const points = sampleRoute(route.segments, 2);
+    for (const part of parts) {
+      for (const point of points) {
+        const hit = point.x > part.x + 2 && point.x < part.x + part.w - 1
+          && point.y > part.y + 1 && point.y < part.y + part.h - 1;
+        assert.ok(!hit, `case ${tt} crosses ${part.name} at ${point.x.toFixed(1)},${point.y.toFixed(1)}`);
+      }
+    }
+    const repeated = planEdgeRoutes(layout, nodes, []);
+    assert.deepEqual(repeated[0].segments, route.segments, `case ${tt} deterministic`);
+    maxSegments = Math.max(maxSegments, route.segments.length);
+    count += 1;
+  }
+  assert.equal(count, 24);
+  assert.ok(maxSegments <= 18, `staggered max segments ${maxSegments}`);
 });
