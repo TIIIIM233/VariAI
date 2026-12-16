@@ -1,0 +1,935 @@
+// edge-ui.mjs — PPT-like edge selection, drag handles, floating toolbar and context menu.
+//
+// 独立交互层：只负责连线的选中、拖柄、菜单与实时预览；不写业务、不发 PUT、不反向引用 app。
+// 业务与历史通过注入的回调完成：paint / changeStyle / reconnect / remove / notify 等。
+// 冻结接口：edgeKey 来自 edge-edit；styledRoute / edgeAnchors / insertWaypoint 来自 edge-path；
+// edgePathData 来自既有 routing。样式 Map 为 state.edgeStyles，无条目即自动，恢复自动删除键。
+
+import { styledRoute, edgeAnchors, insertWaypoint } from './edge-path.mjs';
+import { edgeKey } from './edge-edit.mjs';
+import { edgePathData } from './routing.mjs';
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const HANDLE_INSET = 15; // 端点拖柄沿路径内缩，避开 r=10 的端口命中圆与变量手柄
+const HANDLE_R = 5.5;
+const DRAG_THRESHOLD = 4; // 像素，超过才算真拖
+const MID_OVERLAP = 10; // 中点与已有折点重合距离（世界坐标）
+
+export function createEdgeEditor(deps) {
+  const { svg, canvas, point, context, clearItems, paint, changeStyle, reconnect, remove, notify } = deps || {};
+
+  // --- 跨重绘保留的选择状态（selectedKey 是 edgeKey 字符串）---
+  let registry = new Map(); // key -> { edge, key, baseRoute, styled, style, pathEl, hitEl, handlesGroup }
+  let selectedKey = null;
+  let selectedEdge = null;
+  let activePointIndex = null;
+  let selectClient = null;
+  let menuWorldPoint = null;
+  let lastAnchor = null;
+
+  // --- 正在进行的拖动手势；active() 只在真拖（过阈值）时为 true ---
+  let gesture = null;
+  let isDragging = false;
+
+  let toolbarEl = null;
+  let menuEl = null;
+
+  // ============ 小工具 ============
+  const round = (v) => Math.round(v * 10) / 10;
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+  const dist = (ax, ay, bx, by) => Math.hypot(ax - bx, ay - by);
+
+  function norm(dx, dy) {
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-9) return { x: 1, y: 0 };
+    return { x: dx / len, y: dy / len };
+  }
+
+  function svgEl(tag, attrs) {
+    const node = document.createElementNS(SVG_NS, tag);
+    if (attrs) {
+      for (const [name, value] of Object.entries(attrs)) {
+        if (value !== null && value !== undefined) node.setAttribute(name, String(value));
+      }
+    }
+    return node;
+  }
+
+  function htmlEl(tag, attrs, children) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      for (const [name, value] of Object.entries(attrs)) {
+        if (value === null || value === undefined) continue;
+        if (name === 'text') node.textContent = value;
+        else node.setAttribute(name, String(value));
+      }
+    }
+    if (children) for (const child of [].concat(children)) if (child) node.appendChild(child);
+    return node;
+  }
+
+  // 工具条/菜单是画布内的 HTML 浮层：自身截住 pointerdown/click 的冒泡，避免触发画布框选、平移或普通取消。
+  function stopCanvasBubble(el) {
+    if (!el) return;
+    el.addEventListener('pointerdown', (e) => e.stopPropagation());
+    el.addEventListener('click', (e) => { e.stopPropagation(); onUIClick(e); });
+  }
+
+  function safeContext() {
+    try { return (typeof context === 'function' && context()) || {}; } catch { return {}; }
+  }
+  const styleMap = () => { const c = safeContext(); return c && c.styles; };
+  const pathArr = () => { const c = safeContext(); return Array.isArray(c.path) ? c.path : []; };
+  const makeKey = (edge) => edgeKey(pathArr(), edge);
+
+  // 锁定或子图边界连线为只读：点击/右击只提示，不给编辑柄或可用菜单。
+  function readOnlyReason(entry) {
+    const c = safeContext();
+    if (c.locked) return '当前作用域已锁定，不能编辑连线';
+    const kind = entry && entry.baseRoute && entry.baseRoute.module && entry.baseRoute.module.kind;
+    if (kind === 'subgraph') return '子图边界的连线为只读，请进入子图内部编辑';
+    return null;
+  }
+
+  function edgeFromRoute(route) {
+    return { module: route.module.name, kind: route.side, index: route.index, variable: route.variable.name };
+  }
+
+  // 注意：DOM 上 data-edge-port 存的是变量名（与 edgeEl 一致），E.variable 从它还原。
+  function edgeFromDataset(ds) {
+    return { module: ds.edgeModule, kind: ds.edgeKind, index: Number(ds.edgeIndex), variable: ds.edgePort };
+  }
+
+  function cloneStyle(style) {
+    if (!style) return null;
+    return { mode: style.mode, points: Array.isArray(style.points) ? style.points.map((p) => ({ x: p.x, y: p.y })) : [] };
+  }
+
+  // edgeAnchors 的防御性回退：正常由 edge-path 提供 start/end/middle。
+  function getAnchors(styled) {
+    try {
+      const a = edgeAnchors(styled);
+      if (a && a.start && a.end && a.middle) return a;
+    } catch { /* edge-path 未就绪时走回退 */ }
+    const segs = (styled && styled.segments) || [];
+    const first = segs[0];
+    const last = segs[segs.length - 1];
+    const start = first ? first.p0 : { x: 0, y: 0 };
+    const endPt = last ? (last.type === 'cubic' ? last.p3 : last.p1) : start;
+    return { start: { x: start.x, y: start.y }, end: { x: endPt.x, y: endPt.y }, middle: { x: (start.x + endPt.x) / 2, y: (start.y + endPt.y) / 2 } };
+  }
+
+  // 端点沿首/末段切线内缩，避开原端口圆点；返回 variable/module/middle 三个世界坐标。
+  function endpointPositions(styled, anchors) {
+    const segs = (styled && styled.segments) || [];
+    const first = segs[0];
+    const last = segs[segs.length - 1];
+    const start = (anchors && anchors.start) || (first ? first.p0 : { x: 0, y: 0 });
+    const endPt = (anchors && anchors.end) || (last ? (last.type === 'cubic' ? last.p3 : last.p1) : start);
+    const middle = (anchors && anchors.middle) || { x: (start.x + endPt.x) / 2, y: (start.y + endPt.y) / 2 };
+
+    let t0 = { x: 1, y: 0 };
+    if (first && first.p1) t0 = norm(first.p1.x - start.x, first.p1.y - start.y);
+    let t1 = { x: -1, y: 0 };
+    if (last) {
+      const from = last.type === 'cubic' ? last.p2 : last.p0;
+      const ep = last.type === 'cubic' ? last.p3 : last.p1;
+      if (from && ep) t1 = norm(from.x - ep.x, from.y - ep.y); // 从末端指向路径内部
+    }
+    const startIn = { x: start.x + t0.x * HANDLE_INSET, y: start.y + t0.y * HANDLE_INSET };
+    const endIn = { x: endPt.x + t1.x * HANDLE_INSET, y: endPt.y + t1.y * HANDLE_INSET };
+
+    if (styled && styled.fromVariable === false) {
+      // 输出边：模块 -> 变量，start 是模块端，end 是变量端。
+      return { module: startIn, variable: endIn, middle };
+    }
+    // 输入边（变量 -> 模块）：start 是变量端，end 是模块端。
+    return { variable: startIn, module: endIn, middle };
+  }
+
+  function buildHit(route, edge, d) {
+    const hit = svgEl('path', { class: 'edge-hit', d: d || edgePathData(route.segments), fill: 'none' });
+    hit.setAttribute('data-edge-module', edge.module);
+    hit.setAttribute('data-edge-kind', edge.kind);
+    hit.setAttribute('data-edge-index', String(edge.index));
+    hit.setAttribute('data-edge-port', edge.variable);
+    hit.setAttribute('data-edge-from', route.fromVariable ? 'variable' : 'module');
+    return hit;
+  }
+
+  // insertWaypoint 把点投影到原路径并按顺序插入；中点拖动时先在原中点插入，再把新点移到鼠标。
+  function findInsertedIndex(newPoints, oldPoints, atPoint) {
+    if (!Array.isArray(newPoints)) return 0;
+    let best = 0;
+    let bestD = Infinity;
+    newPoints.forEach((p, i) => {
+      const d = dist(p.x, p.y, atPoint.x, atPoint.y);
+      if (d < bestD) { bestD = d; best = i; }
+    });
+    return best;
+  }
+
+  // ============ 浮动工具条与右键菜单 ============
+  function ensureToolbar() {
+    if (toolbarEl) return toolbarEl;
+    const bar = htmlEl('div', { class: 'edge-toolbar', role: 'toolbar', 'aria-label': '连线编辑' });
+    const defs = [
+      ['auto', '自动', '恢复自动走线（清除自定义折点）'],
+      ['straight', '直线', '改为直线'],
+      ['elbow', '折线', '改为折线'],
+      ['curve', '曲线', '改为平滑曲线'],
+      ['add-point', '加折点', '在中点添加折点'],
+      ['remove-point', '删折点', '删除当前选中的折点'],
+      ['delete', '删除', '删除这条连接（Delete）'],
+    ];
+    for (const [action, label, title] of defs) {
+      const b = htmlEl('button', { type: 'button', class: 'edge-btn' + (action === 'delete' ? ' edge-danger' : ''), 'data-edge-action': action, title: title, 'aria-label': title, text: label });
+      bar.appendChild(b);
+    }
+    stopCanvasBubble(bar);
+    if (canvas) canvas.appendChild(bar);
+    toolbarEl = bar;
+    return bar;
+  }
+
+  function ensureMenu() {
+    if (menuEl) return menuEl;
+    const menu = htmlEl('div', { class: 'edge-menu', role: 'menu', 'aria-label': '连线操作' });
+    const mk = (action, label, extraClass) => {
+      const b = htmlEl('button', { type: 'button', role: 'menuitem', class: 'edge-menu-item' + (extraClass ? ' ' + extraClass : ''), 'data-edge-action': action, text: label });
+      menu.appendChild(b);
+      return b;
+    };
+    mk('remove-point', '删除折点');
+    const sepPoint = htmlEl('div', { class: 'edge-menu-sep' }); menu.appendChild(sepPoint);
+    mk('auto', '自动走线');
+    mk('straight', '直线');
+    mk('elbow', '折线');
+    mk('curve', '曲线');
+    const sep2 = htmlEl('div', { class: 'edge-menu-sep' }); menu.appendChild(sep2);
+    mk('add-point', '添加折点');
+    mk('delete', '删除连接', 'edge-danger');
+    stopCanvasBubble(menu);
+    if (canvas) canvas.appendChild(menu);
+    menuEl = menu;
+    return menu;
+  }
+
+  function updateActionState(entry) {
+    const style = entry && entry.style;
+    const mode = (style && style.mode) || 'auto';
+    const pointCount = style && Array.isArray(style.points) ? style.points.length : 0;
+    if (toolbarEl) {
+      toolbarEl.querySelectorAll('[data-edge-action]').forEach((b) => {
+        const a = b.dataset.edgeAction;
+        b.classList.toggle('is-active', a === mode);
+        if (a === 'remove-point') b.disabled = pointCount === 0;
+      });
+    }
+    if (menuEl) {
+      const removeBtn = menuEl.querySelector('[data-edge-action=remove-point]');
+      const isPoint = menuEl._pointIndex != null;
+      if (removeBtn) {
+        removeBtn.disabled = pointCount === 0;
+        removeBtn.textContent = isPoint ? '删除此折点' : '删除折点';
+        if (isPoint) removeBtn.setAttribute('data-point-index', String(menuEl._pointIndex));
+        else removeBtn.removeAttribute('data-point-index');
+      }
+      menuEl.querySelectorAll('[data-edge-action=auto],[data-edge-action=straight],[data-edge-action=elbow],[data-edge-action=curve]').forEach((b) => {
+        b.classList.toggle('is-active', b.dataset.edgeAction === mode);
+      });
+    }
+  }
+
+  function positionToolbar() {
+    if (!toolbarEl || !toolbarEl.classList.contains('is-visible')) return;
+    const mid = svg.querySelector('.edge-handle-middle') || svg.querySelector('.edge-handle-point');
+    const r = mid ? mid.getBoundingClientRect() : null;
+    let cx, cy;
+    if (r && (r.width || r.height)) { cx = r.left + r.width / 2; cy = r.top; }
+    else if (selectClient) { cx = selectClient.x; cy = selectClient.y; }
+    else { const b = canvas ? canvas.getBoundingClientRect() : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight }; cx = b.left + b.width / 2; cy = b.top + 60; }
+    toolbarEl.style.visibility = 'hidden';
+    const h = toolbarEl.offsetHeight || 40;
+    const w = toolbarEl.offsetWidth || 240;
+    const left = clamp(cx, w / 2 + 8, window.innerWidth - w / 2 - 8);
+    let top = cy - h - 10;
+    if (top < 8) top = (r && r.bottom ? r.bottom : cy) + 14;
+    top = clamp(top, 8, window.innerHeight - h - 8);
+    toolbarEl.style.left = left + 'px';
+    toolbarEl.style.top = top + 'px';
+    toolbarEl.style.transform = 'translateX(-50%)';
+    toolbarEl.style.visibility = '';
+  }
+
+  function showToolbar(entry, clientX, clientY) {
+    ensureToolbar();
+    if (clientX != null) selectClient = { x: clientX, y: clientY };
+    updateActionState(entry);
+    toolbarEl.classList.add('is-visible');
+    toolbarEl.setAttribute('aria-hidden', 'false');
+    positionToolbar();
+  }
+
+  function hideToolbar() {
+    if (!toolbarEl) return;
+    toolbarEl.classList.remove('is-visible');
+    toolbarEl.setAttribute('aria-hidden', 'true');
+  }
+
+  function openMenu(x, y, opts) {
+    ensureMenu();
+    opts = opts || {};
+    menuEl._pointIndex = opts.pointIndex != null ? opts.pointIndex : null;
+    if (opts.pointIndex != null) activePointIndex = opts.pointIndex;
+    updateActionState(registry.get(selectedKey));
+    menuEl.classList.add('is-open');
+    menuEl.setAttribute('aria-hidden', 'false');
+    const mw = menuEl.offsetWidth || 180;
+    const mh = menuEl.offsetHeight || 260;
+    const left = clamp(x, 8, window.innerWidth - mw - 8);
+    const top = clamp(y, 8, window.innerHeight - mh - 8);
+    menuEl.style.left = left + 'px';
+    menuEl.style.top = top + 'px';
+  }
+
+  function closeMenu() {
+    if (!menuEl) return;
+    menuEl.classList.remove('is-open');
+    menuEl.setAttribute('aria-hidden', 'true');
+    menuEl._pointIndex = null;
+  }
+
+  // ============ 选中与拖柄 ============
+  function removeHandles() {
+    const g = svg.querySelector('.edge-handles');
+    if (g) g.remove();
+  }
+
+  function removeSelectedClass() {
+    svg.querySelectorAll('.edge.is-selected').forEach((p) => p.classList.remove('is-selected'));
+  }
+
+  function renderHandles(entry) {
+    removeHandles();
+    if (!entry) return;
+    const styled = entry.styled;
+    const anchors = getAnchors(styled);
+    const pos = endpointPositions(styled, anchors);
+    entry._pos = pos;
+    const pts = entry.style && Array.isArray(entry.style.points) ? entry.style.points : [];
+
+    const g = svgEl('g', { class: 'edge-handles' });
+    g.style.pointerEvents = 'none';
+
+    const mkCircle = (x, y, handle, extra) => {
+      const c = svgEl('circle', Object.assign({ class: 'edge-handle', cx: round(x), cy: round(y), r: HANDLE_R, 'data-edge-handle': handle }, extra || {}));
+      c.style.pointerEvents = 'auto';
+      return c;
+    };
+
+    const v = mkCircle(pos.variable.x, pos.variable.y, 'variable');
+    v.appendChild(svgEl('title', {})).textContent = '拖动以重连变量端';
+    const m = mkCircle(pos.module.x, pos.module.y, 'module');
+    m.appendChild(svgEl('title', {})).textContent = '拖动以重连模块端（可放到 + 追加端口）';
+    g.appendChild(v);
+    g.appendChild(m);
+
+    // 中点菱形：若已有重合折点则不渲染，避免盖住该折点导致无法拖动/右键移除。
+    const overlaps = pts.some((p) => dist(p.x, p.y, pos.middle.x, pos.middle.y) < MID_OVERLAP);
+    if (!overlaps) {
+      const s = 6;
+      const d = ['M', round(pos.middle.x), round(pos.middle.y - s), 'L', round(pos.middle.x + s), round(pos.middle.y), 'L', round(pos.middle.x), round(pos.middle.y + s), 'L', round(pos.middle.x - s), round(pos.middle.y), 'Z'].join(' ');
+      const dia = svgEl('path', { class: 'edge-handle edge-handle-middle', d: d, 'data-edge-handle': 'middle' });
+      dia.style.pointerEvents = 'auto';
+      dia.appendChild(svgEl('title', {})).textContent = '拖动添加折点';
+      g.appendChild(dia);
+    }
+
+    pts.forEach((p, i) => {
+      const c = mkCircle(p.x, p.y, 'point', { 'data-point-index': String(i), r: HANDLE_R - 0.5 });
+      c.appendChild(svgEl('title', {})).textContent = '拖动折点改线；右键删除此折点';
+      g.appendChild(c);
+    });
+
+    entry.handlesGroup = g;
+    if (lastAnchor && lastAnchor.parentNode === svg) svg.insertBefore(g, lastAnchor);
+    else svg.appendChild(g);
+  }
+
+  function selectEdge(edge, event, hitEl) {
+    selectedKey = makeKey(edge);
+    selectedEdge = edge;
+    activePointIndex = null;
+    menuWorldPoint = null;
+    removeSelectedClass();
+    const entry = registry.get(selectedKey);
+    if (entry && entry.pathEl) entry.pathEl.classList.add('is-selected');
+    if (entry) {
+      renderHandles(entry);
+      showToolbar(entry, event ? event.clientX : null, event ? event.clientY : null);
+    }
+    closeMenu();
+  }
+
+  function clearSelectionAfterCommit() {
+    selectedKey = null;
+    selectedEdge = null;
+    activePointIndex = null;
+    menuWorldPoint = null;
+    removeHandles();
+    hideToolbar();
+    closeMenu();
+    removeSelectedClass();
+  }
+
+  // ============ 绘制（app 用 editor.draw 代替原 edge 循环）============ 
+  function draw(routes, anchor) {
+    lastAnchor = anchor || null;
+    registry = new Map();
+    removeHandles();
+    const list = Array.isArray(routes) ? routes : [];
+    const st = styleMap();
+    const path = pathArr();
+    let selectedEntry = null;
+
+    for (const route of list) {
+      if (!route || !route.module || !route.variable || !Array.isArray(route.segments)) continue;
+      const edge = edgeFromRoute(route);
+      const key = edgeKey(path, edge);
+      const style = st && typeof st.get === 'function' ? st.get(key) : undefined;
+      let styled = route;
+      try { styled = styledRoute(route, style); } catch { styled = route; }
+      if (!styled || !Array.isArray(styled.segments)) styled = route;
+
+      let pathEl = null;
+      try { pathEl = paint(styled, anchor); } catch { pathEl = null; }
+      const d = pathEl && pathEl.getAttribute ? pathEl.getAttribute('d') : edgePathData(styled.segments);
+      const hit = buildHit(styled, edge, d);
+      try { svg.insertBefore(hit, anchor); } catch { try { svg.appendChild(hit); } catch { /* noop */ } }
+
+      if (pathEl && key === selectedKey) pathEl.classList.add('is-selected');
+      const entry = { edge, key, baseRoute: route, styled, style: style || undefined, pathEl, hitEl: hit, handlesGroup: null };
+      registry.set(key, entry);
+      if (key === selectedKey) selectedEntry = entry;
+    }
+
+    if (selectedKey) {
+      if (selectedEntry) {
+        selectedEdge = selectedEntry.edge;
+        if (readOnlyReason(selectedEntry)) {
+          // 锁定/子图边界：保留高亮但不提供拖柄与工具条（重绘不主动弹提示，避免刷屏）。
+          removeHandles();
+          hideToolbar();
+          closeMenu();
+        } else {
+          renderHandles(selectedEntry);
+          showToolbar(selectedEntry, selectClient ? selectClient.x : null, selectClient ? selectClient.y : null);
+        }
+      } else {
+        // 选中的线已不在当前路由（删除/重连/导航）：丢弃陈旧选择。
+        selectedKey = null;
+        selectedEdge = null;
+        activePointIndex = null;
+        hideToolbar();
+        closeMenu();
+      }
+    } else {
+      hideToolbar();
+      closeMenu();
+    }
+  }
+
+  // app 在普通选中、导航、撤销时调用；不能每次 redrawGraph 都调用。
+  function clear() {
+    if (gesture) {
+      try { rollbackPreview(gesture); } catch { /* noop */ }
+      releaseGestureVisual(gesture);
+      gesture = null;
+      isDragging = false;
+    }
+    closeMenu();
+    hideToolbar();
+    removeHandles();
+    removeSelectedClass();
+    selectedKey = null;
+    selectedEdge = null;
+    activePointIndex = null;
+    menuWorldPoint = null;
+  }
+
+  const active = () => Boolean(isDragging || (gesture && gesture.dragging));
+  const selected = () => selectedEdge;
+
+  // ============ 手势 ============
+  function releaseGestureVisual(g) {
+    if (!g) return;
+    if (g.handleEl) {
+      try { if (g.handleEl.hasPointerCapture && g.handleEl.hasPointerCapture(g.pointerId)) g.handleEl.releasePointerCapture(g.pointerId); } catch { /* 捕获已释放 */ }
+      g.handleEl.style.pointerEvents = '';
+    }
+    svg.classList.remove('edge-gesturing', 'edge-reconnecting', 'wiring', 'edge-dragging');
+    if (g.dropTarget) { g.dropTarget.classList.remove('edge-drop-hot'); g.dropTarget = null; }
+    const hg = g.handlesGroup || svg.querySelector('.edge-handles');
+    if (hg) hg.style.pointerEvents = '';
+    removePreviewLine(g);
+  }
+
+  function rollbackPreview(g) {
+    if (!g) return;
+    if (g.entry && g.entry.pathEl && g.originalD != null) g.entry.pathEl.setAttribute('d', g.originalD);
+    if (g.handleEl) g.handleEl.removeAttribute('transform');
+    if (g.dropTarget) { g.dropTarget.classList.remove('edge-drop-hot'); g.dropTarget = null; }
+  }
+
+  function startGesture(event, handleEl, kind, entry) {
+    const world = point(event.clientX, event.clientY);
+    if (!world) return;
+    const anchors = getAnchors(entry.styled);
+    const pos = endpointPositions(entry.styled, anchors);
+    let workingStyle = null;
+    let activeIndex = null;
+    let middlePoint = null;
+
+    if (kind === 'middle') {
+      middlePoint = pos.middle; // 原路径上的中点，插入新折点的位置（不是鼠标位置）
+    } else if (kind === 'point') {
+      activeIndex = Number(handleEl.dataset.pointIndex);
+      const cur = entry.style;
+      if (!cur || !Array.isArray(cur.points) || !Number.isInteger(activeIndex) || activeIndex < 0 || activeIndex >= cur.points.length) {
+        notify('无法拖动该折点');
+        return;
+      }
+      workingStyle = cloneStyle(cur);
+    }
+
+    gesture = {
+      kind, edge: entry.edge, key: entry.key, entry, handleEl, pointerId: event.pointerId,
+      startClient: { x: event.clientX, y: event.clientY }, startWorld: world,
+      moved: false, dragging: false, activeIndex, workingStyle, middlePoint,
+      originalD: entry.pathEl ? entry.pathEl.getAttribute('d') : null,
+      drop: null, dropTarget: null,
+    };
+    isDragging = false;
+    try { handleEl.setPointerCapture(event.pointerId); } catch { /* noop */ }
+    try { svg.classList.add('edge-gesturing'); } catch { /* noop */ }
+  }
+
+  function onPointerDown(event) {
+    if (event.button !== 0) return; // 仅左键；右键走 contextmenu，中键留给平移
+    closeMenu();
+    if (event.defaultPrevented) return; // 已有处理器（端口/变量）接管，不抢
+    const el = event.target instanceof Element ? event.target : null;
+    if (!el || !el.closest) return;
+
+    // 明示：端口、追加端口、衍生子图端口、变量自身的按下绝不拦截，保证普通端口点击/右键与变量手柄可用。
+    if (el.closest('.port-hit, .subgraph-port, .port-group, .variable, [data-port-derived=true]')) return;
+
+    const c = safeContext();
+    if (c.spaceHeld || c.blocked) return; // 空格/中键平移或其它手势/模态进行中
+
+    const handleEl = el.closest('[data-edge-handle]');
+    if (handleEl && svg.contains(handleEl)) {
+      const entry = selectedKey ? registry.get(selectedKey) : null;
+      if (!selectedEdge || !entry) return;
+      if (c.locked) { notify('当前作用域已锁定，不能编辑连线'); return; }
+      if (c.busy) { notify('文档正在处理，请稍候再改连线'); return; }
+      event.preventDefault();
+      event.stopPropagation();
+      startGesture(event, handleEl, handleEl.dataset.edgeHandle, entry);
+      return;
+    }
+
+    const hitEl = el.closest('.edge-hit');
+    if (hitEl && svg.contains(hitEl)) {
+      if (c.blocked) return;
+      const edge = edgeFromDataset(hitEl.dataset);
+      const ro = readOnlyReason(registry.get(makeKey(edge)));
+      if (ro) { event.preventDefault(); event.stopPropagation(); notify(ro); return; }
+      event.preventDefault();
+      event.stopPropagation();
+      if (typeof clearItems === 'function') { try { clearItems(); } catch { /* 普通选区清理失败不阻断选线 */ } }
+      selectEdge(edge, event, hitEl);
+      return;
+    }
+    // 其余空白/其它元素：交给 app 的框选、平移与普通选中；不在此 clear（app 在导航/撤销/普通选中时调 clear）。
+  }
+
+  function previewD(g, x2, y2) {
+    return 'M ' + round(g.startWorld.x) + ' ' + round(g.startWorld.y) + ' L ' + round(x2) + ' ' + round(y2);
+  }
+  function addPreviewLine(g, world) {
+    removePreviewLine(g);
+    const p = svgEl('path', { class: 'edge-drag-preview', d: previewD(g, world.x, world.y), fill: 'none' });
+    p.style.pointerEvents = 'none';
+    try { svg.insertBefore(p, lastAnchor); } catch { svg.appendChild(p); }
+    g.previewEl = p;
+  }
+  function updatePreviewLine(g, world) {
+    if (g.previewEl) g.previewEl.setAttribute('d', previewD(g, world.x, world.y));
+  }
+  function removePreviewLine(g) {
+    if (g && g.previewEl) { g.previewEl.remove(); g.previewEl = null; }
+  }
+
+  function onDragStart(g, world) {
+    svg.classList.add('edge-dragging');
+    hideToolbar(); // 拖动中收起浮层，避免挡住上层输入口或干扰 elementFromPoint
+    if (g.kind === 'variable' || g.kind === 'module') {
+      // 端点重连：拖柄对命中透明，elementFromPoint 才能取到下方真实变量/端口。
+      svg.classList.add('edge-reconnecting');
+      if (g.handleEl) g.handleEl.style.pointerEvents = 'none';
+      if (g.kind === 'module') {
+        // 复用既有 .graph.wiring 视觉，让追加端口的小加号在拖到模块端时清晰可见。
+        svg.classList.add('wiring');
+      }
+      addPreviewLine(g, world);
+    }
+  }
+
+  function updateDropHover(g, clientX, clientY, kind) {
+    if (g.dropTarget) { try { g.dropTarget.classList.remove('edge-drop-hot'); } catch { /* noop */ } g.dropTarget = null; g.drop = null; }
+    let el = null;
+    try { el = document.elementFromPoint(clientX, clientY); } catch { el = null; }
+    if (!el || !el.closest) return;
+    if (el.closest('.subgraph-port, [data-port-derived=true]')) return; // 禁衍生 .subgraph-port
+
+    if (kind === 'variable') {
+      const v = el.closest('.variable[data-name]');
+      if (v && svg.contains(v)) {
+        v.classList.add('edge-drop-hot');
+        g.dropTarget = v;
+        g.drop = { variable: v.dataset.name };
+      }
+    } else {
+      const p = el.closest('.port-hit[data-port-module][data-port-kind][data-port-index][data-port-append]');
+      if (p && svg.contains(p) && p.dataset.portKind === g.edge.kind) {
+        p.classList.add('edge-drop-hot');
+        g.dropTarget = p;
+        g.drop = {
+          module: p.dataset.portModule,
+          kind: p.dataset.portKind,
+          index: Number(p.dataset.portIndex),
+          append: p.dataset.portAppend === 'true',
+        };
+      }
+    }
+  }
+
+  function previewWaypoint(g) {
+    const base = g.entry.baseRoute;
+    let pr = null;
+    try { pr = styledRoute(base, g.workingStyle); } catch { pr = null; }
+    if (pr && Array.isArray(pr.segments) && g.entry.pathEl) {
+      try { g.entry.pathEl.setAttribute('d', edgePathData(pr.segments)); } catch { /* noop */ }
+    }
+  }
+
+  function onGestureMove(event) {
+    const g = gesture;
+    if (!g || event.pointerId !== g.pointerId) return;
+    const world = point(event.clientX, event.clientY);
+    if (!world) return;
+
+    if (!g.moved) {
+      const dx = event.clientX - g.startClient.x;
+      const dy = event.clientY - g.startClient.y;
+      if (Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
+      g.moved = true;
+      g.dragging = true;
+      isDragging = true;
+      onDragStart(g, world);
+    }
+    event.preventDefault();
+
+    const dxw = world.x - g.startWorld.x;
+    const dyw = world.y - g.startWorld.y;
+    g.handleEl.setAttribute('transform', 'translate(' + round(dxw) + ' ' + round(dyw) + ')');
+
+    if (g.kind === 'variable' || g.kind === 'module') {
+      updatePreviewLine(g, world);
+      updateDropHover(g, event.clientX, event.clientY, g.kind);
+      return;
+    }
+
+    if (g.kind === 'middle') {
+      // 首次真拖：在原中点插入折点并定位新索引；之后把该点移到实际鼠标世界坐标，避免被投影吸回原线。
+      if (g.workingStyle === null) {
+        let ns = null;
+        try { ns = insertWaypoint(g.entry.styled, g.entry.style, g.middlePoint); } catch { ns = null; }
+        if (!ns || !Array.isArray(ns.points)) {
+          notify('无法在此添加折点');
+          cancelGesture();
+          return;
+        }
+        g.workingStyle = ns;
+        g.activeIndex = findInsertedIndex(ns.points, g.entry.style && g.entry.style.points, g.middlePoint);
+      }
+      if (g.activeIndex != null && g.workingStyle.points[g.activeIndex]) {
+        g.workingStyle.points[g.activeIndex] = { x: world.x, y: world.y };
+      }
+      previewWaypoint(g);
+      return;
+    }
+
+    if (g.kind === 'point') {
+      if (g.activeIndex != null && g.workingStyle && g.workingStyle.points[g.activeIndex]) {
+        g.workingStyle.points[g.activeIndex] = { x: world.x, y: world.y };
+      }
+      previewWaypoint(g);
+    }
+  }
+
+  function onGestureUp(event) {
+    const g = gesture;
+    if (!g || (event.pointerId != null && event.pointerId !== g.pointerId)) return;
+
+    if (!g.moved) {
+      // 未过阈值的按下/松开视为点击，不提交任何改动（中点点击不意外加折点）。
+      rollbackPreview(g);
+      releaseGestureVisual(g);
+      gesture = null;
+      isDragging = false;
+      return;
+    }
+
+    const kind = g.kind;
+    const edge = g.edge;
+    // 松手坐标再 hit-test 一次，防止最后一次 move 的落点已过期（stale drop）。
+    if ((kind === 'variable' || kind === 'module') && event.clientX != null) {
+      updateDropHover(g, event.clientX, event.clientY, kind);
+    }
+    let commit = null;
+    if (kind === 'variable' || kind === 'module') {
+      if (g.drop) commit = { type: 'reconnect', drop: g.drop };
+    } else if (g.workingStyle) {
+      commit = { type: 'style', style: g.workingStyle };
+    }
+
+    // 调用业务/历史回调前先结束 active 拖动状态。
+    isDragging = false;
+    g.dragging = false;
+    releaseGestureVisual(g);
+    gesture = null;
+
+    const restoreBar = () => { if (selectedKey === g.key && g.entry) showToolbar(g.entry); };
+
+    if (!commit) {
+      rollbackPreview(g); // 坏落点 / 无样式：回滚，不提交
+      restoreBar();
+      return;
+    }
+
+    if (commit.type === 'reconnect') {
+      try { reconnect(edge, commit.drop); }
+      catch (e) { notify((e && e.message) || '连线重接失败'); rollbackPreview(g); restoreBar(); return; }
+      clearSelectionAfterCommit(); // 重连后边的身份变化，丢弃旧选线
+    } else {
+      try { changeStyle(edge, commit.style); }
+      catch (e) { notify((e && e.message) || '修改走线失败'); rollbackPreview(g); restoreBar(); }
+      // 样式提交保留选线：app 强制重绘后 draw 会重建拖柄与工具条。
+    }
+  }
+
+  function cancelGesture() {
+    const g = gesture;
+    if (!g) return;
+    rollbackPreview(g);
+    releaseGestureVisual(g);
+    gesture = null;
+    isDragging = false;
+    if (selectedKey === g.key && g.entry) showToolbar(g.entry);
+  }
+
+  function onGestureCancel(event) {
+    const g = gesture;
+    if (!g) return;
+    if (event && event.pointerId != null && event.pointerId !== g.pointerId) return;
+    cancelGesture(); // pointercancel / blur / Escape 全回滚
+  }
+
+  // ============ 右键菜单（冒泡；不抢端口/子图圆点右键）============ 
+  function onContextMenu(event) {
+    if (event.defaultPrevented) return; // 端口等已有处理器处理，不抢子图圆点/固定端口右键
+    const el = event.target instanceof Element ? event.target : null;
+    if (!el || !el.closest) return;
+    if (el.closest('.port-hit, .subgraph-port, .port-group, .variable, [data-port-derived=true]')) return; // 交给 port-context / app
+
+    // 锁定 / 子图边界：右键只提示，不弹可用编辑菜单。
+    const edgeTarget = el.closest('[data-edge-handle=point], [data-edge-handle=middle], .edge-hit');
+    if (edgeTarget) {
+      let roEntry = null;
+      const hit0 = el.closest('.edge-hit');
+      if (hit0) { const e0 = edgeFromDataset(hit0.dataset); roEntry = registry.get(makeKey(e0)); }
+      else if (selectedKey) { roEntry = registry.get(selectedKey); }
+      const ro = readOnlyReason(roEntry);
+      if (ro) { event.preventDefault(); event.stopPropagation(); notify(ro); return; }
+    }
+
+    const pointHandle = el.closest('[data-edge-handle=point]');
+    const midHandle = !pointHandle ? el.closest('[data-edge-handle=middle]') : null;
+    const hitEl = (!pointHandle && !midHandle) ? el.closest('.edge-hit') : null;
+
+    if (pointHandle && svg.contains(pointHandle)) {
+      if (!selectedEdge) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const idx = Number(pointHandle.dataset.pointIndex);
+      activePointIndex = Number.isInteger(idx) ? idx : null;
+      menuWorldPoint = null;
+      openMenu(event.clientX, event.clientY, { pointIndex: activePointIndex, hasPoints: true });
+      return;
+    }
+
+    if (hitEl && svg.contains(hitEl)) {
+      const edge = edgeFromDataset(hitEl.dataset);
+      if (!selectedKey || selectedKey !== makeKey(edge)) {
+        if (typeof clearItems === 'function') { try { clearItems(); } catch { /* noop */ } }
+        selectEdge(edge, null, hitEl);
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      const entry = registry.get(selectedKey);
+      menuWorldPoint = point(event.clientX, event.clientY);
+      openMenu(event.clientX, event.clientY, { pointIndex: null, hasPoints: !!(entry && entry.style && entry.style.points.length) });
+      return;
+    }
+
+    if (midHandle && svg.contains(midHandle)) {
+      if (!selectedEdge) return;
+      event.preventDefault();
+      event.stopPropagation();
+      menuWorldPoint = point(event.clientX, event.clientY);
+      const entry = registry.get(selectedKey);
+      openMenu(event.clientX, event.clientY, { pointIndex: null, hasPoints: !!(entry && entry.style && entry.style.points.length), middle: true });
+    }
+    // 其它情况不 preventDefault/stopPropagation，保留浏览器与 app 默认行为。
+  }
+
+  // ============ 工具条/菜单动作 ============
+  function performAction(action, opts) {
+    opts = opts || {};
+    const edge = selectedEdge;
+    const entry = selectedKey ? registry.get(selectedKey) : null;
+    if (!edge) { closeMenu(); return; }
+    const ro = readOnlyReason(entry);
+    if (ro) { notify(ro); closeMenu(); return; }
+    const c = safeContext();
+    if (c.busy) { notify('文档正在处理，请稍候再改连线'); closeMenu(); return; }
+
+    if (gesture) { rollbackPreview(gesture); releaseGestureVisual(gesture); gesture = null; isDragging = false; }
+
+    switch (action) {
+      case 'auto': {
+        // 无条目即自动；null 表示删除样式键、恢复自动且不保留旧折点。
+        try { changeStyle(edge, null); } catch (e) { notify((e && e.message) || '恢复自动走线失败'); }
+        closeMenu();
+        break;
+      }
+      case 'straight':
+      case 'elbow':
+      case 'curve': {
+        const oldPts = entry && entry.style && Array.isArray(entry.style.points) ? entry.style.points : [];
+        // 直线不使用离线折点：切到 straight 清空，避免残留不可拖的旧点；折线/曲线保留。
+        const pts = action === 'straight' ? [] : oldPts.map((p) => ({ x: p.x, y: p.y }));
+        try { changeStyle(edge, { mode: action, points: pts }); } catch (e) { notify((e && e.message) || '修改线型失败'); }
+        closeMenu();
+        break;
+      }
+      case 'add-point': {
+        const route = entry && entry.styled;
+        const style = entry && entry.style;
+        let world = opts.world;
+        if (!world) { const a = getAnchors(route); world = a && a.middle; }
+        if (!route || !world) { notify('无法在此添加折点'); break; }
+        let ns = null;
+        try { ns = insertWaypoint(route, style, world); } catch (e) { notify((e && e.message) || '添加折点失败'); break; }
+        if (!ns || !Array.isArray(ns.points)) { notify('无法在此添加折点'); break; }
+        try { changeStyle(edge, ns); } catch (e) { notify((e && e.message) || '添加折点失败'); }
+        closeMenu();
+        break;
+      }
+      case 'remove-point': {
+        const style = entry && entry.style;
+        if (!style || !Array.isArray(style.points) || style.points.length === 0) { notify('没有可删除的折点'); break; }
+        let idx = Number(opts.index);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= style.points.length) {
+          idx = activePointIndex != null ? activePointIndex : style.points.length - 1;
+        }
+        if (!Number.isInteger(idx) || idx < 0 || idx >= style.points.length) { notify('没有可删除的折点'); break; }
+        const pts = style.points.filter((_, i) => i !== idx).map((p) => ({ x: p.x, y: p.y }));
+        const mode = style.mode === 'auto' ? 'elbow' : (style.mode || 'elbow');
+        try { changeStyle(edge, { mode, points: pts }); } catch (e) { notify((e && e.message) || '删除折点失败'); }
+        activePointIndex = null;
+        closeMenu();
+        break;
+      }
+      case 'delete': {
+        isDragging = false;
+        if (gesture) { releaseGestureVisual(gesture); gesture = null; }
+        try { remove(edge); } catch (e) { notify((e && e.message) || '删除连接失败'); }
+        clearSelectionAfterCommit();
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  // 直接挂在工具条/菜单上的 click（stopCanvasBubble 已截住冒泡）；事件委托到 [data-edge-action]。
+  function onUIClick(event) {
+    const btn = event.target instanceof Element ? event.target.closest('[data-edge-action]') : null;
+    if (!btn) return;
+    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return;
+    event.preventDefault();
+    event.stopPropagation();
+    const action = btn.dataset.edgeAction;
+    const idx = btn.dataset.pointIndex;
+    const fromMenu = !!btn.closest('.edge-menu');
+    const world = fromMenu ? menuWorldPoint : undefined;
+    performAction(action, { index: idx != null ? Number(idx) : undefined, world });
+  }
+
+  // ============ 键盘（app 全局监听后调用；已处理返回 true）============ 
+  function keydown(event) {
+    if (!event) return false;
+    const t = event.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return false;
+    if (event.isComposing || event.keyCode === 229) return false; // IME
+    const key = event.key;
+
+    if (key === 'Escape' || key === 'Esc') {
+      if (gesture) { cancelGesture(); return true; }
+      if (menuEl && menuEl.classList.contains('is-open')) { closeMenu(); return true; }
+      if (selectedKey) { clear(); return true; }
+      return false;
+    }
+
+    if ((key === 'Delete' || key === 'Backspace') && selectedEdge && !gesture) {
+      const c = safeContext();
+      if (c.locked) { notify('当前作用域已锁定，不能删除连线'); return true; }
+      if (c.busy) { notify('文档正在处理，请稍候'); return true; }
+      const edge = selectedEdge;
+      isDragging = false;
+      try { remove(edge); } catch (e) { notify((e && e.message) || '删除连接失败'); }
+      clearSelectionAfterCommit();
+      return true;
+    }
+
+    return false;
+  }
+
+  // ============ 挂载监听（冒泡；不反向引用 app）============ 
+  if (svg && svg.addEventListener) {
+    svg.addEventListener('pointerdown', onPointerDown, false);
+    svg.addEventListener('contextmenu', onContextMenu, false);
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pointermove', onGestureMove, false);
+    window.addEventListener('pointerup', onGestureUp, false);
+    window.addEventListener('pointercancel', onGestureCancel, false);
+    window.addEventListener('blur', onGestureCancel, false);
+  }
+
+  return { draw, clear, active, keydown, selected };
+}

@@ -1,0 +1,136 @@
+/* edge-editor.css — 连线选中、拖柄、浮动工具条与右键菜单；仅 edge-ui 使用，不改 style.css。 */
+
+/* 透明宽命中路径：可见 .edge/.edge-arrow 在 style.css 中 pointer-events:none。 */
+.graph .edge-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 16;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: stroke;
+  cursor: pointer;
+}
+.graph .edge-hit:hover { stroke: var(--accent); stroke-opacity: 0.14; }
+
+/* 选中的实际连线高亮。 */
+.graph .edge.is-selected {
+  stroke: var(--accent);
+  stroke-width: 2.4;
+  filter: drop-shadow(0 0 3px var(--accent-soft-border));
+}
+
+/* 拖柄层：整组不挡事件，仅小圆/菱形可抓。 */
+.graph .edge-handles { pointer-events: none; }
+.graph .edge-handle {
+  pointer-events: auto;
+  cursor: grab;
+  fill: var(--wire-handle-fill, #ffffff);
+  stroke: var(--accent);
+  stroke-width: 1.6;
+}
+.graph .edge-handle:hover { fill: var(--accent-soft); }
+.graph .edge-handle:active { cursor: grabbing; }
+.graph .edge-handle-middle { cursor: grab; }
+
+/* 端点重连拖动中：拖柄对 elementFromPoint 透明以取真实落点；模块端复用 .graph.wiring 显示 + 号。 */
+.graph.edge-reconnecting .edge-handle { pointer-events: none !important; }
+.graph.edge-gesturing { user-select: none; -webkit-user-select: none; }
+.graph.edge-dragging .edge-handle { cursor: grabbing; }
+
+/* 端点拖动时跟随光标的实际预览线。 */
+.graph .edge-drag-preview {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2;
+  stroke-dasharray: 5 4;
+  stroke-linecap: round;
+  pointer-events: none;
+  opacity: 0.85;
+}
+
+/* 拖放落点高亮：变量芯片 / 端口命中圆。 */
+.graph .port-hit.edge-drop-hot { stroke: var(--accent); stroke-width: 3; }
+.graph .variable.edge-drop-hot { filter: drop-shadow(0 0 6px var(--accent)); }
+
+/* 浮动工具条与右键菜单（position:fixed，挂在 #canvas 内）。 */
+.edge-toolbar,
+.edge-menu {
+  position: fixed;
+  z-index: 1000;
+  color: var(--text);
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(16, 24, 40, 0.16);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.edge-toolbar {
+  display: none;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: calc(100vw - 24px);
+  padding: 5px 6px;
+}
+.edge-toolbar.is-visible { display: flex; }
+
+.edge-btn {
+  appearance: none;
+  padding: 4px 8px;
+  border: 1px solid var(--button-border, var(--border));
+  border-radius: 7px;
+  background: var(--button-bg, var(--panel-bg));
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.edge-btn:hover { border-color: var(--accent-soft-border); background: var(--accent-soft); color: var(--accent-deep); }
+.edge-btn.is-active { border-color: var(--accent-soft-border); background: var(--accent-soft); color: var(--accent-deep); font-weight: 600; }
+.edge-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.edge-btn.edge-danger { color: var(--danger); }
+.edge-btn.edge-danger:hover { background: var(--error-bg, #fdecec); border-color: var(--error-border, #d93025); }
+
+.edge-menu {
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 168px;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 24px);
+  overflow: auto;
+  padding: 5px;
+}
+.edge-menu.is-open { display: flex; }
+
+.edge-menu-item {
+  appearance: none;
+  width: 100%;
+  text-align: left;
+  padding: 6px 10px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+.edge-menu-item:hover { background: var(--accent-soft); color: var(--accent-deep); }
+.edge-menu-item.is-active { background: var(--accent-soft); color: var(--accent-deep); font-weight: 600; }
+.edge-menu-item:disabled { opacity: 0.45; cursor: not-allowed; }
+.edge-menu-item.edge-danger { color: var(--danger); }
+.edge-menu-item.edge-danger:hover { background: var(--error-bg, #fdecec); }
+
+.edge-menu-sep { height: 1px; margin: 4px 6px; background: var(--border-soft, var(--border)); }
+
+@media (prefers-color-scheme: dark) {
+  .edge-toolbar, .edge-menu { box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55); }
+}
+
+@media (max-width: 560px) {
+  .edge-toolbar { font-size: 11px; padding: 4px; gap: 3px; }
+  .edge-btn { padding: 4px 6px; font-size: 11px; }
+  .edge-menu { min-width: 150px; }
+}
