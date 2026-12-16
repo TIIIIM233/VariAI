@@ -253,9 +253,9 @@ function sortedPairs(map) {
 
 /**
  * Deep-cloned, order-stable fingerprint of everything undo restores. Drafts,
- * positions and origin hints become sorted arrays so Set/Map insertion order
- * cannot change the fingerprint. Selection, focus, viewport and path are
- * deliberately not read. Bindings become a compare-only key.
+ * positions, origin hints and edge styles become sorted arrays so Set/Map
+ * insertion order cannot change the fingerprint. Selection, focus, viewport
+ * and path are deliberately not read. Bindings become a compare-only key.
  */
 export function captureSnapshot(input) {
   const source = input && typeof input === "object" ? input : {};
@@ -264,6 +264,7 @@ export function captureSnapshot(input) {
     drafts: sortedDrafts(source.drafts),
     positions: sortedPairs(source.positions),
     originHints: sortedPairs(source.originHints),
+    edgeStyles: sortedPairs(source.edgeStyles),
     bindingsKey: stableStringify(source.bindings ?? []),
   };
 }
@@ -283,6 +284,11 @@ export function restoreSnapshot(snapshot) {
     ),
     originHints: new Map(
       (Array.isArray(s.originHints) ? s.originHints : [])
+        .filter((pair) => Array.isArray(pair) && pair.length >= 2)
+        .map(([key, value]) => [key, cloneJson(value)]),
+    ),
+    edgeStyles: new Map(
+      (Array.isArray(s.edgeStyles) ? s.edgeStyles : [])
         .filter((pair) => Array.isArray(pair) && pair.length >= 2)
         .map(([key, value]) => [key, cloneJson(value)]),
     ),

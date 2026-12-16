@@ -45,6 +45,7 @@ function makeState(overrides = {}) {
     drafts: overrides.drafts || new Set(),
     positions: overrides.positions || new Map(),
     originHints: overrides.originHints || new Map(),
+    edgeStyles: overrides.edgeStyles || new Map(),
     bindings: overrides.bindings || [],
     // Page/session-only fields that captureSnapshot must ignore entirely:
     selection: [{ kind: "module", name: "modA" }],
@@ -510,4 +511,109 @@ test("test_coalesced_entry_stale_epoch_is_ignored", () => {
   const ret = pushUndoCoalesced(h, stale, { windowMs: 200 });
   assert.equal(ret, h);
   assert.equal(h.entries.length, 0);
+});
+
+// --- edge style snapshots (task-154) ---------------------------------------
+
+test("test_edge_styles_capture_restore_deep_copy_sort_and_default_empty", () => {
+  const styleA = { mode: "straight", points: [] };
+  const styleZ = { mode: "elbow", points: [{ x: 1, y: 2 }, { x: 3, y: 4 }] };
+  const edgeStyles = new Map([["z", styleZ], ["a", styleA]]);
+
+  const a = snap({ edgeStyles });
+
+  // Map becomes sorted, deep-cloned pairs; order is independent of insertion.
+  assert.deepEqual(a.edgeStyles, [
+    ["a", { mode: "straight", points: [] }],
+    ["z", { mode: "elbow", points: [{ x: 1, y: 2 }, { x: 3, y: 4 }] }],
+  ]);
+
+  // Mutating the live Map or its style objects after capture cannot leak in.
+  edgeStyles.get("a").mode = "curve";
+  edgeStyles.set("new", { mode: "auto", points: [] });
+  edgeStyles.clear();
+  assert.equal(a.edgeStyles.length, 2);
+  assert.equal(a.edgeStyles[0][0], "a");
+  assert.equal(a.edgeStyles[0][1].mode, "straight");
+  assert.equal(a.edgeStyles[1][0], "z");
+
+  // restoreSnapshot returns a detached Map of cloned styles.
+  const restored = restoreSnapshot(a);
+  assert.ok(restored.edgeStyles instanceof Map);
+  assert.equal(restored.edgeStyles.size, 2);
+  assert.deepEqual(restored.edgeStyles.get("a"), { mode: "straight", points: [] });
+  restored.edgeStyles.get("a").mode = "curve";
+  restored.edgeStyles.set("x", { mode: "auto", points: [] });
+  assert.equal(a.edgeStyles[0][1].mode, "straight");
+  assert.equal(a.edgeStyles.length, 2);
+
+  // Missing edge styles default to an empty captured array and restored Map.
+  assert.deepEqual(captureSnapshot({}).edgeStyles, []);
+  const emptyRestored = restoreSnapshot(captureSnapshot({}));
+  assert.ok(emptyRestored.edgeStyles instanceof Map);
+  assert.equal(emptyRestored.edgeStyles.size, 0);
+  const legacyRestored = restoreSnapshot({
+    doc: null,
+    drafts: [],
+    positions: [],
+    originHints: [],
+  });
+  assert.ok(legacyRestored.edgeStyles instanceof Map);
+  assert.equal(legacyRestored.edgeStyles.size, 0);
+
+  // Reversing Map insertion order yields the same stable snapshot.
+  const order1 = new Map([
+    ["z", { mode: "elbow", points: [{ x: 1, y: 2 }] }],
+    ["a", { mode: "straight", points: [] }],
+  ]);
+  const order2 = new Map([
+    ["a", { mode: "straight", points: [] }],
+    ["z", { mode: "elbow", points: [{ x: 1, y: 2 }] }],
+  ]);
+  assert.ok(sameSnapshot(snap({ edgeStyles: order1 }), snap({ edgeStyles: order2 })));
+});
+
+test("test_edge_style_edit_enters_history_without_server_put", () => {
+  // Same v2 document; only the page-local edge style differs.
+  const before = snap({
+    doc: makeDoc(),
+    edgeStyles: new Map([["e1", { mode: "straight", points: [] }]]),
+  });
+  const after = snap({
+    doc: makeDoc(),
+    edgeStyles: new Map([["e1", { mode: "curve", points: [{ x: 5, y: 6 }] }]]),
+  });
+
+  // The style change is a real snapshot difference, so it is not net-zero.
+  assert.equal(sameSnapshot(before, after), false);
+
+  // Edge styles are page-local: they never enter the PUT doc or require a PUT.
+  assert.equal(undoNeedsPut(before, after), false);
+  const serverBefore = serverDocOf(before);
+  const serverAfter = serverDocOf(after);
+  assert.deepEqual(serverAfter, serverBefore);
+  assert.equal(Object.hasOwn(serverAfter, "edgeStyles"), false);
+
+  // A coalesced push keeps the edge edit as one undo step (not net-zero).
+  let h = createHistory();
+  h = pushUndoCoalesced(
+    h,
+    { epoch: 0, path: [], label: "改连线线型", before, after },
+    { windowMs: 200 },
+  );
+  assert.equal(h.entries.length, 1, "edge style edit must enter the undo stack");
+
+  // Undo validates against the current after-snapshot and needs no server PUT.
+  const result = validateUndo(h, after, {});
+  assert.equal(result.ok, true);
+  assert.equal(result.needsPut, false);
+  assert.equal(result.target, before);
+
+  // Restoring the target brings back the previous edge style as a detached Map.
+  const restoredTarget = restoreSnapshot(result.target);
+  assert.ok(restoredTarget.edgeStyles instanceof Map);
+  assert.deepEqual(restoredTarget.edgeStyles.get("e1"), {
+    mode: "straight",
+    points: [],
+  });
 });
