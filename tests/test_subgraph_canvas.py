@@ -169,7 +169,7 @@ class PreviewWiringTests(unittest.TestCase):
         self.assertIn("documentBusy()", request)
         self.assertIn("anyDialogOpen()", request)
         self.assertIn("canvasGestureActive()", request)
-        self.assertIn("setPreviewExpanded([...state.path, name], mode)", request)
+        self.assertIn("setPreviewExpanded([...state.path, name], mode, restoreFocus)", request)
         self.assertNotIn("state.frame = null", request)
         self.assertNotIn("state.view =", request)
         reveal = function_body(app, "revealGraphGroupIfClipped")
@@ -234,8 +234,16 @@ class PreviewWiringTests(unittest.TestCase):
         self.assertIn("收起子图", render)
         self.assertIn("释放到上一级", render)
         self.assertIn("releaseReasonFor(name)", render)
-        self.assertIn("anyDialogOpen()", render)
         self.assertIn("documentBusy()", render)
+        self.assertIn("busyMessage()", render)
+        # Dialog and pointer ownership are transient; they are checked when
+        # an action executes. Painting them into disabled state can strand the
+        # buttons after a dialog closes without another repaint.
+        for transient in (
+            "anyDialogOpen()", "canvasGestureActive()", "paletteBodyPress",
+            "state.releasePending",
+        ):
+            self.assertNotIn(transient, render, transient)
         self.assertIn("renderSubgraphActions()", function_body(app, "renderInspector"))
         self.assertIn("renderSubgraphActions()", function_body(app, "renderBusy"))
         self.assertRegex(app, r"if \(els\.toggleSubgraph\) \{\n\s*els\.toggleSubgraph\.addEventListener\(\"click\"")
@@ -246,6 +254,54 @@ class PreviewWiringTests(unittest.TestCase):
         release_click = function_body(app, "onReleaseSubgraphButton")
         self.assertIn("selectedSubgraph()", release_click)
         self.assertIn("releaseSubgraph(selected.name)", release_click)
+
+    def test_keyboard_toggle_refocuses_the_same_replacement_toggle(self):
+        app = self.app
+        module = function_body(app, "moduleNode")
+        mount = module.index("appendSubgraphView(group, module")
+        callback = module[mount:module.index("for (const hotspot of subgraphPorts(module))", mount)]
+        self.assertIn('event.type === "keydown"', callback)
+        self.assertIn('requestSubgraphPreview(module.name, "toggle",', callback)
+        # Detail and context-menu activations keep the default: only the
+        # toggle's own keyboard activation refocuses its replacement.
+        toggle_click = function_body(app, "onToggleSubgraphButton")
+        self.assertNotIn("restoreFocus", toggle_click)
+        self.assertNotIn("restoreFocus", function_body(app, "act"))
+        request = function_body(app, "requestSubgraphPreview")
+        self.assertRegex(app, r"function requestSubgraphPreview\(name, mode, restoreFocus = false\) \{")
+        self.assertIn("setPreviewExpanded([...state.path, name], mode, restoreFocus)", request)
+        wrapper = function_body(app, "setPreviewExpanded")
+        self.assertRegex(app, r"function setPreviewExpanded\(fullPath, mode, restoreFocus = false\) \{")
+        redraw_at = wrapper.index("redrawGraph()")
+        reveal_at = wrapper.index("revealGraphGroupIfClipped(group)")
+        restore_at = wrapper.index("if (restoreFocus)")
+        self.assertLess(redraw_at, reveal_at)
+        self.assertLess(reveal_at, restore_at)
+        self.assertIn("restoreSubgraphToggleFocus(scopePath, name)", wrapper[restore_at:])
+        # Focus is limited to the same scope and name, and never scrolls.
+        helper = function_body(app, "restoreSubgraphToggleFocus")
+        self.assertIn("samePath(scopePath, state.path)", helper)
+        self.assertIn(".node.subgraph", helper)
+        self.assertIn(".sg-toggle", helper)
+        self.assertIn("focus({ preventScroll: true })", helper)
+        self.assertIn("document.activeElement === toggle", helper)
+
+    def test_transient_blockers_are_checked_at_action_time_not_painted(self):
+        app = self.app
+        render = function_body(app, "renderSubgraphActions")
+        self.assertIn("const viewBlocked = documentBusy();", render)
+        self.assertIn("const viewReason = busyMessage();", render)
+        self.assertIn("els.toggleSubgraph.disabled = !visible || viewBlocked;", render)
+        self.assertIn("els.releaseSubgraph.disabled = !visible || viewBlocked || Boolean(reason);", render)
+        for action in ("requestSubgraphPreview", "releaseSubgraph"):
+            body = function_body(app, action)
+            for guard in ("anyDialogOpen()", "canvasGestureActive()", "paletteBodyPress", "documentBusy()"):
+                self.assertIn(guard, body, action + " " + guard)
+        self.assertIn("state.releasePending", function_body(app, "releaseSubgraph"))
+        self.assertIn("state.releasePending", function_body(app, "requestSubgraphPreview"))
+        keys = function_body(app, "onGlobalKeydown")
+        self.assertIn("publishDialogOpen()", keys)
+        self.assertIn("if (event.defaultPrevented || state.wireDrag) {", keys)
 
     def test_release_dialog_is_an_open_dialog_for_every_guard(self):
         app = self.app

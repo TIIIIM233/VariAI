@@ -3030,12 +3030,32 @@ function revealGraphGroupIfClipped(group) {
 }
 
 /**
+ * Refocus the freshly drawn toggle of the same subgraph after a keyboard
+ * preview toggle. The whole SVG is rebuilt, so the activated toggle is gone;
+ * the replacement is found by name inside the unchanged scope. preventScroll
+ * keeps the canvas scroll position from jumping.
+ */
+function restoreSubgraphToggleFocus(scopePath, name) {
+  if (!samePath(scopePath, state.path) || typeof name !== "string" || !name) {
+    return false;
+  }
+  const group = [...svg.querySelectorAll(".node.subgraph")]
+    .find((element) => element.dataset.name === name);
+  const toggle = group ? group.querySelector(".sg-toggle") : null;
+  if (!toggle || typeof toggle.focus !== "function") {
+    return false;
+  }
+  toggle.focus({ preventScroll: true });
+  return document.activeElement === toggle;
+}
+
+/**
  * Toggle one preview path in page-only state. This is a view action: it only
  * repaints the graph, refreshes the details action label and reveals the card;
  * it never renders the whole shell, asks the server, touches positions or
  * records history. `mode` is "toggle", "all" (recursive) or "close".
  */
-function setPreviewExpanded(fullPath, mode) {
+function setPreviewExpanded(fullPath, mode, restoreFocus = false) {
   if (!state.doc) {
     return false;
   }
@@ -3054,13 +3074,16 @@ function setPreviewExpanded(fullPath, mode) {
     if (group) {
       revealGraphGroupIfClipped(group);
     }
+    if (restoreFocus) {
+      restoreSubgraphToggleFocus(scopePath, name);
+    }
   }
   renderSubgraphActions();
   return true;
 }
 
 /** Validate a preview-only target and change the expanded set for this view. */
-function requestSubgraphPreview(name, mode) {
+function requestSubgraphPreview(name, mode, restoreFocus = false) {
   if (!state.doc || typeof name !== "string" || !name) {
     return false;
   }
@@ -3075,7 +3098,7 @@ function requestSubgraphPreview(name, mode) {
   if (!scope || !Object.hasOwn(scope.modules || {}, name) || !isSubgraph(scope.modules[name])) {
     return false;
   }
-  return setPreviewExpanded([...state.path, name], mode);
+  return setPreviewExpanded([...state.path, name], mode, restoreFocus);
 }
 
 /** The Chinese reason this subgraph cannot be released, or "". */
@@ -3739,7 +3762,8 @@ function moduleNode(module, node) {
         if (event && typeof event.stopPropagation === "function") {
           event.stopPropagation();
         }
-        requestSubgraphPreview(module.name, "toggle");
+        const fromKeyboard = Boolean(event && event.type === "keydown");
+        requestSubgraphPreview(module.name, "toggle", fromKeyboard);
       },
     });
     for (const hotspot of subgraphPorts(module)) {
@@ -4714,9 +4738,12 @@ function renderSubgraphActions() {
   const selected = selectedSubgraph();
   const name = selected ? selected.name : "";
   const visible = Boolean(name);
-  const viewBlocked = documentBusy() || canvasGestureActive() || paletteBodyPress
-    || anyDialogOpen() || state.releasePending;
-  const viewReason = documentBusy() ? busyMessage() : "当前有手势或弹窗进行中，请稍候";
+  // Only an in-flight document mutation disables these controls here.
+  // Dialog and gesture ownership are transient and are checked by the
+  // actions themselves; painting them here can leave the buttons disabled
+  // after a modal closes without another repaint.
+  const viewBlocked = documentBusy();
+  const viewReason = busyMessage();
   const key = name ? JSON.stringify([...state.path, name]) : "";
   const expanded = visible && state.expandedSubgraphs instanceof Set && state.expandedSubgraphs.has(key);
   if (els.toggleSubgraph) {
@@ -4868,7 +4895,7 @@ async function releaseSubgraph(name) {
   if (!state.doc || !target) {
     return false;
   }
-  if (anyDialogOpen() || canvasGestureActive() || paletteBodyPress) {
+  if (state.releasePending || anyDialogOpen() || canvasGestureActive() || paletteBodyPress) {
     return false;
   }
   if (documentBusy()) {
