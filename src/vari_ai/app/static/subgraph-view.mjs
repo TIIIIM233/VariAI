@@ -1,0 +1,538 @@
+/**
+ * Read-only in-place preview rendering for expanded subgraphs.
+ *
+ * `appendSubgraphView(group, module, { onToggle })` adds the small expand /
+ * collapse button to an already drawn subgraph node group and, when the
+ * layout entry carries a `.preview` produced by subgraph-preview.mjs, paints
+ * the card's read-only inner world: real modules, variable chips, routed
+ * wires, nested subgraphs and boundary connectors. Everything here is
+ * presentation only: no document, layout or history state is touched, and the
+ * inner marks never take business pointer input.
+ */
+
+import {
+  arrowForRoute,
+  edgePathData,
+  planEdgeRoutes,
+  portY,
+  variableCenter,
+} from "./routing.mjs";
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+const HEADER = 40;
+
+function round(value) {
+  return Math.round(value * 100) / 100;
+}
+
+function finite(value, fallback) {
+  return Number.isFinite(value) ? value : fallback;
+}
+
+function svg(doc, tag, attrs = {}, text) {
+  const node = doc.createElementNS(SVG_NS, tag);
+  for (const [name, value] of Object.entries(attrs)) {
+    if (value !== null && value !== undefined) {
+      node.setAttribute(name, String(value));
+    }
+  }
+  if (text !== undefined) {
+    node.textContent = String(text);
+  }
+  return node;
+}
+
+function safeLayout(layout) {
+  const source = layout && typeof layout === "object" ? layout : {};
+  return {
+    ...source,
+    modules: Array.isArray(source.modules) ? source.modules : [],
+    variables: Array.isArray(source.variables) ? source.variables : [],
+    edges: Array.isArray(source.edges) ? source.edges : [],
+  };
+}
+
+function previewGeometry(module, preview) {
+  const fallbackScale = 1;
+  const scale = Number.isFinite(preview && preview.scale) && preview.scale > 0
+    ? preview.scale
+    : fallbackScale;
+  const dx = finite(preview && preview.dx, finite(module.x, 0) + 12);
+  const dy = finite(preview && preview.dy, finite(module.y, 0) + HEADER + 8);
+  return { scale, dx, dy };
+}
+
+function chevronData(points) {
+  const [left, tip, right] = points;
+  return `M ${round(left.x)} ${round(left.y)} L ${round(tip.x)} ${round(tip.y)} L ${round(right.x)} ${round(right.y)}`;
+}
+
+function startChevron(segments) {
+  for (const segment of Array.isArray(segments) ? segments : []) {
+    if (!segment || !segment.p0) {
+      continue;
+    }
+    const next = segment.type === "cubic" ? segment.p1 : segment.p1;
+    if (!next) {
+      continue;
+    }
+    const dx = next.x - segment.p0.x;
+    const dy = next.y - segment.p0.y;
+    const length = Math.hypot(dx, dy);
+    if (length < 1e-6) {
+      continue;
+    }
+    const ux = dx / length;
+    const uy = dy / length;
+    const tip = { x: segment.p0.x + ux * 10, y: segment.p0.y + uy * 10 };
+    const base = { x: tip.x - ux * 3.4, y: tip.y - uy * 3.4 };
+    return [
+      { x: base.x - uy * 3.1, y: base.y + ux * 3.1 },
+      tip,
+      { x: base.x + uy * 3.1, y: base.y - ux * 3.1 },
+    ];
+  }
+  return null;
+}
+
+function routeArrows(doc, route) {
+  const arrows = [];
+  if (route.fromVariable === true) {
+    const arrow = arrowForRoute(route);
+    if (arrow && Array.isArray(arrow.points)) {
+      arrows.push(svg(doc, "path", {
+        class: "sg-mini-arrow",
+        d: chevronData(arrow.points),
+      }));
+    }
+    return arrows;
+  }
+  const points = startChevron(route.segments);
+  if (points) {
+    arrows.push(svg(doc, "path", {
+      class: "sg-mini-arrow",
+      d: chevronData(points),
+    }));
+  }
+  return arrows;
+}
+
+function boundaryPath(start, end) {
+  const dx = end.x - start.x;
+  const sign = dx < 0 ? -1 : 1;
+  const lead = Math.max(6, Math.min(36, Math.abs(dx) * 0.42)) * sign;
+  return `M ${round(start.x)} ${round(start.y)} C ${round(start.x + lead)} ${round(start.y)} ${round(end.x - lead)} ${round(end.y)} ${round(end.x)} ${round(end.y)}`;
+}
+
+function boundaryLayer(doc, module, preview, mapPoint) {
+  const layer = svg(doc, "g", { class: "sg-preview-boundaries" });
+  const variables = new Map();
+  for (const variable of safeLayout(preview && preview.layout).variables) {
+    if (variable && typeof variable.name === "string") {
+      variables.set(variable.name, variable);
+    }
+  }
+  const inputs = Array.isArray(module.inputs) ? module.inputs : [];
+  const outputs = Array.isArray(module.outputs) ? module.outputs : [];
+  inputs.forEach((name, index) => {
+    const variable = variables.get(name);
+    if (!variable) {
+      return;
+    }
+    const start = { x: module.x, y: portY(module, index, inputs.length) };
+    const end = mapPoint(variableCenter(variable));
+    layer.append(svg(doc, "path", {
+      class: "sg-mini-edge sg-mini-boundary",
+      d: boundaryPath(start, end),
+    }));
+  });
+  outputs.forEach((name, index) => {
+    const variable = variables.get(name);
+    if (!variable) {
+      return;
+    }
+    const start = mapPoint(variableCenter(variable));
+    const end = { x: module.x + module.w, y: portY(module, index, outputs.length) };
+    layer.append(svg(doc, "path", {
+      class: "sg-mini-edge sg-mini-boundary",
+      d: boundaryPath(start, end),
+    }));
+  });
+  return layer;
+}
+
+function appendPorts(doc, parent, module, nodes) {
+  const dec = (side) => {
+    if (module.kind === "subgraph") {
+      return Array.isArray(module[side]) ? module[side] : [];
+    }
+    const node = nodes && typeof nodes === "object" ? nodes[module.name] : null;
+    return node && Array.isArray(node[side]) ? node[side] : [];
+  };
+  const inputs = dec("inputs");
+  const outputs = dec("outputs");
+  inputs.forEach((_name, index) => {
+    parent.append(svg(doc, "circle", {
+      class: "sg-mini-port",
+      cx: round(module.x),
+      cy: round(portY(module, index, inputs.length)),
+      r: 2.3,
+    }));
+  });
+  outputs.forEach((_name, index) => {
+    parent.append(svg(doc, "circle", {
+      class: "sg-mini-port",
+      cx: round(module.x + module.w),
+      cy: round(portY(module, index, outputs.length)),
+      r: 2.3,
+    }));
+  });
+}
+
+function drawMiniNode(doc, parent, module, nodes) {
+  const subgraph = module.kind === "subgraph";
+  const group = svg(doc, "g", {
+    class: "sg-mini-node" + (subgraph ? " sg-mini-subgraph" : ""),
+  });
+  group.append(svg(doc, "title", {}, module.name || ""));
+  group.append(svg(doc, "rect", {
+    class: "sg-mini-box",
+    x: round(module.x),
+    y: round(module.y),
+    width: round(module.w),
+    height: round(module.h),
+    rx: subgraph ? 11 : 9,
+    ry: subgraph ? 11 : 9,
+  }));
+  appendPorts(doc, group, module, nodes);
+  const centerX = module.x + module.w / 2;
+  const centerY = module.y + module.h / 2;
+  if (subgraph) {
+    group.append(
+      svg(doc, "text", {
+        class: "sg-mini-eyebrow",
+        x: round(centerX),
+        y: round(centerY - 4),
+        "text-anchor": "middle",
+      }, "子图"),
+      svg(doc, "text", {
+        class: "sg-mini-name",
+        x: round(centerX),
+        y: round(centerY + 11),
+        "text-anchor": "middle",
+      }, module.name || ""),
+    );
+  } else {
+    const op = typeof module.op === "string" ? module.op : "";
+    if (op) {
+      const opWidth = Math.min(Math.max(module.w - 16, 24), Math.max(22, op.length * 6.2 + 12));
+      group.append(
+        svg(doc, "text", {
+          class: "sg-mini-name",
+          x: round(centerX),
+          y: round(centerY - 5),
+          "text-anchor": "middle",
+        }, module.name || ""),
+        svg(doc, "rect", {
+          class: "sg-mini-op-chip",
+          x: round(centerX - opWidth / 2),
+          y: round(centerY + 2),
+          width: round(opWidth),
+          height: 15,
+          rx: 4.5,
+          ry: 4.5,
+        }),
+        svg(doc, "text", {
+          class: "sg-mini-op",
+          x: round(centerX),
+          y: round(centerY + 12.6),
+          "text-anchor": "middle",
+        }, op),
+      );
+    } else {
+      group.append(svg(doc, "text", {
+        class: "sg-mini-name",
+        x: round(centerX),
+        y: round(centerY + 4),
+        "text-anchor": "middle",
+      }, module.name || ""));
+    }
+  }
+  parent.append(group);
+}
+
+function drawMiniVariable(doc, parent, variable) {
+  const group = svg(doc, "g", { class: "sg-mini-var" });
+  const name = variable && typeof variable.name === "string" ? variable.name : "";
+  group.append(svg(doc, "title", {}, name));
+  group.append(svg(doc, "rect", {
+    class: "sg-mini-var-box",
+    x: round(variable.x),
+    y: round(variable.y),
+    width: round(variable.w),
+    height: round(variable.h),
+    rx: Math.min(10, variable.h / 2),
+    ry: Math.min(10, variable.h / 2),
+  }));
+  group.append(svg(doc, "text", {
+    class: "sg-mini-var-name",
+    x: round(variable.x + variable.w / 2),
+    y: round(variable.y + variable.h / 2 + 3.6),
+    "text-anchor": "middle",
+  }, name));
+  parent.append(group);
+}
+
+function drawMiniOpen(doc, parent, module, preview) {
+  const { scale, dx, dy } = previewGeometry(module, preview);
+  const group = svg(doc, "g", { class: "sg-mini-node sg-mini-subgraph sg-mini-open" });
+  group.append(svg(doc, "title", {}, module.name || ""));
+  group.append(svg(doc, "rect", {
+    class: "sg-mini-open-frame",
+    x: round(module.x),
+    y: round(module.y),
+    width: round(module.w),
+    height: round(module.h),
+    rx: 11,
+    ry: 11,
+  }));
+  group.append(svg(doc, "line", {
+    class: "sg-mini-open-rule",
+    x1: round(module.x),
+    y1: round(module.y + HEADER),
+    x2: round(module.x + module.w),
+    y2: round(module.y + HEADER),
+  }));
+  group.append(svg(doc, "text", {
+    class: "sg-mini-name sg-mini-open-name",
+    x: round(module.x + 12),
+    y: round(module.y + 25),
+    "text-anchor": "start",
+  }, module.name || ""));
+  const mapPoint = (point) => ({ x: dx + scale * point.x, y: dy + scale * point.y });
+  group.append(boundaryLayer(doc, module, preview, mapPoint));
+  const content = svg(doc, "g", {
+    class: "sg-preview-content",
+    transform: "translate(" + round(dx) + " " + round(dy) + ") scale(" + round(scale) + ")",
+  });
+  const layout = safeLayout(preview && preview.layout);
+  const nodes = preview && preview.nodes && typeof preview.nodes === "object" ? preview.nodes : {};
+  drawScope(doc, content, layout, nodes);
+  group.append(content);
+  appendPorts(doc, group, module, null);
+  parent.append(group);
+}
+
+function drawScope(doc, container, layout, nodes) {
+  const edges = svg(doc, "g", { class: "sg-mini-edges" });
+  let routes = [];
+  try {
+    routes = planEdgeRoutes(layout, nodes, []);
+  } catch {
+    routes = [];
+  }
+  for (const route of routes) {
+    if (!route || !Array.isArray(route.segments) || route.segments.length === 0) {
+      continue;
+    }
+    edges.append(svg(doc, "path", {
+      class: "sg-mini-edge",
+      d: edgePathData(route.segments),
+    }));
+    for (const arrow of routeArrows(doc, route)) {
+      edges.append(arrow);
+    }
+  }
+  container.append(edges);
+  for (const module of layout.modules) {
+    if (!module || typeof module !== "object") {
+      continue;
+    }
+    if (module.kind === "subgraph" && module.preview) {
+      drawMiniOpen(doc, container, module, module.preview);
+    } else {
+      drawMiniNode(doc, container, module, nodes);
+    }
+  }
+  for (const variable of layout.variables) {
+    if (!variable || typeof variable !== "object") {
+      continue;
+    }
+    drawMiniVariable(doc, container, variable);
+  }
+}
+
+function moveExistingTitles(group, module) {
+  const name = group.querySelector(".node-name");
+  if (name) {
+    name.setAttribute("text-anchor", "start");
+    name.setAttribute("x", String(round(module.x + 42)));
+    name.setAttribute("y", String(round(module.y + 25.5)));
+  }
+  const eyebrow = group.querySelector(".node-eyebrow");
+  if (eyebrow) {
+    eyebrow.setAttribute("text-anchor", "end");
+    eyebrow.setAttribute("x", String(round(module.x + module.w - 14)));
+    eyebrow.setAttribute("y", String(round(module.y + 25.5)));
+  }
+  const hint = group.querySelector(".node-upgrade-hint");
+  if (hint) {
+    hint.setAttribute("text-anchor", "end");
+    hint.setAttribute("x", String(round(module.x + module.w - 14)));
+    hint.setAttribute("y", String(round(module.y + 11.5)));
+  }
+}
+
+function buildPreview(doc, group, module, preview) {
+  const root = svg(doc, "g", {
+    class: "sg-preview",
+    "pointer-events": "none",
+    "aria-hidden": "true",
+  });
+  root.append(svg(doc, "rect", {
+    class: "sg-preview-frame",
+    x: round(module.x),
+    y: round(module.y),
+    width: round(module.w),
+    height: round(module.h),
+    rx: 14,
+    ry: 14,
+  }));
+  root.append(svg(doc, "line", {
+    class: "sg-preview-rule",
+    x1: round(module.x),
+    y1: round(module.y + HEADER),
+    x2: round(module.x + module.w),
+    y2: round(module.y + HEADER),
+  }));
+  const { scale, dx, dy } = previewGeometry(module, preview);
+  const mapPoint = (point) => ({ x: dx + scale * point.x, y: dy + scale * point.y });
+  root.append(boundaryLayer(doc, module, preview, mapPoint));
+  const content = svg(doc, "g", {
+    class: "sg-preview-content",
+    transform: "translate(" + round(dx) + " " + round(dy) + ") scale(" + round(scale) + ")",
+  });
+  const layout = safeLayout(preview && preview.layout);
+  const nodes = preview && preview.nodes && typeof preview.nodes === "object" ? preview.nodes : {};
+  drawScope(doc, content, layout, nodes);
+  root.append(content);
+  return root;
+}
+
+function buildToggle(doc, module, expanded, onToggle) {
+  const centerX = round(module.x + (expanded ? 20 : 13));
+  const centerY = round(module.y + (expanded ? 20 : 13));
+  const radius = expanded ? 10 : 8;
+  const label = (expanded ? "收起子图 " : "展开子图 ") + (module.name || "");
+  const toggle = svg(doc, "g", {
+    class: "sg-toggle",
+    role: "button",
+    tabindex: "0",
+    "aria-label": label,
+    "aria-expanded": expanded ? "true" : "false",
+  });
+  toggle.append(
+    svg(doc, "circle", {
+      class: "sg-toggle-hit",
+      cx: centerX,
+      cy: centerY,
+      r: expanded ? 16 : 14,
+    }),
+    svg(doc, "circle", {
+      class: "sg-toggle-face",
+      cx: centerX,
+      cy: centerY,
+      r: radius,
+    }),
+    svg(doc, "text", {
+      class: "sg-toggle-glyph",
+      x: centerX,
+      y: centerY,
+      "text-anchor": "middle",
+      "dominant-baseline": "central",
+      "aria-hidden": "true",
+    }, expanded ? "−" : "+"),
+  );
+  const stop = (event) => {
+    if (event && typeof event.stopPropagation === "function") {
+      event.stopPropagation();
+    }
+  };
+  const fire = (event) => {
+    if (typeof onToggle === "function") {
+      onToggle(event);
+    }
+  };
+  toggle.addEventListener("pointerdown", (event) => {
+    stop(event);
+  });
+  toggle.addEventListener("mousedown", (event) => {
+    stop(event);
+  });
+  toggle.addEventListener("dragstart", (event) => {
+    stop(event);
+    if (typeof event.preventDefault === "function") {
+      event.preventDefault();
+    }
+  });
+  toggle.addEventListener("dblclick", (event) => {
+    stop(event);
+    if (typeof event.preventDefault === "function") {
+      event.preventDefault();
+    }
+  });
+  toggle.addEventListener("click", (event) => {
+    stop(event);
+    const detail = event && typeof event.detail === "number" ? event.detail : 1;
+    if (detail > 1) {
+      return;
+    }
+    fire(event);
+  });
+  toggle.addEventListener("keydown", (event) => {
+    const key = event && event.key;
+    if (key !== "Enter" && key !== " " && key !== "Space" && key !== "Spacebar") {
+      return;
+    }
+    stop(event);
+    if (typeof event.preventDefault === "function") {
+      event.preventDefault();
+    }
+    if (event.repeat) {
+      return;
+    }
+    fire(event);
+  });
+  return toggle;
+}
+
+/**
+ * Add the preview affordances to one already-drawn `.node.subgraph` group.
+ * The caller may pass `onToggle(event)`; it is invoked only for activation of
+ * the new toggle (click, Enter or Space), never for pointer drags or
+ * double-clicks. Collapsed subgraphs keep the exact existing title layout.
+ */
+export function appendSubgraphView(group, module, { onToggle } = {}) {
+  if (!group || !module || typeof module !== "object") {
+    return;
+  }
+  const doc = group.ownerDocument || (typeof document !== "undefined" ? document : null);
+  if (!doc) {
+    return;
+  }
+  const expanded = Boolean(module.preview);
+  if (group.classList && typeof group.classList.toggle === "function") {
+    group.classList.toggle("sg-expanded", expanded);
+  }
+  if (expanded) {
+    const previewEl = buildPreview(doc, group, module, module.preview);
+    const firstTitle = group.querySelector(".node-eyebrow") || group.querySelector(".node-name");
+    if (firstTitle && typeof group.insertBefore === "function") {
+      group.insertBefore(previewEl, firstTitle);
+    } else {
+      group.appendChild(previewEl);
+    }
+    moveExistingTitles(group, module);
+  }
+  group.appendChild(buildToggle(doc, module, expanded, onToggle));
+}

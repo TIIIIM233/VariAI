@@ -1,0 +1,221 @@
+/* Read-only in-place subgraph previews. Classes are independent from the
+   editor's business marks so previews never inherit selection, port or drag
+   styling. The card follows the graph's theme and viewport scaling. */
+
+.sg-preview {
+  --sg-bg: #f4f8ff;
+  --sg-border: #aac1e8;
+  --sg-rule: #dce7f8;
+  --sg-node-bg: #ffffff;
+  --sg-node-border: #cfd9ea;
+  --sg-subgraph-bg: #eaf1ff;
+  --sg-subgraph-border: #a6bbe3;
+  --sg-text: #25344f;
+  --sg-eyebrow: #6a7fa7;
+  --sg-op-bg: #eef2f9;
+  --sg-op-text: #65738a;
+  --sg-var-bg: #ffffff;
+  --sg-var-border: #d7dfec;
+  --sg-var-text: #33435e;
+  --sg-edge: #7389b3;
+  --sg-edge-soft: #98accf;
+  --sg-arrow: #6880ae;
+  --sg-port-bg: #ffffff;
+  --sg-port: #7d94c4;
+  pointer-events: none;
+}
+
+.sg-preview * { pointer-events: none; }
+
+@media (prefers-color-scheme: dark) {
+  .sg-preview {
+    --sg-bg: #172131;
+    --sg-border: #506a98;
+    --sg-rule: #2b3c55;
+    --sg-node-bg: #202a3a;
+    --sg-node-border: #3b4a63;
+    --sg-subgraph-bg: #1c2a40;
+    --sg-subgraph-border: #4e6692;
+    --sg-text: #d4dff2;
+    --sg-eyebrow: #91a8d0;
+    --sg-op-bg: #2a364b;
+    --sg-op-text: #a4b4ce;
+    --sg-var-bg: #212c3e;
+    --sg-var-border: #3a4a65;
+    --sg-var-text: #cbd8ee;
+    --sg-edge: #8299c5;
+    --sg-edge-soft: #6d83ac;
+    --sg-arrow: #96acd6;
+    --sg-port-bg: #1c2a40;
+    --sg-port: #8299c9;
+  }
+}
+
+.sg-preview-frame {
+  fill: var(--sg-bg);
+  stroke: var(--sg-border);
+  stroke-width: 1.25;
+}
+
+.node.selected .sg-preview-frame {
+  stroke: var(--accent);
+  stroke-width: 1.6;
+}
+
+.sg-preview-rule {
+  stroke: var(--sg-rule);
+  stroke-width: 1;
+}
+
+.sg-mini-edges { fill: none; }
+
+.sg-mini-edge {
+  fill: none;
+  stroke: var(--sg-edge);
+  stroke-width: 1.3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.sg-mini-boundary {
+  stroke: var(--sg-edge-soft);
+  stroke-width: 1.2;
+  stroke-dasharray: 3.2 2.4;
+}
+
+.sg-mini-arrow {
+  fill: none;
+  stroke: var(--sg-arrow);
+  stroke-width: 1.3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.sg-mini-node { pointer-events: none; }
+
+.sg-mini-box {
+  fill: var(--sg-node-bg);
+  stroke: var(--sg-node-border);
+  stroke-width: 1;
+}
+
+.sg-mini-subgraph .sg-mini-box {
+  fill: var(--sg-subgraph-bg);
+  stroke: var(--sg-subgraph-border);
+  stroke-width: 1.05;
+}
+
+.sg-mini-name {
+  fill: var(--sg-text);
+  font-size: 12.2px;
+  font-weight: 600;
+  letter-spacing: 0.005em;
+}
+
+.sg-mini-eyebrow {
+  fill: var(--sg-eyebrow);
+  font-size: 8.4px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+}
+
+.sg-mini-op-chip {
+  fill: var(--sg-op-bg);
+  stroke: none;
+}
+
+.sg-mini-op {
+  fill: var(--sg-op-text);
+  font-family: "Cascadia Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 8.8px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+}
+
+.sg-mini-var-box {
+  fill: var(--sg-var-bg);
+  stroke: var(--sg-var-border);
+  stroke-width: 1;
+}
+
+.sg-mini-var-name {
+  fill: var(--sg-var-text);
+  font-size: 10.6px;
+  font-weight: 500;
+}
+
+.sg-mini-port {
+  fill: var(--sg-port-bg);
+  stroke: var(--sg-port);
+  stroke-width: 1;
+}
+
+.sg-mini-open-frame {
+  fill: var(--sg-bg);
+  stroke: var(--sg-border);
+  stroke-width: 1.1;
+}
+
+.sg-mini-open-rule {
+  stroke: var(--sg-rule);
+  stroke-width: 1;
+}
+
+.sg-mini-open-name {
+  fill: var(--sg-text);
+  font-size: 12.6px;
+  font-weight: 600;
+}
+
+.sg-toggle {
+  cursor: pointer;
+  outline: none;
+  pointer-events: all;
+}
+
+.sg-toggle-hit {
+  fill: transparent;
+  stroke: none;
+  pointer-events: all;
+}
+
+.sg-toggle-face {
+  fill: var(--panel-bg, #ffffff);
+  fill-opacity: 0.94;
+  stroke: var(--subgraph-stroke, #b9c6e4);
+  stroke-width: 1;
+  transition: fill 0.12s ease, stroke 0.12s ease;
+}
+
+.sg-toggle-glyph {
+  fill: var(--subgraph-eyebrow, #6d80a8);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1;
+  pointer-events: none;
+  user-select: none;
+  transition: fill 0.12s ease;
+}
+
+.sg-toggle:hover .sg-toggle-face {
+  fill: var(--accent-soft, #edf4ff);
+  stroke: var(--accent, #2f6feb);
+}
+
+.sg-toggle:hover .sg-toggle-glyph {
+  fill: var(--accent-deep, #1d55c7);
+}
+
+.sg-toggle:focus-visible .sg-toggle-face {
+  fill: var(--accent-soft, #edf4ff);
+  stroke: var(--accent, #2f6feb);
+  stroke-width: 1.6;
+}
+
+.sg-toggle:focus-visible .sg-toggle-glyph {
+  fill: var(--accent-deep, #1d55c7);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sg-toggle-face, .sg-toggle-glyph { transition: none; }
+}
