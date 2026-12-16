@@ -414,7 +414,7 @@ export function createEdgeEditor(deps) {
     removeSelectedClass();
   }
 
-  // ============ 绘制（app 用 editor.draw 代替原 edge 循环）============ 
+  // ============ 绘制（app 用 editor.draw 代替原 edge 循环）============
   function draw(routes, anchor) {
     lastAnchor = anchor || null;
     registry = new Map();
@@ -786,7 +786,7 @@ export function createEdgeEditor(deps) {
     cancelGesture(); // pointercancel / blur / Escape 全回滚
   }
 
-  // ============ 右键菜单（冒泡；不抢端口/子图圆点右键）============ 
+  // ============ 右键菜单（冒泡；不抢端口/子图圆点右键）============
   function onContextMenu(event) {
     if (event.defaultPrevented) return; // 端口等已有处理器处理，不抢子图圆点/固定端口右键
     const el = event.target instanceof Element ? event.target : null;
@@ -946,7 +946,7 @@ export function createEdgeEditor(deps) {
     performAction(action, { index: idx != null ? Number(idx) : undefined, world });
   }
 
-  // ============ 键盘（app 全局监听后调用；已处理返回 true）============ 
+  // ============ 键盘（app 全局监听后调用；已处理返回 true）============
   function keydown(event) {
     if (!event) return false;
     const t = event.target;
@@ -975,7 +975,7 @@ export function createEdgeEditor(deps) {
     return false;
   }
 
-  // ============ 挂载监听（冒泡；不反向引用 app）============ 
+  // ============ 挂载监听（冒泡；不反向引用 app）============
   if (svg && svg.addEventListener) {
     svg.addEventListener('pointerdown', onPointerDown, false);
     svg.addEventListener('contextmenu', onContextMenu, false);
