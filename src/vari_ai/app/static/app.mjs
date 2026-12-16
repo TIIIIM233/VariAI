@@ -1881,7 +1881,7 @@ function onGlobalKeydown(event) {
     // until the pan ends. It must not fall through to scope exit or selection.
     if (event.key === "Escape") {
       event.preventDefault();
-      cancelPanDrag();
+      cancelPanDrag("esc");
     }
     return;
   }
@@ -3556,6 +3556,14 @@ function cancelWireDrag() {
 
 /** Capture-phase canvas press: middle button or Space+left starts a pan. */
 function startPan(event) {
+  // A fresh press with no active pan disarms a stale Esc-release gate left by
+  // an aborted-then-held pan, so the click of this new press is never swallowed.
+  // The Esc release itself is pointerup+click, not a new press, so the gate
+  // stays armed long enough to swallow that one trailing click.
+  if (!state.panDrag) {
+    state.panSuppressClick = false;
+    state.ignoreClick = false;
+  }
   const middleButton = event.button === 1;
   const spaceLeftButton = state.spaceHeld && event.button === 0;
   if (!middleButton && !spaceLeftButton) {
@@ -3618,10 +3626,11 @@ function onPanEnd() {
 }
 
 function onPanCancel() {
-  cancelPanDrag();
+  // pointercancel and window blur abort the gesture with no trailing click.
+  cancelPanDrag("abort");
 }
 
-function cancelPanDrag() {
+function cancelPanDrag(reason) {
   const pan = state.panDrag;
   window.removeEventListener("pointermove", onPanMove);
   window.removeEventListener("pointerup", onPanEnd);
@@ -3630,15 +3639,24 @@ function cancelPanDrag() {
   state.panDrag = null;
   els.canvas.classList.remove("panning");
   if (pan) {
-    // pointercancel/blur/Esc aborts the pan: restore the view from the start.
+    // Esc/pointercancel/blur aborts the pan: restore the view from the start.
     state.view = pan.startView;
     applyView();
   }
-  // The aborted gesture has no release-click to swallow; release both flags
-  // so the next genuine click selects normally (ignoreClick otherwise stayed
-  // true after an Esc/pointercancel/blur cancel).
-  state.panSuppressClick = false;
-  state.ignoreClick = false;
+  if (reason === "esc") {
+    // Esc can arrive while the pointer button is still held. The view is
+    // restored, but releasing the button fires a compatibility click/auxclick:
+    // keep the capture gate ARMED for that one trailing click. It is disarmed
+    // by onPanClickCapture after swallowing it, or by a fresh press / abort /
+    // blur, so a later genuine click is never eaten.
+    state.panSuppressClick = true;
+    state.ignoreClick = true;
+  } else {
+    // pointercancel/blur: the pointer sequence is gone with no trailing
+    // click; release both gates immediately.
+    state.panSuppressClick = false;
+    state.ignoreClick = false;
+  }
 }
 
 /** Capture click/auxclick right after a pan so the release never selects. */
@@ -3647,6 +3665,9 @@ function onPanClickCapture(event) {
     return;
   }
   state.panSuppressClick = false;
+  // The swallowed release click ends the pan gesture; release the group click
+  // gate too so the next genuine press/click is not suppressed.
+  state.ignoreClick = false;
   event.preventDefault();
   event.stopPropagation();
   if (typeof event.stopImmediatePropagation === "function") {

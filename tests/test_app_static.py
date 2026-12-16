@@ -2910,6 +2910,36 @@ class CanvasNavigationContractTests(StaticTestCase):
         self.assertIn("#zoom-hint", narrow)
         self.assertIn("display: none", narrow)
 
+    def test_pan_esc_release_click_suppression_contract(self):
+        app = self._app()
+        key = self._body(app, "onGlobalKeydown")
+        # Esc during an active pan cancels through the Esc-specific reason.
+        self.assertIn('cancelPanDrag("esc")', key)
+        cancel = self._body(app, "cancelPanDrag")
+        self.assertIn("function cancelPanDrag(reason)", app)
+        self.assertIn('reason === "esc"', cancel)
+        # pointercancel and window blur use the abort reason (no trailing click).
+        self.assertIn('cancelPanDrag("abort")', app)
+        # Esc restores the view but keeps the release-click gate ARMED; the
+        # abort/blur/pointercancel branch releases both gates immediately.
+        esc_branch = cancel[cancel.index('reason === "esc"'):]
+        self.assertIn("state.panSuppressClick = true", esc_branch)
+        self.assertIn("state.ignoreClick = true", esc_branch)
+        self.assertIn("state.panSuppressClick = false", cancel)
+        self.assertIn("state.ignoreClick = false", cancel)
+        # The capture handler swallows the one trailing click and releases the
+        # group gate so a later genuine click is not eaten.
+        capture = self._body(app, "onPanClickCapture")
+        self.assertIn("state.panSuppressClick", capture)
+        self.assertIn("stopImmediatePropagation", capture)
+        self.assertIn("state.ignoreClick = false", capture)
+        # A fresh press with no active pan disarms a stale Esc-release gate.
+        start = self._body(app, "startPan")
+        self.assertIn("if (!state.panDrag)", start)
+        fresh_reset = start[start.index("if (!state.panDrag)"):]
+        self.assertIn("state.panSuppressClick = false", fresh_reset)
+        self.assertIn("state.ignoreClick = false", fresh_reset)
+
     def test_viewport_is_page_only_and_coordinate_safe_contract(self):
         app, css = self._app(), self._css()
         viewport = self._viewport()
