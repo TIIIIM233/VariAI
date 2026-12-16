@@ -17,7 +17,7 @@
  * and drafts are read only; a rejected release never mutates anything.
  */
 
-import { bindingAt, enclosingBinding, isSubgraphLocked } from "./subgraph.mjs";
+import { bindingAt, enclosingBinding, isSubgraphLocked, originKey } from "./subgraph.mjs";
 
 const PORT_KEYS = ["inputs", "outputs"];
 const SCOPE_SEPARATOR = " › ";
@@ -180,6 +180,95 @@ export function planReleaseSubgraph(doc, path, name, options = {}) {
     items,
     renames: [...moduleRenames, ...variableRenames],
   };
+}
+
+/**
+ * Carry subgraph origin hints through a release plan without mutating the
+ * supplied Map. Hints outside the released shell's old subtree are kept
+ * verbatim. The shell's own hint, leaf-module hints under it, and stale paths
+ * are dropped; hints for nested subgraphs that really moved follow the new
+ * path: only the first moved segment may be renamed by plan.moduleNames, while
+ * deeper segments are unchanged. A fresh Map is built so a reused shell name
+ * neither inherits the old shell hint nor lets it overwrite the moved child.
+ */
+export function releaseOriginHints(plan, { path, name, originHints } = {}) {
+  const source = originHints instanceof Map ? originHints : null;
+  const result = new Map();
+  if (source === null) {
+    return result;
+  }
+  const parentPath = Array.isArray(path) ? [...path] : [];
+  const shellPath = [...parentPath, name];
+  const moduleNames = plan && plan.moduleNames instanceof Map ? plan.moduleNames : null;
+  const nextDoc = plan && plan.doc ? plan.doc : null;
+  const moved = [];
+  for (const [key, hint] of source) {
+    const segments = originSegments(key);
+    if (segments === null || !isPrefix(shellPath, segments)) {
+      result.set(key, hint);
+      continue;
+    }
+    if (segments.length === shellPath.length || moduleNames === null) {
+      continue;
+    }
+    const oldRootName = segments[shellPath.length];
+    if (!moduleNames.has(oldRootName)) {
+      continue;
+    }
+    const newRootName = moduleNames.get(oldRootName);
+    if (typeof newRootName !== "string" || newRootName === "") {
+      continue;
+    }
+    const nextSegments = [...parentPath, newRootName, ...segments.slice(shellPath.length + 1)];
+    if (!subgraphAtPath(nextDoc, nextSegments)) {
+      continue;
+    }
+    const nextKey = originKey(
+      nextSegments.slice(0, -1),
+      nextSegments[nextSegments.length - 1],
+    );
+    moved.push([nextKey, hint]);
+  }
+  for (const [key, hint] of moved) {
+    result.set(key, hint);
+  }
+  return result;
+}
+
+function originSegments(key) {
+  if (typeof key !== "string") {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(key);
+  } catch {
+    return null;
+  }
+  return isValidPath(parsed) ? parsed : null;
+}
+
+function subgraphAtPath(doc, segments) {
+  if (!isScope(doc) || !isValidPath(segments)) {
+    return false;
+  }
+  let scope = doc;
+  for (let index = 0; index < segments.length - 1; index += 1) {
+    const segment = segments[index];
+    if (!Object.hasOwn(scope.modules, segment)) {
+      return false;
+    }
+    const child = scope.modules[segment];
+    if (!isSubgraph(child)) {
+      return false;
+    }
+    scope = child;
+  }
+  const leafName = segments[segments.length - 1];
+  if (!Object.hasOwn(scope.modules, leafName)) {
+    return false;
+  }
+  return isSubgraph(scope.modules[leafName]);
 }
 
 // --- validation and inspection --------------------------------------------

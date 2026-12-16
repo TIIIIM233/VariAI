@@ -6,9 +6,25 @@ import {
 import {
   releaseBlockReason, planReleaseSubgraph,
 } from "../../src/vari_ai/app/static/subgraph-release.mjs";
+import * as releaseModule from "../../src/vari_ai/app/static/subgraph-release.mjs";
+import { originKey, publishTargetOptions } from "../../src/vari_ai/app/static/subgraph.mjs";
+import { captureSnapshot, restoreSnapshot, sameSnapshot } from "../../src/vari_ai/app/static/history.mjs";
 
 function snapshot(value) {
   return JSON.stringify(value);
+}
+
+function hintsSnapshot(hints) {
+  return JSON.stringify([...hints.entries()]);
+}
+
+function originRecord(id, name, version = 1) {
+  return {
+    moduleId: "module-" + id,
+    moduleName: name,
+    version,
+    definitionDigest: "digest-" + id,
+  };
 }
 
 function setOwn(target, key, value) {
@@ -472,4 +488,325 @@ test("成组后再释放可还原原文档，JSON 往返稳定", () => {
   assert.deepEqual([...plan.variableNames], [["t", "t"]]);
   assert.equal(plan.renames.length, 0);
   assert.deepEqual(JSON.parse(snapshot(plan.doc)), plan.doc);
+});
+
+test("释放迁移来源：清除壳自身和失效项，嵌套子图及子孙按新路径保留，无关来源不改", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addSubgraph(doc, [], "Block");
+  addModule(doc, ["Block"], "leaf", "op", ["x"], [], {});
+  addSubgraph(doc, ["Block"], "inner");
+  addModule(doc, ["Block", "inner"], "midLeaf", "op", ["x"], [], {});
+  addSubgraph(doc, ["Block", "inner"], "deep");
+  addModule(doc, ["Block", "inner", "deep"], "deepLeaf", "op", ["x"], [], {});
+  addSubgraph(doc, ["Block", "inner", "deep"], "deeper");
+  addModule(doc, ["Block", "inner", "deep", "deeper"], "deeperLeaf", "op", ["x"], [], {});
+  addSubgraph(doc, [], "keep");
+  addModule(doc, ["keep"], "keepLeaf", "op", ["x"], [], {});
+  addSubgraph(doc, [], "BlockExtra");
+  addSubgraph(doc, ["BlockExtra"], "inner");
+  addModule(doc, ["BlockExtra", "inner"], "extraLeaf", "op", ["x"], [], {});
+
+  const shellHint = originRecord("shell", "ResidualBlock", 3);
+  const innerHint = originRecord("inner", "Inner", 2);
+  const deepHint = originRecord("deep", "Deep", 1);
+  const deeperHint = originRecord("deeper", "Deeper", 1);
+  const leafHint = originRecord("leaf", "Leaf", 1);
+  const innerLeafHint = originRecord("inner-leaf", "InnerLeaf", 1);
+  const ghostHint = originRecord("ghost", "Ghost", 1);
+  const ghostDeepHint = originRecord("ghost-deep", "GhostDeep", 1);
+  const keepHint = originRecord("keep", "Keep", 4);
+  const prefixHint = originRecord("prefix", "BlockExtraInner", 1);
+  const opaqueHint = originRecord("opaque", "Opaque", 1);
+  const hints = new Map([
+    [originKey([], "Block"), shellHint],
+    [originKey(["Block"], "inner"), innerHint],
+    [originKey(["Block", "inner"], "deep"), deepHint],
+    [originKey(["Block", "inner", "deep"], "deeper"), deeperHint],
+    [originKey(["Block"], "leaf"), leafHint],
+    [originKey(["Block", "inner"], "midLeaf"), innerLeafHint],
+    [originKey(["Block"], "ghost"), ghostHint],
+    [originKey(["Block", "inner"], "ghostDeep"), ghostDeepHint],
+    [originKey([], "keep"), keepHint],
+    [originKey(["BlockExtra"], "inner"), prefixHint],
+    ["opaque-key", opaqueHint],
+  ]);
+  const before = hintsSnapshot(hints);
+  const plan = planReleaseSubgraph(doc, [], "Block");
+  assert.deepEqual([...plan.moduleNames], [["leaf", "leaf"], ["inner", "inner"]]);
+
+  const next = releaseModule.releaseOriginHints(plan, { path: [], name: "Block", originHints: hints });
+
+  assert.ok(next instanceof Map);
+  assert.notEqual(next, hints);
+  assert.equal(hintsSnapshot(hints), before, "原 Map 及其中条目必须保持原样");
+  assert.equal(next.get(originKey([], "inner")), innerHint);
+  assert.equal(next.get(originKey(["inner"], "deep")), deepHint);
+  assert.equal(next.get(originKey(["inner", "deep"], "deeper")), deeperHint);
+  assert.equal(next.get(originKey([], "keep")), keepHint);
+  assert.equal(next.get(originKey(["BlockExtra"], "inner")), prefixHint);
+  assert.equal(next.get("opaque-key"), opaqueHint);
+  for (const oldKey of [
+    originKey([], "Block"),
+    originKey(["Block"], "inner"),
+    originKey(["Block", "inner"], "deep"),
+    originKey(["Block", "inner", "deep"], "deeper"),
+    originKey(["Block"], "leaf"),
+    originKey(["Block", "inner"], "midLeaf"),
+    originKey(["Block"], "ghost"),
+    originKey(["Block", "inner"], "ghostDeep"),
+  ]) {
+    assert.equal(next.has(oldKey), false, "旧路径或失效来源应清除: " + oldKey);
+  }
+  assert.equal(next.size, 6);
+  assert.equal(hints.size, 11);
+  assert.equal(hints.get(originKey([], "Block")), shellHint);
+});
+
+test("冲突改名时嵌套来源迁到新首段，既有同名子图及其子孙来源保持不动", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addSubgraph(doc, [], "Block");
+  addModule(doc, ["Block"], "leaf", "op", ["x"], [], {});
+  addSubgraph(doc, ["Block"], "inner");
+  addModule(doc, ["Block", "inner"], "movedLeaf", "op", ["x"], [], {});
+  addSubgraph(doc, ["Block", "inner"], "deep");
+  addModule(doc, ["Block", "inner", "deep"], "movedDeepLeaf", "op", ["x"], [], {});
+  addSubgraph(doc, [], "inner");
+  addModule(doc, ["inner"], "existingLeaf", "op", ["x"], [], {});
+  addSubgraph(doc, ["inner"], "existingChild");
+  addModule(doc, ["inner", "existingChild"], "existingChildLeaf", "op", ["x"], [], {});
+  addSubgraph(doc, [], "keep");
+  addModule(doc, ["keep"], "keepLeaf", "op", ["x"], [], {});
+  const shellHint = originRecord("shell", "ResidualBlock", 2);
+  const innerHint = originRecord("moved-inner", "Inner", 2);
+  const deepHint = originRecord("moved-deep", "Deep", 1);
+  const leafHint = originRecord("moved-leaf", "Leaf", 1);
+  const missingHint = originRecord("missing", "Missing", 1);
+  const existingHint = originRecord("existing-inner", "ExistingInner", 5);
+  const existingChildHint = originRecord("existing-child", "ExistingChild", 1);
+  const keepHint = originRecord("keep", "Keep", 1);
+  const hints = new Map([
+    [originKey([], "Block"), shellHint],
+    [originKey(["Block"], "inner"), innerHint],
+    [originKey(["Block", "inner"], "deep"), deepHint],
+    [originKey(["Block"], "leaf"), leafHint],
+    [originKey(["Block", "inner"], "missing"), missingHint],
+    [originKey([], "inner"), existingHint],
+    [originKey(["inner"], "existingChild"), existingChildHint],
+    [originKey([], "keep"), keepHint],
+  ]);
+  const before = hintsSnapshot(hints);
+  const plan = planReleaseSubgraph(doc, [], "Block");
+  assert.deepEqual([...plan.moduleNames], [["leaf", "leaf"], ["inner", "inner_2"]]);
+  assert.deepEqual(Object.keys(plan.doc.modules), ["leaf", "inner_2", "inner", "keep"]);
+  const next = releaseModule.releaseOriginHints(plan, { path: [], name: "Block", originHints: hints });
+  assert.equal(hintsSnapshot(hints), before);
+  assert.equal(next.get(originKey([], "inner_2")), innerHint);
+  assert.equal(next.get(originKey(["inner_2"], "deep")), deepHint);
+  assert.equal(next.get(originKey([], "inner")), existingHint);
+  assert.equal(next.get(originKey(["inner"], "existingChild")), existingChildHint);
+  assert.equal(next.get(originKey([], "keep")), keepHint);
+  for (const oldKey of [
+    originKey([], "Block"),
+    originKey(["Block"], "inner"),
+    originKey(["Block", "inner"], "deep"),
+    originKey(["Block"], "leaf"),
+    originKey(["Block", "inner"], "missing"),
+  ]) {
+    assert.equal(next.has(oldKey), false);
+  }
+  assert.equal(next.size, 5);
+  assert.equal(hints.size, 8);
+  assert.equal(hints.get(originKey([], "Block")), shellHint);
+});
+
+test("同名旧壳被嵌套子图复用时，内层来源迁到同路径且旧壳来源不继承", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addSubgraph(doc, [], "Block");
+  addSubgraph(doc, ["Block"], "Block");
+  addModule(doc, ["Block", "Block"], "leaf", "op", ["x"], [], {});
+  addSubgraph(doc, ["Block", "Block"], "deep");
+  addModule(doc, ["Block", "Block", "deep"], "deepLeaf", "op", ["x"], [], {});
+  addSubgraph(doc, [], "keep");
+  addModule(doc, ["keep"], "keepLeaf", "op", ["x"], [], {});
+  const shellHint = originRecord("same-shell", "ResidualBlock", 1);
+  const childHint = originRecord("same-child", "ResidualBlock", 2);
+  const deepHint = originRecord("same-deep", "Deep", 1);
+  const leafHint = originRecord("same-leaf", "Leaf", 1);
+  const missingHint = originRecord("same-missing", "Missing", 1);
+  const keepHint = originRecord("same-keep", "Keep", 1);
+  const hints = new Map([
+    [originKey([], "Block"), shellHint],
+    [originKey(["Block"], "Block"), childHint],
+    [originKey(["Block", "Block"], "deep"), deepHint],
+    [originKey(["Block", "Block"], "leaf"), leafHint],
+    [originKey(["Block", "Block"], "missing"), missingHint],
+    [originKey([], "keep"), keepHint],
+  ]);
+  const before = hintsSnapshot(hints);
+  const plan = planReleaseSubgraph(doc, [], "Block");
+  assert.deepEqual([...plan.moduleNames], [["Block", "Block"]]);
+  assert.deepEqual(Object.keys(plan.doc.modules), ["Block", "keep"]);
+  assert.deepEqual(Object.keys(plan.doc.modules.Block.modules), ["leaf", "deep"]);
+  const next = releaseModule.releaseOriginHints(plan, { path: [], name: "Block", originHints: hints });
+  assert.equal(hintsSnapshot(hints), before);
+  assert.equal(next.get(originKey([], "Block")), childHint);
+  assert.notEqual(next.get(originKey([], "Block")), shellHint);
+  assert.equal(next.get(originKey(["Block"], "deep")), deepHint);
+  assert.equal(next.get(originKey([], "keep")), keepHint);
+  for (const oldKey of [
+    originKey(["Block"], "Block"),
+    originKey(["Block", "Block"], "deep"),
+  ]) {
+    assert.equal(next.has(oldKey), false);
+  }
+  const staleKeys = [
+    originKey(["Block", "Block"], "leaf"),
+    originKey(["Block", "Block"], "missing"),
+    originKey(["Block"], "leaf"),
+    originKey(["Block"], "missing"),
+  ];
+  for (const key of staleKeys) {
+    assert.equal(next.has(key), false);
+  }
+  assert.equal(next.size, 3);
+  assert.equal(hints.size, 6);
+  const onlyShell = new Map([
+    [originKey([], "Block"), shellHint],
+    [originKey([], "keep"), keepHint],
+  ]);
+  const onlyBefore = hintsSnapshot(onlyShell);
+  const inherited = releaseModule.releaseOriginHints(
+    plan, { path: [], name: "Block", originHints: onlyShell },
+  );
+  assert.equal(hintsSnapshot(onlyShell), onlyBefore);
+  assert.equal(inherited.has(originKey([], "Block")), false);
+  assert.equal(inherited.get(originKey([], "keep")), keepHint);
+  assert.equal(inherited.size, 1);
+});
+
+test("父层不在根时按完整父路径迁移，祖先、兄弟与前缀相近路径来源不动", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addSubgraph(doc, [], "Outer");
+  addModule(doc, ["Outer"], "outerLeaf", "op", ["x"], [], {});
+  addSubgraph(doc, ["Outer"], "inner");
+  addModule(doc, ["Outer", "inner"], "existingLeaf", "op", ["x"], [], {});
+  addSubgraph(doc, ["Outer"], "Block");
+  addModule(doc, ["Outer", "Block"], "leaf", "op", ["x"], [], {});
+  addSubgraph(doc, ["Outer", "Block"], "inner");
+  addModule(doc, ["Outer", "Block", "inner"], "movedLeaf", "op", ["x"], [], {});
+  addSubgraph(doc, ["Outer", "Block", "inner"], "deep");
+  addModule(doc, ["Outer", "Block", "inner", "deep"], "deepLeaf", "op", ["x"], [], {});
+  addSubgraph(doc, ["Outer", "Block"], "plain");
+  addModule(doc, ["Outer", "Block", "plain"], "plainLeaf", "op", ["x"], [], {});
+  addSubgraph(doc, ["Outer", "Block"], "Block");
+  addModule(doc, ["Outer", "Block", "Block"], "reusedLeaf", "op", ["x"], [], {});
+  addSubgraph(doc, ["Outer"], "sibling");
+  addModule(doc, ["Outer", "sibling"], "siblingLeaf", "op", ["x"], [], {});
+  addSubgraph(doc, [], "BlockExtra");
+  addSubgraph(doc, ["BlockExtra"], "inner");
+  addModule(doc, ["BlockExtra", "inner"], "extraLeaf", "op", ["x"], [], {});
+  const outerHint = originRecord("outer", "Outer", 1);
+  const existingInnerHint = originRecord("existing-inner", "ExistingInner", 4);
+  const shellHint = originRecord("nested-shell", "ResidualBlock", 2);
+  const movedInnerHint = originRecord("moved-inner", "MovedInner", 1);
+  const deepHint = originRecord("moved-deep", "MovedDeep", 1);
+  const plainHint = originRecord("moved-plain", "MovedPlain", 1);
+  const reusedBlockHint = originRecord("reused-block", "ReusedBlock", 1);
+  const siblingHint = originRecord("outer-sibling", "Sibling", 1);
+  const leafHint = originRecord("nested-leaf", "Leaf", 1);
+  const ghostHint = originRecord("nested-ghost", "Ghost", 1);
+  const prefixHint = originRecord("prefix-nested", "Prefix", 1);
+  const hints = new Map([
+    [originKey([], "Outer"), outerHint],
+    [originKey(["Outer"], "inner"), existingInnerHint],
+    [originKey(["Outer"], "Block"), shellHint],
+    [originKey(["Outer", "Block"], "inner"), movedInnerHint],
+    [originKey(["Outer", "Block", "inner"], "deep"), deepHint],
+    [originKey(["Outer", "Block"], "plain"), plainHint],
+    [originKey(["Outer", "Block"], "Block"), reusedBlockHint],
+    [originKey(["Outer", "Block"], "leaf"), leafHint],
+    [originKey(["Outer", "Block"], "ghost"), ghostHint],
+    [originKey(["Outer"], "sibling"), siblingHint],
+    [originKey(["BlockExtra"], "inner"), prefixHint],
+  ]);
+  const before = hintsSnapshot(hints);
+  const plan = planReleaseSubgraph(doc, ["Outer"], "Block");
+  assert.deepEqual([...plan.moduleNames], [
+    ["leaf", "leaf"], ["inner", "inner_2"], ["plain", "plain"], ["Block", "Block"],
+  ]);
+  const next = releaseModule.releaseOriginHints(plan, { path: ["Outer"], name: "Block", originHints: hints });
+  assert.equal(hintsSnapshot(hints), before);
+  assert.equal(next.get(originKey([], "Outer")), outerHint);
+  assert.equal(next.get(originKey(["Outer"], "inner")), existingInnerHint);
+  assert.equal(next.get(originKey(["Outer"], "sibling")), siblingHint);
+  assert.equal(next.get(originKey(["BlockExtra"], "inner")), prefixHint);
+  assert.equal(next.get(originKey(["Outer"], "inner_2")), movedInnerHint);
+  assert.equal(next.get(originKey(["Outer", "inner_2"], "deep")), deepHint);
+  assert.equal(next.get(originKey(["Outer"], "plain")), plainHint);
+  assert.equal(next.get(originKey(["Outer"], "Block")), reusedBlockHint);
+  assert.equal([...next.values()].includes(shellHint), false);
+  for (const oldKey of [
+    originKey(["Outer", "Block"], "inner"),
+    originKey(["Outer", "Block", "inner"], "deep"),
+    originKey(["Outer", "Block"], "plain"),
+    originKey(["Outer", "Block"], "Block"),
+    originKey(["Outer", "Block"], "leaf"),
+    originKey(["Outer", "Block"], "ghost"),
+    originKey(["Outer"], "leaf"),
+  ]) {
+    assert.equal(next.has(oldKey), false, "旧路径或失效来源应清除: " + oldKey);
+  }
+  assert.equal(next.size, 8);
+});
+
+test("撤销链约定：迁移后的来源快照与旧快照独立，撤销和重做各自恢复释放前/后的完整来源", () => {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addModule(doc, [], "keep", "sink", ["x"], [], {});
+  addSubgraph(doc, [], "Block");
+  addSubgraph(doc, ["Block"], "inner");
+  addModule(doc, ["Block", "inner"], "movedLeaf", "op", ["x"], [], {});
+  addSubgraph(doc, ["Block", "inner"], "deep");
+  addModule(doc, ["Block", "inner", "deep"], "deepLeaf", "op", ["x"], [], {});
+  const shellHint = originRecord("undo-shell", "ResidualBlock", 5);
+  const innerHint = originRecord("undo-inner", "Inner", 1);
+  const deepHint = originRecord("undo-deep", "Deep", 1);
+  const keepHint = originRecord("undo-keep", "Keep", 1);
+  const hints = new Map([
+    [originKey([], "Block"), shellHint],
+    [originKey(["Block"], "inner"), innerHint],
+    [originKey(["Block", "inner"], "deep"), deepHint],
+    [originKey([], "keep"), keepHint],
+  ]);
+  const historyState = (docValue, originHints) => ({
+    doc: docValue,
+    drafts: new Set(),
+    positions: new Map(),
+    originHints,
+    edgeStyles: new Map(),
+    bindings: [],
+  });
+  const beforeSnap = captureSnapshot(historyState(doc, hints));
+  const plan = planReleaseSubgraph(doc, [], "Block");
+  const nextHints = releaseModule.releaseOriginHints(plan, { path: [], name: "Block", originHints: hints });
+  const afterSnap = captureSnapshot(historyState(plan.doc, nextHints));
+  assert.equal(sameSnapshot(beforeSnap, afterSnap), false);
+  // A later live edit must not rewrite the captured redo snapshot.
+  nextHints.set(originKey([], "keep"), originRecord("tampered", "Tampered", 9));
+  assert.equal(hints.get(originKey([], "keep")), keepHint);
+  const restoredBefore = restoreSnapshot(beforeSnap);
+  const restoredAfter = restoreSnapshot(afterSnap);
+  assert.deepEqual(restoredBefore.originHints.get(originKey([], "Block")), shellHint);
+  assert.deepEqual(restoredBefore.originHints.get(originKey(["Block"], "inner")), innerHint);
+  assert.equal(restoredBefore.originHints.has(originKey([], "inner")), false);
+  assert.equal(restoredAfter.originHints.has(originKey([], "Block")), false);
+  assert.deepEqual(restoredAfter.originHints.get(originKey([], "inner")), innerHint);
+  assert.deepEqual(restoredAfter.originHints.get(originKey(["inner"], "deep")), deepHint);
+  assert.deepEqual(restoredAfter.originHints.get(originKey([], "keep")), keepHint);
+  assert.ok(sameSnapshot(beforeSnap, captureSnapshot(historyState(doc, restoredBefore.originHints))));
+  assert.ok(sameSnapshot(afterSnap, captureSnapshot(historyState(plan.doc, restoredAfter.originHints))));
 });
