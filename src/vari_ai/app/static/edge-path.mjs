@@ -224,20 +224,46 @@ function buildStraight(start, end) {
 }
 
 /**
- * Orthogonal polyline from start through every waypoint to end. Each leg is
- * horizontal then vertical; user waypoints are always kept as vertices
+ * Orthogonal polyline from start through every waypoint to end. The default
+ * order is horizontal then vertical; user waypoints are always kept as vertices
  * (collinear/aligned points are NOT collapsed, so a bend can be dragged out
- * even when everything lines up).
+ * even when everything lines up). Input edges finish vertical-then-horizontal
+ * so the arrow gets a horizontal lead into the module port; outputs leave the
+ * module horizontally under the default order.
  */
-function buildElbow(start, points, end) {
+function buildElbow(start, points, end, fromVariable) {
   const verts = [start, ...points, end].filter(isFinitePoint).map(clonePoint);
   const segs = [];
   if (verts.length < 2) {
     return [lineSeg(clonePoint(start), clonePoint(end))];
   }
+  // variable -> module is an input; module -> variable is an output. undefined
+  // is treated as input to preserve the historical (arrow-at-end) lead rule.
+  const isInput = fromVariable !== false;
   let cur = clonePoint(verts[0]);
   for (let i = 1; i < verts.length; i += 1) {
     const T = verts[i];
+    const isLastPair = i === verts.length - 1;
+    if (isInput && isLastPair) {
+      // Final approach to an input port: vertical channel at the current x,
+      // then a horizontal lead into the port so the arrow is not a wall run.
+      if (Math.abs(T.y - cur.y) > EPS) {
+        const vEnd = pt(cur.x, T.y);
+        segs.push(lineSeg(clonePoint(cur), vEnd));
+        cur = vEnd;
+      } else {
+        cur = pt(cur.x, T.y);
+      }
+      if (Math.abs(T.x - cur.x) > EPS) {
+        const hEnd = pt(T.x, cur.y);
+        segs.push(lineSeg(clonePoint(cur), hEnd));
+        cur = hEnd;
+      } else {
+        cur = pt(T.x, cur.y);
+      }
+      cur = clonePoint(T);
+      continue;
+    }
     if (Math.abs(T.x - cur.x) > EPS) {
       const hEnd = pt(T.x, cur.y);
       segs.push(lineSeg(clonePoint(cur), hEnd));
@@ -264,10 +290,56 @@ function buildElbow(start, points, end) {
  * to cubic Beziers. The curve passes through every vertex; endpoint tangents
  * are clamped. Degenerate (coincident) spans are skipped without NaN.
  */
-function buildCurve(start, points, end) {
+/**
+ * Natural single Bezier for a manual curve with no user waypoints. A clamped
+ * Catmull span over just the endpoints is collinear with the chord, which made
+ * curve mode look identical to straight. Staggered levels get a gentle
+ * horizontal-tangent S; same-level endpoints get a slight visible arch while
+ * keeping the module/arrow end horizontal. Bulge scales with span so short
+ * wires stay subtle; near-zero spans fall back to a line.
+ */
+function buildNaturalCurve(start, end, fromVariable) {
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  const len = Math.hypot(dx, dy);
+  if (!(len > EPS)) {
+    return [lineSeg(clonePoint(start), clonePoint(end))];
+  }
+  const midX = (start.x + end.x) / 2;
+  const STAGGER = 0.6;
+  if (Math.abs(dy) > STAGGER) {
+    // Eased S / smoothstep ramp with horizontal tangents at both ends.
+    const c1 = pt(midX, start.y);
+    const c2 = pt(midX, end.y);
+    return [cubicSeg(clonePoint(start), c1, c2, clonePoint(end))];
+  }
+  // Same horizontal level: the S would be flat. Arch gently above the chord,
+  // but keep the module/arrow end horizontal (input: end; output: start).
+  const bulge = Math.min(len * 0.15, 26);
+  const lift = -bulge; // SVG y grows downward; negative lifts above the chord
+  let c1;
+  let c2;
+  if (fromVariable === false) {
+    // output: module/output port is at the start -> horizontal start tangent
+    c1 = pt(midX, start.y);
+    c2 = pt(midX, end.y + lift);
+  } else {
+    // input: module/arrow port is at the end -> horizontal end tangent
+    c1 = pt(midX, start.y + lift);
+    c2 = pt(midX, end.y);
+  }
+  return [cubicSeg(clonePoint(start), c1, c2, clonePoint(end))];
+}
+
+function buildCurve(start, points, end, fromVariable) {
   const verts = [start, ...points, end].filter(isFinitePoint).map(clonePoint);
   if (verts.length < 2) {
     return [lineSeg(clonePoint(start), clonePoint(end))];
+  }
+  // No user waypoints: use the non-collinear natural Bezier rather than a
+  // chord-collinear Catmull span.
+  if (points.length === 0) {
+    return buildNaturalCurve(start, end, fromVariable);
   }
   const segs = [];
   for (let i = 0; i < verts.length - 1; i += 1) {
@@ -311,14 +383,15 @@ export function styledRoute(route, style) {
     .filter(isFinitePoint)
     .map(clonePoint);
 
+  const fromVariable = route.fromVariable;
   let segments;
   if (mode === "straight") {
     segments = buildStraight(start, end);
   } else if (mode === "curve") {
-    segments = buildCurve(start, points, end);
+    segments = buildCurve(start, points, end, fromVariable);
   } else {
     // elbow and any future manual default
-    segments = buildElbow(start, points, end);
+    segments = buildElbow(start, points, end, fromVariable);
   }
   return { ...route, segments };
 }

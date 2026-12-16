@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { edgeAnchors, styledRoute, insertWaypoint } from "../../src/vari_ai/app/static/edge-path.mjs";
+import { sampleRoute } from "../../src/vari_ai/app/static/routing.mjs";
 
 // Segment constructors matching the routing.mjs wire format:
 // line:  { type:"line",  p0, p1 }
@@ -10,6 +11,18 @@ const line = (p0, p1) => ({ type: "line", p0, p1 });
 const cubic = (p0, p1, p2, p3) => ({ type: "cubic", p0, p1, p2, p3 });
 
 const near = (a, b, eps = 1e-6) => Math.abs(a.x - b.x) <= eps && Math.abs(a.y - b.y) <= eps;
+
+/** Perpendicular distance from point p to segment a-b (clamped projection). */
+function distToSegment(p, a, b) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const len2 = dx * dx + dy * dy;
+  let t = len2 > 1e-9 ? ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2 : 0;
+  t = Math.max(0, Math.min(1, t));
+  const qx = a.x + dx * t;
+  const qy = a.y + dy * t;
+  return Math.hypot(p.x - qx, p.y - qy);
+}
 
 /** Evaluate a cubic Bezier at parameter t (same Bernstein form as routing). */
 function cubicAt(seg, t) {
@@ -370,4 +383,74 @@ test("insertWaypoint: successful insert never shares point arrays with the input
   assert.notEqual(res.points, style.points);
   res.points.push(pt(1, 1));
   assert.equal(style.points.length, 0);
+});
+
+test("RED 161: point-less curve is a natural non-collinear Bezier (horizontal and diagonal)", () => {
+  // Same horizontal level: a flat Catmull would be the chord; expect a visible arch.
+  const hS = pt(40, 100);
+  const hE = pt(200, 100);
+  const hRoute = makeRoute([line(hS, hE)], {
+    fromVariable: true, port: hE,
+    variable: { name: "v", x: 0, y: 90, w: 40, h: 20 },
+    module: { name: "m", x: 200, y: 80, w: 60, h: 40 },
+  });
+  const hOut = styledRoute(hRoute, { mode: "curve", points: [] });
+  const hSamples = sampleRoute(hOut.segments, 2);
+  assert.ok(
+    hSamples.some((p) => distToSegment(p, hS, hE) > 1.5),
+    "horizontal curve should arc off the straight chord",
+  );
+
+  // Diagonal / staggered levels: expect a smooth S, not the collinear chord.
+  const dS = pt(40, 100);
+  const dE = pt(200, 40);
+  const dRoute = makeRoute([line(dS, dE)], {
+    fromVariable: true, port: dE,
+    variable: { name: "v", x: 0, y: 90, w: 40, h: 20 },
+    module: { name: "m", x: 200, y: 20, w: 60, h: 40 },
+  });
+  const dOut = styledRoute(dRoute, { mode: "curve", points: [] });
+  const dSamples = sampleRoute(dOut.segments, 2);
+  assert.ok(
+    dSamples.some((p) => distToSegment(p, dS, dE) > 1.5),
+    "diagonal curve should be an S off the chord",
+  );
+});
+
+test("RED 161: input elbow ends with a horizontal lead into the port, not a wall vertical", () => {
+  // Staggered levels, no manual points: the final approach must be horizontal.
+  const s = pt(40, 100);
+  const e = pt(200, 40);
+  const route = makeRoute([line(s, e)], {
+    fromVariable: true, port: e,
+    variable: { name: "v", x: 0, y: 90, w: 40, h: 20 },
+    module: { name: "m", x: 200, y: 20, w: 60, h: 40 },
+  });
+  const out = styledRoute(route, { mode: "elbow", points: [] });
+  const segs = out.segments;
+  const last = segs[segs.length - 1];
+  assert.equal(last.type, "line");
+  assert.ok(Math.abs(last.p1.y - last.p0.y) < 1e-6, "last segment must be horizontal");
+  assert.ok(near(last.p1, e), "last segment ends at the input port");
+  assert.ok(
+    !(Math.abs(last.p0.x - e.x) < 1e-6 && Math.abs(last.p1.x - e.x) < 1e-6),
+    "final run must not be a vertical on the module wall",
+  );
+
+  // With multiple manual points: the tail still approaches horizontally.
+  const base = makeRoute([line(pt(0, 0), pt(300, 0))], {
+    fromVariable: true, port: pt(300, 0),
+    variable: { name: "v", x: -40, y: -10, w: 40, h: 20 },
+    module: { name: "m", x: 300, y: -20, w: 60, h: 40 },
+  });
+  const out2 = styledRoute(base, { mode: "elbow", points: [pt(100, 80), pt(200, 80)] });
+  const segs2 = out2.segments;
+  const last2 = segs2[segs2.length - 1];
+  assert.equal(last2.type, "line");
+  assert.ok(Math.abs(last2.p1.y - last2.p0.y) < 1e-6, "multi-point last segment horizontal");
+  assert.ok(near(last2.p1, pt(300, 0)));
+  for (const seg of segs2.slice(-2)) {
+    const onWall = Math.abs(seg.p0.x - 300) < 1e-6 && Math.abs(seg.p1.x - 300) < 1e-6;
+    assert.ok(!onWall, "tail must not be a vertical on the module wall: " + JSON.stringify(seg));
+  }
 });
