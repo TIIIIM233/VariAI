@@ -481,4 +481,3 @@ test("test_factory_without_svg_or_api_is_inert_and_does_not_throw", () => {
   assert.equal(alignment.arrange("left"), null);
   assert.equal(alignment.nudge(5, 5), null);
 });
-

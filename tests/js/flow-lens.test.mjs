@@ -442,3 +442,286 @@ test("createFlowLens: toggle syncs #trace-toggle aria-pressed", () => {
     delete globalThis.document;
   }
 });
+
+// ---- DOM shell helpers -----------------------------------------------------
+
+function fakeElement(tag, opts = {}) {
+  const classes = new Set();
+  const el = {
+    tagName: String(tag).toUpperCase(),
+    dataset: { ...(opts.dataset || {}) },
+    style: {},
+    hidden: false,
+    textContent: "",
+    children: [],
+    listeners: new Map(),
+    attrs: new Map(),
+    offsetWidth: 200,
+    offsetHeight: 120,
+    classList: {
+      add: (...ns) => ns.forEach((n) => classes.add(n)),
+      remove: (...ns) => ns.forEach((n) => classes.delete(n)),
+      contains: (n) => classes.has(n),
+      toggle(n, on) { const v = on === undefined ? !classes.has(n) : !!on; if (v) classes.add(n); else classes.delete(n); return v; },
+    },
+    setAttribute(k, v) { el.attrs.set(k, String(v)); if (k === "class") el.className = String(v); },
+    getAttribute(k) { return el.attrs.has(k) ? el.attrs.get(k) : null; },
+    addEventListener(k, fn) { if (!el.listeners.has(k)) el.listeners.set(k, []); el.listeners.get(k).push(fn); },
+    dispatch(k, ev = {}) { (el.listeners.get(k) || []).forEach((fn) => fn(ev)); },
+    appendChild(c) { el.children.push(c); return c; },
+    append(...cs) { el.children.push(...cs); },
+    replaceChildren(...cs) { el.children.length = 0; el.children.push(...cs); },
+    contains() { return true; },
+    getBoundingClientRect() { return { left: 0, top: 0, width: 800, height: 600 }; },
+  };
+  Object.defineProperty(el, "className", {
+    get() { return [...classes].join(" "); },
+    set(v) { classes.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach((n) => classes.add(n)); },
+  });
+  if (opts.className) el.className = opts.className;
+  return el;
+}
+
+function withFakeDocument(run) {
+  const saved = globalThis.document;
+  globalThis.document = { getElementById() { return null; }, createElement(tag) { return fakeElement(tag); } };
+  try { return run(); } finally {
+    if (saved === undefined) delete globalThis.document; else globalThis.document = saved;
+  }
+}
+
+function buildLensRig(spec) {
+  const area = fakeElement("div");
+  const svg = fakeElement("svg");
+  const edges = [], arrows = [], vars = [], nodes = [], all = [];
+  for (const e of spec.edges || []) {
+    const edge = fakeElement("path", {
+      className: "edge" + (e.selected ? " is-selected" : ""),
+      dataset: { edgeModule: e.module, edgeKind: e.kind, edgeIndex: String(e.index), edgePort: e.variable, edgeFrom: e.fromVariable ? "variable" : "module" },
+    });
+    edges.push(edge); all.push(edge);
+    if (e.kind === "inputs" && e.arrow !== false) {
+      const ds = { arrowModule: e.module, arrowKind: e.kind, arrowIndex: String(e.index) };
+      const arrowPort = Object.prototype.hasOwnProperty.call(e, "arrowPort") ? e.arrowPort : e.variable;
+      if (arrowPort !== undefined && arrowPort !== null) ds.arrowPort = arrowPort;
+      const arrow = fakeElement("path", { className: "edge-arrow", dataset: ds });
+      arrows.push(arrow); all.push(arrow);
+    }
+  }
+  for (const name of spec.variables || []) { const v = fakeElement("g", { className: "variable", dataset: { name } }); vars.push(v); all.push(v); }
+  for (const name of spec.nodes || []) { const n = fakeElement("g", { className: "node", dataset: { name } }); nodes.push(n); all.push(n); }
+  svg.querySelectorAll = (selector) => {
+    const out = [];
+    for (const raw of String(selector).split(",")) {
+      const part = raw.trim();
+      if (part.startsWith(".")) {
+        const cls = part.slice(1);
+        all.forEach((el) => { if (el.classList.contains(cls)) out.push(el); });
+      } else if (part === "path.edge[data-edge-module]") {
+        edges.forEach((el) => { if (el.dataset.edgeModule !== undefined) out.push(el); });
+      } else if (part === "path.edge-arrow[data-arrow-module]") {
+        arrows.forEach((el) => { if (el.dataset.arrowModule !== undefined) out.push(el); });
+      } else if (part === "g.variable[data-name]") {
+        out.push(...vars);
+      } else if (part === "g.node[data-name]") {
+        out.push(...nodes);
+      } else if (part === "path.edge.is-selected" || part === "path.edge.selected") {
+        edges.forEach((el) => { if (el.classList.contains("is-selected") || el.classList.contains("selected")) out.push(el); });
+      } else {
+        throw new Error("unexpected selector: " + part);
+      }
+    }
+    return [...new Set(out)];
+  };
+  svg.contains = () => true;
+  const state = { doc: spec.doc, path: spec.path || [], selection: spec.selection || [], shapes: spec.shapes || {}, selectedEdge: null, blocked: false };
+  const calls = { act: [], notify: [] };
+  const lens = createFlowLens({
+    svg, canvas: { parentElement: area }, context: () => state, point: () => ({ x: 0, y: 0 }),
+    notify: (t) => calls.notify.push(t), act: (a, d) => calls.act.push({ action: a, data: d }),
+  });
+  return { lens, svg, area, edges, arrows, vars, nodes, all, state, calls };
+}
+
+function lensClasses(el) { return el.className.split(/\s+/).filter((c) => c.startsWith("lens-")); }
+const crossBarOf = (rig) => rig.area.children.find((c) => c.className === "lens-cross-bar");
+const tooltipOf = (rig) => rig.area.children.find((c) => c.className === "lens-tooltip");
+
+test("traceFlow/describeEdge: a shadowed inner variable is not an into target", () => {
+  const doc = {
+    version: 2,
+    variables: { x: { dtype: "float32" }, y: { dtype: "float32" } },
+    modules: {
+      block: {
+        variables: { x: { dtype: "float32" }, y: { dtype: "float32" } },
+        modules: { inner: { op: "k", inputs: ["x"], outputs: ["y"] } },
+      },
+    },
+  };
+  const edges = parentBlockEdges();
+  const down = traceFlow({ doc, path: [], item: rootItem("variable", "x"), edges, enabled: true });
+  assert.deepEqual(down.down.modules, ["block"]);
+  assert.equal(down.cross.filter((c) => c.rel === "into").length, 0);
+  const up = traceFlow({ doc, path: [], item: rootItem("variable", "y"), edges, enabled: true });
+  assert.deepEqual(up.up.modules, ["block"]);
+  assert.equal(up.cross.filter((c) => c.rel === "into").length, 0);
+  const tip = describeEdge({ edge: edges[0], doc, path: [], edges, shapes: {} });
+  assert.equal(tip.boundary, true);
+  assert.equal(tip.cross, null);
+});
+
+test("createFlowLens: into button locates the inner boundary variable item", () => withFakeDocument(() => {
+  const rig = buildLensRig({
+    doc: subgraphDoc(), edges: parentBlockEdges(), variables: ["x", "y"], nodes: ["block"],
+    selection: [rootItem("variable", "x")],
+  });
+  rig.lens.render();
+  const bar = crossBarOf(rig);
+  assert.ok(bar);
+  assert.equal(bar.hidden, false);
+  const btn = bar.children[0].children[1];
+  assert.equal(btn.textContent, "进入");
+  btn.dispatch("click", { stopPropagation() {} });
+  assert.deepEqual(rig.calls.act, [{ action: "locate", data: { kind: "variable", path: ["block"], name: "x" } }]);
+  rig.state.selection = [];
+  rig.lens.render();
+  assert.equal(bar.hidden, true);
+  assert.equal(bar.children.length, 0);
+}));
+
+test("createFlowLens: outer button locates the parent boundary variable", () => withFakeDocument(() => {
+  const rig = buildLensRig({
+    doc: subgraphDoc(), edges: insideBlockEdges(), variables: ["x", "y"], nodes: ["inner"],
+    path: ["block"], selection: [{ kind: "variable", path: ["block"], name: "x" }],
+  });
+  rig.lens.render();
+  const bar = crossBarOf(rig);
+  assert.ok(bar);
+  assert.equal(bar.children.length, 2);
+  const first = bar.children[0].children[1];
+  const second = bar.children[1].children[1];
+  assert.equal(first.textContent, "定位外层");
+  assert.equal(second.textContent, "定位外层");
+  first.dispatch("click", { stopPropagation() {} });
+  second.dispatch("click", { stopPropagation() {} });
+  const targets = rig.calls.act.map((call) => call.data);
+  assert.deepEqual(targets, [
+    { kind: "variable", path: [], name: "y" },
+    { kind: "variable", path: [], name: "x" },
+  ]);
+}));
+
+test("createFlowLens: errors highlight independently of the trace toggle", () => withFakeDocument(() => {
+  const rig = buildLensRig({
+    doc: chainDoc(), edges: chainEdges(), variables: ["x", "y", "z"], nodes: ["alpha", "beta"],
+    selection: [rootItem("variable", "y")],
+  });
+  rig.lens.render();
+  assert.equal(rig.vars[0].classList.contains("lens-up"), true);
+  assert.equal(rig.edges[2].classList.contains("lens-down"), true);
+  assert.equal(rig.lens.toggle(), false);
+  rig.lens.errors([{ path: "modules.alpha.inputs[0]", message: "例子" }]);
+  assert.equal(rig.nodes[0].classList.contains("lens-error-source"), true);
+  assert.equal(rig.nodes[1].classList.contains("lens-error-source"), false);
+  assert.equal(rig.vars[0].classList.contains("lens-error-related"), true);
+  assert.equal(rig.vars[2].classList.contains("lens-error-related"), false);
+  assert.equal(rig.edges[0].classList.contains("lens-error-related"), true);
+  assert.equal(rig.edges[2].classList.contains("lens-error-related"), false);
+  assert.equal(rig.arrows[0].classList.contains("lens-error-related"), true);
+  assert.equal(rig.lens.toggle(), true);
+  assert.equal(rig.nodes[0].classList.contains("lens-error-source"), true);
+  assert.equal(rig.vars[0].classList.contains("lens-up"), true);
+  rig.lens.errors([]);
+  assert.equal(rig.nodes[0].classList.contains("lens-error-source"), false);
+  assert.equal(rig.vars[0].classList.contains("lens-up"), true);
+  assert.equal(rig.lens.toggle(), false);
+  rig.lens.errors([{ path: "variables.z", message: "错误" }]);
+  assert.equal(rig.vars[2].classList.contains("lens-error-source"), true);
+}));
+
+test("createFlowLens: errors drop lens-dim from sources and related marks", () => withFakeDocument(() => {
+  const doc = chainDoc();
+  doc.variables.w = { dtype: "float32" };
+  doc.variables.v = { dtype: "float32" };
+  doc.modules.gamma = { op: "noop", inputs: ["w"], outputs: ["v"] };
+  const edges = chainEdges().concat([
+    { module: "gamma", kind: "inputs", index: 0, variable: "w", fromVariable: true },
+    { module: "gamma", kind: "outputs", index: 0, variable: "v", fromVariable: false },
+  ]);
+  const rig = buildLensRig({ doc, edges, variables: ["x", "y", "z", "w", "v"], nodes: ["alpha", "beta", "gamma"], selection: [rootItem("variable", "y")] });
+  rig.lens.render();
+  const gNode = rig.nodes[2];
+  const w = rig.vars[3];
+  const gEdge = rig.edges[4];
+  const gArrow = rig.arrows[2];
+  assert.equal(gNode.classList.contains("lens-dim"), true);
+  assert.equal(w.classList.contains("lens-dim"), true);
+  assert.equal(gEdge.classList.contains("lens-dim"), true);
+  rig.lens.errors([{ path: "modules.gamma.inputs[0]", message: "bad" }]);
+  assert.equal(gNode.classList.contains("lens-error-source"), true);
+  assert.equal(w.classList.contains("lens-error-related"), true);
+  assert.equal(gEdge.classList.contains("lens-error-related"), true);
+  assert.equal(gArrow.classList.contains("lens-error-related"), true);
+  assert.equal(gNode.classList.contains("lens-dim"), false);
+  assert.equal(gEdge.classList.contains("lens-dim"), false);
+  assert.equal(gArrow.classList.contains("lens-dim"), false);
+  rig.lens.errors([]);
+  assert.equal(gNode.classList.contains("lens-error-source"), false);
+  assert.equal(w.classList.contains("lens-error-related"), false);
+  assert.equal(gEdge.classList.contains("lens-error-related"), false);
+  assert.equal(gArrow.classList.contains("lens-error-related"), false);
+  assert.equal(gNode.classList.contains("lens-dim"), true);
+  assert.equal(w.classList.contains("lens-dim"), true);
+  assert.equal(gEdge.classList.contains("lens-dim"), true);
+  assert.equal(gArrow.classList.contains("lens-dim"), true);
+  assert.equal(rig.lens.toggle(), false);
+  for (const el of rig.all) assert.deepEqual(lensClasses(el), []);
+}));
+
+test("createFlowLens: arrows color by dataset or port match, selected edges stay protected", () => withFakeDocument(() => {
+  const edges = chainEdges();
+  edges[0] = { ...edges[0], arrowPort: undefined };
+  edges[2] = { ...edges[2], selected: true };
+  const rig = buildLensRig({
+    doc: chainDoc(), edges, variables: ["x", "y", "z"], nodes: ["alpha", "beta"],
+    selection: [rootItem("variable", "y")],
+  });
+  rig.lens.render();
+  assert.equal(rig.edges[0].classList.contains("lens-up"), true);
+  assert.equal(rig.arrows[0].classList.contains("lens-up"), true);
+  assert.equal(rig.edges[1].classList.contains("lens-up"), true);
+  assert.equal(rig.edges[3].classList.contains("lens-down"), true);
+  assert.equal(rig.edges[2].classList.contains("is-selected"), true);
+  assert.equal(rig.edges[2].classList.contains("lens-down"), false);
+  assert.deepEqual(lensClasses(rig.arrows[1]), []);
+  rig.state.selection = [];
+  rig.lens.render();
+  for (const el of rig.all) assert.deepEqual(lensClasses(el), []);
+}));
+
+test("createFlowLens: blocked gestures suppress the edge hover tooltip", () => withFakeDocument(() => {
+  const rig = buildLensRig({
+    doc: chainDoc(), edges: chainEdges(), variables: ["x", "y", "z"], nodes: ["alpha", "beta"],
+  });
+  rig.lens.render();
+  const hover = () => rig.svg.dispatch("pointerover", {
+    target: { closest: (sel) => (sel.includes("path.edge") ? rig.edges[0] : null) },
+    clientX: 100, clientY: 100,
+  });
+  rig.state.blocked = true;
+  hover();
+  assert.ok(!tooltipOf(rig) || tooltipOf(rig).hidden === true);
+  rig.state.blocked = false;
+  hover();
+  assert.ok(tooltipOf(rig));
+  assert.equal(tooltipOf(rig).hidden, false);
+  assert.equal(tooltipOf(rig).children.length, 4);
+  rig.state.blocked = true;
+  hover();
+  assert.equal(tooltipOf(rig).hidden, true);
+  rig.state.blocked = false;
+  hover();
+  assert.equal(tooltipOf(rig).hidden, false);
+  rig.svg.dispatch("pointerdown", {});
+  assert.equal(tooltipOf(rig).hidden, true);
+}));

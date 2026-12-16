@@ -48,6 +48,19 @@ export function edgeFromDataset(ds) {
   return { module: String(module), kind, index, variable: String(variable), fromVariable };
 }
 
+/** Resolve an edge from an element; an arrow lacking its variable name falls back to the visible edge with the same module/kind/index. */
+function edgeForElement(el, visibleEdges) {
+  const direct = edgeFromDataset(el && el.dataset);
+  if (direct) return direct;
+  const ds = (el && el.dataset) || {};
+  const module = ds.arrowModule;
+  const kind = ds.arrowKind;
+  const index = Number(ds.arrowIndex);
+  if (!module || (kind !== 'inputs' && kind !== 'outputs') || !Number.isInteger(index) || index < 0) return null;
+  const list = Array.isArray(visibleEdges) ? visibleEdges : [];
+  return list.find((e) => e.module === String(module) && e.kind === kind && e.index === index) || null;
+}
+
 /**
  * Resolve where `name` is declared on the scope chain from `path`. Walks from
  * the leaf scope toward the root so a nearer private declaration shadows an
@@ -79,6 +92,12 @@ export function findDeclaration(doc, path, name) {
     }
   }
   return null;
+}
+
+/** True when the subgraph scope at `chain` inherits `name` instead of declaring a shadow. */
+function inheritedInside(doc, chain, name) {
+  const decl = findDeclaration(doc, chain, name);
+  return Boolean(decl && decl.inherited);
 }
 
 function pushMap(map, key, value) {
@@ -209,7 +228,7 @@ export function traceFlow(options) {
       const M = w.module;
       upMods.add(M);
       if (graph.moduleKind.get(M) === 'subgraph') {
-        cross.push(intoCross(TRACE_UP, w, path, v));
+        if (inheritedInside(doc, [...path, M], v)) cross.push(intoCross(TRACE_UP, w, path, v));
         continue;
       }
       const ins = graph.inputEdgesOf.get(M) || [];
@@ -237,7 +256,7 @@ export function traceFlow(options) {
       const M = r.module;
       downMods.add(M);
       if (graph.moduleKind.get(M) === 'subgraph') {
-        cross.push(intoCross(TRACE_DOWN, r, path, v));
+        if (inheritedInside(doc, [...path, M], v)) cross.push(intoCross(TRACE_DOWN, r, path, v));
         continue;
       }
       const outs = graph.outputEdgesOf.get(M) || [];
@@ -297,7 +316,7 @@ export function describeEdge(options) {
   if (edge.kind === 'outputs') {
     sourcePort = { module: M, kind: 'outputs', index: edge.index, variable: V };
     sourceText = boundary ? port + '（子图边界端口，内部来源在子图内）' : port;
-    if (boundary) cross = intoCross(TRACE_UP, edge, p, V);
+    if (boundary && inheritedInside(opts.doc, [...p, M], V)) cross = intoCross(TRACE_UP, edge, p, V);
     const rs = graph.readers.get(V) || [];
     destinationText = rs.length
       ? V + ' → ' + rs.map((r) => portText(r.module, 'inputs', r.index)).join('，')
@@ -306,7 +325,7 @@ export function describeEdge(options) {
   } else {
     destPort = { module: M, kind: 'inputs', index: edge.index, variable: V };
     destinationText = boundary ? port + '（子图边界端口，内部读者在子图内）' : port;
-    if (boundary) cross = intoCross(TRACE_DOWN, edge, p, V);
+    if (boundary && inheritedInside(opts.doc, [...p, M], V)) cross = intoCross(TRACE_DOWN, edge, p, V);
     const ws = graph.writers.get(V) || [];
     sourceText = ws.length
       ? ws.map((w) => portText(w.module, 'outputs', w.index)).join('，') + ' → ' + V
@@ -451,11 +470,19 @@ export function createFlowLens(api) {
     const upM = new Set(trace.up.modules), downM = new Set(trace.down.modules);
     const focus = trace.focus ? trace.focus.name : null;
 
+    const visibleEdges = collectEdges(svg);
+    const selectedKeys = new Set();
+    svg.querySelectorAll('path.edge.is-selected, path.edge.selected').forEach((el) => {
+      const e = edgeFromDataset(el.dataset);
+      if (e) selectedKeys.add(edgeKey(e));
+    });
+
     svg.querySelectorAll('path.edge[data-edge-module], path.edge-arrow[data-arrow-module]').forEach((el) => {
       if (isProtectedEdge(el)) return;
-      const e = edgeFromDataset(el.dataset);
+      const e = edgeForElement(el, visibleEdges);
       if (!e) return;
       const k = edgeKey(e);
+      if (selectedKeys.has(k)) return;
       if (upE.has(k)) el.classList.add('lens-up');
       else if (downE.has(k)) el.classList.add('lens-down');
       else el.classList.add('lens-dim');
@@ -485,17 +512,22 @@ export function createFlowLens(api) {
 
     svg.querySelectorAll('g.variable[data-name]').forEach((el) => {
       const name = el.dataset.name;
-      if (srcV.has(name)) el.classList.add('lens-error-source');
-      else if (relV.has(name)) el.classList.add('lens-error-related');
+      if (srcV.has(name)) { el.classList.remove('lens-dim'); el.classList.add('lens-error-source'); }
+      else if (relV.has(name)) { el.classList.remove('lens-dim'); el.classList.add('lens-error-related'); }
     });
     svg.querySelectorAll('g.node[data-name]').forEach((el) => {
       const name = el.dataset.name;
-      if (srcM.has(name)) el.classList.add('lens-error-source');
-      else if (relM.has(name)) el.classList.add('lens-error-related');
+      if (srcM.has(name)) { el.classList.remove('lens-dim'); el.classList.add('lens-error-source'); }
+      else if (relM.has(name)) { el.classList.remove('lens-dim'); el.classList.add('lens-error-related'); }
     });
+    const visibleEdges = collectEdges(svg);
     svg.querySelectorAll('path.edge[data-edge-module], path.edge-arrow[data-arrow-module]').forEach((el) => {
-      const e = edgeFromDataset(el.dataset);
-      if (e && relE.has(edgeKey(e))) el.classList.add('lens-error-related');
+      // Error-related edges are resolved through the same visible edge fallback as trace marks.
+      const e = edgeForElement(el, visibleEdges);
+      if (e && relE.has(edgeKey(e))) {
+        el.classList.remove('lens-dim');
+        el.classList.add('lens-error-related');
+      }
     });
   }
 
@@ -528,7 +560,10 @@ export function createFlowLens(api) {
       btn.textContent = c.rel === 'into' ? '进入' : '定位外层';
       btn.addEventListener('click', (ev) => {
         ev.stopPropagation();
-        try { if (typeof deps.act === 'function') deps.act('locate', c.target); } catch { /* integration handles locate */ }
+        const target = c.rel === 'into' && c.port
+          ? { kind: 'variable', path: [...c.chain], name: c.port.variable }
+          : c.target;
+        try { if (typeof deps.act === 'function') deps.act('locate', target); } catch { /* integration handles locate */ }
       });
       item.append(text, btn);
       crossBarEl.appendChild(item);
@@ -602,12 +637,14 @@ export function createFlowLens(api) {
     const el = target.closest('.edge-hit, path.edge, path.edge-arrow');
     if (!el || !svg.contains(el)) return;
     const ctx = safeContext();
+    if (ctx.blocked) { hideTooltip(); return; }
     if (ctx.selectedEdge) { hideTooltip(); return; }
-    const edge = edgeFromDataset(el.dataset);
-    if (!edge) return;
+    const visibleEdges = collectEdges(svg);
+    const edge = edgeForElement(el, visibleEdges);
+    if (!edge) { hideTooltip(); return; }
     const model = describeEdge({
       edge, doc: ctx.doc, path: Array.isArray(ctx.path) ? ctx.path : [],
-      edges: collectEdges(svg), shapes: ctx.shapes,
+      edges: visibleEdges, shapes: ctx.shapes,
     });
     if (!model) { hideTooltip(); return; }
     showTooltip(model, event.clientX, event.clientY);
@@ -635,17 +672,18 @@ export function createFlowLens(api) {
     const path = Array.isArray(ctx.path) ? ctx.path : [];
     clearLensClasses(svg);
     hideTooltip();
-    if (!enabled) { updateCrossBar([]); return; }
     const edges = collectEdges(svg);
-    const sel = soleSelection(Array.isArray(ctx.selection) ? ctx.selection : [], 'variable');
-    let trace = { active: false, cross: [], up: emptySets(), down: emptySets(), focus: null };
-    if (doc && sel && samePath(sel.path, path)) {
-      trace = traceFlow({ doc, path, item: sel, edges, enabled: true });
-    }
     const errorModel = mapErrors({ doc, path, issues, edges });
+    let trace = { active: false, cross: [], up: emptySets(), down: emptySets(), focus: null };
+    if (enabled) {
+      const sel = soleSelection(Array.isArray(ctx.selection) ? ctx.selection : [], 'variable');
+      if (doc && sel && samePath(sel.path, path)) {
+        trace = traceFlow({ doc, path, item: sel, edges, enabled: true });
+      }
+    }
     if (trace.active) applyTrace(svg, trace);
     applyErrors(svg, errorModel);
-    updateCrossBar(trace.active ? trace.cross : []);
+    updateCrossBar(enabled && trace.active ? trace.cross : []);
   }
 
   function viewChanged() { hideTooltip(); }
