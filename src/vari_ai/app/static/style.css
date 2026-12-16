@@ -2219,7 +2219,7 @@ body.palette-dragging { user-select: none; cursor: grabbing; }
   position: absolute;
   right: 14px;
   bottom: 14px;
-  z-index: 20;
+  z-index: 40;
   display: flex;
   align-items: center;
   gap: 3px;
@@ -2286,7 +2286,10 @@ body.palette-dragging { user-select: none; cursor: grabbing; }
 @media (max-width: 900px) {
   #toolbar {
     gap: 6px;
-    padding: 0 8px;
+    padding: 6px 8px;
+    flex-wrap: wrap;
+    height: auto;
+    min-height: 52px;
   }
 
   .brand-name,
@@ -2297,6 +2300,7 @@ body.palette-dragging { user-select: none; cursor: grabbing; }
 
   .toolbar-controls {
     gap: 3px;
+    flex-wrap: wrap;
   }
 
   .toolbar-primary {
@@ -2370,4 +2374,8 @@ body.palette-dragging { user-select: none; cursor: grabbing; }
     background: var(--panel-bg);
     box-shadow: 0 12px 32px rgb(0 0 0 / 0.24);
   }
+
+  /* Floating drawers leave little room: keep the four zoom buttons and the
+     percentage reachable; the inline hint is a wide-screen affordance. */
+  #zoom-hint { display: none; }
 }

@@ -1875,6 +1875,16 @@ function onGlobalKeydown(event) {
     }
     return;
   }
+  if (state.panDrag) {
+    // A middle/Space pan owns the gesture: Esc cancels and restores the start
+    // view, and graph shortcuts (save, delete, paste, ...) stay suppressed
+    // until the pan ends. It must not fall through to scope exit or selection.
+    if (event.key === "Escape") {
+      event.preventDefault();
+      cancelPanDrag();
+    }
+    return;
+  }
   if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey
       && event.key.toLowerCase() === "s") {
     event.preventDefault();
@@ -3353,29 +3363,58 @@ function zoomAtClient(clientX, clientY, factor) {
   settleViewAnchor(anchor, clientX, clientY);
 }
 
-/** Wheel zooms without a modifier gate; preventDefault stops page scroll. */
+/** Wheel zooms without a modifier gate. The canvas owns wheel: preventDefault
+ *  first so native scroll cannot desync an in-progress drag, then ignore zoom
+ *  while a gesture is active. Panels outside #canvas keep their own scrolling
+ *  because this listener is attached to #canvas only. */
 function onCanvasWheel(event) {
-  if (canvasGestureActive() || !state.frame) {
+  if (!state.frame) {
     return;
   }
   event.preventDefault();
+  if (canvasGestureActive()) {
+    return;
+  }
   const factor = Math.exp(-event.deltaY * 0.0015);
   zoomAtClient(event.clientX, event.clientY, factor);
 }
 
 /** Reset zoom/pan to 100% and scroll back to the top-left. */
 function resetZoom() {
+  if (canvasGestureActive()) {
+    return;
+  }
   state.view = resetView();
   els.canvas.scrollLeft = 0;
   els.canvas.scrollTop = 0;
   applyView();
 }
 
-/** Fit the drawn content into the canvas with padding, centered and capped. */
+/**
+ * Narrow screens float the palette and details as absolute drawers over the
+ * canvas. Fit-to-content targets the visible canvas, so dismiss an open
+ * floating drawer and sync its state before fitting. Wide inline panels stay
+ * in normal flow (never absolute) and are left open and untouched.
+ */
+function dismissOverlayDrawersForFit() {
+  if (els.palette
+      && state.paletteOpen === true
+      && getComputedStyle(els.palette).position === "absolute") {
+    togglePalette();
+  }
+  if (els.inspector
+      && !els.inspector.hidden
+      && getComputedStyle(els.inspector).position === "absolute") {
+    setDetailsOpen(false);
+  }
+}
+
+/** Fit the drawn content into the visible canvas with padding, centered and capped. */
 function fitZoom() {
   if (canvasGestureActive() || !state.frame) {
     return;
   }
+  dismissOverlayDrawersForFit();
   const viewport = effectiveViewport();
   state.view = fitView(graphContentBox(), state.frame, viewport);
   els.canvas.scrollLeft = 0;
@@ -3591,11 +3630,15 @@ function cancelPanDrag() {
   state.panDrag = null;
   els.canvas.classList.remove("panning");
   if (pan) {
-    // pointercancel/blur aborts the pan: restore the view from the start.
+    // pointercancel/blur/Esc aborts the pan: restore the view from the start.
     state.view = pan.startView;
     applyView();
   }
+  // The aborted gesture has no release-click to swallow; release both flags
+  // so the next genuine click selects normally (ignoreClick otherwise stayed
+  // true after an Esc/pointercancel/blur cancel).
   state.panSuppressClick = false;
+  state.ignoreClick = false;
 }
 
 /** Capture click/auxclick right after a pan so the release never selects. */
