@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { appendSubgraphView } from "../../src/vari_ai/app/static/subgraph-view.mjs";
 import { portY } from "../../src/vari_ai/app/static/routing.mjs";
+import { chipNameWidth } from "../../src/vari_ai/app/static/layout.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -158,6 +159,7 @@ function makeGroup(doc, module, withHint = true) {
   group.setAttribute("data-kind", "subgraph");
   group.setAttribute("data-name", module.name);
   group.append(
+    plain(doc, "title", {}, `${module.name}（子图，单击选中，双击进入）`),
     plain(doc, "rect", { class: "node-box", x: module.x, y: module.y, width: module.w, height: module.h }),
     svgText(doc, { class: "node-eyebrow node-eyebrow-bound", x: module.x + module.w / 2, y: module.y + module.h / 2 - 9, "text-anchor": "middle" }, "ResidualBlock · v1"),
     svgText(doc, { class: "node-name", x: module.x + module.w / 2, y: module.y + module.h / 2 + 10, "text-anchor": "middle" }, module.name),
@@ -404,8 +406,8 @@ test("preview labels render untrusted text as text, never as markup", () => {
   const module = { name: "outer", kind: "subgraph", x: 40, y: 40, w: 300, h: 180, inputs: [], outputs: [], preview: {
     path: ["outer"], scale: 1, dx: 50, dy: 90, nodes: {},
     layout: {
-      modules: [{ name: "<script>alert(1)</script>", kind: "module", op: "<b>mul</b>", x: 80, y: 12, w: 100, h: 56, inputs: [], outputs: [] }],
-      variables: [{ name: "<img src=x onerror=alert(1)>", x: 10, y: 12, w: 60, h: 22, shape: null }],
+      modules: [{ name: "<script>alert(1)</script>", kind: "module", op: "<b>mul</b>", x: 80, y: 12, w: 200, h: 56, inputs: [], outputs: [] }],
+      variables: [{ name: "<img src=x onerror=alert(1)>", x: 10, y: 100, w: 180, h: 22, shape: null }],
       edges: [],
     },
   } };
@@ -417,4 +419,236 @@ test("preview labels render untrusted text as text, never as markup", () => {
   assert.ok(previewEl.querySelectorAll(".sg-mini-name").some((node) => node.textContent === "<script>alert(1)</script>"));
   assert.ok(previewEl.querySelectorAll(".sg-mini-var-name").some((node) => node.textContent === "<img src=x onerror=alert(1)>"));
   assert.equal(previewEl.querySelectorAll(".sg-mini-var").length, 1);
+});
+
+function allElements(root) {
+  const found = [];
+  const visit = (node) => {
+    for (const child of node.children) {
+      found.push(child);
+      visit(child);
+    }
+  };
+  visit(root);
+  return found;
+}
+
+function findMiniNode(root, name) {
+  return root.querySelectorAll(".sg-mini-node").find((node) => {
+    const title = node.querySelector("title");
+    return Boolean(title && title.textContent.includes(name));
+  });
+}
+
+function headerTextWidth(text) { return chipNameWidth(text) * (13.2 / 12.6); }
+function eyebrowTextWidth(text) {
+  return chipNameWidth(text) * (9.2 / 12.6) + Array.from(text).length * 0.16 * 9.2;
+}
+function prefixAndSuffix(displayed, original) {
+  return displayed.startsWith(original.slice(0, 4)) && displayed.endsWith(original.slice(-3));
+}
+
+const LONG_NODE = "Transformer_Encoder_Multi_Scale_Attention_Fusion_1";
+const LONG_OP = "SwiGLUFeedForwardWithRotaryEmbeddingAndScale";
+const LONG_VAR = "CrossAttention_Weights_Reference_Snapshot_Private";
+const LONG_CJK = "多头自注意力融合模块第一层多头自注意力融合模块第一层";
+const LONG_CAPS = "TRANSFORMERENCODERMULTISCALEATTENTIONFUSIONONE";
+
+function longLabelFixture({ width = 160 } = {}) {
+  const module = {
+    name: "outer", kind: "subgraph", op: null, x: 100, y: 60, w: 760, h: 360,
+    inputs: [], outputs: [],
+    preview: {
+      path: ["outer"], scale: 1, dx: 120, dy: 100,
+      nodes: { [LONG_NODE]: { op: LONG_OP, inputs: [], outputs: [] } },
+      layout: {
+        modules: [
+          { name: LONG_NODE, kind: "module", op: LONG_OP, x: 20, y: 20, w: width, h: 64, inputs: [], outputs: [] },
+          { name: "ShortLayer", kind: "module", op: "add", x: 420, y: 20, w: 160, h: 64, inputs: [], outputs: [] },
+          { name: LONG_CJK, kind: "module", op: "", x: 20, y: 120, w: 160, h: 64, inputs: [], outputs: [] },
+          { name: LONG_CAPS, kind: "module", op: "", x: 20, y: 210, w: 160, h: 64, inputs: [], outputs: [] },
+        ],
+        variables: [
+          { name: LONG_VAR, x: 420, y: 120, w: 180, h: 30, shape: null },
+          { name: "short_var", x: 420, y: 175, w: 100, h: 30, shape: null },
+        ],
+        edges: [],
+      },
+    },
+  };
+  return module;
+}
+
+test("long preview labels ellipsize inside their own boxes while full names stay in tooltips", () => {
+  const doc = new FakeDocument();
+  const module = longLabelFixture();
+  const group = makeGroup(doc, module);
+  appendSubgraphView(group, module, { onToggle: () => {} });
+  const previewEl = group.querySelector(".sg-preview");
+  assert.equal(previewEl.querySelector(".sg-empty-hint"), null, "a populated preview gets no empty hint");
+
+  const longNode = findMiniNode(previewEl, LONG_NODE);
+  assert.ok(longNode, "the long node is still present");
+  const longNameLabel = longNode.querySelector(".sg-mini-name");
+  assert.notEqual(longNameLabel.textContent, LONG_NODE, "the long name is not painted at full width");
+  assert.ok(longNameLabel.textContent.includes("…"), "the shortened label keeps a visible ellipsis");
+  assert.ok(prefixAndSuffix(longNameLabel.textContent, LONG_NODE), `kept the distinguishing ends: ${longNameLabel.textContent}`);
+  assert.equal(longNameLabel.getAttribute("aria-label"), LONG_NODE);
+  assert.ok(longNode.querySelector("title").textContent.includes(LONG_NODE), "the native tooltip still has the full name");
+  assert.ok(longNode.querySelector("title").textContent.includes(LONG_OP), "the native tooltip also has the full operator");
+
+  const longOpLabel = longNode.querySelector(".sg-mini-op");
+  assert.notEqual(longOpLabel.textContent, LONG_OP, "an overlong operator is fitted too");
+  assert.ok(longOpLabel.textContent.includes("…"));
+  assert.ok(prefixAndSuffix(longOpLabel.textContent, LONG_OP), `kept the distinguishing ends: ${longOpLabel.textContent}`);
+  assert.equal(longOpLabel.getAttribute("aria-label"), LONG_OP);
+
+  const shortNode = findMiniNode(previewEl, "ShortLayer");
+  assert.equal(shortNode.querySelector(".sg-mini-name").textContent, "ShortLayer", "ordinary short names are untouched");
+  assert.equal(shortNode.querySelector(".sg-mini-name").getAttribute("aria-label"), null);
+  assert.equal(shortNode.querySelector(".sg-mini-op").textContent, "add", "ordinary short operators are untouched");
+
+  for (const [fullName, sample] of [[LONG_CJK, "中文长名"], [LONG_CAPS, "长大写名"]]) {
+    const node = findMiniNode(previewEl, fullName);
+    assert.ok(node, `${sample} should be drawn`);
+    const label = node.querySelector(".sg-mini-name");
+    assert.notEqual(label.textContent, fullName, `${sample} should be fitted`);
+    assert.ok(label.textContent.includes("…"));
+    assert.ok(prefixAndSuffix(label.textContent, fullName), `${sample} keeps its ends: ${label.textContent}`);
+    assert.equal(label.getAttribute("aria-label"), fullName);
+    assert.equal(node.querySelector("title").textContent, fullName);
+  }
+
+  const longVar = previewEl.querySelectorAll(".sg-mini-var").find((node) => node.querySelector("title").textContent === LONG_VAR);
+  assert.ok(longVar, "the long variable chip is still present");
+  const longVarLabel = longVar.querySelector(".sg-mini-var-name");
+  assert.notEqual(longVarLabel.textContent, LONG_VAR, "the long variable name is fitted to its chip");
+  assert.ok(longVarLabel.textContent.includes("…"));
+  assert.ok(prefixAndSuffix(longVarLabel.textContent, LONG_VAR), `kept the distinguishing ends: ${longVarLabel.textContent}`);
+  assert.equal(longVarLabel.getAttribute("aria-label"), LONG_VAR);
+  assert.equal(longVar.querySelector("title").textContent, LONG_VAR);
+  const shortVar = previewEl.querySelectorAll(".sg-mini-var").find((node) => node.querySelector("title").textContent === "short_var");
+  assert.equal(shortVar.querySelector(".sg-mini-var-name").textContent, "short_var", "short variable names are untouched");
+  assert.equal(shortVar.querySelector(".sg-mini-var-name").getAttribute("aria-label"), null);
+
+  for (const el of allElements(previewEl)) {
+    assert.equal(el.getAttribute("role"), null, `${el.tagName} inside the preview is not a control`);
+    assert.equal(el.getAttribute("tabindex"), null, `${el.tagName} inside the preview is not focusable`);
+  }
+
+  const wideDoc = new FakeDocument();
+  const wideModule = longLabelFixture({ width: 520 });
+  const wideGroup = makeGroup(wideDoc, wideModule);
+  appendSubgraphView(wideGroup, wideModule, { onToggle: () => {} });
+  const wideLabel = findMiniNode(wideGroup.querySelector(".sg-preview"), LONG_NODE).querySelector(".sg-mini-name");
+  assert.equal(wideLabel.textContent, LONG_NODE, "a wider box keeps the full name");
+  assert.ok(wideLabel.textContent.length > longNameLabel.textContent.length, "the fit follows the actual box width");
+  assert.equal(wideLabel.getAttribute("aria-label"), null);
+});
+
+test("the expanded top bar fits long names before the version badge and hints only when there is room", () => {
+  const doc = new FakeDocument();
+  const narrow = {
+    name: LONG_NODE, kind: "subgraph", op: null, x: 100, y: 60, w: 360, h: 160, inputs: [], outputs: [],
+    preview: { path: [LONG_NODE], scale: 1, dx: 112, dy: 100, nodes: {}, layout: { modules: [], variables: [], edges: [] } },
+  };
+  const group = makeGroup(doc, narrow);
+  const nameEl = group.querySelector(".node-name");
+  const eyebrow = group.querySelector(".node-eyebrow");
+  appendSubgraphView(group, narrow, { onToggle: () => {} });
+  assert.notEqual(nameEl.textContent, LONG_NODE, "a long header name is shortened before it reaches the badge");
+  assert.ok(nameEl.textContent.includes("…"));
+  assert.ok(prefixAndSuffix(nameEl.textContent, LONG_NODE));
+  assert.equal(nameEl.getAttribute("aria-label"), LONG_NODE, "the full header name remains available");
+  assert.equal(nameEl.getAttribute("x"), String(narrow.x + 42), "the name still starts clear of the expand control");
+  assert.equal(eyebrow.textContent, "ResidualBlock · v1", "the version badge is preserved");
+  assert.ok(group.querySelector("title").textContent.includes(LONG_NODE), "the node tooltip keeps the full name");
+  const nameRight = Number(nameEl.getAttribute("x")) + headerTextWidth(nameEl.textContent);
+  const badgeLeft = Number(eyebrow.getAttribute("x")) - eyebrowTextWidth(eyebrow.textContent);
+  assert.ok(nameRight <= badgeLeft - 8, "truncated header text stays clear of the version badge");
+  assert.equal(group.querySelector(".sg-preview-hint"), null, "no hint is shown when the long name already needs the room");
+
+  const wide = {
+    name: "outer", kind: "subgraph", op: null, x: 100, y: 60, w: 520, h: 160, inputs: [], outputs: [],
+    preview: { path: ["outer"], scale: 1, dx: 112, dy: 100, nodes: {}, layout: { modules: [], variables: [], edges: [] } },
+  };
+  const wideGroup = makeGroup(doc, wide);
+  const wideName = wideGroup.querySelector(".node-name");
+  const wideEyebrow = wideGroup.querySelector(".node-eyebrow");
+  appendSubgraphView(wideGroup, wide, { onToggle: () => {} });
+  const eyebrowX = Number(wideEyebrow.getAttribute("x"));
+  const previewEl = wideGroup.querySelector(".sg-preview");
+  const hint = previewEl.querySelector(".sg-preview-hint");
+  assert.ok(hint, "a roomy header shows the read-only preview hint");
+  assert.equal(hint.textContent, "只读预览");
+  assert.equal(hint.getAttribute("text-anchor"), "end");
+  assert.equal(hint.getAttribute("role"), null, "the hint is a read-only label, not a button");
+  assert.equal(hint.getAttribute("tabindex"), null);
+  assert.ok(Number(hint.getAttribute("y")) > wide.y && Number(hint.getAttribute("y")) <= wide.y + 40);
+  assert.ok(Number(hint.getAttribute("x")) <= eyebrowX - 8, "the hint stays left of the version badge");
+  const hintLeft = Number(hint.getAttribute("x")) - chipNameWidth("只读预览") * (9.4 / 12.6);
+  const wideNameRight = Number(wideName.getAttribute("x")) + headerTextWidth(wideName.textContent);
+  assert.ok(wideNameRight <= hintLeft - 8, "the hint does not squeeze the name");
+  assert.equal(wideName.textContent, "outer", "a normal short header name stays untouched when the hint is added");
+  assert.equal(wideName.getAttribute("aria-label"), null);
+  assert.equal(wideEyebrow.textContent, "ResidualBlock · v1");
+  assert.equal(wideEyebrow.getAttribute("x"), String(eyebrowX), "the version badge keeps its place");
+});
+
+test("empty previews show a quiet hint and long nested headers fit their own card", () => {
+  const doc = new FakeDocument();
+  const nestedLong = "DecoderFeedForwardMultiScaleAttentionBlockWithPrivateCache";
+  const emptyPreview = (name) => ({
+    path: ["outer", name], scale: 1, dx: 60, dy: 60, nodes: {}, layout: { modules: [], variables: [], edges: [] },
+  });
+  const longCard = { name: nestedLong, kind: "subgraph", op: null, x: 30, y: 20, w: 172, h: 96, inputs: [], outputs: [], preview: emptyPreview(nestedLong) };
+  const shortCard = { name: "inner", kind: "subgraph", op: null, x: 30, y: 140, w: 172, h: 96, inputs: [], outputs: [], preview: emptyPreview("inner") };
+  const module = {
+    name: "outer", kind: "subgraph", op: null, x: 100, y: 60, w: 420, h: 300, inputs: [], outputs: [],
+    preview: { path: ["outer"], scale: 1, dx: 120, dy: 90, nodes: {}, layout: { modules: [longCard, shortCard], variables: [], edges: [] } },
+  };
+  const group = makeGroup(doc, module);
+  appendSubgraphView(group, module, { onToggle: () => {} });
+  const previewEl = group.querySelector(".sg-preview");
+  const longNode = findMiniNode(previewEl, nestedLong);
+  assert.ok(longNode, "the nested open card is drawn");
+  const longTitle = longNode.querySelector(".sg-mini-open-name");
+  assert.notEqual(longTitle.textContent, nestedLong, "the nested header name is fitted to its own card");
+  assert.ok(longTitle.textContent.includes("…"));
+  assert.ok(prefixAndSuffix(longTitle.textContent, nestedLong), `kept the distinguishing ends: ${longTitle.textContent}`);
+  assert.equal(longTitle.getAttribute("aria-label"), nestedLong);
+  assert.equal(longNode.querySelector("title").textContent, nestedLong);
+  assert.equal(longNode.querySelector(".sg-preview-hint"), null, "an overlong nested title leaves no room for the hint");
+  const nestedLongHint = longNode.querySelector(".sg-empty-hint");
+  assert.ok(nestedLongHint, "an empty nested card also shows the empty hint");
+  assert.equal(nestedLongHint.textContent, "空子图");
+
+  const shortNode = findMiniNode(previewEl, "inner");
+  assert.equal(shortNode.querySelector(".sg-mini-open-name").textContent, "inner", "short nested titles stay untouched");
+  const nestedHint = shortNode.querySelector(".sg-preview-hint");
+  assert.ok(nestedHint, "a nested card with room shows the read-only hint");
+  assert.equal(nestedHint.textContent, "只读预览");
+  assert.equal(nestedHint.getAttribute("role"), null);
+  assert.equal(nestedHint.getAttribute("tabindex"), null);
+  assert.equal(shortNode.querySelector(".sg-empty-hint").textContent, "空子图");
+
+  const emptyModule = {
+    name: "empty", kind: "subgraph", op: null, x: 100, y: 60, w: 224, h: 120, inputs: [], outputs: [],
+    preview: { path: ["empty"], scale: 1, dx: 112, dy: 100, nodes: {}, layout: { modules: [], variables: [], edges: [] } },
+  };
+  const emptyGroup = makeGroup(doc, emptyModule);
+  appendSubgraphView(emptyGroup, emptyModule, { onToggle: () => {} });
+  const emptyEl = emptyGroup.querySelector(".sg-preview");
+  const emptyHint = emptyEl.querySelector(".sg-empty-hint");
+  assert.ok(emptyHint, "an empty expanded preview explains itself");
+  assert.equal(emptyHint.textContent, "空子图");
+  assert.equal(emptyHint.getAttribute("role"), null);
+  assert.equal(emptyHint.getAttribute("tabindex"), null);
+  assert.ok(Number(emptyHint.getAttribute("y")) > emptyModule.y + 40, "the hint sits under the header");
+  assert.equal(emptyEl.querySelectorAll(".sg-mini-node").length, 0);
+  assert.equal(emptyEl.querySelectorAll(".sg-mini-var").length, 0);
+  for (const el of allElements(emptyEl)) {
+    assert.equal(el.getAttribute("role"), null);
+    assert.equal(el.getAttribute("tabindex"), null);
+  }
 });

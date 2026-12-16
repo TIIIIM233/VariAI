@@ -67,6 +67,27 @@
   stroke-width: 1;
 }
 
+/* Quiet read-only affordances: header hint and empty-body note. Both are
+   presentation only and inherit the preview's pointer-events: none. */
+.sg-preview-hint {
+  fill: var(--sg-eyebrow);
+  font-size: 9.4px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  pointer-events: none;
+  user-select: none;
+}
+
+.sg-empty-hint {
+  fill: var(--sg-eyebrow);
+  font-size: 10.2px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  opacity: 0.78;
+  pointer-events: none;
+  user-select: none;
+}
+
 .sg-mini-edges { fill: none; }
 
 .sg-mini-edge {

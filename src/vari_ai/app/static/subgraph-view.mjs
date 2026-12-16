@@ -17,9 +17,146 @@ import {
   portY,
   variableCenter,
 } from "./routing.mjs";
+import { chipNameWidth, chipShapeWidth } from "./layout.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const HEADER = 40;
+const ELLIPSIS = "…";
+const READ_ONLY_HINT = "只读预览";
+const EMPTY_HINT = "空子图";
+const HINT_GAP = 10;
+const MINI_NODE_INSET = 10;
+const MINI_OPEN_INSET = 12;
+const MINI_VAR_INSET = 4;
+const OP_CHIP_INSET = 5;
+const WIDTH_SAFETY = 1.04;
+
+// Estimated advances for the preview's own type scale. The base figures come
+// from the same proportional/monospace tables the editor chips use, so a
+// label fitted here also stays inside its box when the browser advances vary
+// by a few percent across platforms.
+const LABEL_SIZES = {
+  name: 12.2,
+  open: 12.6,
+  variable: 10.6,
+  op: 8.8,
+  hint: 9.4,
+  header: 13.2,
+  eyebrow: 9.2,
+};
+
+function labelWidth(text, kind) {
+  const value = typeof text === "string" ? text : String(text ?? "");
+  if (value === "") {
+    return 0;
+  }
+  const size = LABEL_SIZES[kind] || LABEL_SIZES.name;
+  if (kind === "op") {
+    return (chipShapeWidth(value) * (size / 10.4) + Array.from(value).length * 0.02 * size) * WIDTH_SAFETY;
+  }
+  const width = chipNameWidth(value) * (size / 12.6) * WIDTH_SAFETY;
+  if (kind === "eyebrow") {
+    return (width + Array.from(value).length * 0.16 * size) * WIDTH_SAFETY;
+  }
+  return width;
+}
+
+/**
+ * Shorten an overlong label to its room, preferring the distinguishing head
+ * and tail segments separated by an ellipsis. A label that already fits is
+ * returned untouched, so ordinary short names paint exactly as before.
+ */
+function fitLabel(text, maxWidth, kind) {
+  const full = typeof text === "string" ? text : String(text ?? "");
+  if (full === "") {
+    return "";
+  }
+  const room = Number.isFinite(maxWidth) ? Math.max(0, maxWidth) : 0;
+  if (labelWidth(full, kind) <= room + 1e-6) {
+    return full;
+  }
+  const size = LABEL_SIZES[kind] || LABEL_SIZES.name;
+  const ellipsisWidth = size;
+  if (room <= ellipsisWidth + 1e-6) {
+    return "";
+  }
+  const chars = Array.from(full);
+  if (chars.length <= 1) {
+    return ELLIPSIS;
+  }
+  const available = room - ellipsisWidth;
+  const head = [chars[0]];
+  const tail = [chars[chars.length - 1]];
+  let headWidth = labelWidth(head[0], kind);
+  let tailWidth = labelWidth(tail[0], kind);
+  if (headWidth + tailWidth > available + 1e-6) {
+    let used = 0;
+    let out = "";
+    for (const char of chars) {
+      const advance = labelWidth(char, kind);
+      if (used + advance + ellipsisWidth > room + 1e-6) {
+        break;
+      }
+      used += advance;
+      out += char;
+    }
+    return out ? out + ELLIPSIS : "";
+  }
+  if (chars.length === 2) {
+    return head[0] + ELLIPSIS + tail[0];
+  }
+  let headExtra = (available - headWidth - tailWidth) * 0.56;
+  let tailExtra = available - headWidth - tailWidth - headExtra;
+  for (let index = 1; index < chars.length - 1; index += 1) {
+    const advance = labelWidth(chars[index], kind);
+    if (advance > headExtra + 1e-6) {
+      break;
+    }
+    head.push(chars[index]);
+    headWidth += advance;
+    headExtra -= advance;
+  }
+  for (let index = chars.length - 2; index >= head.length; index -= 1) {
+    const advance = labelWidth(chars[index], kind);
+    if (advance > tailExtra + 1e-6) {
+      break;
+    }
+    tail.unshift(chars[index]);
+    tailWidth += advance;
+    tailExtra -= advance;
+  }
+  let headText = head.join("");
+  let tailText = tail.join("");
+  if (headText && tailText) {
+    headText = headText.replace(/\s+$/, "") || headText;
+    tailText = tailText.replace(/^\s+/, "") || tailText;
+  }
+  return headText + ELLIPSIS + tailText;
+}
+
+function fittedText(doc, attrs, fullText, kind, maxWidth) {
+  const full = typeof fullText === "string" ? fullText : String(fullText ?? "");
+  const shown = fitLabel(full, maxWidth, kind);
+  const node = svg(doc, "text", attrs, shown);
+  if (shown !== full) {
+    node.setAttribute("aria-label", full);
+  }
+  return node;
+}
+
+function isEmptyLayout(layout) {
+  return layout.modules.length === 0 && layout.variables.length === 0;
+}
+
+function emptyHint(doc, frame) {
+  const bodyHeight = Math.max(frame.h - HEADER, 24);
+  return svg(doc, "text", {
+    class: "sg-empty-hint",
+    x: round(frame.x + frame.w / 2),
+    y: round(frame.y + HEADER + bodyHeight / 2 + 3.6),
+    "text-anchor": "middle",
+  }, EMPTY_HINT);
+}
 
 function round(value) {
   return Math.round(value * 100) / 100;
@@ -191,10 +328,12 @@ function appendPorts(doc, parent, module, nodes) {
 
 function drawMiniNode(doc, parent, module, nodes) {
   const subgraph = module.kind === "subgraph";
+  const fullName = typeof module.name === "string" ? module.name : "";
+  const op = !subgraph && typeof module.op === "string" ? module.op : "";
   const group = svg(doc, "g", {
     class: "sg-mini-node" + (subgraph ? " sg-mini-subgraph" : ""),
   });
-  group.append(svg(doc, "title", {}, module.name || ""));
+  group.append(svg(doc, "title", {}, op ? fullName + " · " + op : fullName));
   group.append(svg(doc, "rect", {
     class: "sg-mini-box",
     x: round(module.x),
@@ -207,56 +346,54 @@ function drawMiniNode(doc, parent, module, nodes) {
   appendPorts(doc, group, module, nodes);
   const centerX = module.x + module.w / 2;
   const centerY = module.y + module.h / 2;
+  const nameRoom = Math.max(0, module.w - 2 * MINI_NODE_INSET);
   if (subgraph) {
     group.append(
-      svg(doc, "text", {
+      fittedText(doc, {
         class: "sg-mini-eyebrow",
         x: round(centerX),
         y: round(centerY - 4),
         "text-anchor": "middle",
-      }, "子图"),
-      svg(doc, "text", {
+      }, "子图", "name", nameRoom),
+      fittedText(doc, {
         class: "sg-mini-name",
         x: round(centerX),
         y: round(centerY + 11),
         "text-anchor": "middle",
-      }, module.name || ""),
+      }, fullName, "name", nameRoom),
     );
-  } else {
-    const op = typeof module.op === "string" ? module.op : "";
-    if (op) {
-      const opWidth = Math.min(Math.max(module.w - 16, 24), Math.max(22, op.length * 6.2 + 12));
-      group.append(
-        svg(doc, "text", {
-          class: "sg-mini-name",
-          x: round(centerX),
-          y: round(centerY - 5),
-          "text-anchor": "middle",
-        }, module.name || ""),
-        svg(doc, "rect", {
-          class: "sg-mini-op-chip",
-          x: round(centerX - opWidth / 2),
-          y: round(centerY + 2),
-          width: round(opWidth),
-          height: 15,
-          rx: 4.5,
-          ry: 4.5,
-        }),
-        svg(doc, "text", {
-          class: "sg-mini-op",
-          x: round(centerX),
-          y: round(centerY + 12.6),
-          "text-anchor": "middle",
-        }, op),
-      );
-    } else {
-      group.append(svg(doc, "text", {
+  } else if (op) {
+    const opWidth = Math.min(Math.max(module.w - 16, 24), Math.max(22, op.length * 6.2 + 12));
+    group.append(
+      fittedText(doc, {
         class: "sg-mini-name",
         x: round(centerX),
-        y: round(centerY + 4),
+        y: round(centerY - 5),
         "text-anchor": "middle",
-      }, module.name || ""));
-    }
+      }, fullName, "name", nameRoom),
+      svg(doc, "rect", {
+        class: "sg-mini-op-chip",
+        x: round(centerX - opWidth / 2),
+        y: round(centerY + 2),
+        width: round(opWidth),
+        height: 15,
+        rx: 4.5,
+        ry: 4.5,
+      }),
+      fittedText(doc, {
+        class: "sg-mini-op",
+        x: round(centerX),
+        y: round(centerY + 12.6),
+        "text-anchor": "middle",
+      }, op, "op", Math.max(0, opWidth - 2 * OP_CHIP_INSET)),
+    );
+  } else {
+    group.append(fittedText(doc, {
+      class: "sg-mini-name",
+      x: round(centerX),
+      y: round(centerY + 4),
+      "text-anchor": "middle",
+    }, fullName, "name", nameRoom));
   }
   parent.append(group);
 }
@@ -274,19 +411,20 @@ function drawMiniVariable(doc, parent, variable) {
     rx: Math.min(10, variable.h / 2),
     ry: Math.min(10, variable.h / 2),
   }));
-  group.append(svg(doc, "text", {
+  group.append(fittedText(doc, {
     class: "sg-mini-var-name",
     x: round(variable.x + variable.w / 2),
     y: round(variable.y + variable.h / 2 + 3.6),
     "text-anchor": "middle",
-  }, name));
+  }, name, "variable", Math.max(0, variable.w - 2 * MINI_VAR_INSET)));
   parent.append(group);
 }
 
 function drawMiniOpen(doc, parent, module, preview) {
   const { scale, dx, dy } = previewGeometry(module, preview);
+  const fullName = typeof module.name === "string" ? module.name : "";
   const group = svg(doc, "g", { class: "sg-mini-node sg-mini-subgraph sg-mini-open" });
-  group.append(svg(doc, "title", {}, module.name || ""));
+  group.append(svg(doc, "title", {}, fullName));
   group.append(svg(doc, "rect", {
     class: "sg-mini-open-frame",
     x: round(module.x),
@@ -303,12 +441,19 @@ function drawMiniOpen(doc, parent, module, preview) {
     x2: round(module.x + module.w),
     y2: round(module.y + HEADER),
   }));
-  group.append(svg(doc, "text", {
+  const headerLeft = module.x + MINI_OPEN_INSET;
+  const headerRight = module.x + module.w - MINI_OPEN_INSET;
+  const headerRoom = Math.max(0, headerRight - headerLeft);
+  const fullWidth = labelWidth(fullName, "open");
+  const hintWidth = labelWidth(READ_ONLY_HINT, "hint");
+  const showHint = fullWidth + HINT_GAP + hintWidth <= headerRoom + 1e-6;
+  const nameRoom = showHint ? headerRoom - HINT_GAP - hintWidth : headerRoom;
+  group.append(fittedText(doc, {
     class: "sg-mini-name sg-mini-open-name",
-    x: round(module.x + 12),
+    x: round(headerLeft),
     y: round(module.y + 25),
     "text-anchor": "start",
-  }, module.name || ""));
+  }, fullName, "open", nameRoom));
   const mapPoint = (point) => ({ x: dx + scale * point.x, y: dy + scale * point.y });
   group.append(boundaryLayer(doc, module, preview, mapPoint));
   const content = svg(doc, "g", {
@@ -319,6 +464,17 @@ function drawMiniOpen(doc, parent, module, preview) {
   const nodes = preview && preview.nodes && typeof preview.nodes === "object" ? preview.nodes : {};
   drawScope(doc, content, layout, nodes);
   group.append(content);
+  if (showHint) {
+    group.append(svg(doc, "text", {
+      class: "sg-preview-hint",
+      x: round(headerRight),
+      y: round(module.y + 25.5),
+      "text-anchor": "end",
+    }, READ_ONLY_HINT));
+  }
+  if (isEmptyLayout(layout)) {
+    group.append(emptyHint(doc, module));
+  }
   appendPorts(doc, group, module, null);
   parent.append(group);
 }
@@ -383,6 +539,40 @@ function moveExistingTitles(group, module) {
   }
 }
 
+function fitExpandedHeader(doc, group, module, previewEl) {
+  const name = group.querySelector(".node-name");
+  if (!name) {
+    return;
+  }
+  const eyebrow = group.querySelector(".node-eyebrow");
+  const eyebrowText = eyebrow ? eyebrow.textContent : "";
+  const eyebrowWidth = eyebrowText ? labelWidth(eyebrowText, "eyebrow") : 0;
+  const rightEdge = module.x + module.w - 14;
+  const left = module.x + 42;
+  const right = rightEdge - (eyebrowWidth > 0 ? eyebrowWidth + 12 : 0);
+  const room = Math.max(0, right - left);
+  const fullName = name.getAttribute("aria-label") || name.textContent || "";
+  const fullWidth = labelWidth(fullName, "header");
+  const hintWidth = labelWidth(READ_ONLY_HINT, "hint");
+  // Only use the spare header room for the read-only hint when the complete
+  // name and the version badge still fit beside it.
+  const showHint = fullWidth + HINT_GAP + hintWidth <= room + 1e-6;
+  const nameRoom = showHint ? room - HINT_GAP - hintWidth : room;
+  const shown = fitLabel(fullName, nameRoom, "header");
+  if (shown !== fullName) {
+    name.textContent = shown;
+    name.setAttribute("aria-label", fullName);
+  }
+  if (showHint) {
+    previewEl.append(svg(doc, "text", {
+      class: "sg-preview-hint",
+      x: round(right),
+      y: round(module.y + 25.5),
+      "text-anchor": "end",
+    }, READ_ONLY_HINT));
+  }
+}
+
 function buildPreview(doc, group, module, preview) {
   const root = svg(doc, "g", {
     class: "sg-preview",
@@ -416,6 +606,9 @@ function buildPreview(doc, group, module, preview) {
   const nodes = preview && preview.nodes && typeof preview.nodes === "object" ? preview.nodes : {};
   drawScope(doc, content, layout, nodes);
   root.append(content);
+  if (isEmptyLayout(layout)) {
+    root.append(emptyHint(doc, module));
+  }
   return root;
 }
 
@@ -533,6 +726,7 @@ export function appendSubgraphView(group, module, { onToggle } = {}) {
       group.appendChild(previewEl);
     }
     moveExistingTitles(group, module);
+    fitExpandedHeader(doc, group, module, previewEl);
   }
   group.appendChild(buildToggle(doc, module, expanded, onToggle));
 }
