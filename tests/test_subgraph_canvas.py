@@ -8,7 +8,11 @@ context-menu/detail actions, the confirmation gate and the single accepted PUT.
 
 from __future__ import annotations
 
+import json
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 from html.parser import HTMLParser
 from pathlib import Path
@@ -31,6 +35,18 @@ def function_body(source: str, name: str) -> str:
     if match is None:
         raise AssertionError(f"function {name} not found")
     return match.group(1)
+
+
+def function_source(source: str, name: str) -> str:
+    """Return a full top-level (possibly async) function block."""
+    match = re.search(
+        r"(?:async )?function " + re.escape(name) + r"\([^)]*\) \{.*?\n\}",
+        source,
+        re.S,
+    )
+    if match is None:
+        raise AssertionError(f"function {name} not found")
+    return match.group(0)
 
 
 class PageStructure(HTMLParser):
@@ -440,6 +456,537 @@ class ReleaseWiringTests(unittest.TestCase):
                 r"if \(els\." + control + r"\) \{\n\s*els\." + control
                 + r"\.addEventListener\(\"click\", \(\) => \{\n\s*if \(state\.releasePending\) \{\n\s*return;",
             )
+
+
+
+class DisplacedPreviewDragRegressionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = (ROOT / "app.mjs").read_text(encoding="utf-8")
+
+    def test_mouse_move_commits_visible_start_plus_delta_only_for_dragged_items(self):
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is required for the displaced-drag regression")
+        blocks = function_source(self.app, "moveCommitLayout")
+        script = r'''import assert from "node:assert/strict";
+import { withMovedItems } from __POSITIONS_URL__;
+__FUNCTIONS__
+
+const key = JSON.stringify(["module", "join"]);
+const otherKey = JSON.stringify(["module", "other"]);
+const closePoint = (actual, expected, message) => {
+  assert.ok(actual && expected, message);
+  assert.ok(Math.abs(actual.x - expected.x) < 1e-9, message + " x");
+  assert.ok(Math.abs(actual.y - expected.y) < 1e-9, message + " y");
+};
+const join = { kind: "module", path: [], name: "join" };
+const rawLayout = {
+  modules: [
+    { kind: "module", name: "join", x: 1008, y: 280, w: 120, h: 56 },
+    { kind: "module", name: "other", x: 10, y: 10, w: 120, h: 56 },
+  ],
+  variables: [],
+};
+const visibleLayout = {
+  modules: [
+    { kind: "module", name: "join", x: 988.6, y: 394.1, w: 120, h: 56 },
+    { kind: "module", name: "other", x: 50, y: 60, w: 120, h: 56 },
+  ],
+  variables: [],
+};
+const rawPositions = new Map([[key, { x: 1008, y: 280 }]]);
+const drag = {
+  kind: "move",
+  startLayout: visibleLayout,
+  writeLayout: rawLayout,
+  startPositions: rawPositions,
+  items: [join],
+};
+const next = withMovedItems(rawPositions, [], drag.items, moveCommitLayout(drag), -65, 110);
+closePoint(next.get(key), { x: 923.6, y: 504.1 }, "visible start plus pointer delta lands at the ghost");
+assert.equal(next.has(otherKey), false, "an untouched displaced item stays preview-only");
+assert.equal(next.size, 1, "only the user-moved item is written");
+closePoint(rawPositions.get(key), { x: 1008, y: 280 }, "drag input map is not mutated");
+
+// An ordinary drag without preview displacement keeps its previous raw result.
+const plainVisible = { modules: [{ ...rawLayout.modules[0] }], variables: [] };
+const plainDrag = { ...drag, startLayout: plainVisible };
+const plain = withMovedItems(new Map(), [], plainDrag.items, moveCommitLayout(plainDrag), 7, -3);
+assert.deepEqual(plain.get(key), { x: 1015, y: 277 });
+
+// A moved expanded shell persists only its visible top-left, never the card size.
+const shellKey = JSON.stringify(["subgraph", "Twin"]);
+const shellItem = { kind: "subgraph", path: [], name: "Twin" };
+const shellVisible = {
+  modules: [{ kind: "subgraph", name: "Twin", x: 40, y: 50, w: 600, h: 420 }],
+  variables: [],
+};
+const shellDrag = {
+  kind: "move",
+  startLayout: shellVisible,
+  writeLayout: rawLayout,
+  startPositions: new Map(),
+  items: [shellItem],
+};
+const shellNext = withMovedItems(new Map(), [], [shellItem], moveCommitLayout(shellDrag), 12, 8);
+assert.deepEqual(shellNext.get(shellKey), { x: 52, y: 58 });
+assert.deepEqual(Object.keys(shellNext.get(shellKey)), ["x", "y"]);
+console.log(JSON.stringify({ ok: true }));
+'''
+        script = script.replace("__POSITIONS_URL__", json.dumps((ROOT / "positions.mjs").resolve().as_uri()))
+        script = script.replace("__FUNCTIONS__", blocks)
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = Path(tmp) / "displaced_drag_regression.mjs"
+            harness.write_text(script, encoding="utf-8")
+            proc = subprocess.run(
+                [node, str(harness)], capture_output=True, text=True,
+                encoding="utf-8", timeout=60,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn('"ok":true', proc.stdout)
+
+    def test_drag_wiring_uses_visible_layout_while_nudge_and_copy_stay_raw(self):
+        app = self.app
+        for name in ("syncPointerDrag", "onPointerDragEnd"):
+            body = function_body(app, name)
+            self.assertIn("moveCommitLayout(drag)", body, name)
+            call = body.index("withMovedItems(")
+            self.assertLess(
+                call,
+                body.index("moveCommitLayout(drag)", call),
+                name + " must pass the visible start layout into withMovedItems",
+            )
+            call_block = body[call:body.index(");", call) + 2]
+            self.assertNotIn("drag.writeLayout", call_block, name)
+            self.assertNotIn("state.doc =", body, name)
+            self.assertNotIn("putModel", body, name)
+        nudge = function_body(app, "onCanvasArrowKey")
+        self.assertIn("state.previewRawLayout = true", nudge)
+        self.assertIn("alignment.nudge(", nudge)
+        self.assertNotIn("moveCommitLayout", nudge)
+        copy = function_body(app, "finishCopyDrag")
+        self.assertIn("drag.writeLayout || drag.startLayout", copy)
+        self.assertNotIn("moveCommitLayout", copy)
+
+
+class StaleExpandedPreviewRegressionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = (ROOT / "app.mjs").read_text(encoding="utf-8")
+
+    def test_stale_full_paths_are_dropped_while_live_expansions_survive(self):
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is required for the stale-expansion regression")
+        blocks = function_source(self.app, "liveExpandedSubgraphs")
+        script = r'''import assert from "node:assert/strict";
+import { isSubgraph } from __DOC_URL__;
+__FUNCTIONS__
+
+const keep = { variables: {}, modules: {} };
+const child = { variables: {}, modules: {} };
+const plain = { op: "add", inputs: {}, outputs: {} };
+const noTwin = { variables: {}, modules: { Keep: keep } };
+const withTwin = {
+  variables: {},
+  modules: {
+    Twin: { variables: {}, modules: { Child: child } },
+    Keep: keep,
+    Plain: plain,
+  },
+};
+const expanded = new Set([
+  JSON.stringify(["Twin"]),
+  JSON.stringify(["Keep"]),
+  JSON.stringify(["Twin", "Child"]),
+  JSON.stringify(["Keep", "Missing"]),
+  JSON.stringify(["Ghost", "Child"]),
+  JSON.stringify(["Plain"]),
+  "not-json",
+]);
+const snapshot = [...expanded];
+const pruned = liveExpandedSubgraphs(noTwin, expanded);
+assert.deepEqual([...pruned], [JSON.stringify(["Keep"])]);
+assert.deepEqual([...expanded], snapshot, "the page Set input is not mutated");
+assert.notEqual(pruned, expanded);
+// Recreating Twin after its stale key was dropped does not resurrect the expansion.
+const recreated = liveExpandedSubgraphs(withTwin, pruned);
+assert.deepEqual([...recreated], [JSON.stringify(["Keep"])]);
+assert.equal(recreated, pruned, "no allocation when every remaining path is live");
+const stable = new Set([JSON.stringify(["Keep"])]);
+assert.equal(liveExpandedSubgraphs(noTwin, stable), stable);
+const liveNested = new Set([JSON.stringify(["Twin"]), JSON.stringify(["Twin", "Child"])]);
+assert.equal(liveExpandedSubgraphs(withTwin, liveNested), liveNested);
+assert.equal(liveExpandedSubgraphs(withTwin, new Set([JSON.stringify(["Twin", "Missing"])])).size, 0);
+assert.equal(liveExpandedSubgraphs(withTwin, new Set([JSON.stringify(["Plain"])])).size, 0,
+  "a plain module is not a subgraph scope");
+console.log(JSON.stringify({ ok: true }));
+'''
+        script = script.replace("__DOC_URL__", json.dumps((ROOT / "doc.mjs").resolve().as_uri()))
+        script = script.replace("__FUNCTIONS__", blocks)
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = Path(tmp) / "stale_expansion_regression.mjs"
+            harness.write_text(script, encoding="utf-8")
+            proc = subprocess.run(
+                [node, str(harness)], capture_output=True, text=True,
+                encoding="utf-8", timeout=60,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn('"ok":true', proc.stdout)
+
+    def test_render_and_redraw_prune_before_preview_and_pointer_moves_do_not(self):
+        app = self.app
+        render = function_body(app, "render")
+        redraw = function_body(app, "redrawGraph")
+        self.assertIn("pruneExpandedSubgraphs()", render)
+        self.assertIn("pruneExpandedSubgraphs()", redraw)
+        self.assertLess(render.index("pruneExpandedSubgraphs()"), render.index("renderInspector()"))
+        self.assertLess(redraw.index("pruneExpandedSubgraphs()"), redraw.index("previewLayout("))
+        helper = function_body(app, "pruneExpandedSubgraphs")
+        self.assertIn("liveExpandedSubgraphs(state.doc, state.expandedSubgraphs)", helper)
+        self.assertIn("state.expandedSubgraphs = live", helper)
+        for name in ("syncPointerDrag", "onPointerDragMove", "onPointerDragEnd"):
+            self.assertNotIn("pruneExpandedSubgraphs", function_body(app, name), name)
+
+
+class ReleaseOriginHintWiringRegressionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = (ROOT / "app.mjs").read_text(encoding="utf-8")
+
+    def test_release_migrates_hints_before_put_and_only_commits_on_adoption(self):
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is required for the release origin-hint regression")
+        blocks = function_source(self.app, "releaseSubgraph")
+        script = r'''import assert from "node:assert/strict";
+import { emptyDoc, addVariable, addModule, addSubgraph } from __DOC_URL__;
+import { releaseBlockReason, planReleaseSubgraph, releaseOriginHints } from __RELEASE_URL__;
+import { releasePlacement } from __PLACEMENT_URL__;
+import { originKey } from __SUBGRAPH_URL__;
+import { setPreviewExpanded as computePreviewExpanded } from __PREVIEW_URL__;
+import { captureSnapshot, restoreSnapshot, sameSnapshot } from __HISTORY_URL__;
+__FUNCTIONS__
+
+const local = { a: 1 };
+const target = { kind: "module", path: [], name: "join" };
+function hint(id) {
+  return {
+    moduleId: "module-" + id,
+    moduleName: "Name-" + id,
+    version: 1,
+    definitionDigest: "digest-" + id,
+  };
+}
+function makeDoc(parent) {
+  const doc = emptyDoc();
+  addVariable(doc, [], "x", { dtype: "float32" });
+  addVariable(doc, [], "y", { dtype: "float32" });
+  if (parent.length > 0) addSubgraph(doc, [], parent[0]);
+  addSubgraph(doc, parent, "Block");
+  addVariable(doc, [...parent, "Block"], "v", { dtype: "float32" });
+  addModule(doc, [...parent, "Block"], "leaf", "add", ["x", "v"], ["y"], {});
+  addSubgraph(doc, [...parent, "Block"], "inner");
+  addModule(doc, [...parent, "Block", "inner"], "movedLeaf", "add", ["x"], ["y"], {});
+  addSubgraph(doc, [...parent, "Block", "inner"], "deep");
+  addModule(doc, [...parent, "Block", "inner", "deep"], "deepLeaf", "add", ["x"], ["y"], {});
+  addSubgraph(doc, parent, "inner");
+  addModule(doc, [...parent, "inner"], "existingLeaf", "add", ["x"], ["y"], {});
+  addSubgraph(doc, [...parent, "inner"], "existingChild");
+  addModule(doc, [...parent, "inner", "existingChild"], "existingChildLeaf", "add", ["x"], ["y"], {});
+  addSubgraph(doc, parent, "keep");
+  addModule(doc, [...parent, "keep"], "keepLeaf", "add", ["x"], ["y"], {});
+  return doc;
+}
+function makeHints(parent) {
+  return new Map([
+    [originKey(parent, "Block"), hint("shell")],
+    [originKey([...parent, "Block"], "inner"), hint("inner")],
+    [originKey([...parent, "Block", "inner"], "deep"), hint("deep")],
+    [originKey([...parent, "Block"], "leaf"), hint("leaf")],
+    [originKey([...parent, "Block", "inner"], "missing"), hint("missing")],
+    [originKey(parent, "inner"), hint("existing")],
+    [originKey([...parent, "inner"], "existingChild"), hint("existingChild")],
+    [originKey(parent, "keep"), hint("keep")],
+  ]);
+}
+function oldHintKeys(parent) {
+  return [
+    originKey(parent, "Block"),
+    originKey([...parent, "Block"], "inner"),
+    originKey([...parent, "Block", "inner"], "deep"),
+    originKey([...parent, "Block"], "leaf"),
+    originKey([...parent, "Block", "inner"], "missing"),
+  ];
+}
+function hintsSnapshot(hints) {
+  return JSON.stringify([...hints.entries()]);
+}
+function sameHints(left, right) {
+  if (left.size !== right.size) return false;
+  for (const [key, value] of left) {
+    if (JSON.stringify(value) !== JSON.stringify(right.get(key))) return false;
+  }
+  return true;
+}
+
+let confirmAnswer = true;
+let rejectPut = false;
+let staleOnPut = false;
+let busy = false;
+let paletteBodyPress = false;
+let putCalls = [];
+let confirmCalls = 0;
+let errorBatches = [];
+let undoRecords = [];
+let selections = [];
+let adopted = 0;
+let layoutStatusCalls = 0;
+let state;
+function reset(parent, options = {}) {
+  confirmAnswer = options.confirm !== false;
+  rejectPut = options.reject === true;
+  staleOnPut = options.stale === true;
+  busy = false;
+  paletteBodyPress = false;
+  putCalls = [];
+  confirmCalls = 0;
+  errorBatches = [];
+  undoRecords = [];
+  selections = [];
+  adopted = 0;
+  layoutStatusCalls = 0;
+  state = {
+    doc: makeDoc(parent),
+    drafts: new Set(),
+    positions: new Map(),
+    edgeStyles: new Map(),
+    originHints: makeHints(parent),
+    bindings: [],
+    docVersion: 4,
+    path: [...parent],
+    selection: [],
+    releasePending: false,
+    history: { epoch: 7 },
+    expandedSubgraphs: new Set([
+      JSON.stringify([...parent, "Block"]),
+      JSON.stringify([...parent, "Block", "inner"]),
+      JSON.stringify([...parent, "keep"]),
+    ]),
+    scopeShapes: {},
+  };
+}
+function undoSnapshot() {
+  return captureSnapshot({
+    doc: state.doc,
+    drafts: state.drafts,
+    positions: state.positions,
+    originHints: state.originHints,
+    bindings: state.bindings,
+    edgeStyles: state.edgeStyles,
+  });
+}
+function recordUndo(label, before, path, startEpoch) {
+  undoRecords.push({ label, before, after: undoSnapshot(), path, startEpoch });
+}
+function releaseReasonFor(name) {
+  return releaseBlockReason(state.doc, state.path, name, {
+    bindings: state.bindings,
+    drafts: state.drafts,
+  });
+}
+async function confirmRelease(payload) {
+  confirmCalls += 1;
+  assert.equal(payload.name, "Block");
+  assert.ok(payload.plan && payload.plan.doc);
+  return confirmAnswer;
+}
+async function putModel(makeBody, kind) {
+  const body = makeBody();
+  putCalls.push({ kind, body });
+  if (rejectPut) return { ok: false, errors: [{ path: "", message: "rejected" }] };
+  if (staleOnPut) state.docVersion += 1;
+  return { ok: true, doc: JSON.parse(JSON.stringify(body)) };
+}
+function withoutDrafts(doc) { return doc; }
+function withDrafts(doc) { return doc; }
+function accepted(payload) { return Boolean(payload && payload.ok === true && payload.doc); }
+function payloadErrors(payload, fallback) { return [{ path: "", message: fallback }]; }
+function adoptShapes() { adopted += 1; }
+function normalizeSelection(items) { return items; }
+function setSelection(items) { selections.push(items); state.selection = items; }
+function renderErrors(batch) { errorBatches.push(batch); }
+function renderLayoutStatus() { layoutStatusCalls += 1; }
+function renderSubgraphActions() {}
+function documentBusy() { return busy; }
+function anyDialogOpen() { return false; }
+function canvasGestureActive() { return false; }
+function samePath(left, right) {
+  return Array.isArray(left) && Array.isArray(right)
+    && left.length === right.length
+    && left.every((segment, index) => segment === right[index]);
+}
+function previewScopeTables() { return {}; }
+function messageOf(error) { return error && error.message ? error.message : String(error); }
+function issue(path, message) { return { path, message }; }
+
+// --- 1. accepted release: hints migrate once, from the same plan that was PUT ---
+reset([]);
+const beforeHints = state.originHints;
+const beforeHintsSnapshot = hintsSnapshot(beforeHints);
+assert.equal(await releaseSubgraph("Block"), true);
+assert.equal(confirmCalls, 1);
+assert.equal(putCalls.length, 1);
+assert.equal(putCalls[0].kind, "release");
+assert.equal(adopted, 1);
+assert.equal(undoRecords.length, 1);
+assert.equal(undoRecords[0].label, "释放子图");
+assert.equal(state.originHints === beforeHints, false, "accepted release adopts a fresh Map");
+assert.equal(hintsSnapshot(beforeHints), beforeHintsSnapshot, "the pre-release Map is untouched");
+assert.equal(beforeHints.get(originKey([], "Block")).definitionDigest, "digest-shell");
+assert.equal(state.originHints.has(originKey([], "Block")), false);
+assert.equal(state.originHints.get(originKey([], "inner_2")).definitionDigest, "digest-inner");
+assert.equal(state.originHints.get(originKey(["inner_2"], "deep")).definitionDigest, "digest-deep");
+assert.equal(state.originHints.get(originKey([], "inner")).definitionDigest, "digest-existing");
+assert.equal(state.originHints.get(originKey(["inner"], "existingChild")).definitionDigest, "digest-existingChild");
+assert.equal(state.originHints.get(originKey([], "keep")).definitionDigest, "digest-keep");
+for (const key of oldHintKeys([])) assert.equal(state.originHints.has(key), false, key);
+assert.equal(state.originHints.size, 5);
+assert.equal(state.docVersion, 5);
+assert.deepEqual([...state.expandedSubgraphs], [JSON.stringify(["keep"])]);
+assert.ok(state.doc.modules.inner_2 && state.doc.modules.inner_2.modules.deep);
+assert.equal(state.releasePending, false);
+assert.deepEqual(selections.at(-1).map((item) => item.name).sort(), ["inner_2", "leaf", "v"]);
+assert.equal(layoutStatusCalls, 1);
+
+// The existing history snapshot carries both Maps, so undo/redo need no special path.
+const recorded = undoRecords[0];
+assert.equal(sameSnapshot(recorded.before, recorded.after), false);
+const undone = restoreSnapshot(recorded.before);
+const redone = restoreSnapshot(recorded.after);
+assert.equal(undone.originHints.get(originKey([], "Block")).definitionDigest, "digest-shell");
+assert.equal(undone.originHints.get(originKey(["Block"], "inner")).definitionDigest, "digest-inner");
+assert.equal(undone.originHints.has(originKey([], "inner_2")), false);
+assert.equal(redone.originHints.has(originKey([], "Block")), false);
+assert.equal(redone.originHints.get(originKey([], "inner_2")).definitionDigest, "digest-inner");
+assert.equal(redone.originHints.get(originKey(["inner_2"], "deep")).definitionDigest, "digest-deep");
+assert.ok(sameHints(redone.originHints, state.originHints), "redo restores the migrated hints");
+assert.ok(sameHints(undone.originHints, beforeHints), "undo restores the pre-release hints");
+
+// --- 2. cancel: no PUT, no hint work, no state/history change ---
+reset([], { confirm: false });
+const cancelHints = state.originHints;
+const cancelExpanded = [...state.expandedSubgraphs];
+assert.equal(await releaseSubgraph("Block"), false);
+assert.equal(confirmCalls, 1);
+assert.equal(putCalls.length, 0);
+assert.equal(state.originHints, cancelHints);
+assert.equal(hintsSnapshot(cancelHints), beforeHintsSnapshot);
+assert.equal(state.docVersion, 4);
+assert.equal(undoRecords.length, 0);
+assert.equal(state.releasePending, false);
+assert.deepEqual([...state.expandedSubgraphs], cancelExpanded);
+
+// --- 3. rejected PUT: computed hints must not leak into the live state ---
+reset([], { reject: true });
+const rejectHints = state.originHints;
+const rejectSnapshot = hintsSnapshot(rejectHints);
+const rejectExpanded = [...state.expandedSubgraphs];
+assert.equal(await releaseSubgraph("Block"), false);
+assert.equal(putCalls.length, 1);
+assert.equal(state.originHints, rejectHints);
+assert.equal(hintsSnapshot(rejectHints), rejectSnapshot);
+assert.equal(rejectHints.has(originKey([], "Block")), true);
+assert.equal(state.docVersion, 4);
+assert.equal(undoRecords.length, 0);
+assert.equal(state.releasePending, false);
+assert.deepEqual([...state.expandedSubgraphs], rejectExpanded);
+
+// --- 4. accepted reply becomes stale before adoption: leave hints untouched ---
+reset([], { stale: true });
+const staleHints = state.originHints;
+const staleSnapshot = hintsSnapshot(staleHints);
+const staleExpanded = [...state.expandedSubgraphs];
+assert.equal(await releaseSubgraph("Block"), false);
+assert.equal(putCalls.length, 1);
+assert.equal(state.originHints, staleHints);
+assert.equal(hintsSnapshot(staleHints), staleSnapshot);
+assert.equal(staleHints.has(originKey([], "Block")), true);
+assert.equal(state.docVersion, 5);
+assert.equal(undoRecords.length, 0);
+assert.equal(state.releasePending, false);
+assert.deepEqual([...state.expandedSubgraphs], staleExpanded);
+
+// --- 5. nested parent path: only the released subtree's hints follow its new paths ---
+reset(["Outer"]);
+const nestedBefore = state.originHints;
+const nestedBeforeSnapshot = hintsSnapshot(nestedBefore);
+assert.equal(await releaseSubgraph("Block"), true);
+assert.equal(putCalls.length, 1);
+assert.equal(state.originHints.has(originKey(["Outer"], "Block")), false);
+assert.equal(state.originHints.has(originKey(["Outer", "Block"], "inner")), false);
+assert.equal(state.originHints.has(originKey(["Outer", "Block", "inner"], "deep")), false);
+assert.equal(state.originHints.get(originKey(["Outer"], "inner_2")).definitionDigest, "digest-inner");
+assert.equal(state.originHints.get(originKey(["Outer", "inner_2"], "deep")).definitionDigest, "digest-deep");
+assert.equal(state.originHints.get(originKey(["Outer"], "inner")).definitionDigest, "digest-existing");
+assert.equal(state.originHints.get(originKey(["Outer", "inner"], "existingChild")).definitionDigest, "digest-existingChild");
+assert.equal(state.originHints.get(originKey(["Outer"], "keep")).definitionDigest, "digest-keep");
+assert.equal(state.originHints.size, 5);
+assert.equal(hintsSnapshot(nestedBefore), nestedBeforeSnapshot);
+assert.deepEqual([...state.expandedSubgraphs], [JSON.stringify(["Outer", "keep"])]);
+assert.ok(state.doc.modules.Outer.modules.inner_2 && state.doc.modules.Outer.modules.inner_2.modules.deep);
+assert.equal(undoRecords.length, 1);
+assert.equal(undoRecords[0].path.join("/"), "Outer");
+const nestedUndone = restoreSnapshot(undoRecords[0].before);
+const nestedRedone = restoreSnapshot(undoRecords[0].after);
+assert.equal(nestedUndone.originHints.get(originKey(["Outer"], "Block")).definitionDigest, "digest-shell");
+assert.equal(nestedRedone.originHints.has(originKey(["Outer"], "Block")), false);
+assert.equal(nestedRedone.originHints.get(originKey(["Outer"], "inner_2")).definitionDigest, "digest-inner");
+assert.ok(sameHints(nestedUndone.originHints, nestedBefore), "nested undo restores the pre-release hints");
+console.log(JSON.stringify({ ok: true }));
+'''
+        replacements = {
+            "__DOC_URL__": (ROOT / "doc.mjs").resolve().as_uri(),
+            "__RELEASE_URL__": (ROOT / "subgraph-release.mjs").resolve().as_uri(),
+            "__PLACEMENT_URL__": (ROOT / "subgraph-placement.mjs").resolve().as_uri(),
+            "__SUBGRAPH_URL__": (ROOT / "subgraph.mjs").resolve().as_uri(),
+            "__PREVIEW_URL__": (ROOT / "subgraph-preview.mjs").resolve().as_uri(),
+            "__HISTORY_URL__": (ROOT / "history.mjs").resolve().as_uri(),
+        }
+        for key, value in replacements.items():
+            script = script.replace(key, json.dumps(value))
+        script = script.replace("__FUNCTIONS__", blocks)
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = Path(tmp) / "release_origin_hints_regression.mjs"
+            harness.write_text(script, encoding="utf-8")
+            proc = subprocess.run(
+                [node, str(harness)], capture_output=True, text=True,
+                encoding="utf-8", timeout=60,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn('"ok":true', proc.stdout)
+
+    def test_release_entry_imports_hint_conversion_and_commits_it_before_undo(self):
+        app = self.app
+        self.assertRegex(
+            app,
+            r'import \{[^}]*releaseOriginHints[^}]*\} from "\./subgraph-release\.mjs"',
+        )
+        body = function_body(app, "releaseSubgraph")
+        accepted = body.index("if (!accepted(payload))")
+        computed = body.index("migratedOriginHints = releaseOriginHints(plan, {")
+        computed_call = body[computed:body.index("});", computed)]
+        for fragment in ("path,", "name: target", "originHints: state.originHints"):
+            self.assertIn(fragment, computed_call, fragment)
+        put = body.index("putModel(")
+        committed = body.index("state.originHints = new Map(")
+        undo = body.index('recordUndo("释放子图"')
+        self.assertLess(computed, put, "hints are computed before the PUT")
+        self.assertLess(put, accepted, "the PUT reply is checked before adoption")
+        self.assertLess(accepted, committed, "only an accepted reply adopts the hints")
+        self.assertLess(committed, undo, "the undo snapshot records the adopted hints")
+        self.assertNotIn("state.history =", body)
 
 
 if __name__ == "__main__":

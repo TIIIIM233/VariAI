@@ -177,7 +177,7 @@ import {
 } from "./subgraph-preview.mjs";
 import { appendSubgraphView } from "./subgraph-view.mjs";
 import { confirmRelease } from "./subgraph-actions.mjs";
-import { releaseBlockReason, planReleaseSubgraph } from "./subgraph-release.mjs";
+import { releaseBlockReason, planReleaseSubgraph, releaseOriginHints } from "./subgraph-release.mjs";
 import { releasePlacement } from "./subgraph-placement.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -1823,6 +1823,7 @@ function failSolveToggle(previous, solveVersion, errors) {
 
 /** Repaint the whole shell from the current document and scope path. */
 function render() {
+  pruneExpandedSubgraphs();
   renderBreadcrumb();
   renderInspector();
   redrawGraph();
@@ -1842,6 +1843,9 @@ function render() {
  * so routing a large graph is never repeated for a mere selection.
  */
 function redrawGraph() {
+  if (pruneExpandedSubgraphs()) {
+    renderSubgraphActions();
+  }
   reconcileSelection();
   const base = state.doc
     ? layoutScope(state.doc, state.path, currentScopeShapes(), boundaryHints(state.bindings, state.path))
@@ -3047,6 +3051,62 @@ function restoreSubgraphToggleFocus(scopePath, name) {
   }
   toggle.focus({ preventScroll: true });
   return document.activeElement === toggle;
+}
+
+/**
+ * Keep only expanded keys that still name a live subgraph scope in `doc`; a
+ * full path whose ancestor disappeared is stale too. Valid expansions and the
+ * input Set are preserved by identity, so a repaint without document changes
+ * neither allocates nor walks the graph: only the expanded keys' ancestor
+ * segments are checked.
+ */
+function liveExpandedSubgraphs(doc, expanded) {
+  if (!(expanded instanceof Set) || expanded.size === 0 || !doc) {
+    return expanded;
+  }
+  const live = new Set();
+  let changed = false;
+  for (const key of expanded) {
+    let fullPath;
+    try {
+      fullPath = JSON.parse(key);
+    } catch {
+      fullPath = null;
+    }
+    let scope = doc;
+    let valid = Array.isArray(fullPath) && fullPath.length > 0;
+    if (valid) {
+      for (const segment of fullPath) {
+        if (typeof segment !== "string" || !scope || typeof scope !== "object"
+            || !scope.modules || !Object.hasOwn(scope.modules, segment)) {
+          valid = false;
+          break;
+        }
+        const node = scope.modules[segment];
+        if (!isSubgraph(node)) {
+          valid = false;
+          break;
+        }
+        scope = node;
+      }
+    }
+    if (valid) {
+      live.add(key);
+    } else {
+      changed = true;
+    }
+  }
+  return changed ? live : expanded;
+}
+
+/** Drop stale expanded paths from page-only state; true when it changed. */
+function pruneExpandedSubgraphs() {
+  const live = liveExpandedSubgraphs(state.doc, state.expandedSubgraphs);
+  if (live === state.expandedSubgraphs) {
+    return false;
+  }
+  state.expandedSubgraphs = live;
+  return true;
 }
 
 /**
@@ -4946,6 +5006,7 @@ async function releaseSubgraph(name) {
     return false;
   }
   let placement = null;
+  let migratedOriginHints = null;
   try {
     plan = planReleaseSubgraph(state.doc, path, target, { bindings: state.bindings, drafts: state.drafts });
     placement = releasePlacement(plan, {
@@ -4956,6 +5017,15 @@ async function releaseSubgraph(name) {
       edgeStyles: state.edgeStyles,
       bindings: state.bindings,
       scopeShapes: previewScopeTables(),
+    });
+    // Compute the hint migration before the PUT. Only an accepted reply that
+    // is still current adopts this fresh Map; cancel, rejection, throw or a
+    // stale reply leaves state.originHints untouched. The existing undo
+    // snapshot captures the before/after Maps, so undo/redo need no new path.
+    migratedOriginHints = releaseOriginHints(plan, {
+      path,
+      name: target,
+      originHints: state.originHints,
     });
   } catch (error) {
     renderErrors([issue("", "无法释放子图: " + messageOf(error))]);
@@ -4986,6 +5056,7 @@ async function releaseSubgraph(name) {
     state.docVersion += 1;
     state.positions = new Map(placement.positions);
     state.edgeStyles = new Map(placement.edgeStyles);
+    state.originHints = new Map(migratedOriginHints);
     // The released shell and every expansion key below it disappear with the
     // preview; nested keys never remain as stale full paths.
     state.expandedSubgraphs = computePreviewExpanded(
@@ -5303,8 +5374,8 @@ function startPointerDrag(event, drag) {
   }
   drag.copy = Boolean(drag.copy || event.ctrlKey || event.metaKey);
   drag.startLayout = effectiveLayout();
-  // Visual maths (ghost, guides, content box) may use the previewed positions,
-  // but the coordinates written to positions/history come from the raw layout.
+  // Visual maths (ghost, guides, content box) and mouse-moved landing use the
+  // previewed positions; copies still write their destination from the raw layout.
   drag.writeLayout = positionedLayout();
   if (!drag.startLayout) {
     cancelPointerDrag();
@@ -5413,6 +5484,16 @@ function clearMovedPreview(drag) {
   }
 }
 
+/**
+ * Start layout a mouse move commits from: the visible preview positions, so a
+ * box that an expanded card pushed aside lands where the pointer dropped it
+ * (visible start + delta). Ordinary drags match the raw layout; keyboard nudges
+ * and copy drags never call this and keep using the raw layout.
+ */
+function moveCommitLayout(drag) {
+  return drag.startLayout || drag.writeLayout;
+}
+
 /** Approximate content bounds with the dragged boxes moved by dx/dy. */
 function movedContentBox(drag, dx, dy) {
   const start = drag.startContent;
@@ -5475,7 +5556,7 @@ function syncPointerDrag(event, providedPoint) {
       drag.startPositions,
       state.path,
       drag.items,
-      drag.writeLayout || drag.startLayout,
+      moveCommitLayout(drag),
       dx,
       dy,
     );
@@ -5552,7 +5633,7 @@ function onPointerDragEnd(event) {
       drag.startPositions,
       state.path,
       drag.items,
-      drag.writeLayout || drag.startLayout,
+      moveCommitLayout(drag),
       dx,
       dy,
     );
