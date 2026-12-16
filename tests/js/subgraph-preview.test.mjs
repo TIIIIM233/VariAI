@@ -4,7 +4,7 @@ import { emptyDoc, addVariable, addModule, addSubgraph } from "../../src/vari_ai
 import { layoutScope } from "../../src/vari_ai/app/static/layout.mjs";
 import { applyPositions, positionKey } from "../../src/vari_ai/app/static/positions.mjs";
 import { boundaryHints } from "../../src/vari_ai/app/static/subgraph.mjs";
-import { graphSignature } from "../../src/vari_ai/app/static/routing.mjs";
+import { graphSignature, planEdgeRoutes } from "../../src/vari_ai/app/static/routing.mjs";
 import { previewLayout, setPreviewExpanded } from "../../src/vari_ai/app/static/subgraph-preview.mjs";
 
 const key = (path) => JSON.stringify(path);
@@ -30,23 +30,45 @@ function assertNoOverlap(layout, min = 0.5) {
   }
 }
 
-// The mapping parent = dx + scale * inner must put every inner box inside the
-// expanded card body (below its 40px header and above its bottom padding).
+function routeControlPoints(layout, nodes) {
+  const points = [];
+  for (const route of planEdgeRoutes(layout, nodes, [])) {
+    for (const segment of route.segments || []) {
+      for (const point of [segment.p0, segment.p1, segment.p2, segment.p3]) {
+        if (point && Number.isFinite(point.x) && Number.isFinite(point.y)) {
+          points.push(point);
+        }
+      }
+    }
+  }
+  return points;
+}
+
+// The mapping parent = dx + scale * inner must put every inner box and every
+// routed-edge control point inside the expanded card, with a real gap below
+// the 40px header, and inside preview.content's ink bounds.
 function assertPreviewInsideCard(preview, card) {
   const inner = [...preview.layout.modules, ...preview.layout.variables];
   assert.ok(inner.length > 0, "fixture should have inner content");
+  const checkPoint = (ix, iy, label) => {
+    assert.ok(ix >= preview.content.x - 1e-6, `${label} 超出 content 左界`);
+    assert.ok(iy >= preview.content.y - 1e-6, `${label} 超出 content 上界`);
+    assert.ok(ix <= preview.content.x + preview.content.w + 1e-6, `${label} 超出 content 右界`);
+    assert.ok(iy <= preview.content.y + preview.content.h + 1e-6, `${label} 超出 content 下界`);
+    const x = preview.dx + preview.scale * ix;
+    const y = preview.dy + preview.scale * iy;
+    assert.ok(x >= card.x - 1e-6 && x <= card.x + card.w + 1e-6, `${label} x 越界`);
+    assert.ok(y >= card.y + 40 + 12 - 1e-6, `${label} 贴近顶栏横线或进入标题区`);
+    assert.ok(y <= card.y + card.h + 1e-6, `${label} y 越界`);
+  };
   for (const box of inner) {
-    assert.ok(box.x >= preview.content.x - 1e-6);
-    assert.ok(box.y >= preview.content.y - 1e-6);
-    assert.ok(box.x + box.w <= preview.content.x + preview.content.w + 1e-6);
-    assert.ok(box.y + box.h <= preview.content.y + preview.content.h + 1e-6);
     for (const [ix, iy] of [[box.x, box.y], [box.x + box.w, box.y + box.h]]) {
-      const x = preview.dx + preview.scale * ix;
-      const y = preview.dy + preview.scale * iy;
-      assert.ok(x >= card.x - 1e-6 && x <= card.x + card.w + 1e-6, `${box.name} x 越界`);
-      assert.ok(y >= card.y + 40 - 1e-6, `${box.name} 进入标题区`);
-      assert.ok(y <= card.y + card.h + 1e-6, `${box.name} y 越界`);
+      checkPoint(ix, iy, box.name);
     }
+  }
+  // Route control points bound the drawn cubic curves; they must be framed too.
+  for (const point of routeControlPoints(preview.layout, preview.nodes)) {
+    checkPoint(point.x, point.y, "route");
   }
 }
 
@@ -186,6 +208,14 @@ test("previewLayout expands one subgraph in place, read-only, with full geometry
   assert.ok(preview.scale > 0 && preview.scale <= 1);
   assert.ok(Number.isFinite(preview.dx) && Number.isFinite(preview.dy));
   assertPreviewInsideCard(preview, card);
+  // The simple card's routes sit inside its boxes, so only the mandatory pads
+  // apply: it must not balloon just because ink bounds now include routes.
+  const innerBoxes = boxesOf(preview.layout);
+  const innerLeft = Math.min(...innerBoxes.map((b) => b.x));
+  const innerRight = Math.max(...innerBoxes.map((b) => b.x + b.w));
+  assert.ok(card.w <= Math.ceil(innerRight - innerLeft + 32), "简单卡片被路由取景过度放大");
+  const mappedTop = Math.min(...innerBoxes.map((b) => preview.dy + preview.scale * b.y));
+  assert.ok(mappedTop - (card.y + 40) >= 12, "内部节点与顶栏横线必须留有间距");
 
   const boxes = boxesOf(result);
   const right = Math.max(...boxes.map((b) => b.x + b.w));
@@ -204,6 +234,55 @@ test("previewLayout expands one subgraph in place, read-only, with full geometry
   // 内部布局与预览数据都是新对象，不与父层共享引用。
   assert.notStrictEqual(preview.layout, result);
   assert.notStrictEqual(preview.layout.modules, result.modules);
+});
+
+test("a back-folding route outside the inner boxes is framed with safe right and top padding", () => {
+  const doc = emptyDoc();
+  for (const name of ["x", "b", "scaled", "sout"]) {
+    addVariable(doc, [], name, { dtype: "float32" });
+  }
+  addModule(doc, [], "scale", "scale", ["x", "scaled"], ["b"]);
+  addSubgraph(doc, [], "Inner");
+  addModule(doc, ["Inner"], "inner", "add", ["b", "scaled"], ["sout"]);
+  // The output chip sits lower-left of the module, so its wire leaves the
+  // module on the right, folds around and comes back to the left-bottom.
+  const positions = new Map([
+    [positionKey(["Inner"], "variable", "sout"), { x: 20, y: 260 }],
+  ]);
+  const original = layoutScope(doc, []);
+  const options = {
+    doc, path: [], positions, bindings: [], scopeShapes: {},
+    expanded: new Set([key(["Inner"])]),
+  };
+  const result = previewLayout(original, options);
+  const card = result.modules.find((module) => module.name === "Inner");
+  const preview = card.preview;
+  const expected = applyPositions(layoutScope(doc, ["Inner"]), positions, ["Inner"]);
+  const boxRight = Math.max(...boxesOf(expected).map((b) => b.x + b.w));
+  const control = routeControlPoints(expected, doc.modules.Inner.modules);
+  const routeRight = Math.max(...control.map((point) => point.x));
+  assert.ok(control.length > 0, "fixture should have inner routes");
+  assert.ok(routeRight > boxRight + 16, `fixture must reproduce the folded route: ${routeRight} vs ${boxRight}`);
+
+  assert.deepEqual(preview.layout, expected);
+  assert.deepEqual(preview.nodes, doc.modules.Inner.modules);
+  assert.deepEqual(preview.path, ["Inner"]);
+  // Box-only bounds used to stop at the boxes and let the plotted route leave
+  // the card: content and scale must now include the control ink.
+  assert.ok(preview.content.x + preview.content.w >= routeRight - 1e-6, "回折路线超出 content 右界");
+  assert.ok(preview.content.x + preview.content.w > boxRight, "取景应超过盒子右界以容纳回折线");
+  assertPreviewInsideCard(preview, card);
+
+  const mappedRouteRight = Math.max(...control.map((point) => preview.dx + preview.scale * point.x));
+  const routeMargin = card.x + card.w - mappedRouteRight;
+  assert.ok(routeMargin >= 8, `回折路线距卡片右框仅 ${routeMargin}px`);
+  const mappedBoxRight = Math.max(...boxesOf(preview.layout).map((b) => preview.dx + preview.scale * (b.x + b.w)));
+  assert.ok(mappedRouteRight > mappedBoxRight, "路线确实曾折到盒子外");
+  const mappedTop = Math.min(...boxesOf(preview.layout).map((b) => preview.dy + preview.scale * b.y));
+  assert.ok(mappedTop - (card.y + 40) >= 12, `顶部内部节点距顶栏横线仅 ${mappedTop - (card.y + 40)}px`);
+  assertNoOverlap(result, 1);
+  assert.deepEqual(result.edges, original.edges);
+  assert.equal(JSON.stringify(result).includes("circular"), false);
 });
 
 // --------------------------- positions / scope ---------------------------

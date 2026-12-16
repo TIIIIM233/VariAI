@@ -15,11 +15,14 @@
  * recursive previews), `nodes` is the child scope modules object, `path` is
  * the full child scope path, and every inner point maps to parent-world as
  *   parent = (dx + scale * inner.x, dy + scale * inner.y).
- * `content` is the unscaled inner bounding box of the inner modules and
- * variables (so a view can frame/clip content even with negative positions).
+ * `content` is the unscaled inner ink bounds: the module/variable boxes plus
+ * every routed edge's control polygon (lines and cubic control points), so a
+ * route that folds outside the boxes is still framed even with negative
+ * positions. The view and this measurement use the same `planEdgeRoutes`.
  *
  * `scale` is clamped to [0.4, 1]; content shrinks toward a 960x640 target and
- * cards keep at least 224x96 with a 16px side/bottom pad. Cards stay anchored
+ * cards keep at least 224x96 with a 16px pad on the left, right, top of the
+ * body (below the 40px header) and bottom. Cards stay anchored
  * where they were unless they collide with another expanded card; only boxes
  * that overlap a card (plus their deterministic push chain) move, by the
  * smaller positive x/y displacement, keeping a 24px clearance. Unrelated
@@ -29,11 +32,13 @@
 import { getScope, isSubgraph } from "./doc.mjs";
 import { layoutScope } from "./layout.mjs";
 import { applyPositions } from "./positions.mjs";
+import { planEdgeRoutes } from "./routing.mjs";
 import { boundaryHints } from "./subgraph.mjs";
 
 const FRAME_TAIL = 20;
 const HEADER_HEIGHT = 40;
 const CARD_PAD_X = 16;
+const CARD_PAD_TOP = 16;
 const CARD_PAD_BOTTOM = 16;
 const CARD_MIN_WIDTH = 224;
 const CARD_MIN_HEIGHT = 96;
@@ -168,12 +173,26 @@ function shapeTableFor(scopeShapes, scopePath) {
   return {};
 }
 
-/** Bounding box of every inner module/variable box, or null for empty content. */
-function contentBoundsOf(layout) {
+/**
+ * Bounding box of everything the inner view paints, or null for empty content.
+ * It unions the module/variable boxes with the control polygons of the routes
+ * `planEdgeRoutes` plans for exactly this layout/nodes pair: a folding route
+ * can leave the boxes, and cubic control points bound the drawn Bezier.
+ */
+function inkBoundsOf(layout, nodes) {
   let left = Infinity;
   let top = Infinity;
   let right = -Infinity;
   let bottom = -Infinity;
+  const includePoint = (point) => {
+    if (!isPlainObject(point) || !Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+      return;
+    }
+    left = Math.min(left, point.x);
+    top = Math.min(top, point.y);
+    right = Math.max(right, point.x);
+    bottom = Math.max(bottom, point.y);
+  };
   for (const box of [...(layout.modules || []), ...(layout.variables || [])]) {
     if (!isPlainObject(box)) {
       continue;
@@ -186,15 +205,34 @@ function contentBoundsOf(layout) {
     right = Math.max(right, box.x + box.w);
     bottom = Math.max(bottom, box.y + box.h);
   }
+  // One route pass per expanded inner scope, shared with what the view draws.
+  try {
+    const routes = planEdgeRoutes(layout, isPlainObject(nodes) ? nodes : {}, []);
+    for (const route of Array.isArray(routes) ? routes : []) {
+      for (const segment of route && Array.isArray(route.segments) ? route.segments : []) {
+        if (!segment) {
+          continue;
+        }
+        includePoint(segment.p0);
+        includePoint(segment.p1);
+        if (segment.type === "cubic") {
+          includePoint(segment.p2);
+          includePoint(segment.p3);
+        }
+      }
+    }
+  } catch {
+    // A malformed inner layout keeps box bounds; the view likewise falls back.
+  }
   if (!Number.isFinite(left) || !Number.isFinite(top)) {
     return null;
   }
   return { left, top, right, bottom, width: right - left, height: bottom - top };
 }
 
-/** Card dimensions and scale from the already-recursed inner layout. */
-function measurePreview(inner) {
-  const bounds = contentBoundsOf(inner);
+/** Card dimensions and scale from the already-recursed inner layout and its routes. */
+function measurePreview(inner, nodes) {
+  const bounds = inkBoundsOf(inner, nodes);
   if (bounds === null) {
     return {
       bounds: null,
@@ -225,7 +263,9 @@ function measurePreview(inner) {
     width: Math.max(CARD_MIN_WIDTH, Math.ceil(bodyWidth + 2 * CARD_PAD_X)),
     height: Math.max(
       CARD_MIN_HEIGHT,
-      Math.ceil(HEADER_HEIGHT + Math.max(bodyHeight, MIN_CONTENT_HEIGHT) + CARD_PAD_BOTTOM),
+      Math.ceil(
+        HEADER_HEIGHT + CARD_PAD_TOP + Math.max(bodyHeight, MIN_CONTENT_HEIGHT) + CARD_PAD_BOTTOM,
+      ),
     ),
   };
 }
@@ -235,13 +275,14 @@ function previewOffsets(card, metrics) {
   if (metrics.bounds === null) {
     return {
       dx: card.x + card.w / 2,
-      dy: card.y + HEADER_HEIGHT + (card.h - HEADER_HEIGHT - CARD_PAD_BOTTOM) / 2,
+      dy: card.y + HEADER_HEIGHT + CARD_PAD_TOP
+        + (card.h - HEADER_HEIGHT - CARD_PAD_TOP - CARD_PAD_BOTTOM) / 2,
     };
   }
   const originX = card.x + (card.w - metrics.bodyWidth) / 2;
-  const originY = card.y + HEADER_HEIGHT + Math.max(
+  const originY = card.y + HEADER_HEIGHT + CARD_PAD_TOP + Math.max(
     0,
-    (card.h - HEADER_HEIGHT - CARD_PAD_BOTTOM - metrics.bodyHeight) / 2,
+    (card.h - HEADER_HEIGHT - CARD_PAD_TOP - CARD_PAD_BOTTOM - metrics.bodyHeight) / 2,
   );
   return {
     dx: originX - metrics.scale * metrics.bounds.left,
@@ -372,7 +413,7 @@ export function previewLayout(layout, options = {}) {
       module: modules[index],
       info,
       inner,
-      metrics: measurePreview(inner),
+      metrics: measurePreview(inner, info.child.modules),
     });
   }
 
