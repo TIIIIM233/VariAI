@@ -298,8 +298,9 @@ export function planEdgeRoutes(layout, nodes, textBoxes) {
   const channels = routeChannels(obstacles);
   const planned = [];
   const routes = [];
+  const routeProfiles = new WeakMap();
   for (const spec of specs) {
-    const segments = routeForEdge(spec, obstacles, channels, planned);
+    const segments = routeForEdge(spec, obstacles, channels, planned, routeProfiles);
     const route = {
       ...spec,
       obstacles: sharedObstacles,
@@ -690,75 +691,253 @@ function properCross(a, b, c, d) {
   const second = (d3 > 1e-6 && d4 < -1e-6) || (d3 < -1e-6 && d4 > 1e-6);
   return first && second;
 }
-function clashPenalty(segments, planned) {
-  if (!segments || segments.length === 0) return 0;
-  if (!planned || planned.length === 0) return 0;
-  const points = sampleRoute(segments, CLASH_STEP);
-  if (points.length < 2) return 0;
-  const box = routeBounds(segments);
-  const selfEnds = [points[0], points[points.length - 1]];
-  let penalty = 0;
-  for (const other of planned) {
-    if (!other.segments || other.segments.length === 0) continue;
-    const otherBox = routeBounds(other.segments);
-    if (otherBox.right < box.left || otherBox.left > box.right) continue;
-    if (otherBox.bottom < box.top || otherBox.top > box.bottom) continue;
-    const otherPoints = sampleRoute(other.segments, CLASH_STEP);
-    if (otherPoints.length < 2) continue;
-    const otherEnds = [otherPoints[0], otherPoints[otherPoints.length - 1]];
-    const shared = [];
-    for (const p of selfEnds) {
-      for (const q of otherEnds) {
-        if (Math.hypot(p.x - q.x, p.y - q.y) < 0.5) shared.push(p);
-      }
-    }
-    const nearShared = (point) => {
-      for (const s of shared) {
-        if (Math.hypot(point.x - s.x, point.y - s.y) <= 16) return true;
-      }
-      return false;
-    };
-    const buckets = new Map();
-    for (const q of otherPoints) {
-      const key = Math.floor(q.x / CLASH_STEP) + "," + Math.floor(q.y / CLASH_STEP);
-      if (!buckets.has(key)) buckets.set(key, []);
-      buckets.get(key).push(q);
-    }
-    for (const p of points) {
-      if (nearShared(p)) continue;
-      const cx = Math.floor(p.x / CLASH_STEP);
-      const cy = Math.floor(p.y / CLASH_STEP);
-      let found = false;
-      for (let dx = -1; dx <= 1 && !found; dx += 1) {
-        for (let dy = -1; dy <= 1 && !found; dy += 1) {
-          const bucket = buckets.get((cx + dx) + "," + (cy + dy));
-          if (!bucket) continue;
-          for (const q of bucket) {
-            if (Math.hypot(p.x - q.x, p.y - q.y) <= CLASH_OVERLAP) {
-              found = true;
-              break;
-            }
-          }
-        }
-      }
-      if (found) penalty += CLASH_STEP;
-    }
-    for (let i = 0; i < points.length - 1; i += 1) {
-      const a = points[i];
-      const b = points[i + 1];
-      if (Math.hypot(a.x - b.x, a.y - b.y) < 1e-6) continue;
-      for (let j = 0; j < otherPoints.length - 1; j += 1) {
-        const c = otherPoints[j];
-        const d = otherPoints[j + 1];
-        if (Math.hypot(c.x - d.x, c.y - d.y) < 1e-6) continue;
-        if (!properCross(a, b, c, d)) continue;
-        const mid = { x: (a.x + b.x + c.x + d.x) / 4, y: (a.y + b.y + c.y + d.y) / 4 };
-        if (nearShared(mid)) continue;
-        penalty += CLASH_CROSS;
+// A selected wire's clash profile is built lazily once and shared by every
+// later candidate: sampled points plus numeric grids of its points (for the
+// <= CLASH_OVERLAP test) and of its non-degenerate sampled pieces (for proper
+// crossings). A candidate samples itself once and only queries the cells its
+// own points/pieces touch -- no string keys, no re-sampling, no full O(n*m)
+// pair sweep. Grid cells are exact Math.floor buckets (negative-safe), each
+// piece is registered in every cell its AABB covers and each candidate/other
+// piece pair is tested at most once, so a proper crossing (whose AABBs must
+// overlap) can never be missed.
+const CLASH_LOOKUP = Math.ceil(CLASH_OVERLAP / CLASH_STEP);
+const CLASH_SEG_CELL = 8;
+
+function makeClashProfile(segments) {
+  return {
+    segments,
+    bounds: routeBounds(segments),
+    points: null,
+    ends: null,
+    segStarts: null,
+    segMinX: null,
+    segMaxX: null,
+    segMinY: null,
+    segMaxY: null,
+    pointGrid: null,
+    segGrid: null,
+    segStamp: null,
+    segToken: 0,
+  };
+}
+
+function ensureClashPoints(profile) {
+  if (profile.points === null) {
+    const points = sampleRoute(profile.segments, CLASH_STEP);
+    profile.points = points;
+    if (points.length >= 2) profile.ends = [points[0], points[points.length - 1]];
+  }
+  return profile.points.length;
+}
+
+function addGridValue(grid, cx, cy, value) {
+  let column = grid.get(cx);
+  if (column === undefined) {
+    column = new Map();
+    grid.set(cx, column);
+  }
+  let bucket = column.get(cy);
+  if (bucket === undefined) {
+    bucket = [];
+    column.set(cy, bucket);
+  }
+  bucket.push(value);
+}
+
+function ensureClashSegments(profile) {
+  if (profile.segStarts !== null) return;
+  const points = profile.points;
+  const starts = [];
+  const minXs = [];
+  const maxXs = [];
+  const minYs = [];
+  const maxYs = [];
+  for (let index = 0; index < points.length - 1; index += 1) {
+    const a = points[index];
+    const b = points[index + 1];
+    if (Math.hypot(a.x - b.x, a.y - b.y) < 1e-6) continue;
+    starts.push(index);
+    minXs.push(a.x < b.x ? a.x : b.x);
+    maxXs.push(a.x > b.x ? a.x : b.x);
+    minYs.push(a.y < b.y ? a.y : b.y);
+    maxYs.push(a.y > b.y ? a.y : b.y);
+  }
+  profile.segStarts = starts;
+  profile.segMinX = minXs;
+  profile.segMaxX = maxXs;
+  profile.segMinY = minYs;
+  profile.segMaxY = maxYs;
+}
+
+function ensureClashIndex(profile) {
+  if (profile.pointGrid !== null) return;
+  const points = profile.points;
+  const pointGrid = new Map();
+  for (let index = 0; index < points.length; index += 1) {
+    const point = points[index];
+    addGridValue(pointGrid, Math.floor(point.x / CLASH_STEP), Math.floor(point.y / CLASH_STEP), index);
+  }
+  ensureClashSegments(profile);
+  const segGrid = new Map();
+  for (let index = 0; index < profile.segStarts.length; index += 1) {
+    const cx0 = Math.floor(profile.segMinX[index] / CLASH_SEG_CELL);
+    const cx1 = Math.floor(profile.segMaxX[index] / CLASH_SEG_CELL);
+    const cy0 = Math.floor(profile.segMinY[index] / CLASH_SEG_CELL);
+    const cy1 = Math.floor(profile.segMaxY[index] / CLASH_SEG_CELL);
+    for (let cx = cx0; cx <= cx1; cx += 1) {
+      for (let cy = cy0; cy <= cy1; cy += 1) {
+        addGridValue(segGrid, cx, cy, index);
       }
     }
   }
+  profile.pointGrid = pointGrid;
+  profile.segGrid = segGrid;
+  profile.segStamp = new Int32Array(profile.segStarts.length);
+  profile.segToken = 0;
+}
+
+function nearSharedPoint(x, y, shared) {
+  for (let index = 0; index < shared.length; index += 1) {
+    const point = shared[index];
+    if (Math.hypot(x - point.x, y - point.y) <= 16) return true;
+  }
+  return false;
+}
+
+/** Penalty between one candidate profile and one indexed planned profile. */
+function clashWithProfile(self, other, shared) {
+  const selfPoints = self.points;
+  const otherPoints = other.points;
+  const pointGrid = other.pointGrid;
+  let penalty = 0;
+
+  for (let index = 0; index < selfPoints.length; index += 1) {
+    const p = selfPoints[index];
+    if (shared !== null && nearSharedPoint(p.x, p.y, shared)) continue;
+    const cx = Math.floor(p.x / CLASH_STEP);
+    const cy = Math.floor(p.y / CLASH_STEP);
+    let found = false;
+    for (let dx = -CLASH_LOOKUP; dx <= CLASH_LOOKUP && !found; dx += 1) {
+      const column = pointGrid.get(cx + dx);
+      if (column === undefined) continue;
+      for (let dy = -CLASH_LOOKUP; dy <= CLASH_LOOKUP && !found; dy += 1) {
+        const bucket = column.get(cy + dy);
+        if (bucket === undefined) continue;
+        for (let k = 0; k < bucket.length; k += 1) {
+          const q = otherPoints[bucket[k]];
+          if (Math.hypot(p.x - q.x, p.y - q.y) <= CLASH_OVERLAP) {
+            found = true;
+            break;
+          }
+        }
+      }
+    }
+    if (found) penalty += CLASH_STEP;
+  }
+
+  const starts = self.segStarts;
+  const otherStarts = other.segStarts;
+  const otherMinX = other.segMinX;
+  const otherMaxX = other.segMaxX;
+  const otherMinY = other.segMinY;
+  const otherMaxY = other.segMaxY;
+  const segGrid = other.segGrid;
+  const stamp = other.segStamp;
+  let token = other.segToken;
+  for (let si = 0; si < starts.length; si += 1) {
+    if (token === 0x7fffffff) {
+      stamp.fill(0);
+      token = 1;
+    } else {
+      token += 1;
+    }
+    const a = selfPoints[starts[si]];
+    const b = selfPoints[starts[si] + 1];
+    const minX = self.segMinX[si];
+    const maxX = self.segMaxX[si];
+    const minY = self.segMinY[si];
+    const maxY = self.segMaxY[si];
+    const cx0 = Math.floor(minX / CLASH_SEG_CELL);
+    const cx1 = Math.floor(maxX / CLASH_SEG_CELL);
+    const cy0 = Math.floor(minY / CLASH_SEG_CELL);
+    const cy1 = Math.floor(maxY / CLASH_SEG_CELL);
+    for (let cx = cx0; cx <= cx1; cx += 1) {
+      const column = segGrid.get(cx);
+      if (column === undefined) continue;
+      for (let cy = cy0; cy <= cy1; cy += 1) {
+        const bucket = column.get(cy);
+        if (bucket === undefined) continue;
+        for (let bi = 0; bi < bucket.length; bi += 1) {
+          const oi = bucket[bi];
+          if (stamp[oi] === token) continue;
+          stamp[oi] = token;
+          if (otherMaxX[oi] < minX || otherMinX[oi] > maxX
+            || otherMaxY[oi] < minY || otherMinY[oi] > maxY) continue;
+          const c = otherPoints[otherStarts[oi]];
+          const d = otherPoints[otherStarts[oi] + 1];
+          if (!properCross(a, b, c, d)) continue;
+          const mx = (a.x + b.x + c.x + d.x) / 4;
+          const my = (a.y + b.y + c.y + d.y) / 4;
+          if (shared !== null && nearSharedPoint(mx, my, shared)) continue;
+          penalty += CLASH_CROSS;
+        }
+      }
+    }
+  }
+  other.segToken = token;
   return penalty;
+}
+
+function clashPenalty(segments, planned, routeProfiles = null, candidateProfiles = null) {
+  if (!segments || segments.length === 0) return 0;
+  if (!planned || planned.length === 0) return 0;
+  let self = candidateProfiles === null ? undefined : candidateProfiles.get(segments);
+  if (self === undefined) {
+    self = makeClashProfile(segments);
+    if (candidateProfiles !== null) candidateProfiles.set(segments, self);
+  }
+  if (ensureClashPoints(self) < 2) return 0;
+  ensureClashSegments(self);
+  const box = self.bounds;
+  const selfEnds = self.ends;
+  let penalty = 0;
+  for (const other of planned) {
+    if (!other.segments || other.segments.length === 0) continue;
+    let otherProfile = routeProfiles === null ? undefined : routeProfiles.get(other);
+    if (otherProfile === undefined) {
+      otherProfile = makeClashProfile(other.segments);
+      if (routeProfiles !== null) routeProfiles.set(other, otherProfile);
+    }
+    const otherBox = otherProfile.bounds;
+    if (otherBox.right < box.left || otherBox.left > box.right) continue;
+    if (otherBox.bottom < box.top || otherBox.top > box.bottom) continue;
+    if (ensureClashPoints(otherProfile) < 2) continue;
+    let shared = null;
+    for (const p of selfEnds) {
+      for (const q of otherProfile.ends) {
+        if (Math.hypot(p.x - q.x, p.y - q.y) < 0.5) {
+          if (shared === null) shared = [];
+          shared.push(p);
+        }
+      }
+    }
+    ensureClashIndex(otherProfile);
+    penalty += clashWithProfile(self, otherProfile, shared);
+  }
+  return penalty;
+}
+
+/** Per-edge scorer: candidate samples and penalties are memoized by array. */
+function createClashScorer(planned, routeProfiles = new WeakMap()) {
+  const candidateProfiles = new WeakMap();
+  const scores = new WeakMap();
+  return (segments) => {
+    const cached = scores.get(segments);
+    if (cached !== undefined) return cached;
+    const score = clashPenalty(segments, planned, routeProfiles, candidateProfiles);
+    scores.set(segments, score);
+    return score;
+  };
 }
 
 function routeHitsOwn(segments, spec) {
@@ -796,13 +975,11 @@ function candidateBaseScore(segments) {
   return routeLength(segments) + bends * GRID_BEND_COST;
 }
 
-function candidateScore(segments, planned) {
-  return candidateBaseScore(segments) + clashPenalty(segments, planned);
-}
 
 /** Route one edge: straight or soft S first, then bounded channel routes. */
-function routeForEdge(spec, obstacles, channels, planned = []) {
+function routeForEdge(spec, obstacles, channels, planned = [], routeProfiles) {
   const { variable, port, fromVariable } = spec;
+  const clashOf = createClashScorer(planned, routeProfiles);
   const anchor = chipAnchor(variable, port);
   // Path direction: variable -> module for inputs, module -> variable for outputs.
   const start = fromVariable ? anchor : port;
@@ -837,7 +1014,7 @@ function routeForEdge(spec, obstacles, channels, planned = []) {
   }
   const cleanSmooth = smooth.filter((segments) => cleanCurve(segments));
   for (const segments of cleanSmooth) {
-    if (clashPenalty(segments, planned) <= 0) {
+    if (clashOf(segments) <= 0) {
       return segments;
     }
   }
@@ -854,7 +1031,7 @@ function routeForEdge(spec, obstacles, channels, planned = []) {
   let safeBusScore = Infinity;
   for (const candidate of candidates) {
     if (orthoBlocked(candidate, blockers) || routeHitsOwn(candidate, spec)) continue;
-    const clash = clashPenalty(candidate, planned);
+    const clash = clashOf(candidate);
     const score = candidateBaseScore(candidate) + clash;
     if (best === null || score < bestScore - 1e-9) {
       best = candidate;
@@ -869,7 +1046,7 @@ function routeForEdge(spec, obstacles, channels, planned = []) {
     return safeBus;
   }
   for (const segments of cleanSmooth) {
-    const score = candidateScore(segments, planned);
+    const score = candidateBaseScore(segments) + clashOf(segments);
     if (best === null || score < bestScore - 1e-9) {
       best = segments;
       bestScore = score;
@@ -879,7 +1056,7 @@ function routeForEdge(spec, obstacles, channels, planned = []) {
   if (grid !== null) {
     candidates.push(grid);
     if (!orthoBlocked(grid, blockers) && !routeHitsOwn(grid, spec)) {
-      const clash = clashPenalty(grid, planned);
+      const clash = clashOf(grid);
       const score = candidateBaseScore(grid) + clash;
       if (clash <= 0) {
         return grid;
@@ -921,7 +1098,7 @@ function routeForEdge(spec, obstacles, channels, planned = []) {
     const boxPenalty = routePenalty(candidate, noPorts) * 1000;
     const portPenalty = routePenalty(candidate, onlyPorts);
     const penalty = boxPenalty + portPenalty + selfHit;
-    const score = candidateScore(candidate, planned);
+    const score = candidateBaseScore(candidate) + clashOf(candidate);
     if (penalty < fallbackPenalty - 1e-9
       || (Math.abs(penalty - fallbackPenalty) <= 1e-9 && score < fallbackScore - 1e-9)) {
       fallback = candidate;
