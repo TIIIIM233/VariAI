@@ -171,9 +171,53 @@ def base_digest(model, files):
     return BASE_PREFIX + hashlib.sha256(blob).hexdigest()
 
 
-def make_token(base, candidate_sha256, model):
-    raw = '\n'.join([TOKEN_PREFIX + 'v1', base, candidate_sha256, str(model)]).encode('utf-8')
-    return TOKEN_PREFIX + hashlib.sha256(raw).hexdigest()
+def norm_path_key(path):
+    return os.path.normcase(os.path.realpath(os.path.abspath(os.fspath(path))))
+
+
+def read_checker(checker):
+    '''读取已核准的绝对 checker 路径及其字节摘要，用于绑定 TOKEN。'''
+    try:
+        data = Path(checker).read_bytes()
+    except OSError as exc:
+        raise Failure('无法读取校验程序(checker)以绑定 TOKEN: ' + str(exc),
+                      issues=[issue(checker, str(exc))])
+    return {'path': norm_path_key(checker), 'sha256': sha_bytes(data), 'bytes': len(data)}
+
+
+def verify_checker(checker, expected, when='校验期间'):
+    '''复核已绑定 checker 的绝对路径与字节未变；变化则作废结果/中止写回。'''
+    try:
+        approved = require_checker(checker)
+    except Failure as exc:
+        raise Failure('校验程序(checker)在' + when + '无法按原路径确认: ' + str(exc),
+                      issues=[issue(checker, 'checker 路径已不可用或已变化')])
+    if norm_path_key(approved) != expected['path']:
+        raise Failure('校验程序(checker)路径在' + when + '发生变化; 请重新 preview 获取新 TOKEN。',
+                      issues=[issue(checker, 'checker 路径已变化')])
+    try:
+        data = Path(approved).read_bytes()
+    except OSError as exc:
+        raise Failure('无法重新读取校验程序(checker): ' + str(exc),
+                      issues=[issue(approved, 'checker 读取失败: ' + str(exc))])
+    if len(data) != expected['bytes'] or sha_bytes(data) != expected['sha256']:
+        raise Failure('校验程序(checker)在' + when + '发生变化; 请重新 preview 获取新 TOKEN。',
+                      issues=[issue(approved, 'checker 字节已变化')])
+    return approved
+
+
+def make_token(base, candidate_sha256, model, checker_info):
+    payload = {
+        'schema': SCHEMA,
+        'version': 2,
+        'base': base,
+        'candidate_sha256': candidate_sha256,
+        'model': str(model),
+        'checker': {'path': checker_info['path'], 'sha256': checker_info['sha256'],
+                    'bytes': checker_info['bytes']},
+    }
+    blob = json.dumps(payload, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('ascii')
+    return TOKEN_PREFIX + hashlib.sha256((TOKEN_PREFIX + 'v2\n').encode('ascii') + blob).hexdigest()
 
 
 def parse_base(raw):
@@ -250,7 +294,7 @@ def require_checker(raw):
         raise Failure('拒绝批处理/脚本作为 --checker(只用受信任 EXE，不用 shell): ' + raw, code=2,
                       issues=[issue(raw, '不允许的批处理/脚本类型')])
     if not p.is_file() or not resolved.is_file():
-        raise Failure('校验程序不存在或不是已有常规文件: ' + raw, code=2,
+        raise Failure('校验程序(checker)不存在或不是已有常规文件: ' + raw, code=2,
                       issues=[issue(raw, '校验程序文件不存在或不是普通文件')])
     return str(resolved)
 
@@ -550,6 +594,7 @@ def cmd_inspect(args):
 
 def cmd_preview(args):
     checker = require_checker(args.checker)
+    checker_info = read_checker(checker)
     model = locate_model(args.model)
     files, _ = snapshot(model)
     refuse_links(files)
@@ -564,10 +609,11 @@ def cmd_preview(args):
     shapes, warnings = run_check(checker, model, candidate_bytes, files)
     check_baseline(model, digest)
     check_candidate(candidate, candidate_sha)
+    verify_checker(checker, checker_info)
     result = {'ok': True, 'command': 'preview', 'model': str(model), 'candidate': str(candidate),
               'base': digest, 'candidate_sha256': candidate_sha, 'shapes': shapes, 'warnings': warnings,
               'diff': make_diff(original, candidate_bytes, model.name),
-              'token': make_token(digest, candidate_sha, model), 'issues': []}
+              'token': make_token(digest, candidate_sha, model, checker_info), 'issues': []}
     return emit(result, 0)
 
 
@@ -576,6 +622,7 @@ def cmd_apply(args):
         raise Failure('缺少 --stopped: apply 前必须由人工明确确认已在网页 Ctrl+S 保存并停止该模型的本地服务/管理窗口(程序不自动检测)。',
                       code=1, issues=[issue('--stopped', '需要人工停服确认 --stopped')])
     checker = require_checker(args.checker)
+    checker_info = read_checker(checker)
     model = locate_model(args.model)
     files, _ = snapshot(model)
     refuse_links(files)
@@ -586,14 +633,17 @@ def cmd_apply(args):
     parse_model(original, str(model))
     candidate, candidate_bytes = load_candidate(args.candidate, model, original)
     candidate_sha = sha_bytes(candidate_bytes)
-    token = make_token(digest, candidate_sha, model)
+    token = make_token(digest, candidate_sha, model, checker_info)
     if not args.expect or str(args.expect).strip() != token:
-        raise Failure('预览 TOKEN 不匹配: 候选字节、BASE 或模型路径与 preview 时不一致(或 --expect 缺失)。请重新 preview。',
+        raise Failure('预览 TOKEN 不匹配: 候选字节、BASE、模型路径或 checker(路径/字节)与 preview 时不一致'
+                      '(或 --expect 缺失/来自旧版未绑定 checker 的 preview)。请重新 preview。',
                       code=1, issues=[issue('--expect', 'TOKEN 不匹配或缺失')])
     parse_model(candidate_bytes, str(candidate))
+    verify_checker(checker, checker_info, '校验前')
     shapes, warnings = run_check(checker, model, candidate_bytes, files)
     after_check = check_baseline(model, digest)
     check_candidate(candidate, candidate_sha)
+    verify_checker(checker, checker_info)
     backup = create_backup(model, after_check)
     tmp = None
     try:
@@ -605,6 +655,7 @@ def cmd_apply(args):
         # 写完并 fsync 临时文件后、os.replace 前，再次核对基线(含伴随文件)与候选; 缩短竞争窗口。
         check_baseline(model, digest)
         check_candidate(candidate, candidate_sha)
+        verify_checker(checker, checker_info, '替换前')
         os.replace(tmp, model)
         tmp = None
     except Failure:

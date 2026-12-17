@@ -1,0 +1,109 @@
+# VariAI 资产参考：算子、布局与组合模块
+
+配套 `SKILL.md`、`references/model-v2.md`。`work/…`、`C:/path/to/VariAI.exe` 为占位；脚本写 `scripts/…`（或绝对路径），`python -B`。原件与伴随只读；不伪造指纹/绑定/TOKEN，不扫描库/图库、不联网、不自动起服务。
+
+## 1. 资产地图与边界
+
+主件 `demo.json` 旁：`demo.json.ops.json`（算子）、`demo.layout.json`（布局）、`demo.json.subgraphs.json`（绑定）；整组一起搬，只带主件会丢自定义算子（`unknown-op`）、布局与绑定。格式见 §3/§5。
+
+- 算子：网页注册或 `--ops` 完整候选；`check` 自动读整份、验受限源码与形状（不执行通用 Python）。布局：网页保存或 `--layout` 完整候选；**`check` 不读**，仅 build 的 `layout_bytes` 严格验。绑定：**只有网页/服务维护**，`check` 只按存在给提示，不读、不证明有效。
+- 有 `.subgraphs.json`：`inspect`/`map` 只读可用；`variai_edit.py preview/apply`、`variai_graph.py edit`、`variai_build.py --from` 及 DRAFT 旁有同名索引均拒绝；别删改索引。`--ops`/`--layout` 须为独立新文件完整候选；沿用旧 ops 用 `--from` 继承。
+- 离线 `check` 无 `--import`（完整 Module 不在范围）；`check`/preview 只验结构、连线、符号形状（`shapes` 只含根）：≠数值、≠布局、≠绑定有效。
+
+## 2. variai_build.py：新目录构建与继承
+
+改 ops/布局用它：只新建目录、永不覆盖；不用 `--stopped`；apply 前须用户明确同意。
+
+```text
+python -B scripts/variai_build.py preview "work/next.json" --out "work/out-next" --checker "C:/path/to/VariAI.exe" --ops "work/next-ops.json" --layout "work/next-layout.json" --from "work/base/demo.json" --base "BASE"
+```
+
+- `DRAFT` 完整 v2 新文件（文件名=成品主件名，不能是 `--from`）；`--out` 父存在、自身不存在；`--checker` 绝对 EXE；`--ops`/`--layout` 完整候选；`--from`+`--base`（先 `variai_edit.py inspect MODEL` 取 `b1-…`）成对、仅旧模型时给；`apply` 加 `--expect TOKEN`；全新模型去掉 `--from/--base`。
+- `preview` 不写盘：成功 `ok:true`、`token`、`shapes`、`warnings`、`issues:[]`、`files`、`sidecars`、`diff`；失败 `ok:false`、`error`、`issues`、无输出无 TOKEN。同意后 `apply` 重验并返回 `published:true`、`created_dir`、`written`；输入/目标/checker 变了报 `预览 TOKEN 不匹配`，重新 preview。旧模型与伴随不动，让用户打开成品 `model`。
+- 继承：`--from` 未给 `--ops` → 旧 ops 原样继承；给了 → 完全覆盖（`"ops":[]` 也写，清空自定义算子）；无 `--from`/`--ops` 不写。`--from` 未给 `--layout` → 旧条目在新 DRAFT 全有效才继承（旧指纹允许陈旧，按新 DRAFT 重算）；否则**整份省略**，`warnings` 加 `原模型布局与新模型结构不兼容，已省略布局副本: 布局无效: …`。显式 `--layout` 无效 → `error` 以 `布局无效: ` 开头；显式空布局合法并写出；新模型未给不写。
+- 各输入（DRAFT、`--ops`、`--layout`、`--from`、checker）须各自独立普通文件；同路径、链接、硬链接拒绝。
+
+## 3. 算子与受限形状函数
+
+选用：内置 → 子图 → 已有形状算子 → 仍缺且用户同意才最少注册。内置：`add/sub/mul/div`（2 进 1 出、尾轴广播、端口同 dtype）；`concat`（≥2 进 1 出，`axis` 省略/`null`=0、可负，不广播）；`split`（1 进≥1 出，`axis` 等分；具体整数须整除，符号维度不证明）。
+
+`.ops.json` 只许 `version`(整数 1) 与 `ops`；条目只许 `name`、`source`（非空字符串）。`name`=顶层 `def` 名（`[A-Za-z][A-Za-z0-9_]{0,31}`），1–8 个位置参数，不重名、不撞内置；整份先校验（未用条目也验）。每模型只读自己的 `.ops.json`；新模型复用要带完整 `source`；模型只写 `"op":"名字"`；`--ops` 原字节落盘，推荐按 name 排序；def 源码示例见 §4。
+
+| 类别 | 已核对可用的写法 |
+| --- | --- |
+| 定义 | 单个顶层 `def 名(位置参数…):`；1–8 个普通位置参数；无默认值/注解/装饰器/`/`/`*args`/`**kwargs` |
+| 语句 | `名 = 表达式`（一次一个局部名）、`+=`、`*=`、`if/elif/else`、`for`、`return` |
+| 形状值 | 元组 `(a,b,…)`；`x + y` 拼 shape；`x + (1,)` 追加轴；`x[i]`（静态整数，可负）；`x[:-1]`、`x[:1]`、`x[1:]`（无步长）；`return x` 或 `return (…)` |
+| 数值/条件 | 整数/维度字面量、`len(shape)`、循环索引、`+ - * // %`；单次比较 `== != < <= > >=`；`and/or/not`；`True/False`；`min/max`（2–8 数值）；无 `/`、`**`、`abs`、`int` |
+| 循环 | `for d in x:`、`for d in x[1:]:`、`for i in range(…):`；`range` 只直接作 `for` 迭代对象，边界须静态整数（字面量/`len`/循环索引/算术） |
+
+**已知才判定**：`len(x)`、具体整数、`==`/`!=` 结构相等可证（如 `if len(x) <= 2:`、`if x[0] == x[0]:`）；符号比较（`if x[0] > 2`）或含未知符号的 `min/max` 报“无法证明条件/大小关系”（`modules.<节点>`），不猜。条件须 bool（`if len(x):` 报错）；`return` 须 shape，`+=`/`*=` 同 `+`/`*` 规则。
+
+**拒绝与雷区**：非通用 Python（不执行）；表外语法均拒（如 `while`、`/`、`**`、属性、字符串/集合、任意调用、链式比较、切片步长、解包/下标赋值、`break/continue`、`pass`、`import/class/with/try/lambda`、推导式、多条顶层语句、`return` 后不可达）。分支/循环全静态检查；所有路径须 `return` shape；`return x[0]` 写 `(x[0],)`；`for` 变量须新名；先赋初值再累加；索引/切片/`range` 须静态整数。上限：源码 4096 字符/120 行/AST 200，局部 16，循环 64，求值 10000 步，维度 ≤1,000,000，秩 ≤64（`limit`）。ops 错误带 `…ops.json:行:列`；改源码后重做完整候选+preview。
+
+## 4. 完整候选示例（基线 + 四种改动）
+
+基线 `work/base/demo.json`（完整）：
+
+```json
+{"version":2,"variables":{"x":{"dtype":"float32","shape":["B","N"]},"y":{"dtype":"float32","shape":["B"]},"z":{"dtype":"float32","shape":["B"]}},"modules":{"row":{"op":"RowSum","inputs":["x"],"outputs":["y"]},"keep":{"op":"Keep","inputs":["y"],"outputs":["z"]}}}
+```
+
+完整 ops 候选 `work/base/demo.json.ops.json`：
+
+```json
+{"version":1,"ops":[{"name":"Keep","source":"def Keep(x):\n    return x\n"},{"name":"RowSum","source":"def RowSum(x):\n    return x[:-1]\n"}]}
+```
+
+完整布局候选 `work/demo-layout.json`（指纹 `sha256:bfe0f99c5dd606b0`；`positions`/`edgeStyles` 可省或只写需要的项）：
+
+```json
+{"version":1,"model":"sha256:bfe0f99c5dd606b0","positions":{"[\"module\",\"row\"]":{"x":-40,"y":0}},"edgeStyles":{}}
+```
+
+DRAFT 均为完整 v2（列相对基线改动）；`--ops` 交完整候选；命令带 `--from work/base/demo.json --base BASE`（从零建去掉两项）。已用发布版 `check` 核对：
+
+- **新建 `Transpose`**：DRAFT 加 `xt:{"dtype":"float32","shape":["N","B"]}`、`transpose:{"op":"Transpose","inputs":["x"],"outputs":["xt"]}`。完整 ops = 基线两项 + `{"name":"Transpose","source":"def Transpose(x):\n    return (x[1], x[0])\n"}`。
+- **复用 `RowSum`**：DRAFT 加 `y2:{"dtype":"float32","shape":["B"]}`、`row2:{"op":"RowSum","inputs":["x"],"outputs":["y2"]}`。完整 ops 同基线；`--from` 不传 `--ops` 即继承；换到已登记算子同理。
+- **替换 `Keep`→`Take`**：DRAFT 的 `keep.op` 改 `"Take"`。完整 ops = 基线 `RowSum` 条目 + `{"name":"Take","source":"def Take(x):\n    return x[:1]\n"}`（去掉 `Keep`）。同名换实现：改 `Keep.source` 为 `def Keep(x):\n    return x[:1]\n` 并保留 `RowSum`，模型不动（慎用）。
+- **删除 `Keep`**：DRAFT 去节点 `keep`、变量 `z`。完整 ops = 仅留基线 `RowSum` 条目。删最后一个自定义算子写 `"ops":[]`（写空 `.ops.json`；模型须不再引用自定义算子，如只剩 `x` 与空 `modules`）；只删节点留旧 ops 也行（未用条目仍验）。
+
+## 5. 布局契约与 `--layout`
+
+原生键用紧凑无空格 UTF-8（等价 `JSON.stringify`；带空格/`\uXXXX` 网页不命中）：
+
+- 位置键 `[...作用域路径, kind, name]`：`["module","row"]`、`["variable","x"]`、`["subgraph","Block"]`、`["Block","module","inner"]`；kind 为 `module`（算子节点）/`subgraph`（裸子图）/`variable`。
+- 连线键 `[作用域路径数组, module, inputs|outputs, index, variable]`：`[[],"row","inputs",0,"x"]`、`[["Block"],"inner","inputs",0,"x"]`。位置键展开路径，连线键首项是路径数组，别混。
+
+严格规则：顶层只许 `version`(整数 1)/`model`/`positions`/`edgeStyles`；model 可省（按 DRAFT 派生），给出须等于派生指纹（仅 `--from` 继承允许旧值）。positions 值恰 `{x,y}` 有限数（负可；bool/字符串/NaN/Infinity/1e400/溢出拒）；edgeStyles 值恰 `{mode,points?}`，mode 仅 `straight`/`elbow`/`curve`（自动=删条目），points 为有限 `{x,y}` 数组（`[]` 可）。未知/多余字段、重复键、非有限数、坏 JSON 全拒。引用：路径须解析真实裸子图；variable 须在当前或外层已声明；module 须是算子节点；subgraph 须是裸子图；连线 index 为非负整数且 `ports[index]==variable`（重复端口各按 index）。**子图边界端口的连线样式一律拒绝**（内部读写派生，不猜；如 `[[],"Block","inputs",0,"x"]`）；旧布局含它时 `--from` 继承整份省略并 warning。UTF-8 无 BOM，≤256 KiB，嵌套 ≤32；输出 2 空格缩进+换行（超限回退紧凑，仍超报“过大”）。
+
+指纹按与发布版相同的结构摘要（变量名、模块名与子图/算子类型、叶端口顺序、嵌套）算 SHA-256 前 16 位，前缀 `sha256:`；`dtype`/`op`/配置/`solve`/`shape` 不参与。别手算或伪造；省略 model 让脚本按 DRAFT 派生。
+
+显式 `--layout` 任一无效 → `布局无效: …` 失败；显式空布局合法并写出，新模型未给不写，继承的合法空布局保留。`check` 不读布局；网页较宽松（清洗无效键，坏文件/指纹不符整份忽略并警告），`layout_bytes` 不静默忽略任何无效项。
+
+## 6. 组合模块（绑定）官方操作与恢复
+
+发布只写用户级图库；模型内仍是普通 v2 快照；`demo.json.subgraphs.json` 只有网页维护。绑定实例锁定只读（双击进入），版本面板仍可「升级」「编辑副本」「解除关联」。离线脚本一律拒绝绑定模型（§1）；「解除关联」保存后索引通常仍在（绑定为空），仍拒绝——不要删索引。整组一起搬才保留绑定；只带主件→普通子图；索引损坏/摘要不符→整份忽略并提示、快照仍在。图库不带算子源码（仍须模型 `.ops.json`）；缺失只禁升级、可开可存。
+
+| 操作 | 网页步骤 | 结果/注意 |
+| --- | --- | --- |
+| 发布组合模块 | 选**普通子图**→「保存为组合模块」→ 名称/分类/发布目标/端口显示名与次序（旧端口可继承）→「预览」→「发布」 | 立即写图库；原图与连线不变、不自动变实例；要版本化用请从组件库插入。绑定实例须先「编辑副本」或「解除关联」；副本/解除后发布须明确“新建/下一版”。 |
+| 插入 | 组件库选分类/模块/版本 vN → 拖入或点击 → 填实例名与端口绑定 →「重新预览」→「插入」 | 新建绑定实例与快照；保存模型+索引；输入绑可见变量，输出可绑空闲或新建；取消/失败不变。 |
+| 升级 | 双击实例进锁定视图 →「升级」→ 看差异与读者影响 → 新/改向端口手工绑定；被移除输出若仍被外部读取须显式安排兼容替代 →「重新预览」→「确认升级」 | 只替换该实例，其余钉原版；同 `portId` 同方向保留绑定（不按顺序硬接）；缺算子/指纹不符/需绑定/输出影响未解决则阻止；保存模型+索引。 |
+| 编辑副本 | 锁定视图 →「编辑副本」→ 确认/填写副本名 | 父作用域新建**未绑定**普通副本（默认 `<名>_copy`），旧输出分配新父层变量并改写引用；原实例/原输出/外部读者不变；不共享定义，可再发布。 |
+| 解除关联 | 锁定视图 →「解除关联」→ 确认 | 只去绑定、原位保留可编辑快照；图库与其他实例不变；之后是普通子图，可编辑/保存/发布。 |
+
+**失败与恢复**：发布失败不改图库/模型；插入、升级、解除、编辑副本的预览失败、取消、应用失败都不改模型与绑定；令牌过期/基线变化/冲突需重新预览。保存先写模型再写索引：「模型已保存，绑定未保存」时模型已新、索引仍旧——别重做编辑或回退模型，再保存幂等补写；重开时旧索引摘要不符整份忽略并提示，快照保留为普通子图，**不要手改索引配摘要**。仅元数据保存失败则保留上次绑定、重试。图库缺失/改名/移动：索引有效则模型照常加载/编辑/保存、仅禁升级、可解除；只有同 `moduleId+version+definitionDigest` 找回才恢复升级，指纹不符不算找回。索引丢失/损坏：快照仍在、不猜绑定，重新钉版只能由用户在网页经官方「插入」或发布新版。误改/误删：以整组文件（主件+三伴随）的既有副本为准，先停服、由用户决定恢复；无绑定模型可用 `variai_edit.py apply` 的备份恢复流程，绑定模型离线 apply 被拒，无脚本自动覆盖索引的恢复路。
+
+## 7. 错误与边界速查
+
+| 现象/关键词 | 处理 |
+| --- | --- |
+| `unknown-op` | 完整 ops 候选缺条目/`name`≠`def`/拼错；全新模型须带完整 `--ops`；离线不能靠 `--import`。 |
+| `…ops.json:行:列`、“算子 X 的定义无效” | 源码语法/限制/类型错；按行列改源码后重做完整候选 + preview。 |
+| `modules.<节点>`“无法证明条件/大小关系” | 符号比较或 `min/max` 无法证明；用 `len`、结构相等或固定具体形状，不猜。 |
+| `error` 以 `布局无效: ` 开头 | 布局候选无效（版本/重复键/非有限数/未知字段/坏键/引用不存在/端口不一致或越界/边界线/`model` 指纹/过大/嵌套/BOM/UTF-8）；按 `issues` 修。 |
+| warning“原模型布局与新模型结构不兼容…” | 继承旧布局失效或含边界线，整份省略；要保留另写完整 `--layout`。 |
+| `草稿旁存在子图绑定索引`/`存在子图绑定索引` | 绑定模型离线拒绝；交网页，不删索引。 |
+
+底线：`check`/preview 只验结构、连线、符号形状；布局由 build 的严格校验负责；绑定与版本只有网页/服务说了算；数值与张量语义无离线工具执行。`check` 通过 ≠ 数值正确 ≠ 布局有效 ≠ 绑定有效。示例路径/模型名/指纹/TOKEN 均为占位，一切由脚本派生。

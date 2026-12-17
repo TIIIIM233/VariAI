@@ -1,14 +1,14 @@
 # VariAI
 
-> 在可视化画布上搭建计算图、检查符号形状，用 Python 核心库试算数据；模型保存为 JSON，可交给 AI 协作编辑。Windows x64 桌面版免装 Python，提供安装包与便携版。
+> 在可视化画布上搭建计算图、检查符号形状，用 Python 核心库试算数据；模型保存为 JSON，可交给 AI 协作编辑。Windows x64 桌面版免装 Python，当前测试版提供便携包。
 
-**Windows x64 快速下载（v0.1.0-beta.1 测试版）**
-[安装版 .msi](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.1/VariAI-Setup-x64.msi) · [便携版 .zip](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.1/VariAI-Portable-x64.zip) · [可视化编辑手册](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.1/VariAI-Visual-Guide.zh-CN.html) · [AI 编辑手册](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.1/VariAI-AI-Guide.zh-CN.md) · [SHA256SUMS.txt](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.1/SHA256SUMS.txt)（其余四个附件的 SHA-256）
-发布页：[v0.1.0-beta.1](https://github.com/TIIIIM233/VariAI/releases/tag/v0.1.0-beta.1)　|　桌面版源码：[v0.1.0-beta.1 标签](https://github.com/TIIIIM233/VariAI/tree/v0.1.0-beta.1)
+**Windows x64 快速下载（v0.1.0-beta.2 测试版）**
+[便携版 .zip](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.2/VariAI-Portable-x64.zip) · [可视化编辑手册](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.2/VariAI-Visual-Guide.zh-CN.html) · [AI 编辑手册](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.2/VariAI-AI-Guide.zh-CN.md) · [独立 variai-edit.zip](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.2/variai-edit.zip) · [SHA256SUMS.txt](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.2/SHA256SUMS.txt)（四个附件的 SHA-256）
+发布页：[v0.1.0-beta.2](https://github.com/TIIIIM233/VariAI/releases/tag/v0.1.0-beta.2)　|　桌面版源码：[v0.1.0-beta.2 标签](https://github.com/TIIIIM233/VariAI/tree/v0.1.0-beta.2)　|　旧安装版：[v0.1.0-beta.1 .msi](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.1/VariAI-Setup-x64.msi)（未含本版修复）
 
-> 安装版装到当前用户目录、无需管理员权限，但测试版未代码签名，Windows 可能提示“发布者未知”或 SmartScreen；便携版请完整解压后运行 `VariAI.exe`，不要在压缩包内直接运行或只复制 EXE（依赖同目录 `_internal`），升级前先备份模型。
+> 本版仅发布便携版，优化长连线场景的布线性能，并更新独立 `variai-edit` 技能；旧安装版 `.msi` 停在 v0.1.0-beta.1，未含本版修复。请完整解压 `VariAI-Portable-x64.zip` 后运行 `VariAI.exe`，不要在压缩包内直接运行或只复制 EXE（依赖同目录 `_internal`）；测试版未代码签名，Windows 可能提示“发布者未知”或 SmartScreen，升级前先备份模型。
 
-![VariAI 画布：展开子图只读预览](https://raw.githubusercontent.com/TIIIIM233/VariAI/v0.1.0-beta.1/docs/desktop/images/expanded.png)
+![VariAI 画布：展开子图只读预览](https://raw.githubusercontent.com/TIIIIM233/VariAI/v0.1.0-beta.2/docs/desktop/images/expanded.png)
 
 ## 这是什么
 
@@ -21,7 +21,14 @@ VariAI 把计算过程表示成一张图：**模块**是节点，**变量**在�
 
 ## 用 Agent 编辑模型（variai-edit）
 
-需要让 Agent 离线修改现有 VariAI v2 模型时，可安装独立的 [variai-edit 技能](.agents/skills/variai-edit/SKILL.md)：下载 [variai-edit.zip](https://raw.githubusercontent.com/TIIIIM233/VariAI/main/downloads/variai-edit.zip)，在目标项目根目录解压到 `.agents/skills/`，并核对 `.agents/skills/variai-edit/SKILL.md` 已就位。脚本需 Python 3.11+ 标准库；模型校验只用你指定并信任的 Windows `VariAI.exe` 路径。该技能随 `main` 仓库提供，旧 v0.1.0-beta.1 测试版安装包未自带。ZIP 的 SHA-256 为 `736aff3e8219745fcc9086c8302a826b00872373989cc6e847af14ccf09a31b4`。
+独立的 [variai-edit 技能](.agents/skills/variai-edit/SKILL.md)让 Agent 在**无需 VariAI 源码**的情况下，离线检查、新建、修改与重构 VariAI v2 模型：变量、形状与 pin、子图与作用域、算子与连线、自定义形状算子和布局伴随文件。新版支持作用域级重构（`put` / `delete` / `rename` / `group` / `release` / `solve`），也可从完整草稿新建模型目录（可按需带 `.ops.json` 与 `.layout.json`）；改动先走校验和差异预览，经你明确授权后再写回，修改现有模型还须先在网页保存并停止该模型服务。
+
+下载 [variai-edit.zip](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.2/variai-edit.zip)（与 [main/downloads/variai-edit.zip](https://raw.githubusercontent.com/TIIIIM233/VariAI/main/downloads/variai-edit.zip) 同一份，SHA-256 `851d89626d2f21e274291bcfcc7c9df8fb3840d6361ce0a26c2edcb96cc80a34`），任选一种方式安装：
+
+- **DSH 用户级安装**：解压到 `%USERPROFILE%\.dsh\skills\`，确认 `%USERPROFILE%\.dsh\skills\variai-edit\SKILL.md` 已就位。
+- **项目级安装**：解压到目标项目根目录的 `.agents/skills/`，确认 `.agents/skills/variai-edit/SKILL.md` 已就位。
+
+技能只依赖 Python 3.11+ 标准库，不联网、不打包、不下载、不启动服务；模型校验只使用你指定并信任的 Windows `VariAI.exe`。技能优先用少量子图组织结构，优先复用内置六算子和已有形状算子；内置能力仍不足且你明确同意时，才注册最少的自定义形状算子。带 `.subgraphs.json` 组合模块绑定索引的模型不支持离线写回，请在网页中处理绑定；`check` 通过只表示结构与形状校验通过，不保证数值计算、布局或绑定有效。技能以独立 ZIP 发布，未随桌面版安装包或便携包捆绑。
 
 在支持技能的 Agent 里给出单个主模型路径、`VariAI.exe` 路径和修改要求，例如把 `join` 的拼接轴 1→0 并先预览：
 
@@ -44,7 +51,7 @@ VariAI 把计算过程表示成一张图：**模块**是节点，**变量**在�
 
 ---
 
-> 当前默认 `main` 分支是早期核心 Python 库（需 Python 3.11+）；Windows 桌面版对应已发布标签 v0.1.0-beta.1（[桌面版源码](https://github.com/TIIIIM233/VariAI/tree/v0.1.0-beta.1)），`desktop/` 下的运行与打包以该标签为准；以下为核心库的开发者说明与示例。
+> 当前默认 `main` 分支是核心 Python 库（需 Python 3.11+），不是 Windows 桌面版源码；Windows 桌面版对应已发布标签 v0.1.0-beta.2（[桌面版源码](https://github.com/TIIIIM233/VariAI/tree/v0.1.0-beta.2)），`desktop/` 下的运行与打包以该标签为准；以下为核心库的开发者说明与示例。
 
 VariAI 用 Python 标准库描述和试算模型。**数据只存在 `Variable.data` 中。** 模块引用变量，图根据读写关系排序；没有端口副本、边表或计算结果缓存。
 
