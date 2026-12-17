@@ -1,0 +1,99 @@
+{
+  "version": 2,
+  "variables": {
+    "x": {
+      "dtype": "float32",
+      "shape": [
+        "B",
+        "N"
+      ]
+    },
+    "b": {
+      "dtype": "float32",
+      "shape": [
+        "B",
+        "N"
+      ]
+    },
+    "gain": {
+      "dtype": "float32",
+      "shape": []
+    },
+    "scaled": {
+      "dtype": "float32"
+    },
+    "y": {
+      "dtype": "float32"
+    },
+    "sout": {
+      "dtype": "float32"
+    }
+  },
+  "modules": {
+    "scale": {
+      "op": "mul",
+      "inputs": [
+        "x",
+        "gain"
+      ],
+      "outputs": [
+        "scaled"
+      ]
+    },
+    "join": {
+      "op": "concat",
+      "inputs": [
+        "x",
+        "b",
+        "scaled",
+        "sout"
+      ],
+      "outputs": [
+        "y"
+      ],
+      "axis": 1
+    },
+    "Block": {
+      "variables": {
+        "b": {
+          "dtype": "float32"
+        }
+      },
+      "modules": {
+        "scale": {
+          "op": "mul",
+          "inputs": [
+            "x",
+            "x"
+          ],
+          "outputs": [
+            "b"
+          ]
+        },
+        "Inner": {
+          "variables": {
+            "b_2": {
+              "dtype": "float32",
+              "shape": [
+                "B",
+                "N"
+              ]
+            }
+          },
+          "modules": {
+            "sum": {
+              "op": "add",
+              "inputs": [
+                "b",
+                "scaled"
+              ],
+              "outputs": [
+                "sout"
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}
