@@ -477,7 +477,6 @@ def gather_licenses(dest_dir, probe, root) -> list:
         "=" * 40,
         "",
         f"构建解释器: Python {probe.get('python', '?')} ({probe.get('platform', '?')})",
-        f"解释器路径: {probe.get('executable', '?')}",
         "组件版本: " + ", ".join(f"{k} {v}" for k, v in versions.items()),
         "",
         "本目录收录随 VariAI.exe 分发的运行时组件许可，以及本地构建工具链许可；",
@@ -487,9 +486,8 @@ def gather_licenses(dest_dir, probe, root) -> list:
         "-" * 40,
     ]
     if copied:
-        for dname, src in copied:
+        for dname, _src in copied:
             lines.append(f"- {dname}")
-            lines.append(f"    来源: {src}")
     else:
         lines.append("（未收集到许可文件）")
     lines += ["", "二、关键说明", "-" * 40,

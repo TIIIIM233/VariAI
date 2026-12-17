@@ -48,10 +48,11 @@ def _opt(cmd, flag):
 class FakeRunner:
     """替代 subprocess.run：probe 返回 canned JSON；PyInstaller 在临时 distpath 放假 EXE。"""
 
-    def __init__(self, probe, *, fail_build=False, missing_exe=False):
+    def __init__(self, probe, *, fail_build=False, missing_exe=False, onedir=False):
         self.probe = probe
         self.fail_build = fail_build
         self.missing_exe = missing_exe
+        self.onedir = onedir
         self.calls = []
 
     def __call__(self, cmd, **kwargs):
@@ -64,7 +65,14 @@ class FakeRunner:
             distpath = pathlib.Path(_opt(cmd, "--distpath"))
             name = _opt(cmd, "--name") if "--name" in cmd else "VariAI"
             distpath.mkdir(parents=True, exist_ok=True)
-            if not self.missing_exe:
+            if self.onedir:
+                # --onedir: PyInstaller emits distpath/<name>/<name>.exe plus _internal/
+                app_dir = distpath / name
+                internal = app_dir / "_internal"
+                internal.mkdir(parents=True, exist_ok=True)
+                (app_dir / f"{name}.exe").write_bytes(b"MZ fake onedir exe")
+                (internal / "base_library.zip").write_bytes(b"PK")
+            elif not self.missing_exe:
                 (distpath / f"{name}.exe").write_bytes(b"MZ fake exe")
             return subprocess.CompletedProcess(cmd, 0, stdout="completed", stderr="")
         # <python> -c <probe script>
@@ -436,6 +444,50 @@ class ProbeRegressionTests(unittest.TestCase):
         self.assertIn("specs", data)
         self.assertIn("python", data)
         self.assertIsInstance(data.get("dists"), dict)
+
+
+class LicensePrivacyTests(unittest.TestCase):
+    """交付的 第三方许可/许可说明.txt 不得含构建机绝对路径，但保留原文、文件名与版本。"""
+
+    def _run_gather(self, tmp: pathlib.Path):
+        lic_dir = tmp / "licensesrc"
+        lic_dir.mkdir(parents=True, exist_ok=True)
+        lic_file = lic_dir / "COPYING.txt"
+        lic_file.write_text("PyInstaller license original text", encoding="utf-8")
+        dest = tmp / "dest_licenses"
+        probe = {
+            "python": "3.14.4",
+            "platform": "win32",
+            "executable": "C:/Users/secret-builder/VariAI-Build/venv/Scripts/python.exe",
+            "versions": {"PyInstaller": "6.22.3", "z3-solver": "5.5.0.0"},
+            "python_license": None,
+            "tcl_tk_licenses": [],
+            "dists": {
+                "PyInstaller": {"version": "6.22.3", "license_files": [str(lic_file)], "metadata_file": None},
+                "z3-solver": {"version": "5.5.0.0", "license_files": [], "metadata_file": None},
+            },
+        }
+        br.gather_licenses(dest, probe, tmp)
+        text = (dest / "许可说明.txt").read_text(encoding="utf-8")
+        return dest, text, lic_file
+
+    def test_index_omits_machine_paths_keeps_names_versions(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+            dest, text, lic_file = self._run_gather(tmp)
+            self.assertNotIn("解释器路径", text)
+            self.assertNotIn("secret-builder", text)
+            self.assertNotIn("VariAI-Build", text)
+            self.assertNotIn("来源", text)
+            self.assertNotIn(str(lic_file.parent), text)
+            self.assertIn("PyInstaller", text)
+            self.assertIn("6.22.3", text)
+            self.assertIn("z3-solver", text)
+            self.assertIn("5.5.0.0", text)
+            self.assertIn("PyInstaller-COPYING.txt", text)
+            copied_lic = dest / "PyInstaller-COPYING.txt"
+            self.assertTrue(copied_lic.is_file())
+            self.assertEqual(copied_lic.read_text(encoding="utf-8"), "PyInstaller license original text")
 
 
 if __name__ == "__main__":
