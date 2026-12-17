@@ -144,3 +144,40 @@ ICO 生成、完整成功流水线（dist 目录 + ZIP 布局/无 examples/许�
 - **图标失败**：不阻断构建，会警告并以无图标继续；图标为脚本纯标准库生成，无需联网或外部工具。
 - **既有成品拒绝覆盖**：移动/删除 `dist/VariAI/` 与 `dist/VariAI-windows-x64.zip`，或传新的 `--dist-dir`。
 - **需要保留现场**：加 `--keep-temp`，临时目录在 `build/variai-build-*`。
+
+## 9. onedir 免安装文件夹版（VariAI-Portable）
+
+单文件 onefile 在“EXE 位于 D: 盘、系统 TEMP 位于 C: 盘”等跨盘场景下，引导器可能在 Python
+运行前报 `Could not create temporary directory`（onefile 需把 `_MEI` 解压到临时目录）。onedir
+文件夹版直接从 EXE 同目录的 `_internal/` 加载，不做运行时临时解压，可规避该问题。
+
+复用同一套白名单资源、离线 HTML、图标、第三方许可与 PyInstaller 参数（仅 `--onefile` 改为
+`--onedir`，同样 `--noupx`、不联网、不提权），由独立小工具 `desktop/build_portable_dir.py` 编排；
+默认单文件流程与产物严格不变。
+
+```powershell
+# 承接第 2 节的干净 venv：$py = "$env:TEMP/VariAI-Build/venv/Scripts/python.exe"
+& $py desktop/build_portable_dir.py
+```
+
+产物使用独立新名称，不覆盖单文件 `dist/VariAI/`、`dist/VariAI-windows-x64.zip` 或安装包
+`dist/VariAI-Setup-x64.msi`；若同名便携产物已存在则拒绝覆盖：
+
+- `dist/VariAI-Portable/`：根目录 `VariAI.exe`、`_internal/`、`Starter.json`、`AI编辑说明书.md`、
+  `AI编辑说明书.html`、`人工可视化编辑说明书.html`、`快速开始.txt`、`第三方许可/`。
+- `dist/VariAI-Portable-x64.zip`：ZIP 内固定一层 `VariAI-Portable/`。
+
+包内 `快速开始.txt` 在构建时于顶部追加文件夹版提醒（仓库源文件不改动）：解压后保留整个
+`VariAI-Portable` 文件夹、不要只复制 `VariAI.exe`（它依赖同目录 `_internal/`），可右键发送桌面快捷方式。
+
+onedir 不解压临时目录，自检使用默认系统 TEMP 即可（无需重定向 TEMP/TMP）：
+
+```powershell
+& "./dist/VariAI-Portable/VariAI.exe" self-test
+```
+
+定向测试（假 OnedirRunner，不跑真实 PyInstaller、不构建成品）：
+
+```powershell
+& $py tests/test_portable_dir.py
+```

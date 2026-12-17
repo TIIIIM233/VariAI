@@ -248,8 +248,15 @@ def generate_app_icon(path) -> pathlib.Path:
 
 
 def build_pyinstaller_argv(*, python_exe, root, generated_dir, distpath, workpath, specpath,
-                          icon=None, include_z3=False, name=APP_NAME):
-    """构造 PyInstaller onefile 命令行（不执行），便于单元测试与复现。"""
+                          icon=None, include_z3=False, name=APP_NAME, mode="onefile"):
+    """构造 PyInstaller 命令行（不执行），便于单元测试与复现。
+
+    mode="onefile"（默认，严格保持原单文件行为）或 "onedir"（免安装文件夹版：
+    PyInstaller 6 把依赖放在 EXE 同目录的 _internal/，运行时不解压到临时 TEMP）。
+    """
+    if mode not in ("onefile", "onedir"):
+        raise BuildError(f"未知 PyInstaller 打包模式: {mode}")
+    bundle_flag = "--onefile" if mode == "onefile" else "--onedir"
     root = pathlib.Path(root)
     gen = pathlib.Path(generated_dir)
     sep = os.pathsep  # Windows 为 ';'
@@ -261,7 +268,7 @@ def build_pyinstaller_argv(*, python_exe, root, generated_dir, distpath, workpat
 
     argv = [
         str(python_exe), "-m", "PyInstaller",
-        "--onefile", "--console", "--hide-console", "hide-early",
+        bundle_flag, "--console", "--hide-console", "hide-early",
         "--name", name,
         "--paths", str(root),
         "--paths", str(root / "src"),
@@ -505,40 +512,53 @@ def gather_licenses(dest_dir, probe, root) -> list:
     return copied
 
 
-def stage_release(stage_variai_dir, *, root, generated_dir, exe_path, probe):
-    """按白名单把 ZIP/安装目录内容组装到 stage/VariAI/；绝不复制 examples。"""
-    stage_variai_dir = pathlib.Path(stage_variai_dir)
+def external_resource_items(*, root, generated_dir):
+    """白名单外置用户资源（文件夹/ZIP 根目录可见），不含 EXE 与第三方许可目录。"""
     root = pathlib.Path(root)
     generated_dir = pathlib.Path(generated_dir)
-    stage_variai_dir.mkdir(parents=True, exist_ok=True)
-
-    items = [
-        ("VariAI.exe", pathlib.Path(exe_path)),
+    return [
         ("Starter.json", root / STARTER_REL),
         ("AI编辑说明书.md", root / AI_MD_REL),
         ("AI编辑说明书.html", generated_dir / "docs" / "desktop" / "ai.html"),
         ("人工可视化编辑说明书.html", generated_dir / "docs" / "desktop" / "visual.html"),
         ("快速开始.txt", root / QUICKSTART_REL),
     ]
+
+
+def copy_resource_items(dest_dir, items):
+    """把 (目标文件名, 源路径) 复制进 dest_dir；缺源即失败；只复制白名单，绝不碰 examples。"""
+    dest_dir = pathlib.Path(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
     for arcname, src in items:
+        src = pathlib.Path(src)
         if not src.is_file():
             raise BuildError(f"缺少打包资源: {src}")
-        shutil.copy2(src, stage_variai_dir / arcname)
+        shutil.copy2(src, dest_dir / arcname)
+    return dest_dir
 
+
+def stage_release(stage_variai_dir, *, root, generated_dir, exe_path, probe):
+    """按白名单把 ZIP/安装目录内容组装到 stage/VariAI/；绝不复制 examples。"""
+    stage_variai_dir = pathlib.Path(stage_variai_dir)
+    root = pathlib.Path(root)
+    generated_dir = pathlib.Path(generated_dir)
+    items = [("VariAI.exe", pathlib.Path(exe_path))] + external_resource_items(
+        root=root, generated_dir=generated_dir)
+    copy_resource_items(stage_variai_dir, items)
     gather_licenses(stage_variai_dir / "第三方许可", probe, root)
     return stage_variai_dir
 
 
-def make_zip(stage_variai_dir, zip_path) -> pathlib.Path:
-    """把 stage/VariAI/ 打成 ZIP，内部固定一层 VariAI/ 目录。"""
-    stage_variai_dir = pathlib.Path(stage_variai_dir)
+def make_zip(stage_dir, zip_path, *, top_dir=ZIP_TOP_DIR) -> pathlib.Path:
+    """把 stage 目录打成 ZIP，内部固定一层 top_dir/ 目录（默认 VariAI/）。"""
+    stage_dir = pathlib.Path(stage_dir)
     zip_path = pathlib.Path(zip_path)
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for p in sorted(stage_variai_dir.rglob("*")):
+        for p in sorted(stage_dir.rglob("*")):
             if p.is_file():
-                rel = p.relative_to(stage_variai_dir).as_posix()
-                zf.write(p, f"{ZIP_TOP_DIR}/{rel}")
+                rel = p.relative_to(stage_dir).as_posix()
+                zf.write(p, f"{top_dir}/{rel}")
     return zip_path
 
 
