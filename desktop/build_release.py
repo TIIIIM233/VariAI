@@ -98,16 +98,16 @@ _HTML_TEMPLATE = """<!doctype html>
 <title>__TITLE__</title>
 <style>
 body { font-family: "Microsoft YaHei", "Segoe UI", system-ui, sans-serif; line-height: 1.75;
-       color: #1f2937; max-width: 920px; margin: 0 auto; padding: 32px 24px; background: #ffffff; }
+       color: #1f2937; max-width: 920px; margin: 0 auto; padding: 32px 24px; background: #ffffff; overflow-wrap: anywhere; }
 h1, h2, h3 { line-height: 1.3; color: #1d4ed8; }
 h1 { border-bottom: 3px solid #2563eb; padding-bottom: .3em; }
 h2 { margin-top: 1.8em; border-left: 5px solid #2563eb; padding-left: .5em; }
 code { background: #eff6ff; padding: .15em .4em; border-radius: 4px;
-       font-family: Consolas, "Cascadia Code", monospace; font-size: .92em; }
-pre { background: #0f172a; color: #e2e8f0; padding: 16px; border-radius: 8px; overflow-x: auto; }
-pre code { background: transparent; color: inherit; padding: 0; }
+       font-family: Consolas, "Cascadia Code", monospace; font-size: .92em; overflow-wrap: anywhere; }
+pre { background: #0f172a; color: #e2e8f0; padding: 16px; border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; box-sizing: border-box; }
+pre code { background: transparent; color: inherit; padding: 0; white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; box-sizing: border-box; }
 table { border-collapse: collapse; width: 100%; margin: 1em 0; }
-th, td { border: 1px solid #cbd5e1; padding: 8px 12px; text-align: left; vertical-align: top; }
+th, td { border: 1px solid #cbd5e1; padding: 8px 12px; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
 th { background: #dbeafe; color: #1e3a8a; }
 tr:nth-child(even) td { background: #f8fafc; }
 blockquote { border-left: 4px solid #93c5fd; margin: 1em 0; padding: .2em 1em;
@@ -115,6 +115,13 @@ blockquote { border-left: 4px solid #93c5fd; margin: 1em 0; padding: .2em 1em;
 a { color: #2563eb; }
 img { max-width: 100%; height: auto; border: 1px solid #e2e8f0; border-radius: 8px; }
 .toc { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px 20px; }
+@media (max-width: 640px) {
+  body { padding: 18px 12px; }
+  pre { padding: 12px; }
+  th, td { padding: 6px 8px; }
+  h1 { font-size: 1.35em; }
+  h2 { font-size: 1.15em; }
+}
 </style>
 </head>
 <body>
