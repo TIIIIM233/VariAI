@@ -357,7 +357,13 @@ print('===END===')
 
 def probe_target_python(runner, python_exe) -> dict:
     """在目标解释器（构建 venv）中探测依赖、版本与许可证位置。"""
-    res = runner([python_exe, "-c", PROBE_SCRIPT])
+    probe_env = dict(os.environ)
+    probe_env["PYTHONIOENCODING"] = "utf-8"
+    probe_env["PYTHONUTF8"] = "1"
+    res = runner(
+        [python_exe, "-c", PROBE_SCRIPT],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env=probe_env,
+    )
     out = getattr(res, "stdout", "") or ""
     data = None
     if "===VARIAAI_PROBE_JSON===" in out:

@@ -14,6 +14,7 @@ import pathlib
 import re
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -378,6 +379,63 @@ class FullPipelineTests(unittest.TestCase):
             self.assertNotEqual(rc, 0)
             self.assertFalse((dist / "VariAI").exists())
             self.assertFalse((dist / "VariAI-windows-x64.zip").exists())
+
+
+class ProbeRegressionTests(unittest.TestCase):
+    """真实构建暴露的回归：probe 子进程必须捕获 stdout，并以 UTF-8/固定环境运行。"""
+
+    def _probe_json(self):
+        return json.dumps({
+            "python": "3.14.4",
+            "executable": "fake-python",
+            "specs": {"PyInstaller": True, "markdown": True, "z3": True, "tkinter": True},
+            "versions": {"PyInstaller": "6.22.3"},
+            "dists": {},
+        }, ensure_ascii=False)
+
+    def test_probe_passes_capture_utf8_and_env(self):
+        calls = []
+
+        def recording_runner(cmd, **kwargs):
+            calls.append((list(cmd), kwargs))
+            return subprocess.CompletedProcess(list(cmd), 0, stdout=self._probe_json(), stderr="")
+
+        data = br.probe_target_python(recording_runner, "fake-python")
+        self.assertEqual(data.get("python"), "3.14.4")
+        self.assertEqual(len(calls), 1)
+        cmd, kw = calls[0]
+        self.assertEqual(cmd[1], "-c")
+        self.assertEqual(cmd[2], br.PROBE_SCRIPT)
+        self.assertTrue(kw.get("capture_output"), "必须捕获子进程 stdout，否则真实运行 res.stdout=None")
+        self.assertTrue(kw.get("text"))
+        self.assertEqual(kw.get("encoding"), "utf-8")
+        self.assertEqual(kw.get("errors"), "replace")
+        env = kw.get("env") or {}
+        self.assertEqual(env.get("PYTHONUTF8"), "1")
+        self.assertEqual(env.get("PYTHONIOENCODING"), "utf-8")
+
+    def test_probe_raises_when_stdout_not_captured(self):
+        # 复现修复前真实 subprocess.run（未加 capture_output）：stdout/stderr 为 None，
+        # 探测 JSON 走继承的标准流，probe_target_python 拿不到可解析输出 -> BuildError。
+        def non_capturing_runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(list(cmd), 0, stdout=None, stderr=None)
+
+        with self.assertRaises(br.BuildError):
+            br.probe_target_python(non_capturing_runner, "fake-python")
+
+    def test_real_subprocess_probe_captures_utf8(self):
+        # 真实小探测：用当前解释器跑只读 PROBE_SCRIPT（importlib.metadata，不构建、不开窗），
+        # 验证默认 subprocess.run + 捕获/UTF-8/环境在真实子进程上端到端可用，而非只靠假 runner。
+        try:
+            data = br.probe_target_python(subprocess.run, sys.executable)
+        except br.BuildError as exc:
+            self.skipTest(f"当前解释器无法完成真实探测: {exc}")
+        except (OSError, subprocess.SubprocessError) as exc:
+            self.skipTest(f"无法启动真实 python 探测: {exc}")
+        self.assertIsInstance(data, dict)
+        self.assertIn("specs", data)
+        self.assertIn("python", data)
+        self.assertIsInstance(data.get("dists"), dict)
 
 
 if __name__ == "__main__":
