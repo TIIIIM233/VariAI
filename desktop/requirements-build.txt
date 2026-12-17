@@ -1,0 +1,16 @@
+# VariAI 单文件 EXE 构建期依赖（仅打包用，不随 VariAI.exe 分发）
+#
+# 独立复验环境（task-213）：Windows x64 / Python 3.14.4 干净 venv
+#   %TEMP%/VariAI-Portable-20261217-314/venv
+# 仅从官方 PyPI 安装二进制 wheel，不使用非可信源、不联网更新系统/代理：
+#   python -m pip install --no-input --disable-pip-version-check \
+#       --only-binary=:all: -r desktop/requirements-build.txt
+#
+# 直接要求（版本已在干净 venv 复验）：
+pyinstaller==6.22.3
+markdown==3.11.4
+z3-solver==5.5.0.0
+#
+# PyInstaller 传递依赖（pip 自动解析，复验时版本）：
+#   pyinstaller-hooks-contrib==2026.11, altgraph==0.17.5, pefile==2024.8.26,
+#   pywin32-ctypes==0.2.3, packaging==26.4, setuptools==84.2.1
