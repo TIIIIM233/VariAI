@@ -24,7 +24,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from vari_ai import module as _module
 from vari_ai.app.layout_store import layout_path
-from vari_ai.app.op_store import ops_path
+from vari_ai.app.op_store import load_ops, ops_path
 from vari_ai.app.server import create_server
 from vari_ai.document import Document
 from vari_ai.subgraph_index import index_path
@@ -408,6 +408,7 @@ class DesktopController:
                     server.server_close()
             if thread is not None:
                 thread.join(timeout=5)
+            restore_baseline_registries()
         finally:
             if lock is not None:
                 with contextlib.suppress(Exception):
@@ -446,6 +447,50 @@ class DesktopController:
         self.services.show_error("尚未选择模型", "请先从网页「文件」菜单打开或新建模型，或把模型拖到快捷方式上。")
 
 
+    def _isolated_registries(self):
+        return dict(_shape_ops._INSTALLED), dict(_module._REGISTRY)
+
+    def _restore_registries(self, saved):
+        saved_shape, saved_module = saved
+        with contextlib.suppress(Exception):
+            _shape_ops._INSTALLED.clear()
+            _shape_ops._INSTALLED.update(saved_shape)
+        with contextlib.suppress(Exception):
+            _module._REGISTRY.clear()
+            _module._REGISTRY.update(saved_module)
+
+    def _preflight_target(self, path):
+        """隔离注册表（内置 + 目标自身 sidecar 算子，不含当前项目算子）校验目标。
+
+        成功返回 None；失败返回可读错误。finally 还原当前运行项目注册表，旧服务不受影响。
+        """
+        saved = self._isolated_registries()
+        try:
+            restore_baseline_registries()
+            try:
+                load_ops(path)
+            except Exception as exc:
+                return readable(exc)
+            try:
+                text = Path(path).read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as exc:
+                return readable(exc)
+            try:
+                Document.load(text)
+            except Exception as exc:
+                return readable(exc)
+            return None
+        finally:
+            self._restore_registries(saved)
+
+    def _validate_import_isolated(self, text):
+        """导入文本只按内置算子判定，不带当前运行项目的受限/自定义算子；失败抛 ImportModelError。"""
+        saved = self._isolated_registries()
+        try:
+            restore_baseline_registries()
+            validate_model_text(text)
+        finally:
+            self._restore_registries(saved)
     def _switch_to(self, new_path, *, is_import=False):
         new_path = Path(new_path)
         if self.running and self.model_path is not None and self._same_path(new_path, self.model_path):
@@ -461,6 +506,17 @@ class DesktopController:
             self.services.show_error("模型已在其他进程打开", str(exc))
             self.services.restore_window()
             return "locked"
+        preflight_err = self._preflight_target(new_path)
+        if preflight_err is not None:
+            new_lock.release()
+            self.last_error = preflight_err
+            self.services.show_error(
+                "无法打开模型",
+                preflight_err + " 当前服务保持运行，未保存内容不受影响；可点管理窗口「打开模型…」重新选择。",
+            )
+            self.services.restore_window()
+            # 失败不递归弹选择框：管理窗口「打开模型…」按钮即安全重选入口，避免持续选同个坏文件触发 RecursionError。
+            return "error"
         if self.running and self.server is not None:
             if not self.services.confirm_switch(self.model_path, new_path):
                 new_lock.release()
@@ -534,14 +590,19 @@ class DesktopController:
 
     def handle_import(self, text):
         try:
-            validate_model_text(text)
+            self._validate_import_isolated(text)
         except ImportModelError as exc:
             self.last_error = str(exc)
             self.services.show_error("无法导入独立副本", str(exc))
             return "invalid"
+        except Exception as exc:
+            msg = readable(exc)
+            self.last_error = msg
+            self.services.show_error("无法导入独立副本", msg)
+            return "invalid"
         try:
             path = write_import_copy(self.base, text)
-        except OSError as exc:
+        except Exception as exc:
             msg = readable(exc)
             self.last_error = msg
             self.services.show_error("创建副本失败", msg)
@@ -754,8 +815,10 @@ def run_gui(initial_model=None, resource_root=None):
     buttons.grid(row=4, column=0, columnspan=3, sticky="w", pady=(6, 4))
     open_btn = ttk.Button(buttons, text="打开画布", style="Accent.TButton", command=controller.open_canvas)
     open_btn.grid(row=0, column=0, padx=(0, 10))
+    pick_btn = ttk.Button(buttons, text="打开模型…", command=controller.action_open)
+    pick_btn.grid(row=0, column=1, padx=(0, 10))
     stop_btn = ttk.Button(buttons, text="停止服务", command=controller.request_stop)
-    stop_btn.grid(row=0, column=1)
+    stop_btn.grid(row=0, column=2)
     hint = "关闭浏览器不会退出服务。停止或关闭窗口前，请先在网页按 Ctrl+S 保存；同一模型请勿用两个进程同时编辑。"
     ttk.Label(frame, text=hint, style="Hint.TLabel", wraplength=500).grid(row=5, column=0, columnspan=3, sticky="w", pady=(10, 0))
     root.minsize(440, 300)
@@ -763,6 +826,10 @@ def run_gui(initial_model=None, resource_root=None):
 
 
     def refresh():
+        try:
+            controller.drain_queue()
+        except Exception:
+            pass
         try:
             path_var.set(str(controller.model_path or "尚未选择模型"))
             url_var.set(controller.url or "服务未运行")

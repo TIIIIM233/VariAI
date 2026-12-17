@@ -8,6 +8,7 @@ temporary directories.  examples/model.json is never read.
 
 from __future__ import annotations
 
+import inspect
 import json
 import queue
 import sys
@@ -554,6 +555,102 @@ class ControllerFlowTests(GuiTestBase):
         # Switching never modifies the previous project files.
         self.assertEqual(model_a.read_text(encoding="utf-8"), a_model_bytes)
         self.assertEqual((dir_a / "A.json.ops.json").read_text(encoding="utf-8"), a_ops_bytes)
+
+    def test_run_gui_refresh_polls_drain_queue(self):
+        source = inspect.getsource(gui.run_gui)
+        self.assertIn("drain_queue()", source)
+        self.assertIn("root.after(", source)
+        self.assertIn("打开模型", source)
+        c, svc, q, attached = self.make_controller(FakeServices())
+        c.drain_queue()
+        q.put("manage")
+        c.drain_queue()
+        self.assertTrue(svc.restores >= 1)
+
+    def test_stop_cleans_custom_ops_and_opsless_copy_does_not_open(self):
+        op_source = "def DropLast(x): return x[:-1]"
+        drop_model = json.dumps({
+    "version": 2,
+    "variables": {
+        "x": {"dtype": "float32", "shape": ["B", "N"]},
+        "out": {"dtype": "float32"},
+    },
+    "modules": {"drop": {"op": "DropLast", "inputs": ["x"], "outputs": ["out"]}},
+}, ensure_ascii=False)
+        paired_dir = self.tmp / "projP"
+        paired_dir.mkdir(exist_ok=True)
+        paired = paired_dir / "paired.json"
+        paired.write_text(drop_model, encoding="utf-8")
+        self.write_ops(paired, [("DropLast", op_source)])
+        svc = FakeServices(confirm_stop=True)
+        c, svc, q, attached = self.make_controller(svc)
+        self.assertEqual(c.startup(paired), "started")
+        self.assertIn("DropLast", installed_shape_ops())
+        self.assertEqual(c.request_stop(), "stopped")
+        self.assertFalse(c.running)
+        self.assertNotIn("DropLast", installed_shape_ops())
+        missing_dir = self.tmp / "projM"
+        missing_dir.mkdir(exist_ok=True)
+        missing = missing_dir / "missing.json"
+        missing.write_text(drop_model, encoding="utf-8")
+        svc.open_path = None
+        result = c._switch_to(missing)
+        self.assertEqual(result, "error")
+        self.assertNotIn("open_model", svc.calls)
+        self.assertFalse(c.running)
+        self.assertIsNone(c.server)
+        self.assertNotIn("DropLast", installed_shape_ops())
+        joined = " ".join(t + " " + m for t, m in svc.errors)
+        self.assertTrue("打开模型" in joined or "DropLast" in joined or "算子" in joined)
+
+    def test_import_isolated_from_current_project_op_and_keeps_service(self):
+        op_source = "def DropLast(x): return x[:-1]"
+        drop_model = json.dumps({
+    "version": 2,
+    "variables": {
+        "x": {"dtype": "float32", "shape": ["B", "N"]},
+        "out": {"dtype": "float32"},
+    },
+    "modules": {"drop": {"op": "DropLast", "inputs": ["x"], "outputs": ["out"]}},
+}, ensure_ascii=False)
+        paired_dir = self.tmp / "projI"
+        paired_dir.mkdir(exist_ok=True)
+        paired = paired_dir / "paired.json"
+        paired.write_text(drop_model, encoding="utf-8")
+        self.write_ops(paired, [("DropLast", op_source)])
+        svc = FakeServices(confirm_switch=True)
+        c, svc, q, attached = self.make_controller(svc)
+        c.startup(paired)
+        old_server = c.server
+        self.assertIn("DropLast", installed_shape_ops())
+        q.put(("import", drop_model))
+        c.drain_queue()
+        imports_dir = self.base / "Imports"
+        if imports_dir.exists():
+            self.assertEqual(list(imports_dir.glob("*.json")), [])
+        self.assertIs(c.server, old_server)
+        self.assertTrue(c.running)
+        self.assertIn("DropLast", installed_shape_ops())
+        joined = " ".join(m for _, m in svc.errors)
+        self.assertTrue("打开模型" in joined or "伴随" in joined or "算子" in joined)
+
+    def test_corrupt_new_keeps_running_old_without_recursion(self):
+        old_model = self.write_model("keep-old.json")
+        bad_dir = self.tmp / "badproj"
+        bad_dir.mkdir(exist_ok=True)
+        bad = bad_dir / "bad.json"
+        bad.write_bytes(bytes([255, 254]) + b" not utf8 {")
+        svc = FakeServices(confirm_switch=True)
+        c, svc, q, attached = self.make_controller(svc)
+        c.startup(old_model)
+        old_server, old_url = c.server, c.url
+        svc.open_path = bad
+        result = c.action_open()
+        self.assertEqual(result, "error")
+        self.assertIs(c.server, old_server)
+        self.assertTrue(c.running)
+        self.assertEqual(c.url, old_url)
+        self.assertEqual(svc.calls.count("open_model"), 1)
 
 
 if __name__ == "__main__":
