@@ -1,5 +1,41 @@
 # VariAI
 
+> 在可视化画布上搭建计算图、检查符号形状，用 Python 核心库试算数据；模型保存为 JSON，可交给 AI 协作编辑。Windows x64 桌面版免装 Python，提供安装包与便携版。
+
+**Windows x64 快速下载（v0.1.0-beta.1 测试版）**
+[安装版 .msi](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.1/VariAI-Setup-x64.msi) · [便携版 .zip](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.1/VariAI-Portable-x64.zip) · [可视化编辑手册](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.1/VariAI-Visual-Guide.zh-CN.html) · [AI 编辑手册](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.1/VariAI-AI-Guide.zh-CN.md) · [SHA256SUMS.txt](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.1/SHA256SUMS.txt)（其余四个附件的 SHA-256）
+发布页：[v0.1.0-beta.1](https://github.com/TIIIIM233/VariAI/releases/tag/v0.1.0-beta.1)　|　桌面版源码：[v0.1.0-beta.1 标签](https://github.com/TIIIIM233/VariAI/tree/v0.1.0-beta.1)
+
+> 安装版装到当前用户目录、无需管理员权限，但测试版未代码签名，Windows 可能提示“发布者未知”或 SmartScreen；便携版请完整解压后运行 `VariAI.exe`，不要在压缩包内直接运行或只复制 EXE（依赖同目录 `_internal`），升级前先备份模型。
+
+![VariAI 画布：展开子图只读预览](https://raw.githubusercontent.com/TIIIIM233/VariAI/v0.1.0-beta.1/docs/desktop/images/expanded.png)
+
+## 这是什么
+
+VariAI 把计算过程表示成一张图：**模块**是节点，**变量**在节点之间传递数据，连线即数据流向。它同时提供：
+
+- **可视化编辑**：在网页画布上添加模块、连接端口、框选成组，直观搭建和查看数据流。
+- **符号形状推导与校验**：连线时自动推导维度（如 `B`、`N`、`2 * N`），没有数据也能提示形状不匹配。
+- **模块库与子图**：从内置模块库添加常用运算；可把一组节点组合为可复用的子图，子图支持折叠、展开查看内部，或释放回父图，也支持多层嵌套。
+- **JSON 与 AI 协作**：模型以 JSON 保存，可把 JSON（必要时连同同名伴随文件）交给 AI 助手修改，再重新打开查看。
+
+## 欢迎示例
+
+初次启动会用内置示例初始化；也可随时用「文件 → 体验示例…」打开。在示例中：
+- 找到 join 节点：它把 4 个 `[B, N]` 输入沿第 2 维拼接，输出 `y` 的形状为 `[B, 4*N]`。
+- 单击 Block，选择「展开子图」可只读预览内部（即上方截图）；双击进入编辑，按 Esc 返回上一层。
+- 「释放到上一级」会真正改变图的结构（取消这一层组合），与只读的展开预览不同；操作前可先 Ctrl+S 保存或备份模型。
+
+**保存与退出**：编辑后按 `Ctrl+S` 保存。关闭浏览器标签页不等于退出，本地服务仍在运行；在任务栏 VariAI 管理窗口用「停止服务」或关闭窗口退出，停止前按提示保存。不要让网页、AI 或外部编辑器同时写同一个模型。
+
+**打开原件 / 导入副本**：
+- 「文件 → 打开模型…」或把 `.json` 拖到 `VariAI.exe` / 快捷方式图标：按原路径打开，Ctrl+S 就地存回原文件。
+- 把 `.json` 直接拖进网页：浏览器拿不到原件路径，会导入一份独立副本，且不携带布局、自定义算子、版本绑定等同名伴随文件；在副本上保存不会改动原件。要编辑原件，请用「文件 → 打开模型…」或拖到 EXE / 快捷方式。
+
+---
+
+> 当前默认 `main` 分支是早期核心 Python 库（需 Python 3.11+）；Windows 桌面版对应已发布标签 v0.1.0-beta.1（[桌面版源码](https://github.com/TIIIIM233/VariAI/tree/v0.1.0-beta.1)），`desktop/` 下的运行与打包以该标签为准；以下为核心库的开发者说明与示例。
+
 VariAI 用 Python 标准库描述和试算模型。**数据只存在 `Variable.data` 中。** 模块引用变量，图根据读写关系排序；没有端口副本、边表或计算结果缓存。
 
 ## 变量、模块和图的分工
