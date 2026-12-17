@@ -72,7 +72,7 @@
 
 - 安装目标为当前用户目录 `%LOCALAPPDATA%\Programs\VariAI`，安装包创建开始菜单与桌面快捷方式；不覆盖 `.json` 文件关联。
 - 升级或卸载不删除 `%LOCALAPPDATA%\VariAI` 下的数据，也不删除用户自选的模型文件。
-- `VariAI.exe` 与全部手册在同一目录。ZIP 根目录为 `VariAI/`，内含：`VariAI.exe`、`Starter.json`、`AI编辑说明书.md`、`AI编辑说明书.html`、`人工可视化编辑说明书.html`、`快速开始.txt`、`第三方许可`。
+- `VariAI.exe` 与全部手册在同一目录。免安装文件夹版 ZIP（`VariAI-Portable-x64.zip`）解压后顶层为 `VariAI-Portable/`，内含 `VariAI.exe`、运行时依赖目录 `_internal/`（onedir，需与 EXE 整体保留，勿只复制 `VariAI.exe`）、`Starter.json`、`AI编辑说明书.md`、`AI编辑说明书.html`、`人工可视化编辑说明书.html`、`快速开始.txt`、`第三方许可`；安装版为单文件 EXE，安装目录无 `_internal/`。
 - 用户级组合模块图库（版本化子图）在 `%LOCALAPPDATA%\VariAI\subgraphs\library.json`；可用环境变量 `VARI_AI_LIBRARY_DIR` 覆盖。启动只计算路径，不读取也不创建图库。
 
 ## 3. 模型格式 v2、六算子与作用域
@@ -369,6 +369,6 @@ Write-Host "PASS: 临时副本 join.axis 已改为 0，y = [$($y -join ", ")]；
 ## 9. 开发态、成品与构建产物
 
 - 开发态：仓库根目录，`$env:PYTHONPATH="src"`，入口 `python -m desktop.launcher check|serve|self-test ...`；仅网页服务可用 `python -m vari_ai.app "模型.json"`。资源根在开发态为仓库根，包含 `desktop/Starter.json`、`docs/desktop/visual.html`、`docs/desktop/ai.html`；`ai.html` 未生成时回退到本文件 `docs/desktop/AI.md`。
-- 成品：Windows x64 单文件 `VariAI.exe`（PyInstaller onefile，console 模式 `--hide-console hide-early`），运行时资源根为 `_MEIPASS`，内置 Starter 与手册，不依赖外置文件即可运行。
+- 成品：Windows x64 单文件 `VariAI.exe`（PyInstaller onefile，console 模式 `--hide-console hide-early`），运行时资源根为 `_MEIPASS`，内置 Starter 与手册，不依赖外置文件即可运行。安装版 MSI 内为该 onefile 单文件 EXE；免安装文件夹版（`VariAI-Portable-x64.zip`）为 PyInstaller `--onedir` 产物，`VariAI.exe` 与同目录 `_internal/` 一起分发，运行时直接从 `_internal/` 加载、不像 onefile 那样解压到临时 TEMP，因此不能只复制 `VariAI.exe`。
 - 本文件 `docs/desktop/AI.md` 是 AI 编辑说明书的唯一 Markdown 源；构建用通用 Markdown（表格、fenced code）生成离线 `ai.html`，并在 ZIP/安装目录中以 `AI编辑说明书.md`、`AI编辑说明书.html` 交付；不要手改生成的 HTML。人工可视化手册源为 `docs/desktop/visual.html`，成品为 `人工可视化编辑说明书.html`。
-- ZIP 根目录 `VariAI/` 与安装目录 `%LOCALAPPDATA%\Programs\VariAI` 中，`VariAI.exe` 与全部手册、`Starter.json`、`快速开始.txt`、`第三方许可` 同目录；用户数据与自选模型在 `%LOCALAPPDATA%\VariAI`，升级或卸载不删除。 |
+- 解压后的发布文件夹与安装目录 `%LOCALAPPDATA%\Programs\VariAI` 中，`VariAI.exe` 与全部手册、`Starter.json`、`快速开始.txt`、`第三方许可` 同目录；用户数据与自选模型在 `%LOCALAPPDATA%\VariAI`，升级或卸载不删除。

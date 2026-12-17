@@ -392,7 +392,7 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 <li><code>network.json.subgraphs.json</code> 记录每个实例来自哪个库组件、哪个版本，以及端口如何绑定（有序端口 <code>portOrder</code> 与端口变量）；它是绑定来源与端口映射索引，不是结构本身。</li>
 <li><code>%LOCALAPPDATA%\VariAI\subgraphs\library.json</code>（连同同目录的版本数据）才保存发布过的各个组合模块版本；这里没有的其他版本，无法用于升级或找回。</li>
 </ul>
-<p>所以暂时移走图库目录、而模型与绑定索引都还在时，模型仍可加载、编辑、保存，保留钉住的版本、实例名称与有序显示名，只是版本对比与「升级」被禁用。要恢复或改指图库目录，把图库目录放回默认位置，或设置环境变量 <code>VARI_AI_LIBRARY_DIR</code> 指向图库目录；单文件 <code>VariAI.exe</code> 没有指回图库目录或 <code>--import</code> 的启动参数。图库不携带、不复制也不执行任何 Python 源码，模型用到的受限形状算子由模型旁的 <code>.ops.json</code> 随模型提供。</p>
+<p>所以暂时移走图库目录、而模型与绑定索引都还在时，模型仍可加载、编辑、保存，保留钉住的版本、实例名称与有序显示名，只是版本对比与「升级」被禁用。要恢复或改指图库目录，把图库目录放回默认位置，或设置环境变量 <code>VARI_AI_LIBRARY_DIR</code> 指向图库目录；成品 <code>VariAI.exe</code> 没有指回图库目录或 <code>--import</code> 的启动参数。图库不携带、不复制也不执行任何 Python 源码，模型用到的受限形状算子由模型旁的 <code>.ops.json</code> 随模型提供。</p>
 <h4>例子：特征提取器 v1 与 v2</h4>
 <p>假设你从图库插入过「特征提取器」<strong>v1</strong> 实例，后来发布了 <strong>v2</strong>。已有实例<strong>不会自动升级</strong>，仍钉在 v1，节点右上角最多安静提示有新版本；版本对比与升级都在本地进行，不依赖联网。即使图库目录暂时不在，<code>network.json</code> 里的节点连线快照加上 <code>network.json.subgraphs.json</code> 里的来源与端口记录，仍让这个实例正常显示，但实例内部锁定、不能直接编辑节点与连线，图库缺少 v2 版本数据时也无法对比差异或升级到 v2。要改其内容只能用副本：「编辑副本」在父作用域生成一份全新变量、可独立编辑的副本；或「解除关联」只去掉版本绑定，<strong>原位保留完整结构与连线</strong>，得到解除关联后的独立快照（普通子图），不会因为缺库而删掉结构。要升级到 v2，需要本地图库中存在匹配版本，并逐实例预览差异、手工绑定新增或改向端口后确认。</p>
 
@@ -466,7 +466,7 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 <tr><td>提示「当前服务不支持布局保存，请重启服务」</td><td>页面连接的是改动前启动的旧服务。停止服务后重新启动（管理窗口「停止服务」再「打开画布」，或重启 EXE）并刷新页面；旧服务下模型仍可编辑保存，只是不读写独立布局。</td></tr>
 <tr><td>出现「布局警告」，位置或线型像丢了</td><td>布局文件损坏、版本不符或与当前模型结构指纹不匹配时会被忽略，模型照常打开和保存。可用「自动整理」或重新拖动、改线型后再保存，生成新的有效布局。</td></tr>
 <tr><td>提示「模型已保存，绑定未保存」</td><td>模型已原子写入，但图库绑定索引写盘失败。重试保存即可幂等补写；同时检查图库目录是否可写、磁盘是否正常。</td></tr>
-<tr><td>组合模块库 / 图库不见了，升级被禁用</td><td>图库目录被移动或暂不可用。模型、钉版与绑定仍可编辑保存，只禁用版本对比与升级；把 <code>%LOCALAPPDATA%\VariAI\subgraphs</code> 恢复到默认位置，或设置环境变量 <code>VARI_AI_LIBRARY_DIR</code> 指向图库目录后升级恢复；单文件 <code>VariAI.exe</code> 没有指回图库目录或 <code>--import</code> 的启动参数。图库不携带 Python，受限形状算子由模型旁 <code>.ops.json</code> 随模型提供。</td></tr>
+<tr><td>组合模块库 / 图库不见了，升级被禁用</td><td>图库目录被移动或暂不可用。模型、钉版与绑定仍可编辑保存，只禁用版本对比与升级；把 <code>%LOCALAPPDATA%\VariAI\subgraphs</code> 恢复到默认位置，或设置环境变量 <code>VARI_AI_LIBRARY_DIR</code> 指向图库目录后升级恢复；成品 <code>VariAI.exe</code> 没有指回图库目录或 <code>--import</code> 的启动参数。图库不携带 Python，受限形状算子由模型旁 <code>.ops.json</code> 随模型提供。</td></tr>
 <tr><td>AI 或外部程序改了文件，网页还是旧的，担心保存覆盖</td><td>交接前先「停止服务」并备份整个目录，不要让网页与 AI 并发改同一文件，也不要用两个进程开同一模型。外部改动后停服重启、从磁盘重新加载，确认看到新版本再编辑保存；不要在旧内存页面直接保存。</td></tr>
 <tr><td>模型打不开，或报 JSON / 版本 / 形状错误</td><td>命令行运行 <code>.\VariAI.exe check "模型路径.json"</code> 做只读校验：输出单份 JSON，含 <code>ok</code>、<code>shapes</code>、<code>issues</code>（每项有 <code>path</code>、<code>message</code>）、<code>warnings</code>；通过退出码为 0，失败非 0。<code>version</code> 必须为 2，按 issues 的路径与信息定位；warnings 是不阻断的警告。</td></tr>
 <tr><td>想自动验收安装包是否完整</td><td>运行 <code>.\VariAI.exe self-test</code>：在隔离临时目录验证内置资源与教学样例，无需桌面互动，可用于自动验收。</td></tr>
