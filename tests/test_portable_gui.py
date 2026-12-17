@@ -100,6 +100,24 @@ class FakeServices:
 
 class GuiTestBase(unittest.TestCase):
     def setUp(self):
+        # 首先保存进入本测试时两份全局注册表的完整实时快照。测试发现阶段其他模块
+        # （如 test_subgraph_expand）可能已注册自定义算子；cleanup 必须恢复到该入口状态，
+        # 而不是 desktop.gui 导入时捕获的旧基线，否则会清掉同会话其他测试模块的注册。
+        entry_shape = dict(gui._shape_ops._INSTALLED)
+        entry_module = dict(gui._module._REGISTRY)
+
+        def _restore_entry_registries():
+            try:
+                gui._shape_ops._INSTALLED.clear()
+                gui._shape_ops._INSTALLED.update(entry_shape)
+            except Exception:
+                pass
+            try:
+                gui._module._REGISTRY.clear()
+                gui._module._REGISTRY.update(entry_module)
+            except Exception:
+                pass
+
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name)
@@ -110,7 +128,9 @@ class GuiTestBase(unittest.TestCase):
         self.starter = self.resource / "desktop" / "Starter.json"
         self.starter.write_text(VALID_MODEL, encoding="utf-8")
         self._locks = []
-        self.addCleanup(gui.restore_baseline_registries)
+        # 早于 make_controller 的 _do_stop cleanup 注册；LIFO 下 _do_stop 先停服并做基线清理，
+        # 本恢复随后把注册表还原到测试入口：既移除本测试注册的算子，又保留其他模块的注册。
+        self.addCleanup(_restore_entry_registries)
 
     def tearDown(self):
         for lock in self._locks:
