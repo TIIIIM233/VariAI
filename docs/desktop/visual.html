@@ -1,0 +1,548 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VariAI 人工可视化编辑说明书</title>
+<style>
+:root{
+  --bg:#f5f7fb; --paper:#ffffff; --ink:#1f2937; --muted:#5b6573; --line:#e2e8f1;
+  --brand:#2563eb; --brand-d:#1d4ed8; --brand-soft:#eef4ff; --brand-line:#c7d8fe;
+  --ok:#15803d; --ok-bg:#f0fdf4; --warn:#b45309; --warn-bg:#fffbeb; --warn-line:#fcd34d;
+  --danger:#b91c1c; --danger-bg:#fef2f2; --danger-line:#fca5a5; --code-bg:#f1f5f9;
+}
+*{box-sizing:border-box;}
+html{scroll-behavior:smooth;}
+body{margin:0;background:var(--bg);color:var(--ink);line-height:1.78;font-size:15.5px;
+  font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC","Source Han Sans SC",system-ui,-apple-system,"Segoe UI",sans-serif;}
+code,kbd,.mono{font-family:Consolas,"Cascadia Code","Courier New",monospace;}
+code{background:var(--code-bg);padding:.12em .42em;border-radius:5px;font-size:.88em;color:#0f172a;word-break:break-all;}
+kbd{display:inline-block;border:1px solid #cbd5e1;border-bottom-width:2px;border-radius:6px;background:#fff;padding:.05em .5em;font-size:.85em;color:#0f172a;box-shadow:0 1px 0 #cbd5e1;}
+a{color:var(--brand-d);text-decoration:none;} a:hover{text-decoration:underline;}
+.hero{background:linear-gradient(135deg,#1e40af 0%,#2563eb 55%,#3b82f6 100%);color:#fff;padding:38px 24px 30px;}
+.hero-inner{max-width:1240px;margin:0 auto;}
+.hero h1{margin:0 0 8px;font-size:30px;letter-spacing:.5px;}
+.hero .sub{margin:0 0 14px;font-size:16px;color:#e6eeff;}
+.badges{margin:0 0 16px;} .badges span{display:inline-block;background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.35);
+  border-radius:999px;padding:2px 12px;font-size:13px;margin:0 8px 6px 0;}
+.hero-actions{margin:6px 0 0;} .hero-actions button{background:#fff;color:var(--brand-d);border:0;border-radius:8px;
+  padding:8px 18px;font-size:14px;font-weight:700;cursor:pointer;} .hero-actions button:hover{background:#eef4ff;}
+.layout{display:grid;grid-template-columns:288px minmax(0,1fr);gap:0;max-width:1240px;margin:0 auto;align-items:start;}
+nav.toc{position:sticky;top:0;align-self:start;max-height:100vh;overflow:auto;padding:22px 14px 30px 22px;font-size:14px;}
+.toc-title{font-weight:800;font-size:15px;margin:0 0 8px;color:#0f172a;letter-spacing:1px;}
+nav.toc ol{list-style:none;margin:0;padding:0;} nav.toc li{margin:2px 0;}
+nav.toc a{display:block;padding:5px 10px;border-radius:7px;color:#334155;line-height:1.4;}
+nav.toc a:hover{background:var(--brand-soft);color:var(--brand-d);text-decoration:none;}
+main.content{padding:26px 40px 60px;min-width:0;background:var(--paper);border-left:1px solid var(--line);border-right:1px solid var(--line);}
+section{margin:0 0 42px;scroll-margin-top:14px;}
+h2{font-size:23px;margin:0 0 14px;padding-bottom:9px;border-bottom:2px solid var(--brand-line);color:#12233f;}
+h2 .num{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;border-radius:8px;
+  background:var(--brand);color:#fff;font-size:16px;margin-right:9px;vertical-align:2px;}
+h3{font-size:18px;margin:24px 0 8px;color:#1e3a8a;}
+h4{font-size:16px;margin:18px 0 6px;color:#1f2937;}
+p{margin:9px 0;} ul,ol{margin:8px 0;padding-left:24px;} li{margin:4px 0;}
+.lead{font-size:16px;color:#334155;background:var(--brand-soft);border:1px solid var(--brand-line);border-radius:10px;padding:12px 16px;}
+.callout{border-radius:10px;padding:10px 16px;margin:14px 0;border:1px solid;font-size:14.8px;}
+.callout p{margin:5px 0;} .callout strong{letter-spacing:.5px;}
+.note{background:var(--brand-soft);border-color:var(--brand-line);} .note strong{color:var(--brand-d);}
+.tip{background:var(--ok-bg);border-color:#bbf7d0;} .tip strong{color:var(--ok);}
+.warn{background:var(--warn-bg);border-color:var(--warn-line);} .warn strong{color:var(--warn);}
+.danger{background:var(--danger-bg);border-color:var(--danger-line);} .danger strong{color:var(--danger);}
+figure{margin:20px 0;text-align:center;}
+figure img{max-width:100%;height:auto;border:1px solid var(--line);border-radius:10px;box-shadow:0 6px 22px rgba(15,35,80,.12);cursor:zoom-in;background:#fff;}
+figcaption{color:var(--muted);font-size:13.5px;margin-top:9px;line-height:1.6;}
+figcaption b{color:#334155;}
+.table-wrap{overflow-x:auto;margin:14px 0;border:1px solid var(--line);border-radius:10px;}
+table{border-collapse:collapse;width:100%;font-size:14px;background:#fff;}
+th,td{border-bottom:1px solid var(--line);padding:9px 12px;text-align:left;vertical-align:top;}
+th{background:var(--brand-soft);color:#1e3a8a;font-weight:700;white-space:nowrap;} tr:last-child td{border-bottom:0;}
+td code,th code{white-space:normal;}
+ol.steps{padding-left:22px;} ol.steps>li{margin:10px 0;}
+blockquote.confirm-quote{margin:14px 0;padding:14px 18px;border:2px solid var(--brand);background:var(--brand-soft);
+  border-radius:10px;font-weight:700;color:#12233f;font-size:15.5px;line-height:1.7;}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:0 22px;} @media (max-width:1100px){.grid2{grid-template-columns:1fr;}}
+footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);font-size:13px;text-align:center;}
+#lightbox{position:fixed;inset:0;background:rgba(8,15,30,.84);display:flex;align-items:center;justify-content:center;z-index:999;cursor:zoom-out;padding:30px;}
+#lightbox[hidden]{display:none !important;} #lightbox img{max-width:96%;max-height:92%;border-radius:8px;box-shadow:0 10px 40px rgba(0,0,0,.5);background:#fff;}
+@media (max-width:920px){
+  .layout{grid-template-columns:1fr;} nav.toc{position:static;max-height:none;border-bottom:1px solid var(--line);padding:16px 20px;}
+  main.content{padding:20px 18px 50px;border-left:0;border-right:0;} .hero h1{font-size:24px;}
+}
+@media print{
+  html{scroll-behavior:auto;} body{background:#fff;color:#000;font-size:11pt;}
+  .hero{background:#fff !important;color:#000;padding:0 0 10px;border-bottom:2px solid #000;} .hero .sub,.badges,.hero-actions{color:#000;}
+  .badges span{background:#fff;color:#000;border:1px solid #999;} .hero-actions{display:none;}
+  .layout{display:block;max-width:none;} nav.toc,#lightbox{display:none !important;}
+  main.content{padding:0;border:0;} section{margin-bottom:18px;break-inside:auto;}
+  h2,h3{break-after:avoid;} figure,.callout,.table-wrap,table,tr,blockquote{break-inside:avoid;page-break-inside:avoid;}
+  figure img{box-shadow:none;border:1px solid #888;max-width:100%;} a{color:#000;text-decoration:none;}
+  @page{margin:15mm;}
+}
+</style>
+</head>
+<body>
+<header class="hero"><div class="hero-inner">
+  <h1>VariAI 人工可视化编辑说明书</h1>
+  <p class="sub">面向零基础的图文操作指南 · 双击即用 · 离线单文件 · 配合真实教学示例与截图</p>
+  <p class="badges"><span>中文</span><span>无需联网</span><span>真实界面截图</span><span>Windows x64</span></p>
+  <p class="hero-actions"><button id="print-btn" type="button">打印 / 另存为 PDF</button></p>
+</div></header>
+<div class="layout">
+<nav class="toc" aria-label="目录"><div class="toc-inner">
+  <p class="toc-title">目录</p>
+  <ol>
+    <li><a href="#install">1 · 安装与第一次启动</a></li>
+    <li><a href="#files">2 · 文件菜单：打开、新建、体验与拖入</a></li>
+    <li><a href="#overview">3 · 认识画布：界面总览</a></li>
+    <li><a href="#build">4 · 动手建图：变量、形状与连线</a></li>
+    <li><a href="#navigate">5 · 拖动、缩放与视图操作</a></li>
+    <li><a href="#undosave">6 · 撤销、重做与保存重开</a></li>
+    <li><a href="#subgraph">7 · 子图：展开、确认与释放</a></li>
+    <li><a href="#library">8 · 组合模块库：绑定、锁定与版本</a></li>
+    <li><a href="#companions">9 · 模型文件与伴随文件</a></li>
+    <li><a href="#aihandoff">10 · 与 AI 交接：防覆盖安全流程</a></li>
+    <li><a href="#service">11 · 管理窗口、服务与单进程</a></li>
+    <li><a href="#troubleshoot">12 · 常见故障</a></li>
+    <li><a href="#cli">13 · 命令行：check / serve / self-test</a></li>
+    <li><a href="#shortcuts">14 · 快捷键与注意事项速查</a></li>
+  </ol>
+</div></nav>
+<main class="content">
+<section id="install">
+<h2><span class="num">1</span>安装与第一次启动</h2>
+<p class="lead">面向第一次使用：安装后双击快捷方式即可进入画布，无须先挑文件；模型与数据都保留在当前用户目录，升级、卸载不会删除。</p>
+
+<h3>1.1 安装到当前用户</h3>
+<ul>
+<li>安装程序面向当前用户，默认安装到 <code>%LOCALAPPDATA%\Programs\VariAI</code>；安装包会创建「开始」菜单与桌面快捷方式。</li>
+<li>安装程序<strong>不会</strong>接管或覆盖 <code>.json</code> 文件关联，你已有的 JSON 文件打开方式保持不变。</li>
+<li>以后升级或卸载，都不会删除 <code>%LOCALAPPDATA%\VariAI</code> 下的数据，也不会删除你自己选择位置保存的模型。</li>
+<li><code>VariAI.exe</code> 与全部说明书（本人工可视化编辑说明书、AI 编辑指南、快速开始、第三方许可等）在同一目录，可离线查看。</li>
+</ul>
+
+<h3>1.2 双击直达画布</h3>
+<p>双击 <code>VariAI.exe</code>，或双击安装后生成的桌面 / 开始菜单快捷方式：<strong>无须先选择模型文件</strong>。系统会打开一个最小化的「VariAI」管理窗口，并直接用默认浏览器打开画布网页。</p>
+<p>不带参数启动时，使用默认工作文件 <code>%LOCALAPPDATA%\VariAI\Projects\Welcome.json</code>。第一次运行只会用内置教学示例 <code>Starter.json</code> 初始化一次：</p>
+<ul>
+<li>如果 <code>Welcome.json</code> 还不存在，就从 <code>Starter.json</code> 复制生成；</li>
+<li>如果它已经存在，就直接使用已有文件，<strong>不会覆盖</strong>你的内容；</li>
+<li>万一首次初始化失败，管理窗口会给出安全选择入口（选择一个已有模型，或另存为新文件），而不是直接退出或覆盖数据。</li>
+</ul>
+
+<h3>1.3 直接打开已有模型</h3>
+<p>在文件管理器里把一个已有的模型 <code>.json</code> 拖到 <code>VariAI.exe</code> 或它的快捷方式图标上，就会以<strong>原路径</strong>打开该模型；之后在画布里按 <kbd>Ctrl</kbd>+<kbd>S</kbd> 保存，会就地写回这个原文件。</p>
+
+<div class="callout note"><p><strong>记住：</strong>关闭浏览器标签页<strong>不等于</strong>退出服务。任务栏上的「VariAI」管理窗口仍在，可用它重新打开画布或停止服务（见第 11 章）。同一时间不要用两个进程打开同一个模型，以免互相覆盖。</p></div>
+<div class="callout tip"><p><strong>零基础建议：</strong>第一次先点网页左上角「文件 → 体验示例…」，把内置教学图另存为一个全新文件后跟着本手册操作；可以随便改、随时撤销，不会影响原始示例。</p></div>
+</section>
+<section id="files">
+<h2><span class="num">2</span>文件菜单：打开、新建、体验与拖入</h2>
+<p class="lead">网页左上角的「文件」菜单是文件入口：打开已有模型、新建空白模型、载入教学示例，以及调出管理窗口和两份说明书。</p>
+
+<h3>2.1 「文件」菜单的六项</h3>
+<p>安装版的画布网页左上角有一个「文件」菜单，包含下面六项：</p>
+<ol>
+<li><strong>打开模型…</strong>：呼起本机系统文件管理器，选择一个已经存在的 <code>.json</code> 模型打开；之后保存会就地写回该文件。所选文件必须已经存在。</li>
+<li><strong>新建模型…</strong>：呼起系统保存对话框，只写一个全新的 <code>.json</code> 路径；如果目标文件已经存在，会拒绝覆盖，请换一个新文件名。</li>
+<li><strong>体验示例…</strong>：载入内置教学示例 <code>Starter.json</code>，但同样先让你把它另存为一个全新的 <code>.json</code>（拒绝覆盖已有文件），然后在这个副本上练习。</li>
+<li><strong>管理窗口</strong>：调出任务栏上最小化的「VariAI」管理窗口，可用其中的「打开画布」「停止服务」（见第 11 章）。</li>
+<li><strong>人工编辑说明</strong>：打开本人工可视化编辑说明书。</li>
+<li><strong>AI 编辑说明</strong>：打开单独的 AI 编辑指南。本手册只讲人工可视化操作，不展开 AI 指南的内容，也不链接它的文件。</li>
+</ol>
+<div class="callout warn"><p><strong>新建与体验示例都不会覆盖旧文件：</strong>它们只写一个你指定的全新路径；若选中了已存在的文件会被拒绝。想跟着本手册用教学图练习，请点「文件 → 体验示例…」，并在保存对话框里起一个新名字。</p></div>
+<h3>2.2 把模型弄进画布：两种拖法，结果不同</h3>
+<p>VariAI 区分「拖到程序 / 快捷方式」和「直接拖进网页」，因为浏览器不会把文件的真实磁盘路径交给网页。</p>
+<h4>方式一：拖到 EXE 或快捷方式 —— 原路径打开</h4>
+<p>在文件管理器把模型 <code>.json</code> 拖到 <code>VariAI.exe</code> 或桌面 / 开始菜单快捷方式图标上，会以<strong>原路径</strong>一步打开，按 <kbd>Ctrl</kbd>+<kbd>S</kbd> 就地保存回原件。这是编辑已有原件最直接的方式。</p>
+<h4>方式二：直接拖进网页 —— 导入一份独立副本</h4>
+<p>把 <code>.json</code> 文件直接拖到画布网页里时，浏览器只给出文件内容、不给出它在磁盘上的原始路径，网页无法按原路径保存，也不会假装知道这个路径。此时你可以<strong>直接打开一份独立副本，不需要再重新浏览选择一次文件</strong>。</p>
+<ul>
+<li>只接受<strong>单个 UTF-8 编码的 JSON 模型</strong>，大小上限 <strong>8 MiB</strong>；不要把布局、算子、绑定等伴随文件一起拖入。</li>
+<li>导入前网页会明确确认，原文如下：</li>
+</ul>
+<blockquote class="confirm-quote">导入独立副本，不含布局、自定义算子和版本绑定；要编辑原件请用文件→打开模型或拖到快捷方式</blockquote>
+<ul>
+<li>整个过程只经过本地回环接口（<code>127.0.0.1</code>）。成功后由管理窗口在 <code>%LOCALAPPDATA%\VariAI\Imports</code> 下新建一个名称自动生成的独立副本，原文件保留不动，并在画布打开这份副本；按 <kbd>Ctrl</kbd>+<kbd>S</kbd> 保存的是这个副本。</li>
+<li>如果拖入的是无效模型、伴随文件（<code>.layout.json</code>、<code>.ops.json</code>、<code>.subgraphs.json</code> 等），或模型缺少所需的自定义算子，会提示改用「打开模型」，并且<strong>不覆盖、也不替换当前正在编辑的内容</strong>。</li>
+</ul>
+<div class="callout tip"><p><strong>想改的是原件？</strong>网页拖入得到的是 <code>Imports</code> 下的独立副本，不含布局、自定义算子和版本绑定。要就地编辑原文件，请用「文件 → 打开模型…」，或把原件拖到 <code>VariAI.exe</code> / 快捷方式上。</p></div>
+<div class="callout note"><p><strong>为什么是副本：</strong>浏览器安全机制不向网页暴露拖入文件的完整磁盘路径，因此网页无法在原件位置保存。导入副本既能让你立刻看到图，又保证不会在你不知情时写到别的位置；副本与原件此后互不影响。</p></div>
+</section>
+<section id="overview">
+<h2><span class="num">3</span>认识画布：界面总览</h2>
+<p class="lead">本章用内置教学示例 <code>Starter.json</code> 的真实界面，带你认识画布的四个区域：顶部工具栏、左侧组件库、中间画布、右侧详情面板。先有整体印象，后面再分步动手。</p>
+
+<figure>
+  <img src="images/collapsed.png" alt="VariAI 画布总览：根作用域教学图，中间是折叠的 Block 子图，右侧详情显示作用域操作">
+  <figcaption><b>图 1</b>　教学示例在根作用域（面包屑显示 <code>top</code>）的样子：左侧是 <code>x</code>、<code>gain</code>、<code>b</code> 等输入变量与 <code>scale</code>、<code>join</code> 节点，中间蓝色框是折叠的 <strong>Block</strong> 子图；选中它后，右侧「作用域」面板给出「保存为组合模块」「展开子图」「释放到上一级」。右下角是缩放与平移提示。</figcaption>
+</figure>
+
+<h3>3.1 顶部工具栏</h3>
+<ul>
+<li><strong>最左：</strong>「组件库」开关、VariAI 品牌名，以及当前作用域面包屑（根作用域显示 <code>top</code>，进入子图后变成层级路径）。</li>
+<li><strong>中间一组（节点与布局工具）：</strong>算子下拉「选择算子…」、「+ 添加节点」、「删除节点」、「解方程」开关、「自动整理」、「对齐」。</li>
+<li><strong>右侧一组（状态与文件操作）：</strong>未保存 / 布局未保存等状态提示、「详情」、「撤销」、「重做」，以及蓝色实心主按钮「保存」（<kbd>Ctrl</kbd>+<kbd>S</kbd>）。</li>
+</ul>
+<h3>3.2 左侧组件库</h3>
+<p>顶部搜索框可筛选组件；下面提示「拖到画布，或点击添加」。分组包括：内置与导入算子、注册的形状算子、子图、组合模块库。把条目拖到画布松手，或点击条目，都会先进入配置 / 草稿状态，接好端口后才成为正式节点。</p>
+<h3>3.3 中间画布</h3>
+<p>点阵背景就是画图区。变量显示为带名称和形状的小芯片（如 <code>x B, N</code>、<code>scaled B, N</code>、<code>y B, 4 * N</code>），模块显示为带算子名的方框（如 <code>scale</code> 下标注 <code>mul</code>、<code>join</code> 下标注 <code>concat</code>），圆点之间的连线表示数据流向；子图显示为可折叠的方框（图中的 <strong>Block</strong>）。</p>
+<p>画布右上浮动工具依次是：全局搜索、追踪上下游、小地图；右下是缩放条：<code>−</code>、<code>100%</code>、<code>+</code>、「适应」，并提示「滚轮缩放 · 中键 / 空格拖动平移」。</p>
+<h3>3.4 右侧详情面板</h3>
+<p>点击变量、节点或子图会自动打开右侧「详情」；右上角 <code>×</code> 只收起面板、保留当前选择。面板按对象分组：</p>
+<ul>
+<li><strong>变量：</strong>新建变量、修改变量的 <code>dtype</code> 与固定形状、改名。</li>
+<li><strong>节点：</strong>选择算子、添加 / 删除节点、注册 Python 算子，以及该算子自己的参数字段（例如 <code>concat</code> 的拼接轴 <code>axis</code>）。</li>
+<li><strong>作用域（选中子图时）：</strong>「保存为组合模块」「展开子图 / 收起子图」「释放到上一级」等。</li>
+</ul>
+<p>教学图的根作用域里：<code>scale = mul(x, gain → scaled)</code>；<code>join = concat(x, b, scaled, sout → y)</code>，<code>axis = 1</code>，把四个 <code>B × N</code> 沿最后一维拼成 <code>y</code>，所以 <code>y</code> 的形状是 <code>B, 4 * N</code>；<strong>Block</strong> 是一个子图，<code>sout</code> 来自它内部。暂时无法确定的形状显示为 <code>?</code>（如图中的 <code>gain</code>）。</p>
+<div class="callout note"><p><strong>界面范围说明：</strong>截图展示的是浏览器内的画布与画布工具栏；安装版网页左上角另有「文件」菜单（第 2 章），服务的启动、停止与关闭确认由独立的「VariAI」管理窗口负责（第 11 章）。画布核心操作在浏览器网页中完全一致。</p></div>
+</section>
+<section id="build">
+<h2><span class="num">4</span>动手建图：变量、形状与连线</h2>
+<p class="lead">本章讲最常用的人工操作：怎么建变量、加节点、把它们连起来，以及怎么改线。所有改动先发生在画布上，记得最后「保存」才写文件（见第 6 章）。</p>
+
+<h3>4.1 新建与修改变量</h3>
+<ol class="steps">
+<li>没有选中任何对象时，右侧「详情」显示「创建与导入」概览。在「变量」组的「新变量名称」框里输入名字，点「添加变量」或直接按回车。新变量默认 <code>dtype</code> 为 <code>float32</code>。</li>
+<li>点选一个已有变量，详情里可以改 <code>dtype</code>、固定形状（留空表示不固定）和名称，改完点「应用」；改名用单独的「改名」按钮。</li>
+<li>删除变量：选中后按 <kbd>Delete</kbd>。仍被任何端口引用的变量会提示错误，而不是被删掉。</li>
+</ol>
+<p>变量芯片上名称后面就是当前形状：已知维度直接列出（如 <code>B, N</code>），暂时推不出来的显示 <code>?</code>。进入子图后，变量按该作用域自己的声明显示；子图私有变量遮蔽外层同名变量时，不会借用外层形状。</p>
+
+<h3>4.2 添加节点：先是草稿，接好线才提升</h3>
+<ol class="steps">
+<li>在「节点」组用「选择算子…」下拉挑一个算子，在「新节点名称」里填名字，点「添加节点」。</li>
+<li>新节点先作为<strong>本地草稿</strong>出现：端口为空，不发保存请求，也不会写进文件；顶部状态可能提示「未保存 · N 个草稿」。</li>
+<li>按下面的方法把端口接好、满足算子要求后，草稿会通过一次提交提升为正式节点。草稿只存在于当前页面：刷新或重启会丢掉，点「保存」也不会写它——所以请先接好线。</li>
+<li>删除节点：选中模块或子图后按 <kbd>Delete</kbd> 或点工具栏「删除节点」。输出仍被其他模块读取的节点会提示错误；纯草稿节点只在本地移除。</li>
+</ol>
+
+<h3>4.3 连线：点选变量与端口，或直接拖插孔</h3>
+<ul>
+<li><strong>点选方式：</strong>先点击一个变量，再点击模块上的端口圆点。</li>
+<li><strong>拖动方式：</strong>从变量两侧的圆形插孔拖到模块端口；虚线 <code>+</code> 圆点用来追加端口。注意：按住变量主体拖动是移动变量，两侧的圆形插孔才是连线起点（左右插孔都能作为源，可拖到模块的输入、输出或追加端口）。</li>
+<li><strong>端口菜单：</strong>右键端口不会直接删线，而是打开端口菜单，标题类似「输入端口 2 · gain」。可选「移除连接」；先用单击选中一个变量后，可用「改接为「变量名」」改接；输入口还提供「查看来源」。</li>
+<li><strong>重复端口各成一条线：</strong>例如 <code>x * x</code> 会把 <code>x</code> 分别接到 Mul 的两个输入口，形成两条独立连线，可分别选中、拖手柄改接或删除，互不影响。</li>
+</ul>
+
+<h3>4.4 调整已有连线（类似 PPT 的折线编辑）</h3>
+<p>点击一条连线选中它：两端出现圆形手柄，中段出现菱形折点。拖折点或中段可以调整走线（直接拖中段会插入一个折点）；把变量端手柄拖到另一个变量可改接；把模块端手柄拖到同向已占用端口会交换连接，拖到同向虚线 <code>+</code> 端口则追加并迁移。右键连线或折点、或用浮动工具条，可在「自动 / 直线 / 折线 / 曲线」线型间切换，添加或删除折点，以及删除选中连线。<kbd>Delete</kbd> 删除选中连线，<kbd>Esc</kbd> 取消当前拖动或菜单。</p>
+
+<h3>4.5 拖动时的颜色提示与服务端校验</h3>
+<ul>
+<li><strong>绿色：</strong>本地判断可连、可改接或可追加；<strong>蓝色：</strong>会替换已有连接，或两端交换；<strong>琥珀色：</strong>结构上可行，但形状或端口是否补齐还要等服务端推导；<strong>红色：</strong>本地明确不可连并说明原因（例如方向不对、同模块自读、重复写入、输出仍被读取）；<strong>灰色：</strong>只读、没有目标或无需改动。</li>
+<li>形状未知或含 <code>?</code> 时不会显示绿色「可连」。这些只是本地提示，松手提交后仍以服务端校验为准；失败会保留原图，并在画布左上错误浮层给出可点击定位的中文错误。</li>
+</ul>
+<div class="callout note"><p><strong>「解方程」开关：</strong>工具栏的「解方程」会把文档里的声明形状与推导形状之差当作方程交给可选的 z3 求解器；服务端拒绝时（例如缺少 z3 或方程无解）会显示定位错误并把开关恢复原值。普通可视化建模一般不需要打开它。</p></div>
+</section>
+<section id="navigate">
+<h2><span class="num">5</span>拖动、缩放与视图操作</h2>
+<p class="lead">本章只讲「怎么看、怎么挪、怎么选」，这些操作大多不改动模型；真正改图的接线、删除等会进入撤销历史并需要保存。</p>
+
+<h3>5.1 移动、框选、多选与复制</h3>
+<ul>
+<li>普通按住拖动：移动当前选中项；多选时保持各项相对位置，拖到负坐标也可以。在空白处按下拖动则是框选。</li>
+<li>变量主体按住拖动是移动；两侧的圆形插孔才是连线起点（见第 4 章）。</li>
+<li><kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+点击 可多选；<kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+拖动 是复制。<kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>Ctrl</kbd>+<kbd>V</kbd> 复制粘贴，连续粘贴每次偏移 24px；页面剪贴板只在同一作用域内有效，跨子图粘贴会被明确拒绝。输入框内仍是浏览器自带的复制粘贴，不占用页面剪贴板。</li>
+<li>拖动模块、变量或子图靠近其他对象的边缘、中心或等距位置时会轻吸附并显示参考线（约 5 个屏幕像素）；按住 <kbd>Alt</kbd> 拖动临时关闭吸附；<kbd>Ctrl</kbd>+拖动复制时保持原始位移、不吸附。</li>
+<li>方向键微移：焦点在画布（不在输入框、弹窗或菜单）且选中可移动对象时，方向键移动 1 个世界单位，<kbd>Shift</kbd>+方向键移动 10；锁定视图、文档忙或手势进行中不触发。</li>
+</ul>
+
+<h3>5.2 缩放与平移</h3>
+<ul>
+<li>在画布上直接滚轮缩放（<kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+滚轮同样）；按住中键拖动，或按住 <kbd>空格</kbd> 后左键拖动来平移。右下角控件依次为：缩小 <code>−</code>、回到 <code>100%</code>、放大 <code>+</code>、「适应」（适应内容并居中）。缩放范围约 25%–300%。</li>
+<li>低于 75% 会隐藏密集次要文字（变量形状标签、子图 / 绑定角标），150% 及以上显示端口名、字段、<code>dtype</code> 与形状等只读细节；分级只影响呈现，不改变几何与命中。</li>
+<li>缩放、平移和视图偏移只改变本页视图，不写入模型、独立布局或撤销栈；刷新后视图回到默认。</li>
+</ul>
+
+<h3>5.3 自动整理、对齐与分布</h3>
+<ul>
+<li>「自动整理」只清除当前作用域的手动位置、恢复自动排布，不写模型；整理后位置属于布局改动，记得点「保存」。</li>
+<li>先选中对象，再点工具栏「对齐」打开面板（选中两个以上时，右键菜单也有「对齐与分布」）。六种对齐：左对齐、水平居中、右对齐、顶对齐、垂直居中、底对齐；两种分布：水平分布、垂直分布。对齐至少选中 2 项、分布至少 3 项；数量不够，或处于锁定、忙状态时条目禁用并说明原因。每次生效都记一步撤销，并进入「布局未保存」。</li>
+</ul>
+
+<h3>5.4 搜索、小地图、追踪与 Esc</h3>
+<ul>
+<li><strong>全局搜索：</strong><kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>F</kbd> 或点右上放大镜，跨所有子图按模块名、算子名、变量名、子图名查找；<code>↑</code>/<code>↓</code> 选择，<kbd>Enter</kbd> 定位（切到对应作用域、选中、打开详情并居中），<kbd>Esc</kbd> 关闭。</li>
+<li><strong>小地图：</strong>右上按钮展开 / 收起；在缩略图上点击或拖动可把对应世界位置居中，只移动视口。<strong>追踪上下游：</strong>右上按钮开关蓝绿高亮（蓝 = 上游生产链，绿 = 下游消费链）与跨层追踪条。</li>
+<li><strong>Esc 的层级：</strong>先关闭右键菜单、搜索面板等浮层；再按一次取消进行中的拖动或框选（不写文档）；没有手势时清空选择并收起详情。详情右上角 <code>×</code> 只收起面板、保留当前选择。双击子图进入该层作用域，用顶部面包屑或 <kbd>Esc</kbd> 返回（见第 7 章）。</li>
+</ul>
+</section>
+<section id="undosave">
+<h2><span class="num">6</span>撤销、重做与保存重开</h2>
+<p class="lead">画布上的改动先进入内存与撤销历史，点「保存」才写进文件。本章讲清撤销的范围、保存的内容，以及关闭后怎么原样重开。</p>
+
+<h3>6.1 撤销与重做</h3>
+<ul>
+<li>工具栏「撤销」或 <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Z</kbd> 撤销最近一步，按钮提示形如「撤销：某步操作（Ctrl+Z）」。最多保留 50 步整图快照，覆盖移动、成组与 Ctrl 拖复制、粘贴、自动整理、草稿创建 / 编辑 / 删除与接线提升、普通增删改变量、字段编辑、解方程切换等已完成操作。</li>
+<li>字段连续输入会合并为一步；拖动取消、校验失败、没有变化、仅选中或视图变化、保存本身都不入栈。在输入框、文本域内 <kbd>Ctrl</kbd>+<kbd>Z</kbd> 仍是浏览器原生文字撤销；输入法组合与重复按键不触发图撤销；弹窗、活动手势、文档忙或锁定时不执行图撤销。</li>
+<li>正式文档改动以及草稿提升的撤销 / 重做会走一次整份提交，成功后仍需手动「保存」。重做用工具栏「重做」或 <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd>、<kbd>Ctrl</kbd>+<kbd>Y</kbd>；撤销后若又做了新编辑，原重做分支会被清空，被丢弃的步骤不能再重做。</li>
+<li>发布、插入、编辑副本、解除关联、升级组合模块，以及注册算子、载入模型等外部成功操作会清空旧撤销栈；保存不会新增也不会清空历史。</li>
+</ul>
+
+<h3>6.2 保存：模型与布局分开写</h3>
+<ul>
+<li>点「保存」或按 <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>S</kbd>：先原子写模型（临时文件 + 替换，避免写坏），模型成功后再写独立布局；模型保存失败不会写布局。只改了节点位置或线型也可以单独保存布局；布局写盘失败时，在模型已保存的前提下单独提示「布局警告」。</li>
+<li>顶部圆点表示有未保存修改（草稿也算），保存成功后显示模型保存时间；只有布局改动时另显示「布局未保存」，布局问题显示「布局警告」，与模型脏状态分开。整份提交只更新内存，只有点「保存」才写文件。</li>
+<li>草稿节点从不离开当前页面，保存也不会写入，刷新页面即丢失。已正式提交的文档改动先保存在服务端内存里：在不重启服务进程的情况下单纯刷新页面，会从服务端内存重新取回，仍然看得到，并不会回到上次保存；但它们只有点「保存」才落盘，一旦停止服务或重启进程，就会从磁盘重新加载模型与布局，未保存的正式改动随之丢弃。尚未保存的布局（节点位置、连线线型与折点）在刷新页面时就会丢失。</li>
+</ul>
+
+<h3>6.3 保存后关闭与重开</h3>
+<ol class="steps">
+<li>看顶部状态：若有「未保存」或「布局未保存」，先按 <kbd>Ctrl</kbd>+<kbd>S</kbd> 保存，等状态变成保存时间。</li>
+<li>关闭浏览器标签不等于退出服务；可在任务栏「VariAI」管理窗口点「停止服务」，或关闭管理窗口并在确认提示中先保存（见第 11 章）。</li>
+<li>下次双击快捷方式直达画布，或用「文件 → 打开模型…」选择该 <code>.json</code>；节点位置、连线线型与折点会从同名的 <code>.layout.json</code> 读回（见第 9 章）。新建模型与体验示例始终另存为新文件，不会覆盖已有文件。</li>
+</ol>
+<div class="callout warn"><p><strong>刷新与关闭前注意：</strong>单纯刷新网页（不重启服务进程）会从服务端内存重新取图，已正式提交的改动仍在，并不会回到上次保存；但从未提交的草稿节点与尚未保存的布局改动会丢失。只有停止服务、重启进程后，才会确定从磁盘重新加载、回到上次保存的状态。做释放子图、AI 交接、停止服务这类关键动作前，先按 <kbd>Ctrl</kbd>+<kbd>S</kbd> 保存并确认顶部状态清空。</p></div>
+</section>
+<section id="subgraph">
+<h2><span class="num">7</span>子图：展开查看、确认与释放</h2>
+<p class="lead">子图是把一组节点收进一个方框。本章用教学示例里的 <strong>Block</strong> 子图，演示三件容易混淆的事：原地只读展开查看、释放前的确认、释放后的结果与撤销，对应三张真实截图。</p>
+
+<h3>7.1 选中、进入与只读展开</h3>
+<p>单击子图框是选中它（可以整体删除）；<strong>双击</strong>才进入下一层作用域编辑，进入后用顶部面包屑或 <kbd>Esc</kbd> 返回。选中子图后，右侧「作用域」面板有「保存为组合模块」「展开子图」「释放到上一级」；子图左上角也有 <code>+</code>/<code>−</code> 按钮，右键子图还有「展开子图 / 收起子图」「递归展开」「释放到上一级」。</p>
+<p>「展开子图」（以及 <code>+</code>、右键菜单、「递归展开」）是<strong>原地只读查看</strong>：保留父子层级、端口与原有连线，把内部结构就地画大；预览里不能选中、连线或编辑内部对象，「递归展开」会连同嵌套的子图一起展开。临时展开只在当前页面生效，不改模型、布局或历史，也不写盘，刷新或重新加载后不保留；锁定视图里也能展开。要真正修改内部，请双击进入该层作用域。</p>
+
+<figure>
+  <img src="images/expanded.png" alt="Block 子图原地只读展开，显示内部 scale、b 与嵌套 Inner，右侧按钮变为收起子图">
+  <figcaption><b>图 2</b>　点「展开子图」后，<strong>Block</strong> 在原位置只读展开（右上角标注「只读预览」）：能看到内部的 <code>scale = mul(x, x → b)</code>、变量 <code>b</code>，以及嵌套的 <strong>Inner</strong> 子图（内含 <code>sum = add(b, scaled → sout)</code> 与私有变量 <code>b_2</code>）。右侧按钮变为「收起子图」。这一步只是查看，不改动模型。</figcaption>
+</figure>
+<h3>7.2 释放到上一级：先看确认框</h3>
+<p>「释放到上一级」只适用于普通的未绑定子图。它和「进入子图」编辑不同，也和绑定实例的「解除关联」不同：解除关联只去掉版本绑定、保留原位的可编辑快照；释放则去掉子图这层壳，把直接下级模块、嵌套子图和私有变量移到上一级，嵌套子图保留、不递归摊平，原有对外连线不变，坐标与线型一并迁移。</p>
+<p>点详情里的「释放到上一级」，或右键子图的「释放到上一级」，会先弹出确认框，列出将移出的数量与自动改名，确认后才执行。</p>
+
+<figure>
+  <img src="images/confirm.png" alt="释放到上一级确认对话框，列出移出数量与自动改名 scale 到 scale_2、b 到 b_3">
+  <figcaption><b>图 3</b>　确认框说明：只解除 <strong>Block</strong> 这一层，内部模块与私有变量移到上一级；嵌套子图保留、不递归拆解。本例将移出 2 个直接下级模块 / 子图、1 个私有变量；为避免与上一级已有名字冲突，自动改名：模块 <code>scale → scale_2</code>、变量 <code>b → b_3</code>（私有变量的内部引用会同步改写）。确认释放后可用工具栏「撤销」恢复；「取消」、<kbd>Esc</kbd> 或右上角 × 不改动模型、布局或历史。</figcaption>
+</figure>
+
+<ul>
+<li>确认框里蓝色按钮「释放到上一级」才真正执行；「取消」放弃，模型、布局与撤销历史都不变。</li>
+<li>重名不覆盖：移到上一级时若名字已被占用，会自动加 <code>_2</code>、<code>_3</code> 这类后缀改名，并同步改写内部引用，不会覆盖已有对象。</li>
+</ul>
+<h3>7.3 释放之后：结果、撤销与保存</h3>
+<figure>
+  <img src="images/released.png" alt="释放 Block 后，scale_2、b_3 移到根作用域，Inner 子图保留，顶部显示未保存与布局未保存">
+  <figcaption><b>图 4</b>　确认释放后的根画布：原来的 Block 外壳消失，<code>scale_2</code>（mul）、变量 <code>b_3</code> 与嵌套的 <strong>Inner</strong> 子图移到上一级，<strong>Inner 被保留</strong>、没有被递归拆开，原有对外连线保持不变。顶部出现「未保存」「布局未保存」：释放是一步正式编辑，需要手动保存。</figcaption>
+</figure>
+<p>多选同一作用域的普通模块时，详情「创建子图」里可用「由选区建子图」把选区打包成一个新子图；如果选区里混了子图或变量，会提示「子图和变量不能成组，请只选择当前作用域的普通模块」（如图 4 右侧）。</p>
+<ul>
+<li><strong>可以撤销：</strong>释放算一步编辑，<kbd>Ctrl</kbd>+<kbd>Z</kbd> 撤销，<kbd>Ctrl</kbd>+<kbd>Y</kbd> 或 <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> 重做；确认框也注明释放后可用工具栏「撤销」恢复，取消则什么都不改。</li>
+<li><strong>不会自动落盘：</strong>确认释放只更新服务端内存与撤销栈，仍需点「保存」或 <kbd>Ctrl</kbd>+<kbd>S</kbd> 才写入模型与独立布局。不重启服务时刷新页面仍可从内存看到结果；但停止 / 重启服务会回到上次保存，所以请及时保存。</li>
+</ul>
+
+<h3>7.4 什么时候不能释放</h3>
+<p>以下情况「释放到上一级」会被拒绝并说明中文原因：</p>
+<ul>
+<li>目标不是普通子图（例如已是绑定的组合模块实例）；</li>
+<li>处于锁定视图、目标是已绑定共享模块的实例，或位于锁定的共享子图内；</li>
+<li>子图内部含有已绑定节点，或子树里还有未处理的草稿；</li>
+<li>端口或连线尚未完成（例如还有没接好的端口），需先完成连线。</li>
+</ul>
+<p>绑定实例若想得到可独立编辑的内容，请用版本面板的「编辑副本」或「解除关联」（见第 8 章）：解除关联只去掉版本绑定、保留原位的可编辑结构快照，之后它才成为可编辑、可释放的普通子图；这与「释放到上一级」拆掉一层壳不是同一个操作。</p>
+<div class="callout tip"><p><strong>一句话区分：</strong>「展开子图」是只读查看内部（不改模型、不写盘）；双击子图是进入该层作用域编辑；「释放到上一级」是拆掉这一层壳、把内容上移（可撤销、需保存）；「解除关联」只用于绑定的组合模块实例，去掉版本绑定但保留结构快照。</p></div>
+</section>
+<section id="library">
+<h2><span class="num">8</span>组合模块库：绑定、锁定与版本</h2>
+<p class="lead">普通子图可以「保存为组合模块」进入本机共享图库，跨模型复用；从图库插入的实例会钉住发布版本，并受锁定保护。本章讲发布、插入、锁定，以及编辑副本、解除关联与升级。</p>
+
+<h3>8.1 发布到本机图库</h3>
+<p>选中一个普通子图，在右侧「作用域」面板点「保存为组合模块」，打开发布对话框：填写模块名称、分类与发布目标，预览后还可调整端口显示名与同方向次序，再确认发布。发布只写入本机用户级图库（Windows 默认 <code>%LOCALAPPDATA%\VariAI\subgraphs</code>，共享图库沿用应用默认位置，无需配置）；原子图的内容与连线不变，也不会自动转成图库实例。单个算子节点不能打包成组合模块。</p>
+
+<h3>8.2 插入实例与版本钉住</h3>
+<p>在左侧「组合模块库」分组里把已发布模块拖入画布或点击添加，经过插入预览、令牌与端口绑定确认后，得到真正的库实例。每个实例钉住它插入时的发布版本，实例眉题显示「模块名 · vN」；图库以后发布新版不会改动已有实例，只在节点右上角给出安静的 <code>↑ vN</code> 提示，不自动弹窗、更不会自动升级。模型旁的 <code>.subgraphs.json</code> 索引记录这些绑定关系（见第 9 章）。</p>
+
+<h3>8.3 锁定视图：能看什么、能做什么</h3>
+<p>双击绑定实例会进入锁定视图：内部编辑、删除、拖线、框选建组都被阻止；端口右键不弹编辑菜单，只提示只读原因；子图边界上的圆点是由内部连线推导出来的只读标记，右键提供「进入子图 →」而不是编辑菜单。锁定视图里仍然可以只读展开查看、查看版本与绑定信息，以及使用版本面板上的三个操作——「编辑副本」「解除关联」「升级」不会因为视图锁定而被禁用，只受全局忙状态控制。</p>
+<ul>
+<li><strong>编辑副本：</strong>在父作用域为旧输出分配全新变量，并按作用域改写引用；原实例、原输出与外部读者都保持不变。</li>
+<li><strong>解除关联：</strong>只删除版本绑定，保留一份可独立编辑的原位结构快照，路径不变；解除后它就是普通子图。</li>
+<li><strong>升级：</strong>逐实例预览版本差异——端口新增 / 移除 / 改名 / 重排、基于图库版本记录的内部增删改摘要、保留或需要重连的端口，以及对外部读者的影响。新增或改向端口需要手工绑定；仍被外部读取的输出若被移除或改绑，默认会阻止，直到你安排好兼容替代（例如绑回原变量或先断开读者）。预览令牌过期、基线变化或并发提交会要求重新预览；取消、预览失败或应用失败都不改变模型与绑定。</li>
+</ul>
+<div class="callout warn"><p><strong>释放保护：</strong>绑定实例、锁定的共享子图、内部含已绑定节点的子树，或子树里还有草稿时，「释放到上一级」会被拒绝并说明原因（见 7.4）。想拆掉这层壳，请先对库实例用「编辑副本」或「解除关联」得到可独立编辑的普通子图。</p></div>
+</section>
+<section id="companions">
+<h2><span class="num">9</span>模型文件与伴随文件</h2>
+<p class="lead">一个模型就是一个 UTF-8 JSON 文件（v2 格式），旁边可能有几个同名伴随文件，分别存布局、注册算子和图库绑定索引。它们分工不同，备份与交接时要一起带上。</p>
+
+<h3>9.1 模型本体</h3>
+<ul>
+<li>模型 <code>.json</code> 是唯一的模型内容：<code>"version": 2</code>、变量表 <code>variables</code> 与模块表 <code>modules</code>；只存名称、类型、形状与连线，不存任何数据、推导结果或 Python 源码。保存是显式的（「保存」或 <kbd>Ctrl</kbd>+<kbd>S</kbd>），采用临时文件加替换的原子写入，避免写坏文件。</li>
+<li>拖到 EXE / 快捷方式打开的原件就地保存；网页拖入生成的独立副本位于 <code>%LOCALAPPDATA%\VariAI\Imports</code>，是另一份新文件，默认不带布局、算子与绑定等伴随文件（见 2.2）。</li>
+</ul>
+
+<h3>9.2 三个伴随文件</h3>
+<p>以模型 <code>network.json</code> 为例，同目录下可能出现这些文件：</p>
+<div class="table-wrap"><table>
+<thead><tr><th>文件</th><th>存什么</th><th>丢失或损坏时</th></tr></thead>
+<tbody>
+<tr><td><code>network.json</code></td><td>模型本体：变量、节点、连线，以及子图 / 组合模块实例在当前模型里的节点连线快照。</td><td>主文件，没有它就没有模型。</td></tr>
+<tr><td><code>network.layout.json</code></td><td>独立布局：节点与变量位置、连线线型与折点，含版本、模型结构指纹、<code>positions</code> 与 <code>edgeStyles</code>；不写进模型 JSON。</td><td>提示「布局警告」并忽略已存布局，模型照常打开和保存；重新排布后保存可再生成。</td></tr>
+<tr><td><code>network.json.ops.json</code></td><td>在网页里注册的受限 Python 形状算子，结构为 <code>{"version":1,"ops":[{"name","source"}]}</code>；模型 JSON 里只保存算子名。</td><td>损坏、版本不符或重名冲突会在启动时报 <code>DocumentError</code> 并定位；缺自定义算子时改用「打开模型」或重新提供算子。</td></tr>
+<tr><td><code>network.json.subgraphs.json</code></td><td>图库绑定索引：每个组合模块实例来自哪个库组件、版本、定义指纹、作用域路径、有序端口缓存 <code>portOrder</code> 以及端口变量绑定。</td><td>索引损坏、版本不符或摘要不匹配会整份忽略并提示，模型仍加载；只复制模型本身则按普通子图打开。</td></tr>
+</tbody>
+</table></div>
+<p>命名上，布局文件是去掉 <code>.json</code> 后加 <code>.layout.json</code>（<code>network.json</code> 对应 <code>network.layout.json</code>）；算子与绑定索引则是在模型全名后追加后缀：<code>network.json.ops.json</code>、<code>network.json.subgraphs.json</code>。模型与匹配的索引一起搬目录仍保持版本钉住，不依赖原来的绝对路径。</p>
+<h3>9.3 缺了组合模块库，为什么模型还能打开？</h3>
+<p>因为<strong>模型文件是自包含的</strong>：共享图库只提供「发布过的版本与升级来源」，并不是显示或运行当前图的必需部分。三个文件分工不同：</p>
+<ul>
+<li><code>network.json</code> 已经包含全部节点与连线快照，包括子图 / 组合模块实例在当前模型里的内部结构；即使只复制模型本身，也能按普通子图打开。</li>
+<li><code>network.json.subgraphs.json</code> 记录每个实例来自哪个库组件、哪个版本，以及端口如何绑定（有序端口 <code>portOrder</code> 与端口变量）；它是绑定来源与端口映射索引，不是结构本身。</li>
+<li><code>%LOCALAPPDATA%\VariAI\subgraphs\library.json</code>（连同同目录的版本数据）才保存发布过的各个组合模块版本；这里没有的其他版本，无法用于升级或找回。</li>
+</ul>
+<p>所以暂时移走图库目录、而模型与绑定索引都还在时，模型仍可加载、编辑、保存，保留钉住的版本、实例名称与有序显示名，只是「升级」被禁用；把图库目录恢复到默认位置（或用环境变量、启动参数指回）后，升级能力才恢复。图库不携带、不复制也不执行任何 Python 源码；缺图库不等于缺算子，模型的自定义算子仍由启动导入或模型旁的 <code>.ops.json</code> 提供。</p>
+<h4>例子：特征提取器 v1 与 v2</h4>
+<p>假设你从图库插入过「特征提取器」<strong>v1</strong> 实例，后来发布了 <strong>v2</strong>。已有实例<strong>不会自动升级</strong>，仍钉在 v1，节点右上角最多安静提示有新版本。即使图库目录暂时不在，<code>network.json</code> 里的节点连线快照加上 <code>network.json.subgraphs.json</code> 里的来源与端口记录，仍让这个实例正常显示和编辑，只是不能在线对比或升级到 v2。若想彻底脱离图库独立维护，可对它「解除关联」：只去掉版本绑定，<strong>原位保留完整结构与连线</strong>，成为可自由编辑的普通子图，不会因为缺库而删掉结构；也可用「编辑副本」在父作用域生成一份全新变量的副本。要升级到 v2，需要图库中存在匹配版本，并逐实例预览差异、手工绑定新增或改向端口后确认。</p>
+
+<h3>9.4 备份与随目录搬运</h3>
+<p>备份或交接时，把模型 <code>.json</code> 与同名伴随文件（<code>.layout.json</code>、<code>.ops.json</code>、<code>.subgraphs.json</code>）作为<strong>整个目录</strong>一起复制；模型与匹配的索引一起搬目录仍保持版本钉住。网页拖入生成的 <code>Imports</code> 独立副本默认不带这些伴随文件，需要时请从原目录另行备份。升级或卸载不会删除 <code>%LOCALAPPDATA%\VariAI</code> 下的数据，也不会删除你自选位置保存的模型，但重要项目仍建议定期整目录备份。</p>
+</section>
+<section id="aihandoff">
+<h2><span class="num">10</span>与 AI 交接：防覆盖安全流程</h2>
+<p class="lead">同一份模型 JSON 既是画布编辑的文档，也是 AI 编辑的对象。网页与 AI（或外部脚本）不要同时修改同一个文件；交接前后按下面步骤做，可以避免互相覆盖、便于回退。</p>
+
+<h3>10.1 交接前：先保存、停服务、备份目录</h3>
+<ol class="steps">
+<li><strong>先保存：</strong>在画布按 <kbd>Ctrl</kbd>+<kbd>S</kbd>，等顶部「未保存」「布局未保存」状态清空，确认模型与布局都已写盘。管理窗口在关闭或停止服务前也会提醒先保存。</li>
+<li><strong>停止同文件服务：</strong>在任务栏「VariAI」管理窗口点「停止服务」，或关闭管理窗口并在确认提示中先保存。关闭浏览器标签不等于停止服务。确保没有第二个进程仍打开同一模型——同一时间不要用两个进程打开同一个模型。如果是用命令行 <code>serve</code> 模式启动的，在该终端按 <kbd>Ctrl</kbd>+<kbd>C</kbd> 停止。</li>
+<li><strong>备份整个目录：</strong>复制模型 <code>.json</code> 以及同名的 <code>.layout.json</code>、<code>.ops.json</code>、<code>.subgraphs.json</code> 伴随文件所在的整个文件夹（见第 9 章），保留一份可回退副本。</li>
+<li><strong>再交给 AI：</strong>把原始 <code>.json</code> 的路径或文件交给 AI，并按网页「文件 → AI 编辑说明」打开的 AI 指南操作。不要把 <code>Imports</code> 下的临时独立副本当成原件交给 AI，除非你明确就是要改那份副本。</li>
+</ol>
+
+<h3>10.2 AI 改完后：校验、重启、核对</h3>
+<ol class="steps">
+<li>可先用只读校验命令检查：<code>VariAI.exe check "模型路径.json"</code>（见第 13 章），查看 <code>ok</code>、<code>shapes</code>、<code>issues</code>、<code>warnings</code>；校验只读、不修改文件，通过时退出码为 0。</li>
+<li>重新双击快捷方式启动，或在管理窗口重新「打开画布」。如果服务进程一直没停，单纯刷新网页会从服务端内存取图，可能看不到 AI 在磁盘上的外部修改；外部改文件后应停止并重新启动服务，让它从磁盘重载，而不是用旧的内存状态保存、覆盖掉新文件。</li>
+<li>在画布核对形状标签、左上错误浮层与关键连线；确认无误后再按 <kbd>Ctrl</kbd>+<kbd>S</kbd> 继续人工编辑。</li>
+</ol>
+
+<div class="callout danger"><p><strong>防覆盖红线：</strong>不要让网页服务与 AI / 外部进程同时写同一个模型文件；外部修改前，先停掉该模型的所有服务并备份整个目录。若文件在服务运行期间被外部改动，不要直接在旧页面点保存——先停服重启、从磁盘重新加载，确认看到的是新版本后再编辑保存。</p></div>
+<div class="callout note"><p><strong>范围说明：</strong>本章只讲人工可视化编辑与安全交接；具体让 AI 如何修改属于单独的 AI 编辑指南，可从「文件 → AI 编辑说明」打开，本手册不展开其步骤，也不链接该指南的文件。</p></div>
+</section>
+<section id="service">
+<h2><span class="num">11</span>管理窗口、服务与单进程</h2>
+<p class="lead">双击 EXE 或快捷方式后，除了浏览器里的画布，还有一个最小化的「VariAI」管理窗口负责服务生命周期。关闭浏览器标签不等于退出程序。</p>
+
+<h3>11.1 管理窗口与文件菜单</h3>
+<ul>
+<li>双击 <code>VariAI.exe</code> 或桌面 / 开始菜单快捷方式：管理窗口以最小化方式启动，并直接用默认浏览器打开画布，无须先选择文件；不带参数时使用 <code>%LOCALAPPDATA%\VariAI\Projects\Welcome.json</code>，首次从 <code>Starter.json</code> 初始化一次（见第 1 章）。</li>
+<li>任务栏上的「VariAI」管理窗口提供「打开画布」（重新打开或聚焦浏览器画布）、「停止服务」以及关闭按钮。关闭管理窗口时会弹出确认，并在切换或关闭前提醒先按 <kbd>Ctrl</kbd>+<kbd>S</kbd> 保存。</li>
+<li>网页左上角「文件 → 管理窗口」也可调出这个窗口。关闭浏览器标签页不会停止本地服务；要彻底停止，请用「停止服务」，或关闭管理窗口并在确认提示中先保存。</li>
+<li>管理窗口会显示可复制的访问地址与当前实际打开的模型文件路径。服务只绑定 <code>127.0.0.1</code> 回环地址、没有登录鉴权，请勿把它暴露到局域网或公网。</li>
+</ul>
+
+<h3>11.2 一个模型同一时间只开一个进程</h3>
+<ul>
+<li>同一时间不要用两个进程打开同一个模型，避免两边各自保存、互相覆盖。</li>
+<li>需要让 AI 或命令行处理同一文件时，先在管理窗口「停止服务」（命令行 <code>serve</code> 模式则在该终端按 <kbd>Ctrl</kbd>+<kbd>C</kbd>），保存并备份后再交接（见第 10 章）。</li>
+<li>命令行 <code>VariAI.exe serve "模型路径.json" [--port 0]</code> 是纯终端模式：只绑定回环地址、标准输出第一行打印 URL、不自动打开浏览器、<kbd>Ctrl</kbd>+<kbd>C</kbd> 停止；它与双击 / 管理窗口的图形模式共用同一套服务与内置资源。</li>
+</ul>
+<div class="callout tip"><p><strong>浏览器没自动弹出？</strong>从管理窗口复制 <code>http://127.0.0.1:端口/</code> 地址手动粘到浏览器，或点「打开画布」；使用 <code>--port 0</code> 时由系统分配空闲端口，具体地址以管理窗口显示或终端首行输出为准。</p></div>
+</section>
+<section id="troubleshoot">
+<h2><span class="num">12</span>常见故障</h2>
+<p class="lead">按「现象 → 原因与处理」列出零基础最常遇到的问题。多数提示会同时出现在画布左上错误浮层或对话框里，可点击错误定位到对应变量或模块。</p>
+<div class="table-wrap"><table>
+<thead><tr><th>现象</th><th>原因与处理</th></tr></thead>
+<tbody>
+<tr><td>双击后没有先让我选文件，直接开了网页</td><td>这是正常的新流程：双击 <code>VariAI.exe</code> 或快捷方式会最小化管理窗口并直达画布；无参数时用 <code>%LOCALAPPDATA%\VariAI\Projects\Welcome.json</code>，首次从 <code>Starter.json</code> 初始化一次、已有不覆盖。初始化失败时用管理窗口的安全选择入口选已有模型或另存新文件。</td></tr>
+<tr><td>浏览器没有自动打开</td><td>在任务栏「VariAI」管理窗口点「打开画布」，或复制窗口里的 <code>http://127.0.0.1:端口/</code> 地址到浏览器；<code>--port 0</code> 使用系统分配的空闲端口，以窗口或终端首行输出的 URL 为准。</td></tr>
+<tr><td>新建模型或体验示例时被拒绝、不能保存</td><td>新建与体验示例只写一个全新路径，拒绝覆盖已有文件。请在保存对话框里换一个不存在的文件名或目录另存。</td></tr>
+<tr><td>「打开模型」提示文件不存在</td><td>「打开模型…」只能选择已经存在的 <code>.json</code>；请确认路径，或先用「新建模型…」「体验示例…」另存一个新文件。</td></tr>
+<tr><td>把文件拖进网页后，没有布局 / 算子 / 绑定，位置还跑到 Imports</td><td>这是设计行为：浏览器不提供原件磁盘路径，网页拖入只导入一份独立副本（位于 <code>%LOCALAPPDATA%\VariAI\Imports</code>），不含布局、自定义算子与版本绑定。要就地编辑原件，请用「文件 → 打开模型…」或把文件拖到 EXE / 快捷方式。拖入无效模型、伴随文件或缺自定义算子时会提示改用「打开模型」，且不会替换当前正在编辑的内容。</td></tr>
+<tr><td>刷新页面后，刚加的节点不见了</td><td>尚未接好线的是本地草稿，从不提交、保存也不写，刷新即丢；请接好端口使其提升为正式节点。未保存的布局改动刷新也会丢。注意：已正式提交的文档改动在不重启服务时单纯刷新会从服务端内存重新取回，只有停止服务、重启进程才确定回到上次保存的磁盘状态。</td></tr>
+<tr><td>顶部一直显示「未保存」或「布局未保存」</td><td>点蓝色「保存」或按 <kbd>Ctrl</kbd>+<kbd>S</kbd>；模型先原子写、成功后再写独立布局。布局写盘失败会在模型已保存前提下单独提示「布局警告」，不影响已保存的模型。</td></tr>
+<tr><td>「释放到上一级」被拒绝</td><td>按提示的中文原因处理：目标是绑定的组合模块实例、处于锁定视图或锁定共享子图内、内部含已绑定节点、子树里还有草稿、端口 / 连线未完成，或不是普通子图。绑定实例请先「编辑副本」或「解除关联」，草稿与未接完的端口处理完后再释放。</td></tr>
+</tbody>
+</table></div>
+<h3>更多现象与处理</h3>
+<div class="table-wrap"><table>
+<thead><tr><th>现象</th><th>原因与处理</th></tr></thead>
+<tbody>
+<tr><td>右键端口或连线不弹编辑菜单，只显示原因</td><td>当前是锁定视图，或点到了子图边界端口。绑定实例请用版本面板的「编辑副本」；要改子图边界连线，请双击进入子图内部。边界圆点由内部连线推导，右键会提供「进入子图 →」。</td></tr>
+<tr><td>拖线时显示红色 / 琥珀色，或连不上</td><td>绿色才可连；蓝色表示会替换或交换；琥珀色表示结构可行但形状待服务端推导；红色是本地明确不可连（方向不对、同模块自读、重复写入、输出仍被读取等）并附原因。含 <code>?</code> 的未知形状不会显示绿色；松手后以服务端校验为准，失败看左上错误浮层并点击定位。</td></tr>
+<tr><td>提示「当前服务不支持布局保存，请重启服务」</td><td>页面连接的是改动前启动的旧服务。停止服务后重新启动（管理窗口「停止服务」再「打开画布」，或重启 EXE）并刷新页面；旧服务下模型仍可编辑保存，只是不读写独立布局。</td></tr>
+<tr><td>出现「布局警告」，位置或线型像丢了</td><td>布局文件损坏、版本不符或与当前模型结构指纹不匹配时会被忽略，模型照常打开和保存。可用「自动整理」或重新拖动、改线型后再保存，生成新的有效布局。</td></tr>
+<tr><td>提示「模型已保存，绑定未保存」</td><td>模型已原子写入，但图库绑定索引写盘失败。重试保存即可幂等补写；同时检查图库目录是否可写、磁盘是否正常。</td></tr>
+<tr><td>组合模块库 / 图库不见了，升级被禁用</td><td>图库目录被移动或暂不可用。模型、钉版与绑定仍可编辑保存，只禁用升级；把 <code>%LOCALAPPDATA%\VariAI\subgraphs</code> 恢复到默认位置（或用环境变量 / 启动参数指回）后升级恢复。图库不携带 Python，缺自定义算子请看模型旁 <code>.ops.json</code> 或启动导入。</td></tr>
+<tr><td>AI 或外部程序改了文件，网页还是旧的，担心保存覆盖</td><td>交接前先「停止服务」并备份整个目录，不要让网页与 AI 并发改同一文件，也不要用两个进程开同一模型。外部改动后停服重启、从磁盘重新加载，确认看到新版本再编辑保存；不要在旧内存页面直接保存。</td></tr>
+<tr><td>模型打不开，或报 JSON / 版本 / 形状错误</td><td>命令行运行 <code>VariAI.exe check "模型路径.json"</code> 做只读校验：输出单份 JSON，含 <code>ok</code>、<code>shapes</code>、<code>issues</code>（每项有 <code>path</code>、<code>message</code>）、<code>warnings</code>；通过退出码为 0，失败非 0。<code>version</code> 必须为 2，按 issues 的路径与信息定位；warnings 是不阻断的警告。</td></tr>
+<tr><td>想自动验收安装包是否完整</td><td>运行 <code>VariAI.exe self-test</code>：在隔离临时目录验证内置资源与教学样例，无需桌面互动，可用于自动验收。</td></tr>
+</tbody>
+</table></div>
+</section>
+<section id="cli">
+<h2><span class="num">13</span>命令行：check / serve / self-test</h2>
+<p class="lead">除双击图形模式外，<code>VariAI.exe</code> 还提供三个面向只读校验、本地服务与自动验收的子命令。图形模式的双击与拖放见第 1、2、11 章；以下命令在终端运行，标准输出为 UTF-8。</p>
+<div class="table-wrap"><table>
+<thead><tr><th>命令</th><th>作用与输出</th><th>退出 / 停止</th></tr></thead>
+<tbody>
+<tr><td><code>VariAI.exe check "模型路径.json"</code></td><td>只读校验模型，不修改文件。标准输出打印单份 JSON，至少含 <code>ok</code>（布尔）、<code>shapes</code>（根作用域变量到维度列表）、<code>issues</code>（<code>{"path","message"}</code> 列表）、<code>warnings</code>（字符串列表）。</td><td>通过退出码为 0，失败为非 0。</td></tr>
+<tr><td><code>VariAI.exe serve "模型路径.json" [--port 0]</code></td><td>仅绑定 <code>127.0.0.1</code> 回环地址提供画布服务；标准输出第一行打印访问 URL；不自动打开浏览器。每个进程只服务一个模型。</td><td>在终端按 <kbd>Ctrl</kbd>+<kbd>C</kbd> 停止。</td></tr>
+<tr><td><code>VariAI.exe self-test</code></td><td>在隔离临时目录验证内置资源与教学样例，不依赖桌面互动。</td><td>用于自动验收，按结果返回退出码。</td></tr>
+</tbody>
+</table></div>
+<ul>
+<li>不带子命令双击 <code>VariAI.exe</code>：直达画布并显示最小化管理窗口（见第 1、11 章）；把已有 <code>.json</code> 拖到 EXE 或快捷方式上，则以原路径打开、就地保存。</li>
+<li><code>serve</code> 与图形模式共用同一套内置资源（教学示例 <code>Starter.json</code>、本人工说明书、AI 编辑指南）。服务无登录鉴权、只监听回环地址，请勿暴露到网络。</li>
+<li><code>check</code> 适合在交给 AI 或接入脚本前后做只读核对：它不会写模型，<code>warnings</code> 是不阻断的提醒，<code>issues</code> 中每项带 <code>path</code> 与 <code>message</code> 便于定位。</li>
+</ul>
+</section>
+<section id="shortcuts">
+<h2><span class="num">14</span>快捷键与注意事项速查</h2>
+<h3>14.1 常用快捷键与手势</h3>
+<div class="table-wrap"><table>
+<thead><tr><th>操作</th><th>方式</th></tr></thead>
+<tbody>
+<tr><td>保存模型与布局</td><td><kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>S</kbd>（顶部蓝色「保存」）</td></tr>
+<tr><td>撤销 / 重做</td><td><kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Z</kbd>；重做 <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> 或 <kbd>Ctrl</kbd>+<kbd>Y</kbd></td></tr>
+<tr><td>全局搜索</td><td><kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>F</kbd>，跨所有子图查找</td></tr>
+<tr><td>复制 / 粘贴</td><td><kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>C</kbd>、<kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>V</kbd>（同一作用域；输入框内为浏览器原生）</td></tr>
+<tr><td>多选 / 复制拖动</td><td><kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+点击 多选；<kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+拖动 复制</td></tr>
+<tr><td>移动 / 框选 / 微移</td><td>拖动对象移动，空白处拖动框选；<kbd>Alt</kbd>+拖动 关闭吸附；方向键微移 1 单位、<kbd>Shift</kbd>+方向键 10 单位</td></tr>
+<tr><td>连线 / 改接 / 删除</td><td>点变量再点端口，或从圆形插孔拖出；右键端口开菜单；拖连线手柄改接；<kbd>Delete</kbd> 删除选中连线、节点或变量</td></tr>
+<tr><td>缩放 / 平移</td><td>滚轮缩放；中键或按住空格左键拖动平移；右下 <code>−</code> / <code>100%</code> / <code>+</code> / 适应</td></tr>
+<tr><td>进入 / 查看 / 释放子图</td><td>双击进入作用域，面包屑或 <kbd>Esc</kbd> 返回；<code>+</code>/<code>−</code> 或「展开子图」只读查看；右键可递归展开、释放到上一级</td></tr>
+<tr><td>取消 / 关闭浮层</td><td><kbd>Esc</kbd>：先关菜单搜索，再取消拖动框选，再清空选择、收起详情</td></tr>
+</tbody>
+</table></div>
+<h3>14.2 重要注意事项</h3>
+<ul>
+<li><strong>显式保存：</strong>正式改动先提交到服务端内存，<kbd>Ctrl</kbd>+<kbd>S</kbd> 才写盘；草稿节点不保存，未存布局刷新会丢；停止服务、重启进程才确定从磁盘重读（第 6 章）。</li>
+<li><strong>单进程单模型：</strong>同一模型不要开两个进程；让 AI 或外部程序改文件前，先停止同文件服务、保存并备份整个目录，改完停服重启、从磁盘重载后再核对（第 10、11 章）。</li>
+<li><strong>新建与示例不覆盖：</strong>「新建模型…」「体验示例…」只写全新路径；网页拖入是 <code>Imports</code> 下的独立副本，不含布局、算子与绑定，要改原件请用「文件 → 打开模型…」或拖到快捷方式（第 2 章）。</li>
+<li><strong>锁定与版本：</strong>绑定的组合模块实例不能直接编辑、释放或拖线；可用「编辑副本」「解除关联」「升级」，已有实例不会自动升级（第 8 章）。</li>
+<li><strong>本地服务：</strong>只绑定 <code>127.0.0.1</code>、无鉴权，不要暴露到网络；关闭浏览器不等于退出，停止服务用任务栏管理窗口。</li>
+<li><strong>模型格式：</strong>JSON 版本必须为 <code>2</code>，只存名称、类型、形状与连线；改图改变量、字段与连线，不要手改推导出来的形状结果。</li>
+<li><strong>伴随文件：</strong><code>.layout.json</code> 存布局、<code>.ops.json</code> 存注册算子、<code>.subgraphs.json</code> 存图库绑定；备份与搬运请整目录一起（第 9 章）。</li>
+</ul>
+<div class="callout tip"><p><strong>跟着教学示例做一遍：</strong>「文件 → 体验示例…」另存为新文件 → 对照图 1 认识总览 → 选中 <strong>Block</strong> 点「展开子图」看图 2 的内部结构 → 点「释放到上一级」在图 3 确认框里看自动改名 → 确认后对照图 4 找到 <code>scale_2</code>、<code>b_3</code> 与保留的 <strong>Inner</strong> → <kbd>Ctrl</kbd>+<kbd>Z</kbd> 撤销 → <kbd>Ctrl</kbd>+<kbd>S</kbd> 保存。遇到提示查第 12 章。</p></div>
+</section>
+</main>
+</div>
+<footer><p>VariAI 人工可视化编辑说明书 · 离线文档，不依赖外部网络资源。AI 编辑另有单独指南，可从网页左上角「文件 → AI 编辑说明」打开。</p></footer>
+<div id="lightbox" hidden></div>
+<script>
+(function(){
+  try{
+    var lb=document.getElementById("lightbox");
+    var btn=document.getElementById("print-btn");
+    if(btn){btn.addEventListener("click",function(){window.print();});}
+    if(lb){
+      var imgs=document.querySelectorAll("figure img");
+      for(var i=0;i<imgs.length;i++){
+        imgs[i].addEventListener("click",function(){
+          var im=new Image(); im.src=this.src; im.alt=this.alt||"";
+          lb.innerHTML=""; lb.appendChild(im); lb.hidden=false;
+        });
+      }
+      function closeLb(){lb.hidden=true; lb.innerHTML="";}
+      lb.addEventListener("click",closeLb);
+      document.addEventListener("keydown",function(e){ if(e.key==="Escape"&&!lb.hidden){closeLb();} });
+    }
+  }catch(err){ /* 仅渐进增强，失败不影响阅读 */ }
+})();
+</script>
+</body>
+</html>
