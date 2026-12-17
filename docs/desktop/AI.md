@@ -58,13 +58,14 @@
 ### 2.5 命令行三件套
 
 ```powershell
-VariAI.exe check  "模型路径.json"                  # 只读校验，输出单份 JSON，退出码 0/非0
-VariAI.exe serve  "模型路径.json" [--port 0]      # 仅 127.0.0.1，首行打印 URL，不开浏览器，Ctrl+C 停
-VariAI.exe self-test                              # 隔离临时目录自检资源与内置样例，无需桌面互动
+.\VariAI.exe check "模型路径.json"                  # 只读校验，输出单份 JSON，退出码 0/非0
+.\VariAI.exe serve "模型路径.json" --port 0      # 仅 127.0.0.1，首行打印 URL，不开浏览器，Ctrl+C 停
+.\VariAI.exe self-test                              # 隔离临时目录自检资源与内置样例，无需桌面互动
 ```
 
+- 安装版不在 PATH：在 EXE 所在目录用 `.\VariAI.exe`，或用完整路径 `& "$env:LOCALAPPDATA\Programs\VariAI\VariAI.exe"`（PowerShell 调用运算符 `&`）。
 - `check` 只校验已存在的文件，不写文件、不访问用户图库；详见第 4 节。
-- `serve` 只绑定回环地址（127.0.0.1 / ::1 / localhost），没有鉴权，不要暴露到网络；`--port 0` 由系统分配空闲端口，实际地址以首行打印的 URL 为准；Ctrl+C 停止。
+- `serve` 仅绑定 `127.0.0.1` 回环地址，没有鉴权，不要暴露到网络；`--port 0` 由系统分配空闲端口，实际地址以首行打印的 URL 为准；Ctrl+C 停止。
 - `self-test` 在隔离临时目录验证内置资源与样例，可用于自动验收，不需要桌面操作。
 
 ### 2.6 安装位置、ZIP 与数据目录
@@ -90,7 +91,7 @@ VariAI.exe self-test                              # 隔离临时目录自检资�
 ```
 
 - `version` 必须是整数 `2`；其他值报 `version`。
-- `solve` 可选布尔，默认 false；为 true 时把“声明形状与推导形状不一致”的轴作为方程交给可选求解器（z3）；解不出、多解、超时分别报 `unsolved`、`ambiguous`、`solver-missing` 等，而不是猜值。
+- `solve` 可选布尔，默认 false；为 true 时把“声明形状与推导形状不一致”的轴作为方程交给可选求解器（z3）。未安装求解器报 `solver-missing`；解不出或求解超时属于求解失败（如 `unsolved`），多解报 `ambiguous`；程序不会猜一个值。注意超时不是 `solver-missing`，后者只表示求解器不可用。
 - 顶层未知字段报 `unknown-field`。
 
 ### 3.2 变量与形状
@@ -146,7 +147,7 @@ VariAI.exe self-test                              # 隔离临时目录自检资�
 ### 4.1 调用与输出
 
 ```powershell
-VariAI.exe check "模型路径.json"
+.\VariAI.exe check "模型路径.json"
 Write-Host "exit=$LASTEXITCODE"
 ```
 
@@ -154,7 +155,7 @@ Write-Host "exit=$LASTEXITCODE"
 - stdout 是且仅是一份 UTF-8 JSON（不要在 stdout 打印额外文字）。至少包含：
   - `ok`：布尔，是否通过；
   - `shapes`：根作用域变量名到维度列表的映射，如 `{"y": ["4 * B", "N"]}`；只含根作用域、形状已知的变量，子图私有变量不在内；
-  - `issues`：问题数组，每项至少 `path` 与 `message`，后端通常还带 `code`；
+  - `issues`：问题数组，每项只有 `path` 与 `message` 两个字段，不含 `code`（底层错误对象的 code 不通过 check 输出）；
   - `warnings`：字符串数组，非致命提示。
 - 通过：`ok:true`、`issues:[]`、退出码 0。失败：`ok:false`、`issues` 非空、退出码非 0。
 
@@ -180,13 +181,13 @@ Write-Host "exit=$LASTEXITCODE"
   "ok": false,
   "shapes": {},
   "issues": [
-    {"path": "modules.join", "code": "shape", "message": "axis 9 超出形状 ('B', 'N') 的范围"}
+    {"path": "modules.join", "message": "axis 9 超出形状 ('B', 'N') 的范围"}
   ],
   "warnings": []
 }
 ```
 
-常见 `code`：`json`、`version`、`unknown-field`、`type`、`wire`、`cycle`、`shape`、`shape-conflict`、`unsolved`、`ambiguous`、`solver-missing`、`unknown-op`。
+底层错误对象可能带 `code`（`json`、`version`、`unknown-field`、`type`、`wire`、`cycle`、`shape`、`shape-conflict`、`unsolved`、`ambiguous`、`solver-missing`、`unknown-op` 等），但命令行 check 的 stdout 不输出 `code`，`issues` 每项只有 `path`、`message`；脚本判断请用 `ok`、退出码、`path`、`message`。
 
 `warnings` 用于非致命提示。例如检测到模型旁存在 `network.json.subgraphs.json` 时，会谨慎说明 check 只校验模型文档、不验证版本绑定与定义指纹，绑定请在网页确认；这既不表示索引有效，也不伪报它已通过校验。具体文案以程序输出为准。
 
@@ -211,12 +212,12 @@ Write-Host "exit=$LASTEXITCODE"
 ### 4.4 serve 与 self-test
 
 ```powershell
-VariAI.exe serve "模型路径.json" --port 0
+.\VariAI.exe serve "模型路径.json" --port 0
 ```
 
-- 仅绑定回环；首行打印可复制的 URL（如 `http://127.0.0.1:端口/`），不自动开浏览器；Ctrl+C 停止并释放端口。`--port 0` 让系统选空闲端口，实际端口以 URL 为准。
-- 开发态网页服务等价于 `python -m vari_ai.app "模型.json" [--port 8000] [--import my_ops]`，默认也只监听回环。
-- `VariAI.exe self-test` 在隔离临时目录验证内置资源与样例，不打开窗口、不碰用户模型，可用于自动验收。
+- 仅绑定 `127.0.0.1`；首行打印可复制的 URL（如 `http://127.0.0.1:端口/`），不自动开浏览器；Ctrl+C 停止并释放端口。`--port 0` 让系统选空闲端口，实际端口以 URL 为准。
+- 开发态网页服务等价于 `python -m vari_ai.app "模型.json" --port 8000`（需要自定义算子时再加 `--import 模块名`），默认监听 `127.0.0.1`。
+- `.\VariAI.exe self-test` 在隔离临时目录验证内置资源与样例，不打开窗口、不碰用户模型，可用于自动验收。
 
 ## 5. 实操：把 Starter 的拼接轴从 1 改成 0
 
@@ -264,13 +265,38 @@ VariAI.exe serve "模型路径.json" --port 0
        }
 ```
 
-PowerShell 可运行步骤（在隔离工作副本上操作，不要直接改内置 Starter 或他人模型）：
+整段复制到 PowerShell 即可直接运行：自动建唯一临时目录、从 EXE 同目录复制 Starter、只把根 `join.axis` 改为 0、以 UTF-8 无 BOM 保存、运行 check 并校验 `y`，原件不改动：
 
 ```powershell
-Copy-Item "Starter.json" "my-edit.json"
-# 用编辑器或让 AI 只把 modules.join.axis 由 1 改为 0，保存为 UTF-8
-VariAI.exe check "my-edit.json"
-Write-Host "exit=$LASTEXITCODE"
+$ErrorActionPreference = "Stop"
+$exe = "$env:LOCALAPPDATA\Programs\VariAI\VariAI.exe"
+if (-not (Test-Path $exe)) { $exe = ".\VariAI.exe" }
+$starter = Join-Path (Split-Path $exe -Parent) "Starter.json"
+if (-not (Test-Path $starter)) { throw "找不到 Starter.json（应与 VariAI.exe 同目录）：$starter" }
+
+$work = Join-Path $env:TEMP ("variai-practice-" + [guid]::NewGuid().ToString("N").Substring(0,8))
+New-Item -ItemType Directory -Force -Path $work | Out-Null
+$model = Join-Path $work "my-edit.json"
+Copy-Item $starter $model
+
+$json = Get-Content -Raw -Encoding UTF8 $model | ConvertFrom-Json
+$join = $json.modules."join"
+$join.axis = 0
+$edited = $json | ConvertTo-Json -Depth 100
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText($model, $edited, $utf8NoBom)
+
+$stdout = & $exe check $model | Out-String
+$code = $LASTEXITCODE
+Write-Host "exe   : $exe"
+Write-Host "model : $model"
+Write-Host $stdout
+Write-Host "exit  : $code"
+$report = $stdout | ConvertFrom-Json
+$y = @($report.shapes.y)
+if ($code -ne 0 -or $report.ok -ne $true) { throw "check 未通过 (exit=$code)" }
+if ($y.Count -ne 2 -or "$($y[0])" -ne "4 * B" -or "$($y[1])" -ne "N") { throw "y 形状不符预期：$($y -join ", ")" }
+Write-Host "PASS: 临时副本 join.axis 已改为 0，y = [$($y -join ", ")]；原件 Starter.json 未改动。"
 ```
 
 实测形状（同一 v2 后端、同一份 Starter）：
@@ -296,7 +322,7 @@ Write-Host "exit=$LASTEXITCODE"
 
 - 一次只做必要修改（如一个 `axis`、一条连线、一个变量形状），不整体重排键顺序、不批量改格式、不手改推导出来的形状、不添加未知字段、不把 `version` 从 2 改走。
 - 变量名、`op` 名、端口引用必须与现有作用域一致；新增或改名变量要在 `variables` 与端口 `inputs/outputs` 同步。
-- 改完先 `VariAI.exe check`，通过后再交回网页；保留 diff 与备份，便于回滚。
+- 改完先运行 `.\VariAI.exe check`，通过后再交回网页；保留 diff 与备份，便于回滚。
 
 ### 6.3 整个目录交接
 
