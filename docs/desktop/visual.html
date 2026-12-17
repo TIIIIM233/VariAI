@@ -385,15 +385,16 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 </table></div>
 <p>命名上，布局文件是去掉 <code>.json</code> 后加 <code>.layout.json</code>（<code>network.json</code> 对应 <code>network.layout.json</code>）；算子与绑定索引则是在模型全名后追加后缀：<code>network.json.ops.json</code>、<code>network.json.subgraphs.json</code>。模型与匹配的索引一起搬目录仍保持版本钉住，不依赖原来的绝对路径。</p>
 <h3>9.3 缺了组合模块库，为什么模型还能打开？</h3>
+<div class="callout note"><p><strong>先厘清「组件」：</strong>这里的组件指保存为组合模块的可复用子图；普通子图无须组合模块库，它只是当前模型里的一层分组。左侧「组件库」面板除了组合模块，还列出内置与注册算子、普通子图等条目，「组合模块库」只是其中存放已发布组合模块的分组。因此「缺组件库 / 组合模块库不见了」只影响已绑定实例的版本对比与升级，不影响普通子图和节点连线的打开、编辑与保存。</p></div>
 <p>因为<strong>模型文件是自包含的</strong>：共享图库只提供「发布过的版本与升级来源」，并不是显示或运行当前图的必需部分。三个文件分工不同：</p>
 <ul>
 <li><code>network.json</code> 已经包含全部节点与连线快照，包括子图 / 组合模块实例在当前模型里的内部结构；即使只复制模型本身，也能按普通子图打开。</li>
 <li><code>network.json.subgraphs.json</code> 记录每个实例来自哪个库组件、哪个版本，以及端口如何绑定（有序端口 <code>portOrder</code> 与端口变量）；它是绑定来源与端口映射索引，不是结构本身。</li>
 <li><code>%LOCALAPPDATA%\VariAI\subgraphs\library.json</code>（连同同目录的版本数据）才保存发布过的各个组合模块版本；这里没有的其他版本，无法用于升级或找回。</li>
 </ul>
-<p>所以暂时移走图库目录、而模型与绑定索引都还在时，模型仍可加载、编辑、保存，保留钉住的版本、实例名称与有序显示名，只是「升级」被禁用；把图库目录恢复到默认位置（或用环境变量、启动参数指回）后，升级能力才恢复。图库不携带、不复制也不执行任何 Python 源码；缺图库不等于缺算子，模型的自定义算子仍由启动导入或模型旁的 <code>.ops.json</code> 提供。</p>
+<p>所以暂时移走图库目录、而模型与绑定索引都还在时，模型仍可加载、编辑、保存，保留钉住的版本、实例名称与有序显示名，只是版本对比与「升级」被禁用。要恢复或改指图库目录，把图库目录放回默认位置，或设置环境变量 <code>VARI_AI_LIBRARY_DIR</code> 指向图库目录；单文件 <code>VariAI.exe</code> 没有指回图库目录或 <code>--import</code> 的启动参数。图库不携带、不复制也不执行任何 Python 源码，模型用到的受限形状算子由模型旁的 <code>.ops.json</code> 随模型提供。</p>
 <h4>例子：特征提取器 v1 与 v2</h4>
-<p>假设你从图库插入过「特征提取器」<strong>v1</strong> 实例，后来发布了 <strong>v2</strong>。已有实例<strong>不会自动升级</strong>，仍钉在 v1，节点右上角最多安静提示有新版本。即使图库目录暂时不在，<code>network.json</code> 里的节点连线快照加上 <code>network.json.subgraphs.json</code> 里的来源与端口记录，仍让这个实例正常显示和编辑，只是不能在线对比或升级到 v2。若想彻底脱离图库独立维护，可对它「解除关联」：只去掉版本绑定，<strong>原位保留完整结构与连线</strong>，成为可自由编辑的普通子图，不会因为缺库而删掉结构；也可用「编辑副本」在父作用域生成一份全新变量的副本。要升级到 v2，需要图库中存在匹配版本，并逐实例预览差异、手工绑定新增或改向端口后确认。</p>
+<p>假设你从图库插入过「特征提取器」<strong>v1</strong> 实例，后来发布了 <strong>v2</strong>。已有实例<strong>不会自动升级</strong>，仍钉在 v1，节点右上角最多安静提示有新版本；版本对比与升级都在本地进行，不依赖联网。即使图库目录暂时不在，<code>network.json</code> 里的节点连线快照加上 <code>network.json.subgraphs.json</code> 里的来源与端口记录，仍让这个实例正常显示，但实例内部锁定、不能直接编辑节点与连线，图库缺少 v2 版本数据时也无法对比差异或升级到 v2。要改其内容只能用副本：「编辑副本」在父作用域生成一份全新变量、可独立编辑的副本；或「解除关联」只去掉版本绑定，<strong>原位保留完整结构与连线</strong>，得到解除关联后的独立快照（普通子图），不会因为缺库而删掉结构。要升级到 v2，需要本地图库中存在匹配版本，并逐实例预览差异、手工绑定新增或改向端口后确认。</p>
 
 <h3>9.4 备份与随目录搬运</h3>
 <p>备份或交接时，把模型 <code>.json</code> 与同名伴随文件（<code>.layout.json</code>、<code>.ops.json</code>、<code>.subgraphs.json</code>）作为<strong>整个目录</strong>一起复制；模型与匹配的索引一起搬目录仍保持版本钉住。网页拖入生成的 <code>Imports</code> 独立副本默认不带这些伴随文件，需要时请从原目录另行备份。升级或卸载不会删除 <code>%LOCALAPPDATA%\VariAI</code> 下的数据，也不会删除你自选位置保存的模型，但重要项目仍建议定期整目录备份。</p>
@@ -412,7 +413,7 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 
 <h3>10.2 AI 改完后：校验、重启、核对</h3>
 <ol class="steps">
-<li>可先用只读校验命令检查：<code>VariAI.exe check "模型路径.json"</code>（见第 13 章），查看 <code>ok</code>、<code>shapes</code>、<code>issues</code>、<code>warnings</code>；校验只读、不修改文件，通过时退出码为 0。</li>
+<li>可先用只读校验命令检查：<code>.\VariAI.exe check "模型路径.json"</code>（见第 13 章），查看 <code>ok</code>、<code>shapes</code>、<code>issues</code>、<code>warnings</code>；校验只读、不修改文件，通过时退出码为 0。</li>
 <li>重新双击快捷方式启动，或在管理窗口重新「打开画布」。如果服务进程一直没停，单纯刷新网页会从服务端内存取图，可能看不到 AI 在磁盘上的外部修改；外部改文件后应停止并重新启动服务，让它从磁盘重载，而不是用旧的内存状态保存、覆盖掉新文件。</li>
 <li>在画布核对形状标签、左上错误浮层与关键连线；确认无误后再按 <kbd>Ctrl</kbd>+<kbd>S</kbd> 继续人工编辑。</li>
 </ol>
@@ -436,7 +437,7 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 <ul>
 <li>同一时间不要用两个进程打开同一个模型，避免两边各自保存、互相覆盖。</li>
 <li>需要让 AI 或命令行处理同一文件时，先在管理窗口「停止服务」（命令行 <code>serve</code> 模式则在该终端按 <kbd>Ctrl</kbd>+<kbd>C</kbd>），保存并备份后再交接（见第 10 章）。</li>
-<li>命令行 <code>VariAI.exe serve "模型路径.json" [--port 0]</code> 是纯终端模式：只绑定回环地址、标准输出第一行打印 URL、不自动打开浏览器、<kbd>Ctrl</kbd>+<kbd>C</kbd> 停止；它与双击 / 管理窗口的图形模式共用同一套服务与内置资源。</li>
+<li>命令行 <code>.\VariAI.exe serve "模型路径.json" --port 0</code> 是纯终端模式：只绑定回环地址、标准输出第一行打印 URL、不自动打开浏览器、<kbd>Ctrl</kbd>+<kbd>C</kbd> 停止；它与双击 / 管理窗口的图形模式共用同一套服务与内置资源。</li>
 </ul>
 <div class="callout tip"><p><strong>浏览器没自动弹出？</strong>从管理窗口复制 <code>http://127.0.0.1:端口/</code> 地址手动粘到浏览器，或点「打开画布」；使用 <code>--port 0</code> 时由系统分配空闲端口，具体地址以管理窗口显示或终端首行输出为准。</p></div>
 </section>
@@ -465,22 +466,23 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 <tr><td>提示「当前服务不支持布局保存，请重启服务」</td><td>页面连接的是改动前启动的旧服务。停止服务后重新启动（管理窗口「停止服务」再「打开画布」，或重启 EXE）并刷新页面；旧服务下模型仍可编辑保存，只是不读写独立布局。</td></tr>
 <tr><td>出现「布局警告」，位置或线型像丢了</td><td>布局文件损坏、版本不符或与当前模型结构指纹不匹配时会被忽略，模型照常打开和保存。可用「自动整理」或重新拖动、改线型后再保存，生成新的有效布局。</td></tr>
 <tr><td>提示「模型已保存，绑定未保存」</td><td>模型已原子写入，但图库绑定索引写盘失败。重试保存即可幂等补写；同时检查图库目录是否可写、磁盘是否正常。</td></tr>
-<tr><td>组合模块库 / 图库不见了，升级被禁用</td><td>图库目录被移动或暂不可用。模型、钉版与绑定仍可编辑保存，只禁用升级；把 <code>%LOCALAPPDATA%\VariAI\subgraphs</code> 恢复到默认位置（或用环境变量 / 启动参数指回）后升级恢复。图库不携带 Python，缺自定义算子请看模型旁 <code>.ops.json</code> 或启动导入。</td></tr>
+<tr><td>组合模块库 / 图库不见了，升级被禁用</td><td>图库目录被移动或暂不可用。模型、钉版与绑定仍可编辑保存，只禁用版本对比与升级；把 <code>%LOCALAPPDATA%\VariAI\subgraphs</code> 恢复到默认位置，或设置环境变量 <code>VARI_AI_LIBRARY_DIR</code> 指向图库目录后升级恢复；单文件 <code>VariAI.exe</code> 没有指回图库目录或 <code>--import</code> 的启动参数。图库不携带 Python，受限形状算子由模型旁 <code>.ops.json</code> 随模型提供。</td></tr>
 <tr><td>AI 或外部程序改了文件，网页还是旧的，担心保存覆盖</td><td>交接前先「停止服务」并备份整个目录，不要让网页与 AI 并发改同一文件，也不要用两个进程开同一模型。外部改动后停服重启、从磁盘重新加载，确认看到新版本再编辑保存；不要在旧内存页面直接保存。</td></tr>
-<tr><td>模型打不开，或报 JSON / 版本 / 形状错误</td><td>命令行运行 <code>VariAI.exe check "模型路径.json"</code> 做只读校验：输出单份 JSON，含 <code>ok</code>、<code>shapes</code>、<code>issues</code>（每项有 <code>path</code>、<code>message</code>）、<code>warnings</code>；通过退出码为 0，失败非 0。<code>version</code> 必须为 2，按 issues 的路径与信息定位；warnings 是不阻断的警告。</td></tr>
-<tr><td>想自动验收安装包是否完整</td><td>运行 <code>VariAI.exe self-test</code>：在隔离临时目录验证内置资源与教学样例，无需桌面互动，可用于自动验收。</td></tr>
+<tr><td>模型打不开，或报 JSON / 版本 / 形状错误</td><td>命令行运行 <code>.\VariAI.exe check "模型路径.json"</code> 做只读校验：输出单份 JSON，含 <code>ok</code>、<code>shapes</code>、<code>issues</code>（每项有 <code>path</code>、<code>message</code>）、<code>warnings</code>；通过退出码为 0，失败非 0。<code>version</code> 必须为 2，按 issues 的路径与信息定位；warnings 是不阻断的警告。</td></tr>
+<tr><td>想自动验收安装包是否完整</td><td>运行 <code>.\VariAI.exe self-test</code>：在隔离临时目录验证内置资源与教学样例，无需桌面互动，可用于自动验收。</td></tr>
 </tbody>
 </table></div>
 </section>
 <section id="cli">
 <h2><span class="num">13</span>命令行：check / serve / self-test</h2>
 <p class="lead">除双击图形模式外，<code>VariAI.exe</code> 还提供三个面向只读校验、本地服务与自动验收的子命令。图形模式的双击与拖放见第 1、2、11 章；以下命令在终端运行，标准输出为 UTF-8。</p>
+<div class="callout note"><p>请先在<strong>安装目录或解压目录</strong>打开 PowerShell；PowerShell 默认不运行当前目录里的程序，命令前要加 <code>.\</code>，例如 <code>.\VariAI.exe check "模型路径.json"</code>。第 10、12 章与本章的命令示例均按此书写；双击与拖放是图形操作，不需要此前缀。</p></div>
 <div class="table-wrap"><table>
 <thead><tr><th>命令</th><th>作用与输出</th><th>退出 / 停止</th></tr></thead>
 <tbody>
-<tr><td><code>VariAI.exe check "模型路径.json"</code></td><td>只读校验模型，不修改文件。标准输出打印单份 JSON，至少含 <code>ok</code>（布尔）、<code>shapes</code>（根作用域变量到维度列表）、<code>issues</code>（<code>{"path","message"}</code> 列表）、<code>warnings</code>（字符串列表）。</td><td>通过退出码为 0，失败为非 0。</td></tr>
-<tr><td><code>VariAI.exe serve "模型路径.json" [--port 0]</code></td><td>仅绑定 <code>127.0.0.1</code> 回环地址提供画布服务；标准输出第一行打印访问 URL；不自动打开浏览器。每个进程只服务一个模型。</td><td>在终端按 <kbd>Ctrl</kbd>+<kbd>C</kbd> 停止。</td></tr>
-<tr><td><code>VariAI.exe self-test</code></td><td>在隔离临时目录验证内置资源与教学样例，不依赖桌面互动。</td><td>用于自动验收，按结果返回退出码。</td></tr>
+<tr><td><code>.\VariAI.exe check "模型路径.json"</code></td><td>只读校验模型，不修改文件。标准输出打印单份 JSON，至少含 <code>ok</code>（布尔）、<code>shapes</code>（根作用域变量到维度列表）、<code>issues</code>（<code>{"path","message"}</code> 列表）、<code>warnings</code>（字符串列表）。</td><td>通过退出码为 0，失败为非 0。</td></tr>
+<tr><td><code>.\VariAI.exe serve "模型路径.json" --port 0</code></td><td>仅绑定 <code>127.0.0.1</code> 回环地址提供画布服务；标准输出第一行打印访问 URL；不自动打开浏览器。每个进程只服务一个模型。</td><td>在终端按 <kbd>Ctrl</kbd>+<kbd>C</kbd> 停止。</td></tr>
+<tr><td><code>.\VariAI.exe self-test</code></td><td>在隔离临时目录验证内置资源与教学样例，不依赖桌面互动。</td><td>用于自动验收，按结果返回退出码。</td></tr>
 </tbody>
 </table></div>
 <ul>
