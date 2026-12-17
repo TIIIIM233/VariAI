@@ -19,6 +19,16 @@ VariAI 把计算过程表示成一张图：**模块**是节点，**变量**在�
 - **模块库与子图**：从内置模块库添加常用运算；可把一组节点组合为可复用的子图，子图支持折叠、展开查看内部，或释放回父图，也支持多层嵌套。
 - **JSON 与 AI 协作**：模型以 JSON 保存，可把 JSON（必要时连同同名伴随文件）交给 AI 助手修改，再重新打开查看。
 
+## 用 Agent 编辑模型（variai-edit）
+
+需要让 Agent 离线修改现有 VariAI v2 模型时，可安装独立的 [variai-edit 技能](.agents/skills/variai-edit/SKILL.md)：下载 [variai-edit.zip](https://raw.githubusercontent.com/TIIIIM233/VariAI/main/downloads/variai-edit.zip)，在目标项目根目录解压到 `.agents/skills/`，并核对 `.agents/skills/variai-edit/SKILL.md` 已就位。脚本需 Python 3.11+ 标准库；模型校验只用你指定并信任的 Windows `VariAI.exe` 路径。该技能随 `main` 仓库提供，旧 v0.1.0-beta.1 测试版安装包未自带。ZIP 的 SHA-256 为 `736aff3e8219745fcc9086c8302a826b00872373989cc6e847af14ccf09a31b4`。
+
+在支持技能的 Agent 里给出单个主模型路径、`VariAI.exe` 路径和修改要求，例如把 `join` 的拼接轴 1→0 并先预览：
+
+> /variai-edit 仅预览：把主模型 `D:\path\to\model.json` 根节点 `join` 的 `axis` 从 1 改为 0，用 `C:\path\to\VariAI.exe` 校验。先展示差异和形状，不要写回。
+
+预览会先读基线，再展示差异和形状；确认前不写文件。确认预览后，请在网页 Ctrl+S 保存并用管理窗口停止该模型服务（只关标签页不算停服），再明确确认写回；写回前会重新校验并备份原主文件及同名伴随文件，再原子替换。若因子图绑定索引被拒绝离线写入，请停下，不要绕过校验或手改索引。
+
 ## 欢迎示例
 
 初次启动会用内置示例初始化；也可随时用「文件 → 体验示例…」打开。在示例中：
