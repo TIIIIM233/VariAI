@@ -158,7 +158,7 @@ class BuildArgvTests(unittest.TestCase):
                 icon=tmp / "i.ico", include_z3=True)
             self.assertEqual(argv[0:3], ["py", "-m", "PyInstaller"])
             for flag in ["--onefile", "--console", "--hide-console", "hide-early",
-                         "--name", "VariAI", "--noconfirm", "--collect-all", "z3", "--icon"]:
+                         "--name", "VariAI", "--noconfirm", "--noupx", "--collect-all", "z3", "--icon"]:
                 self.assertIn(flag, argv)
             # 搜索路径：根（desktop 包）与 src（vari_ai 包）
             paths = [argv[i + 1] for i, x in enumerate(argv) if x == "--paths"]

@@ -18,10 +18,10 @@ PyInstaller onefile 生成 `VariAI.exe`，离线生成两份独立 HTML 手册�
 | altgraph / pefile / pywin32-ctypes | 0.17.5 / 2024.8.26 / 0.2.3 |
 | packaging / setuptools | 26.4 / 84.2.1（传递依赖） |
 
-复验用隔离 venv（task-213）：
+干净构建 venv（Windows x64，Python 3.14.4）。下文统一用 PowerShell 变量 $env:TEMP/VariAI-Build/venv 表示本机临时 venv，路径随当前用户变化，不写死任何用户目录；固定版本见上表。
 
 ```
-%TEMP%/VariAI-Portable-20261217-314/venv/Scripts/python.exe
+$env:TEMP/VariAI-Build/venv/Scripts/python.exe
 ```
 
 ## 2. 干净环境复现
@@ -29,8 +29,8 @@ PyInstaller onefile 生成 `VariAI.exe`，离线生成两份独立 HTML 手册�
 如需新建等价 venv（不更改系统 Python、代理或仓库配置）：
 
 ```powershell
-C:/Python314/python.exe -m venv %TEMP%/VariAI-Portable-20261217-314/venv
-$py = '%TEMP%/VariAI-Portable-20261217-314/venv/Scripts/python.exe'
+python -m venv "$env:TEMP/VariAI-Build/venv"   # 若 python 不是 3.14，可改用 py -3.14
+$py = "$env:TEMP/VariAI-Build/venv/Scripts/python.exe"
 & $py -m pip install --no-input --disable-pip-version-check --only-binary=:all: `
     -r desktop/requirements-build.txt
 ```
@@ -43,7 +43,7 @@ $py = '%TEMP%/VariAI-Portable-20261217-314/venv/Scripts/python.exe'
 在 worktree 根目录（本文件位于 `desktop/`）：
 
 ```powershell
-$py = '%TEMP%/VariAI-Portable-20261217-314/venv/Scripts/python.exe'
+$py = "$env:TEMP/VariAI-Build/venv/Scripts/python.exe"
 & $py desktop/build_release.py
 ```
 
@@ -73,7 +73,7 @@ $py = '%TEMP%/VariAI-Portable-20261217-314/venv/Scripts/python.exe'
    `images/*.png` 内联为 `data:` URI 生成 `visual.html`；校验无外部脚本/样式/图片依赖（普通外链
    超链接允许）。图标由脚本纯标准库在临时目录生成多尺寸 ICO，不联网、不向仓库添加二进制资源。
 4. **PyInstaller onefile**（临时 `--distpath/--workpath/--specpath`，`--noconfirm` 只作用于临时目录）：
-   `--onefile --console --hide-console hide-early --name VariAI`，`--paths <root>` 与
+   `--onefile --console --hide-console hide-early --noupx --name VariAI`，`--paths <root>` 与
    `--paths <root>/src`，入口 `desktop/launcher.py`；`--hidden-import tkinter desktop.gui
    desktop.bridge`；z3 可用时 `--collect-all z3`（含 dll）；`--icon` 为临时生成的 ICO。
    数据白名单 `--add-data`（Windows 分隔符 `;`）：`desktop/Starter.json→desktop`、

@@ -16,7 +16,7 @@
 
 典型用法（构建 venv）：
   python desktop/build_release.py
-  python desktop/build_release.py --python C:/path/to/venv/Scripts/python.exe \
+  python desktop/build_release.py --python "$env:TEMP/VariAI-Build/venv/Scripts/python.exe" \
       --dist-dir dist --build-dir build
 """
 
@@ -269,6 +269,7 @@ def build_pyinstaller_argv(*, python_exe, root, generated_dir, distpath, workpat
         "--workpath", str(workpath),
         "--specpath", str(specpath),
         "--noconfirm",
+        "--noupx",  # 即使环境存在 UPX 也不使用（与 BUILD.md 一致）
     ]
     if include_z3:
         argv += ["--collect-all", "z3"]  # z3 可选求解器，含 z3.dll

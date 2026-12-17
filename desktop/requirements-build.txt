@@ -1,7 +1,7 @@
 # VariAI 单文件 EXE 构建期依赖（仅打包用，不随 VariAI.exe 分发）
 #
-# 独立复验环境（task-213）：Windows x64 / Python 3.14.4 干净 venv
-#   %TEMP%/VariAI-Portable-20261217-314/venv
+# 干净构建 venv：Windows x64 / Python 3.14.4（路径用 $env:TEMP 与变量，见 desktop/BUILD.md）
+#   PowerShell: $env:TEMP/VariAI-Build/venv （换用户/机器无需修改本文件）
 # 仅从官方 PyPI 安装二进制 wheel，不使用非可信源、不联网更新系统/代理：
 #   python -m pip install --no-input --disable-pip-version-check \
 #       --only-binary=:all: -r desktop/requirements-build.txt
