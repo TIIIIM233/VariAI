@@ -164,16 +164,14 @@ export function graphSignature({ path, layout, shapes, pinned, ports }) {
 // --- planning -------------------------------------------------------------
 
 /**
- * Route every edge of one scope. Returns one entry per drawable edge with its
- * port (`index`, `total`, `port` point) and `segments`; the shell paints the
- * segments as one `<path class="edge">`.
+ * Enumerate one routing spec per declared, wired port occurrence of one scope.
+ * Order, duplicate declarations and the unmatched-edge fallback are part of
+ * the exact planner's contract, so quick previews and the worker share them.
+ * Each spec carries the real module/variable layout entries and port point.
  */
-export function planEdgeRoutes(layout, nodes, textBoxes) {
+function edgeSpecs(layout, nodes) {
   const modules = new Map(layout.modules.map((module) => [module.name, module]));
   const variables = new Map(layout.variables.map((variable) => [variable.name, variable]));
-  // Shared obstacle references for the manual-path avoidance pass: one object
-  // per repaint, the exact layout arrays, never copies.
-  const sharedObstacles = { modules: layout.modules, variables: layout.variables };
   const inputTotals = new Map();
   const outputTotals = new Map();
   const wiredInputs = new Map();
@@ -293,7 +291,19 @@ export function planEdgeRoutes(layout, nodes, textBoxes) {
       emitOutput(module, declared, takePort(outputSeen, module.name), edge.to.name);
     }
   }
+  return specs;
+}
 
+/**
+ * Route every edge of one scope. Returns one entry per drawable edge with its
+ * port (`index`, `total`, `port` point) and `segments`; the shell paints the
+ * segments as one `<path class="edge">`.
+ */
+export function planEdgeRoutes(layout, nodes, textBoxes) {
+  const specs = edgeSpecs(layout, nodes);
+  // Shared obstacle references for the manual-path avoidance pass: one object
+  // per repaint, the exact layout arrays, never copies.
+  const sharedObstacles = { modules: layout.modules, variables: layout.variables };
   const obstacles = edgeObstacles(layout, nodes, textBoxes);
   const channels = routeChannels(obstacles);
   const planned = [];
@@ -312,6 +322,291 @@ export function planEdgeRoutes(layout, nodes, textBoxes) {
   return routes;
 }
 
+
+// --- quick previews and deferred exact settlement -------------------------
+
+/** Graphs with at least this many drawable edges route exactly in a worker. */
+export const BACKGROUND_ROUTE_MIN_EDGES = 64;
+
+/** Whether a scope with `routeCount` drawable edges should use the worker. */
+export function shouldRouteInBackground(routeCount) {
+  return Number.isFinite(routeCount) && routeCount >= BACKGROUND_ROUTE_MIN_EDGES;
+}
+
+const QUICK_ROUTE_SEP = String.fromCharCode(0);
+
+/** Stable identity of one route: module side + port slot + variable. */
+function quickRouteKey(route) {
+  return [route.module.name, route.side, route.index, route.variable.name].join(QUICK_ROUTE_SEP);
+}
+
+/** First and last points of an existing route, or null when unusable. */
+function routeEndPoints(route) {
+  if (!route || !Array.isArray(route.segments) || route.segments.length === 0) {
+    return null;
+  }
+  const first = route.segments[0];
+  const last = route.segments[route.segments.length - 1];
+  if (!first || !first.p0 || !last) {
+    return null;
+  }
+  const end = last.type === "cubic" ? last.p3 : last.p1;
+  if (!end
+    || !Number.isFinite(first.p0.x) || !Number.isFinite(first.p0.y)
+    || !Number.isFinite(end.x) || !Number.isFinite(end.y)) {
+    return null;
+  }
+  return { start: first.p0, end };
+}
+
+/** Copy one route shifted rigidly by (dx, dy); used when both ends move together. */
+function shiftedSegments(segments, dx, dy) {
+  const move = (point) => ({ x: point.x + dx, y: point.y + dy });
+  return segments.map((segment) => {
+    if (segment.type === "cubic") {
+      return {
+        type: "cubic",
+        p0: move(segment.p0),
+        p1: move(segment.p1),
+        p2: move(segment.p2),
+        p3: move(segment.p3),
+      };
+    }
+    return { type: "line", p0: move(segment.p0), p1: move(segment.p1) };
+  });
+}
+
+/**
+ * Keep an already-drawn exact route for the cheap pass while its endpoints
+ * still describe the same edge. Unchanged edges reuse the array untouched;
+ * both-ends nudges translate the old segments rigidly (preserving shape and
+ * waypoint tangents). A one-end move returns null so a fresh chip-to-port path
+ * is cheaply built from the new anchors.
+ */
+function reuseQuickSegments(route, start, end) {
+  const ends = routeEndPoints(route);
+  if (!ends) {
+    return null;
+  }
+  const tolerance = 1e-6;
+  const startDx = start.x - ends.start.x;
+  const startDy = start.y - ends.start.y;
+  const endDx = end.x - ends.end.x;
+  const endDy = end.y - ends.end.y;
+  if (Math.abs(startDx - endDx) > tolerance || Math.abs(startDy - endDy) > tolerance) {
+    return null;
+  }
+  if (Math.abs(startDx) <= tolerance && Math.abs(startDy) <= tolerance) {
+    return route.segments;
+  }
+  return shiftedSegments(route.segments, startDx, startDy);
+}
+
+/** Exact path endpoints of one spec: chip side facing the port and the port. */
+function quickEndpoints(spec) {
+  const anchor = chipAnchor(spec.variable, spec.port);
+  return spec.fromVariable
+    ? { start: anchor, end: spec.port }
+    : { start: spec.port, end: anchor };
+}
+
+/**
+ * Cheap, obstacle-unaware chip-to-port path for immediate feedback. It keeps
+ * the exact planner's endpoints and horizontal leads (so arrows, clicks,
+ * selection handles and manual styles line up), but skips obstacles, channels,
+ * grid search and clash scoring; that work belongs only to the exact plan.
+ */
+function quickSegments(spec, start, end) {
+  const startLead = spec.fromVariable ? VARIABLE_LEAD : MODULE_OUTPUT_LEAD;
+  const endLead = spec.fromVariable ? PORT_APPROACH : VARIABLE_LEAD;
+  const straightMin = spec.fromVariable ? PORT_APPROACH : Math.max(startLead, endLead);
+  if (Math.abs(end.y - start.y) < 0.6 && end.x - start.x >= straightMin - 1e-6) {
+    return [lineSeg(start, end)];
+  }
+  return smoothRoute(start, end, startLead, endLead);
+}
+
+/**
+ * One immediate route per exact spec without any exact-routing work. Optional
+ * `previousRoutes` (the last applied exact plan for the same scope path) is
+ * consulted first so unchanged and rigidly nudged edges keep their drawn shape.
+ */
+export function planQuickEdgeRoutes(layout, nodes, previousRoutes = []) {
+  const specs = edgeSpecs(layout, nodes);
+  // Same shared obstacle references as planEdgeRoutes: styledRoute needs the
+  // current module/variable boxes for manual elbow avoidance.
+  const sharedObstacles = { modules: layout.modules, variables: layout.variables };
+  const previousByKey = new Map();
+  if (Array.isArray(previousRoutes)) {
+    for (const route of previousRoutes) {
+      if (!route || !route.module || !route.variable
+          || route.module.name == null || route.variable.name == null) {
+        continue;
+      }
+      const key = quickRouteKey(route);
+      if (!previousByKey.has(key)) {
+        previousByKey.set(key, route);
+      }
+    }
+  }
+  return specs.map((spec) => {
+    const { start, end } = quickEndpoints(spec);
+    const previous = previousByKey.get(quickRouteKey(spec));
+    const segments = (previous && reuseQuickSegments(previous, start, end))
+      || quickSegments(spec, start, end);
+    return { ...spec, obstacles: sharedObstacles, segments };
+  });
+}
+
+/**
+ * Coordinate one background exact-route request with deferred delivery.
+ * DOM-free: the caller supplies the request wrapper, the blocker predicate and
+ * callbacks. Only the newest job may apply; cancel() and every newer start()
+ * drop the previous worker, timers and callbacks. A result that arrives while
+ * a nudge preview or pointer gesture owns the DOM is kept pending and retried
+ * by a single timer until delivery is safe. A worker that cannot start, errors
+ * or returns a non-array result falls back to planEdgeRoutes exactly once.
+ * `onPendingChange` stays true until onApply has finished (or the job is
+ * cancelled), so the SVG can advertise `data-routing-pending`.
+ */
+export function createRouteSettlement(options = {}) {
+  const request = options.request;
+  if (!request || typeof request.start !== "function" || typeof request.cancel !== "function") {
+    throw new TypeError("createRouteSettlement requires a route request");
+  }
+  const planExact = typeof options.planExact === "function" ? options.planExact : planEdgeRoutes;
+  const isBlocked = typeof options.isBlocked === "function" ? options.isBlocked : () => false;
+  const onApply = typeof options.onApply === "function" ? options.onApply : () => {};
+  const onPendingChange = typeof options.onPendingChange === "function" ? options.onPendingChange : () => {};
+  const setTimer = typeof options.setTimer === "function"
+    ? options.setTimer
+    : (callback, ms) => setTimeout(callback, ms);
+  const clearTimer = typeof options.clearTimer === "function"
+    ? options.clearTimer
+    : (id) => clearTimeout(id);
+  const retryMs = Number.isFinite(options.retryMs) && options.retryMs >= 0 ? options.retryMs : 32;
+
+  let current = null;
+  let timer = null;
+
+  function clearRetry() {
+    if (timer !== null) {
+      clearTimer(timer);
+      timer = null;
+    }
+  }
+
+  function setPending(value) {
+    try {
+      onPendingChange(value);
+    } catch {
+      // A presentation hook must never break routing or command input.
+    }
+  }
+
+  function cancel() {
+    const had = current !== null;
+    clearRetry();
+    current = null;
+    try {
+      request.cancel();
+    } catch {
+      // The wrapper already detached its callbacks; nothing else to release.
+    }
+    if (had) {
+      setPending(false);
+    }
+  }
+
+  function armRetry(job) {
+    if (timer !== null) {
+      return;
+    }
+    timer = setTimer(() => {
+      timer = null;
+      if (current === job) {
+        deliver(job);
+      }
+    }, retryMs);
+  }
+
+  function deliver(job) {
+    if (current !== job || !job.routes) {
+      return;
+    }
+    if (isBlocked()) {
+      armRetry(job);
+      return;
+    }
+    clearRetry();
+    current = null;
+    try {
+      onApply(job.routes, job.payload);
+    } finally {
+      // onApply normally leaves no job current. If it synchronously started a
+      // newer job, that job owns the pending flag now.
+      if (current === null) {
+        setPending(false);
+      }
+    }
+  }
+
+  function fallback(job) {
+    if (current !== job || job.fallback) {
+      return;
+    }
+    job.fallback = true;
+    let routes;
+    try {
+      routes = planExact(job.payload.layout, job.payload.nodes, job.payload.textBoxes);
+    } catch (error) {
+      if (current === job) {
+        clearRetry();
+        current = null;
+        setPending(false);
+      }
+      throw error;
+    }
+    if (current !== job) {
+      return;
+    }
+    job.routes = routes;
+    deliver(job);
+  }
+
+  function start(payload) {
+    cancel();
+    const job = { payload, routes: null, fallback: false };
+    current = job;
+    setPending(true);
+    let accepted = false;
+    try {
+      accepted = Boolean(request.start(
+        payload,
+        (routes) => {
+          if (current !== job) {
+            return;
+          }
+          if (!Array.isArray(routes)) {
+            fallback(job);
+            return;
+          }
+          job.routes = routes;
+          deliver(job);
+        },
+        () => fallback(job),
+      ));
+    } catch {
+      accepted = false;
+    }
+    if (!accepted && current === job) {
+      fallback(job);
+    }
+    return accepted;
+  }
+
+  return { start, cancel, pending: () => current !== null };
+}
 /** Everything a route must avoid, gathered once per repaint. */
 function edgeObstacles(layout, nodes, textBoxes) {
   const ports = [];
@@ -460,6 +755,85 @@ function strictlyInside(x, y, rects) {
   return false;
 }
 
+/**
+ * Mark every horizontal/vertical grid edge whose sample point is strictly
+ * inside at least one rectangle. The grid coordinates are sorted and unique,
+ * so each rectangle only needs binary-searched index ranges instead of testing
+ * all `nx * ny` cells against every rectangle. Comparisons stay exactly the
+ * original strict 1e-6-inset predicate, evaluated on the same midpoints.
+ */
+function blockedGrid(xs, ys, rects) {
+  const nx = xs.length;
+  const ny = ys.length;
+  const hBlocked = new Uint8Array((nx - 1) * ny);
+  const vBlocked = new Uint8Array(nx * (ny - 1));
+  const firstGreater = (values, limit) => {
+    let low = 0;
+    let high = values.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (values[mid] > limit) high = mid;
+      else low = mid + 1;
+    }
+    return low;
+  };
+  const firstAtLeast = (values, limit) => {
+    let low = 0;
+    let high = values.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (values[mid] >= limit) high = mid;
+      else low = mid + 1;
+    }
+    return low;
+  };
+  const firstMiddleGreater = (values, limit) => {
+    let low = 0;
+    let high = values.length - 1;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if ((values[mid] + values[mid + 1]) / 2 > limit) high = mid;
+      else low = mid + 1;
+    }
+    return low;
+  };
+  const firstMiddleAtLeast = (values, limit) => {
+    let low = 0;
+    let high = values.length - 1;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if ((values[mid] + values[mid + 1]) / 2 >= limit) high = mid;
+      else low = mid + 1;
+    }
+    return low;
+  };
+  for (const rect of rects) {
+    const left = rect.x + 1e-6;
+    const right = rect.x + rect.w - 1e-6;
+    const top = rect.y + 1e-6;
+    const bottom = rect.y + rect.h - 1e-6;
+    if (left >= right || top >= bottom) continue;
+    // Horizontal grid edges: midpoint X, grid-point Y.
+    const hx0 = firstMiddleGreater(xs, left);
+    const hx1 = firstMiddleAtLeast(xs, right);
+    const hy0 = firstGreater(ys, top);
+    const hy1 = firstAtLeast(ys, bottom);
+    for (let ix = hx0; ix < hx1; ix += 1) {
+      hBlocked.fill(1, ix * ny + hy0, ix * ny + hy1);
+    }
+    // Vertical grid edges: grid-point X, midpoint Y.
+    const vx0 = firstGreater(xs, left);
+    const vx1 = firstAtLeast(xs, right);
+    const vy0 = firstMiddleGreater(ys, top);
+    const vy1 = firstMiddleAtLeast(ys, bottom);
+    const row = ny - 1;
+    for (let ix = vx0; ix < vx1; ix += 1) {
+      vBlocked.fill(1, ix * row + vy0, ix * row + vy1);
+    }
+  }
+  return { hBlocked, vBlocked };
+}
+
 function uniqueSorted(values) {
   const sorted = values.slice().sort((a, b) => a - b);
   const out = [];
@@ -498,20 +872,7 @@ function astarPath(a, b, leads, rects) {
   const jb = nearestIndex(ys, b.y);
   if (strictlyInside(xs[ia], ys[ja], rects)) return null;
   if (strictlyInside(xs[ib], ys[jb], rects)) return null;
-  const hBlocked = new Uint8Array((nx - 1) * ny);
-  for (let ix = 0; ix < nx - 1; ix += 1) {
-    const mx = (xs[ix] + xs[ix + 1]) / 2;
-    for (let iy = 0; iy < ny; iy += 1) {
-      if (strictlyInside(mx, ys[iy], rects)) hBlocked[ix * ny + iy] = 1;
-    }
-  }
-  const vBlocked = new Uint8Array(nx * (ny - 1));
-  for (let ix = 0; ix < nx; ix += 1) {
-    for (let iy = 0; iy < ny - 1; iy += 1) {
-      const my = (ys[iy] + ys[iy + 1]) / 2;
-      if (strictlyInside(xs[ix], my, rects)) vBlocked[ix * (ny - 1) + iy] = 1;
-    }
-  }
+  const { hBlocked, vBlocked } = blockedGrid(xs, ys, rects);
   const dirs = [[1, 0], [0, 1], [-1, 0], [0, -1]];
   const startDir = leads.start > 0 ? 0 : 2;
   const endDir = leads.end > 0 ? 0 : 2;
@@ -699,7 +1060,10 @@ function properCross(a, b, c, d) {
 // pair sweep. Grid cells are exact Math.floor buckets (negative-safe), each
 // piece is registered in every cell its AABB covers and each candidate/other
 // piece pair is tested at most once, so a proper crossing (whose AABBs must
-// overlap) can never be missed.
+// overlap) can never be missed. The other route's padded bounds are an exact
+// first filter: a candidate point beyond CLASH_OVERLAP of those bounds cannot
+// be near any of its sampled points, and a candidate piece whose AABB is
+// outside the bounds cannot cross any of its sampled pieces.
 const CLASH_LOOKUP = Math.ceil(CLASH_OVERLAP / CLASH_STEP);
 const CLASH_SEG_CELL = 8;
 
@@ -718,6 +1082,9 @@ function makeClashProfile(segments) {
     segGrid: null,
     segStamp: null,
     segToken: 0,
+    envMinY: null,
+    envMaxY: null,
+    envMinCx: 0,
   };
 }
 
@@ -790,10 +1157,34 @@ function ensureClashIndex(profile) {
       }
     }
   }
+  // Per-column y envelope of the sampled points, widened to both neighbouring
+  // CLASH_STEP columns. A candidate point can only overlap points in its own
+  // or an adjacent column, so a point outside this envelope (plus
+  // CLASH_OVERLAP) cannot contribute a point overlap and can skip the grid
+  // lookup. The epsilon keeps exact boundary touches on the looked-up side.
+  let minCx = Infinity;
+  let maxCx = -Infinity;
+  for (const point of points) {
+    const cx = Math.floor(point.x / CLASH_STEP);
+    if (cx < minCx) minCx = cx;
+    if (cx > maxCx) maxCx = cx;
+  }
+  const envMinY = new Float64Array(maxCx - minCx + 3).fill(Infinity);
+  const envMaxY = new Float64Array(maxCx - minCx + 3).fill(-Infinity);
+  for (const point of points) {
+    const slot = Math.floor(point.x / CLASH_STEP) - minCx + 1;
+    for (let index = slot - 1; index <= slot + 1; index += 1) {
+      if (point.y < envMinY[index]) envMinY[index] = point.y;
+      if (point.y > envMaxY[index]) envMaxY[index] = point.y;
+    }
+  }
   profile.pointGrid = pointGrid;
   profile.segGrid = segGrid;
   profile.segStamp = new Int32Array(profile.segStarts.length);
   profile.segToken = 0;
+  profile.envMinY = envMinY;
+  profile.envMaxY = envMaxY;
+  profile.envMinCx = minCx;
 }
 
 function nearSharedPoint(x, y, shared) {
@@ -809,12 +1200,25 @@ function clashWithProfile(self, other, shared) {
   const selfPoints = self.points;
   const otherPoints = other.points;
   const pointGrid = other.pointGrid;
+  const bounds = other.bounds;
+  const pointLeft = bounds.left - CLASH_OVERLAP;
+  const pointTop = bounds.top - CLASH_OVERLAP;
+  const pointRight = bounds.right + CLASH_OVERLAP;
+  const pointBottom = bounds.bottom + CLASH_OVERLAP;
+  const envMinY = other.envMinY;
+  const envMaxY = other.envMaxY;
+  const envMinCx = other.envMinCx;
   let penalty = 0;
 
   for (let index = 0; index < selfPoints.length; index += 1) {
     const p = selfPoints[index];
     if (shared !== null && nearSharedPoint(p.x, p.y, shared)) continue;
+    if (p.x < pointLeft || p.x > pointRight || p.y < pointTop || p.y > pointBottom) continue;
     const cx = Math.floor(p.x / CLASH_STEP);
+    const envIndex = cx - envMinCx + 1;
+    if (envIndex < 0 || envIndex >= envMinY.length) continue;
+    if (p.y < envMinY[envIndex] - CLASH_OVERLAP - 1e-9
+      || p.y > envMaxY[envIndex] + CLASH_OVERLAP + 1e-9) continue;
     const cy = Math.floor(p.y / CLASH_STEP);
     let found = false;
     for (let dx = -CLASH_LOOKUP; dx <= CLASH_LOOKUP && !found; dx += 1) {
@@ -857,6 +1261,7 @@ function clashWithProfile(self, other, shared) {
     const maxX = self.segMaxX[si];
     const minY = self.segMinY[si];
     const maxY = self.segMaxY[si];
+    if (maxX < bounds.left || minX > bounds.right || maxY < bounds.top || minY > bounds.bottom) continue;
     const cx0 = Math.floor(minX / CLASH_SEG_CELL);
     const cx1 = Math.floor(maxX / CLASH_SEG_CELL);
     const cy0 = Math.floor(minY / CLASH_SEG_CELL);
@@ -1096,8 +1501,19 @@ function routeForEdge(spec, obstacles, channels, planned = [], routeProfiles) {
   for (const candidate of [...candidates, ...widened]) {
     const selfHit = routeHitsOwn(candidate, spec) ? 1000000 : 0;
     const boxPenalty = routePenalty(candidate, noPorts) * 1000;
+    // Box collisions alone already lose; the port and self-hit terms are
+    // non-negative, so the remaining scoring cannot change the winner.
+    if (boxPenalty > fallbackPenalty + 1e-9) {
+      continue;
+    }
     const portPenalty = routePenalty(candidate, onlyPorts);
     const penalty = boxPenalty + portPenalty + selfHit;
+    // A strictly worse collision count can never win; skip its expensive clash
+    // score. The strict tie window below is unchanged, so equal-penalty
+    // candidates are still ordered by bends plus clashes.
+    if (penalty > fallbackPenalty + 1e-9) {
+      continue;
+    }
     const score = candidateBaseScore(candidate) + clashOf(candidate);
     if (penalty < fallbackPenalty - 1e-9
       || (Math.abs(penalty - fallbackPenalty) <= 1e-9 && score < fallbackScore - 1e-9)) {
@@ -1410,14 +1826,23 @@ export function sampleRoute(segments, step = 2) {
 
 /** How many sampled route points land inside an obstacle; used only to rank fallbacks. */
 function routePenalty(segments, blockers) {
-  const near = narrowBlockers(segments, blockers);
-  if (isEmptyNear(near)) {
+  // Narrow to the whole route once; if nothing is nearby keep the fast exit.
+  const nearAll = narrowBlockers(segments, blockers);
+  if (isEmptyNear(nearAll)) {
     return 0;
   }
   let penalty = 0;
-  for (const point of sampleRoute(segments, ROUTE_STEP)) {
-    if (pointBlocked(point.x, point.y, near)) {
-      penalty += 1;
+  for (const segment of segments) {
+    const near = narrowBlockers([segment], nearAll);
+    if (isEmptyNear(near)) {
+      continue;
+    }
+    // Keep the original per-segment sampler: its endpoints and the duplicate
+    // boundary point shared with the next segment are part of the count.
+    for (const point of sampleRoute([segment], ROUTE_STEP)) {
+      if (pointBlocked(point.x, point.y, near)) {
+        penalty += 1;
+      }
     }
   }
   return penalty;

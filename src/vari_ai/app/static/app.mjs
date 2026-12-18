@@ -80,13 +80,17 @@ import {
   PORT_RADIUS,
   appendY,
   arrowForRoute,
+  createRouteSettlement,
   edgePathData,
   graphSignature,
   orderedPorts,
   planEdgeRoutes,
+  planQuickEdgeRoutes,
   portY,
+  shouldRouteInBackground,
   variableCenter,
 } from "./routing.mjs";
+import { createRouteRequest } from "./route-request.mjs";
 import {
   isSubgraphLocked,
   enclosingBinding,
@@ -174,6 +178,13 @@ import { createEdgeEditor } from "./edge-ui.mjs";
 import { edgeKey, planReconnect, pruneEdgeStyles } from "./edge-edit.mjs";
 import { reconnectEdgeStyles, removePortStyles, wireEdgeStyles } from "./edge-style-move.mjs";
 import { createAlignment } from "./alignment.mjs";
+import { createNudgePreview } from "./nudge-preview.mjs";
+import {
+  NUDGE_SETTLE_MS,
+  createNudgeScheduler,
+  nudgeAnchors,
+  translateNudgePositions,
+} from "./nudge-session.mjs";
 import { createWireHints } from "./wire-hints.mjs";
 import { createFlowLens } from "./flow-lens.mjs";
 import { createGraphNav } from "./graph-nav.mjs";
@@ -325,6 +336,10 @@ const state = {
   // or undo. Never persisted and never shared with other undo operations.
   arrowHold: null,
   arrowHoldSeq: 0,
+  // Arrow-key preview baseline: the selected anchors and cached start
+  // positions from the first keydown of a preview. Repeats only translate
+  // these; the scheduler owns the frame merge and quiet exact repaint.
+  nudge: null,
   // Left component palette and drop-dialog state (page-only, never in the doc).
   paletteOpen: true,
   paletteQuery: "",
@@ -928,6 +943,11 @@ function renderPortSummary() {
 // factory bindings stay null until the tail constructs them, so helpers and
 // event wiring never read a temporal-dead-zone binding.
 let alignment = null;
+let nudgeScheduler = null;
+let routeSettlement = null;
+let lastExactRoutes = [];
+let lastExactPathKey = null;
+let routePointerDown = false;
 let flowLens = null;
 let graphNav = null;
 let canvasMenu = null;
@@ -2131,6 +2151,9 @@ async function saveModel() {
     renderErrors([issue("", "正在保存模型，请稍候…")]);
     return;
   }
+  // The nudge has already committed state.positions and its undo entries;
+  // converge the painted DOM exactly before capturing/saving the layout.
+  finishNudgePreview();
   // Disabling a focused field for the save blurs it; remember it so the caret
   // returns after the busy state ends (Ctrl/Cmd+S must not steal typing focus).
   const focusedField = document.activeElement instanceof HTMLElement
@@ -2432,6 +2455,10 @@ function render() {
  * so routing a large graph is never repeated for a mere selection.
  */
 function redrawGraph() {
+  // A repaint owns the truth from the committed state.positions: restore the
+  // preview's attributes and cancel its frame/quiet timer before rebuilding so
+  // a stale preview can never write over the new DOM.
+  cancelNudgePreview();
   if (pruneExpandedSubgraphs()) {
     renderSubgraphActions();
   }
@@ -4169,10 +4196,62 @@ function formatFieldValue(value, type) {
   return String(value);
 }
 
+/** Mark/clear the SVG while an exact background route is still pending. */
+function setRoutingPending(pending) {
+  if (pending) {
+    svg.setAttribute("data-routing-pending", "true");
+  } else {
+    svg.removeAttribute("data-routing-pending");
+  }
+}
+
+/**
+ * Exact routes may replace the edge layer only when no nudge preview or
+ * pointer/wire/marquee/pan/palette/edge-drag gesture owns the DOM. A held
+ * pointer on an edge handle (edge-gesturing before the drag threshold) also
+ * counts, even though edgeEditor.active() is still false there.
+ */
+function routeApplyBlocked() {
+  if (routePointerDown) {
+    return true;
+  }
+  if (nudgeScheduler && nudgeScheduler.isActive()) {
+    return true;
+  }
+  if (canvasGestureActive()) {
+    return true;
+  }
+  return svg.classList.contains("edge-gesturing");
+}
+
+/**
+ * Backfill only the edge layer from the current exact plan: remove previous
+ * paths, hits, arrows and handles, then let edgeEditor.draw rebuild them
+ * (selection, custom styles and waypoint handles included). Frame and overlays
+ * refresh from the new edge bounds; node/variable DOM is untouched.
+ */
+function applyExactRoutes(routes, payload) {
+  for (const element of svg.querySelectorAll(".edge, .edge-hit, .edge-arrow, .edge-handles")) {
+    element.remove();
+  }
+  edgeEditor.draw(routes, svg.firstChild);
+  frameGraph(payload.layout);
+  if (flowLens) flowLens.render();
+  if (graphNav) graphNav.render();
+  if (canvasMenu) canvasMenu.render();
+  lastExactRoutes = routes;
+  lastExactPathKey = payload.pathKey;
+}
+
 function drawGraph(layout) {
+  if (routeSettlement) {
+    routeSettlement.cancel();
+  }
   svg.replaceChildren();
   svg.classList.remove("wiring");
   if (!layout) {
+    lastExactRoutes = [];
+    lastExactPathKey = null;
     svg.setAttribute("width", "0");
     svg.setAttribute("height", "0");
     svg.removeAttribute("viewBox");
@@ -4207,7 +4286,22 @@ function drawGraph(layout) {
         owner: group ? group.dataset.name : "",
       };
     });
+  // Large scopes paint cheap chip-to-port wires right away and let a worker
+  // compute the exact obstacle-aware plan; the same edge layer is backfilled
+  // when it arrives. Small scopes keep the original synchronous flow.
+  const pathKey = JSON.stringify(state.path);
+  const previousRoutes = pathKey === lastExactPathKey ? lastExactRoutes : [];
+  const quickRoutes = planQuickEdgeRoutes(layout, nodes, previousRoutes);
+  if (routeSettlement && shouldRouteInBackground(quickRoutes.length)) {
+    edgeEditor.draw(quickRoutes, anchor);
+    frameGraph(layout);
+    orderGraphLayers();
+    routeSettlement.start({ layout, nodes, textBoxes, pathKey });
+    return;
+  }
   const routes = planEdgeRoutes(layout, nodes, textBoxes);
+  lastExactRoutes = routes;
+  lastExactPathKey = pathKey;
   edgeEditor.draw(routes, anchor);
   frameGraph(layout);
   orderGraphLayers();
@@ -5439,9 +5533,25 @@ function cancelPanDrag(reason) {
  * presses after that gesture fully ended, so the next real click is never eaten.
  */
 function onGlobalPointerDown() {
+  routePointerDown = true;
   if (!state.panDrag && (state.panSuppressClick || state.ignoreClick)) {
     state.panSuppressClick = false;
     state.ignoreClick = false;
+  }
+  // Keep the preview for accurate hit-testing during a click/drag, but pause
+  // the quiet exact repaint so it cannot rebuild the SVG mid-gesture. A
+  // click/drag repaints from state.positions; pointerup re-arms the timer
+  // when no repaint consumed the preview.
+  if (nudgeScheduler && nudgeScheduler.isActive()) {
+    nudgeScheduler.hold();
+  }
+}
+
+/** Re-arm the quiet exact repaint after a pointer gesture that did not repaint. */
+function onGlobalPointerUp() {
+  routePointerDown = false;
+  if (nudgeScheduler && nudgeScheduler.isActive()) {
+    nudgeScheduler.settleSoon();
   }
 }
 
@@ -6100,6 +6210,11 @@ function startPointerDrag(event, drag) {
     cancelPointerDrag();
     return false;
   }
+  // A pending arrow preview paints transforms relative to the pre-nudge DOM.
+  // Settle it from state.positions before reading the layout/content box, or
+  // previewMovedGroups would overwrite the nudge transform from another
+  // origin and the dragged node would jump.
+  finishNudgePreview();
   drag.copy = Boolean(drag.copy || event.ctrlKey || event.metaKey);
   drag.startLayout = effectiveLayout();
   // Visual maths (ghost, guides, content box) and mouse-moved landing use the
@@ -12056,6 +12171,148 @@ function act(action, data) {
 }
 
 /**
+ * Drop an in-flight arrow preview without repainting. Callers are about to
+ * rebuild the graph from the committed state.positions (render/redraw/save),
+ * so restoring the preview attributes first leaves no stale transforms on the
+ * replacement DOM and cancels any pending frame or quiet timer.
+ */
+function cancelNudgePreview() {
+  state.nudge = null;
+  if (nudgeScheduler && nudgeScheduler.isActive()) {
+    nudgeScheduler.abort();
+  }
+}
+
+/**
+ * Converge an in-flight arrow preview now: restore the preview attributes,
+ * cancel its frame/quiet timer, then invoke the scheduler's one exact repaint.
+ */
+function finishNudgePreview() {
+  if (nudgeScheduler && nudgeScheduler.isActive()) {
+    nudgeScheduler.finish();
+  }
+  state.nudge = null;
+}
+
+/**
+ * One exact repaint after a held-arrow preview settles, without a full
+ * render(): render() re-runs renderInspector(), which rewrites pending form
+ * text (variable name/shape, node fields) that the nudge never touched.
+ * Refresh only what the committed position change affects: the graph and
+ * its frame plus the position-dependent arrange/layout and undo chrome.
+ */
+function settleNudgePreview() {
+  state.nudge = null;
+  redrawGraph();
+  renderUndo();
+  renderArrangeButton();
+  renderLayoutStatus();
+}
+
+/**
+ * World bounds of the selected groups at the start of a nudge preview,
+ * cached once from the marks that own the frame (the same marks as
+ * graphContentBox, so halos/hotspots still never shift the frame). Per-frame
+ * expansion only translates this box; it never re-runs layout or scans the
+ * SVG.
+ */
+function nudgeSelectionBounds(selection) {
+  if (!Array.isArray(selection) || selection.length === 0) {
+    return null;
+  }
+  const wanted = new Set();
+  for (const item of selection) {
+    if (item && typeof item.kind === "string" && typeof item.name === "string") {
+      wanted.add(item.kind + String.fromCharCode(0) + item.name);
+    }
+  }
+  if (wanted.size === 0) {
+    return null;
+  }
+  let left = Infinity;
+  let top = Infinity;
+  let right = -Infinity;
+  let bottom = -Infinity;
+  let groups = [];
+  try {
+    groups = svg.querySelectorAll(".node, .variable");
+  } catch {
+    groups = [];
+  }
+  for (const group of groups) {
+    const key = group.dataset.kind + String.fromCharCode(0) + group.dataset.name;
+    if (!wanted.has(key)) {
+      continue;
+    }
+    let box = null;
+    try {
+      box = unionBBox(group.querySelectorAll(
+        ".node-box, .chip, .node-name, .node-op, .node-eyebrow, .variable-name, .variable-shape",
+      ));
+    } catch {
+      box = null;
+    }
+    if (!box) {
+      try {
+        box = group.getBBox();
+      } catch {
+        box = null;
+      }
+    }
+    if (!box) {
+      continue;
+    }
+    left = Math.min(left, box.x);
+    top = Math.min(top, box.y);
+    right = Math.max(right, box.x + box.width);
+    bottom = Math.max(bottom, box.y + box.height);
+  }
+  return Number.isFinite(left) ? { left, top, right, bottom } : null;
+}
+
+/**
+ * Grow the frame to keep the translated selection inside its padding. `box`
+ * is cached at preview start, so one frame costs arithmetic plus at most one
+ * applyFrame(); layout and the exact graph are never recomputed here.
+ */
+function expandNudgeFrame(box, dx, dy) {
+  const frame = state.frame;
+  if (!box || !frame || !Number.isFinite(dx) || !Number.isFinite(dy)) {
+    return false;
+  }
+  const left = box.left + dx;
+  const top = box.top + dy;
+  const right = box.right + dx;
+  const bottom = box.bottom + dy;
+  if (left - GRAPH_PADDING >= frame.x && top - GRAPH_PADDING >= frame.y
+      && right + GRAPH_PADDING <= frame.x + frame.w
+      && bottom + GRAPH_PADDING <= frame.y + frame.h) {
+    return false;
+  }
+  applyFrame(frame, { left, top, right, bottom });
+  return true;
+}
+
+/**
+ * Preview wrapper: move the DOM groups/edges as before, then grow the frame
+ * for the translated selection when needed so text and boxes never clip while
+ * a held key travels past the SVG edge.
+ */
+function createFrameAwareNudgePreview(selection) {
+  const preview = createNudgePreview(svg, selection);
+  const bounds = nudgeSelectionBounds(selection);
+  return {
+    move(dx, dy) {
+      preview.move(dx, dy);
+      expandNudgeFrame(bounds, dx, dy);
+    },
+    reset() {
+      preview.reset();
+    },
+  };
+}
+
+/**
  * Drop the active held-arrow burst identity. The next keydown (a fresh press,
  * or a repeat after focus loss, undo or release) then starts a new undo step
  * instead of extending a stale one. There is no pending transaction to flush.
@@ -12069,6 +12326,11 @@ function clearArrowHold() {
  * One continuous hold (the first non-repeat keydown plus its same-key repeats)
  * coalesces into one "移动" step. Each first keydown gets a fresh hold token,
  * so separate presses stay separate steps even within the same tick.
+ *
+ * The first keydown of a preview computes the move once through alignment and
+ * caches its anchors; repeats only translate those cached positions. The DOM
+ * moves through the frame-coalesced preview and the exact render is deferred to
+ * the scheduler's short quiet timer after keyup (never on every keydown).
  */
 function onCanvasArrowKey(event) {
   if (!event) {
@@ -12076,10 +12338,17 @@ function onCanvasArrowKey(event) {
   }
   if (event.defaultPrevented || event.isComposing || event.keyCode === 229) {
     clearArrowHold();
+    // A gesture owns the canvas: keep the preview (still showing the committed
+    // positions) and never rebuild the SVG mid-drag. Global shortcuts whose
+    // handler already repainted have already deactivated the scheduler.
+    if (!canvasGestureActive()) {
+      finishNudgePreview();
+    }
     return;
   }
   if (event.ctrlKey || event.metaKey || event.altKey) {
     clearArrowHold();
+    finishNudgePreview();
     return;
   }
   const delta = {
@@ -12090,56 +12359,58 @@ function onCanvasArrowKey(event) {
   }[event.key];
   if (!delta) {
     clearArrowHold();
+    finishNudgePreview();
     return;
   }
   if (!state.doc || anyDialogOpen()) {
     clearArrowHold();
+    finishNudgePreview();
     return;
   }
   if (isFormControl(event.target)) {
     clearArrowHold();
+    finishNudgePreview();
     return;
   }
   if (event.target instanceof Element
       && event.target.closest("button, a, summary, dialog, [role='menuitem'], [role='combobox'], [contenteditable='true']")) {
     clearArrowHold();
+    finishNudgePreview();
     return;
   }
   const active = document.activeElement;
   if (active && active !== document.body && active !== document.documentElement && !els.canvas.contains(active)) {
     clearArrowHold();
+    finishNudgePreview();
     return;
   }
   if (state.selection.length === 0 || canvasGestureActive() || paletteBodyPress) {
     clearArrowHold();
+    if (!canvasGestureActive()) {
+      finishNudgePreview();
+    }
     return;
   }
   if (documentBusy()) {
     clearArrowHold();
+    finishNudgePreview();
     notify(busyMessage());
     return;
   }
   if (isLockedView()) {
     clearArrowHold();
+    finishNudgePreview();
     notify("锁定视图只读，不能移动");
     return;
   }
   if (!alignment) {
     clearArrowHold();
+    finishNudgePreview();
     return;
   }
   const step = event.shiftKey ? 10 : 1;
-  let nextPositions = null;
-  state.previewRawLayout = true;
-  try {
-    nextPositions = alignment.nudge(delta[0] * step, delta[1] * step);
-  } finally {
-    state.previewRawLayout = false;
-  }
-  if (!(nextPositions instanceof Map)) {
-    clearArrowHold();
-    return;
-  }
+  const dx = delta[0] * step;
+  const dy = delta[1] * step;
   const before = undoSnapshot();
   const epoch = state.history.epoch;
   const path = [...state.path];
@@ -12153,9 +12424,60 @@ function onCanvasArrowKey(event) {
     shiftKey: event.shiftKey === true,
   };
   state.arrowHold = hold;
+
+  // Reuse the preview baseline only while the scope, selection, history epoch
+  // and document version still describe the same painted graph. Any other
+  // change converges the old preview exactly before starting a new baseline.
+  const planKey = JSON.stringify([path, selection, epoch, state.docVersion]);
+  let plan = state.nudge;
+  if (plan && (!nudgeScheduler || !nudgeScheduler.isActive() || plan.key !== planKey)) {
+    finishNudgePreview();
+    plan = null;
+    state.nudge = null;
+  }
+  let nextPositions = null;
+  let exactOnly = false;
+  if (!plan) {
+    // One layout read per preview (never per repeat): alignment.nudge seeds
+    // the selected anchors from the freshly cached starting positions.
+    state.previewRawLayout = true;
+    try {
+      nextPositions = alignment.nudge(dx, dy);
+    } finally {
+      state.previewRawLayout = false;
+    }
+    if (!(nextPositions instanceof Map)) {
+      clearArrowHold();
+      finishNudgePreview();
+      return;
+    }
+    if (nudgeScheduler && nudgeScheduler.begin(state.selection)) {
+      plan = {
+        key: planKey,
+        base: new Map(state.positions),
+        anchors: nudgeAnchors(state.positions, nextPositions, dx, dy),
+        dx,
+        dy,
+      };
+      state.nudge = plan;
+      alignment.clear();
+    } else {
+      // No preview available (unexpected): keep the old exact path so a move is
+      // never silently dropped.
+      exactOnly = true;
+      alignment.clear();
+    }
+  } else {
+    plan.dx += dx;
+    plan.dy += dy;
+    nextPositions = translateNudgePositions(plan.base, plan.anchors, plan.dx, plan.dy);
+  }
   state.positions = nextPositions;
-  alignment.clear();
-  render();
+  if (exactOnly) {
+    render();
+  } else if (nudgeScheduler && plan) {
+    nudgeScheduler.move(plan.dx, plan.dy);
+  }
   recordUndo("移动", before, path, epoch, {
     kind: "arrow-hold",
     hold: hold.token,
@@ -12167,12 +12489,20 @@ function onCanvasArrowKey(event) {
   event.preventDefault();
 }
 
-/** Releasing the held arrow key ends its coalescing identity. */
+/**
+ * Releasing the held arrow key ends its coalescing identity and arms the
+ * scheduler's short quiet timer. It never repaints the graph synchronously;
+ * the exact render happens only after a quiet period with no further keydown,
+ * pointer gesture or interruption.
+ */
 function onCanvasArrowKeyUp(event) {
   if (!event || !state.arrowHold || event.key !== state.arrowHold.key) {
     return;
   }
   clearArrowHold();
+  if (nudgeScheduler && nudgeScheduler.isActive()) {
+    nudgeScheduler.settleSoon();
+  }
 }
 
 /** Global search shortcut: let inputs, modals and active gestures keep native keys. */
@@ -12213,6 +12543,25 @@ function onCanvasSearchShortcut(event) {
 
 // Construct the canvas tools after every helper and const they read exists.
 alignment = createAlignment(api);
+// Arrow-key previews: one cached index per preview, frame-coalesced moves, and
+// a single exact graph repaint only after the quiet period succeeds. State,
+// undo and preview anchors are owned by onCanvasArrowKey; the narrow settle
+// repaint (never a full render) owns the final paint.
+nudgeScheduler = createNudgeScheduler({
+  createPreview: (selection) => createFrameAwareNudgePreview(selection),
+  delayMs: NUDGE_SETTLE_MS,
+  requestFrame: (callback) => requestAnimationFrame(callback),
+  cancelFrame: (id) => cancelAnimationFrame(id),
+  onSettle: settleNudgePreview,
+});
+routeSettlement = createRouteSettlement({
+  request: createRouteRequest(),
+  planExact: planEdgeRoutes,
+  isBlocked: routeApplyBlocked,
+  onApply: applyExactRoutes,
+  onPendingChange: setRoutingPending,
+  retryMs: 32,
+});
 flowLens = createFlowLens(api);
 graphNav = createGraphNav(api);
 canvasMenu = createCanvasMenu(api);
@@ -12368,6 +12717,8 @@ window.addEventListener("keydown", onCanvasSearchShortcut);
 window.addEventListener("keyup", onSpaceKeyup);
 window.addEventListener("blur", onSpaceBlur);
 window.addEventListener("pointerdown", onGlobalPointerDown, true);
+window.addEventListener("pointerup", onGlobalPointerUp, true);
+window.addEventListener("pointercancel", onGlobalPointerUp, true);
 window.addEventListener("click", onPanClickCapture, true);
 window.addEventListener("auxclick", onPanClickCapture, true);
 els.canvas.addEventListener("wheel", onCanvasWheel, { passive: false });
@@ -12480,7 +12831,18 @@ els.insertDialog.addEventListener("close", () => {
 window.addEventListener("resize", viewChanged);
 window.addEventListener("blur", () => {
   if (alignment) alignment.clear();
+  routePointerDown = false;
   clearArrowHold();
+  // A held arrow will not deliver keyup once the window loses focus; settle
+  // the preview from state.positions instead of leaving it mid-flight.
+  finishNudgePreview();
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") {
+    routePointerDown = false;
+    clearArrowHold();
+    finishNudgePreview();
+  }
 });
 if (typeof ResizeObserver === "function") {
   const canvasResizeObserver = new ResizeObserver(() => viewChanged());
