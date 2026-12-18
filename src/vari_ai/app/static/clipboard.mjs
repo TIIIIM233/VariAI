@@ -302,7 +302,8 @@ export function pasteClipboard(doc, path, clipboard, drafts = new Set(), names =
     if (!samePath(path, sourcePath)) {
       return failure(
         "copy-scope",
-        "剪贴板来自作用域「" + label(sourcePath) + "」，不能在作用域「" + label(path) + "」粘贴",
+        "剪贴板来自作用域「" + label(sourcePath) + "」，不能在作用域「" + label(path) + "」粘贴："
+          + "跨作用域粘贴会把自由引用绑定到目标作用域的同名参数或变量，已显式拒绝",
       );
     }
     if (ownGet(clipboard, "version") !== CLIPBOARD_VERSION) {
@@ -396,6 +397,18 @@ export function pasteClipboard(doc, path, clipboard, drafts = new Set(), names =
     const targetDraftNames = draftNamesAtTarget(inputDraftKeys, path);
     const selectedVariables = selection.filter((item) => item.kind === "variable");
     const selectedRoots = selection.filter((item) => item.kind !== "variable");
+
+    // A pasted node becomes a direct child of the target scope, so its own
+    // params/axis references are resolved against that scope.  Check every
+    // free reference before allocating names: a missing or changed target
+    // parameter must be refused explicitly, never captured by a same-named
+    // parameter.  References inside a copied subgraph resolve against that
+    // subgraph's own copied params and are therefore self-contained.
+    const targetScope = targetChain[targetChain.length - 1];
+    const freeIssues = freeReferenceIssues(selectedRoots, clipboardNodes, path, targetScope);
+    if (freeIssues.length > 0) {
+      return { ok: false, issues: freeIssues };
+    }
 
     const privateVariableNames = new Set();
     for (const item of selectedRoots) {
@@ -785,7 +798,36 @@ function copyVariableBody(body) {
   if (Object.hasOwn(body, "shape") && body.shape !== null && body.shape !== undefined) {
     setOwn(copy, "shape", clone(body.shape));
   }
+  if (Object.hasOwn(body, "description") && body.description !== undefined) {
+    if (!isValidDescription(body.description)) {
+      return null;
+    }
+    setOwn(copy, "description", body.description);
+  }
   return copy;
+}
+
+/** Plain-text description: string, at most 4096 Unicode characters, no lone surrogates. */
+function isValidDescription(value) {
+  if (typeof value !== "string") {
+    return false;
+  }
+  let count = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = index + 1 < value.length ? value.charCodeAt(index + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        index += 1;
+      } else {
+        return false;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false;
+    }
+    count += 1;
+  }
+  return count <= 4096;
 }
 
 function hasNonEmptyShape(body) {
@@ -883,6 +925,98 @@ function collectPrivateVariableNames(node, names) {
   for (const childName of Object.keys(node.modules)) {
     collectPrivateVariableNames(ownGet(node.modules, childName), names);
   }
+}
+
+function exactParamRef(value) {
+  if (!isPlainObject(value)) {
+    return null;
+  }
+  const keys = Object.keys(value);
+  if (keys.length !== 1 || keys[0] !== "$param") {
+    return null;
+  }
+  const name = value.$param;
+  return typeof name === "string" && name !== "" ? name : null;
+}
+
+/**
+ * Issues for free parameter references among the selected root nodes.  A
+ * reference is free when it resolves against the target scope rather than a
+ * copied subgraph's own carried params/paramDefs.  Returns [] when every such
+ * reference names a parameter the target scope declares and can resolve.
+ */
+function freeReferenceIssues(selectedRoots, clipboardNodes, path, targetScope) {
+  const issues = [];
+  const defs = path.length > 0 && isPlainObject(targetScope.paramDefs)
+    ? targetScope.paramDefs
+    : null;
+  const rawParams = isPlainObject(targetScope.params) ? targetScope.params : {};
+  function canResolve(name) {
+    if (defs === null || !Object.hasOwn(defs, name)) {
+      return false;
+    }
+    if (Object.hasOwn(rawParams, name)) {
+      return rawParams[name] !== null && rawParams[name] !== undefined;
+    }
+    const def = defs[name];
+    return isPlainObject(def) && Object.hasOwn(def, "default");
+  }
+  function checkRef(value, where, key) {
+    const name = exactParamRef(value);
+    const what = key === null ? where : where + " 的参数「" + key + "」";
+    if (name === null) {
+      issues.push({
+        code: "param-ref",
+        message: what + " 引用不合法：必须是 {\"$param\": 参数名}",
+      });
+      return;
+    }
+    if (!canResolve(name)) {
+      issues.push({
+        code: "param-ref",
+        message: "自由引用参数「" + name + "」在目标作用域「" + label(path)
+          + "」不存在或不可解析（" + what + "），已拒绝粘贴以避免同名捕获",
+      });
+    }
+  }
+  function scanParams(raw, where) {
+    if (!isPlainObject(raw)) {
+      issues.push({ code: "param-ref", message: where + " 的 params 必须是对象" });
+      return;
+    }
+    for (const key of Object.keys(raw)) {
+      const value = raw[key];
+      if (isPlainObject(value)) {
+        checkRef(value, where, key);
+      } else if (value === null || value === undefined) {
+        issues.push({
+          code: "param-ref",
+          message: where + " 的参数「" + key + "」不能为 null",
+        });
+      }
+    }
+  }
+  for (const item of selectedRoots) {
+    const node = ownGet(clipboardNodes, item.name);
+    if (!isPlainObject(node)) {
+      continue;
+    }
+    if (item.kind === "module") {
+      const where = "模块「" + item.name + "」";
+      if (Object.hasOwn(node, "params")) {
+        scanParams(node.params, where);
+      }
+      if (isPlainObject(node.axis)) {
+        checkRef(node.axis, where + " 的 axis", null);
+      }
+    } else if (item.kind === "subgraph") {
+      const where = "子图「" + item.name + "」";
+      if (Object.hasOwn(node, "params")) {
+        scanParams(node.params, where);
+      }
+    }
+  }
+  return issues;
 }
 
 function normalizeNames(names) {

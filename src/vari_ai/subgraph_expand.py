@@ -24,6 +24,64 @@ from .module import registered
 from .shape_ops import installed_shape_ops
 
 INPUT, OUTPUT, SNAPSHOT_BODY = sp.INPUT, sp.OUTPUT, sp.SNAPSHOT_BODY
+_MISSING = object()
+#: Shared "argument was not supplied" sentinel for callers (e.g. the service).
+MISSING = _MISSING
+
+
+def _parameters():
+    """Import the parameter semantics kernel lazily."""
+    from . import parameters
+
+    return parameters
+
+
+def _param_issue(exc: Exception, defs: Mapping[str, Any], raw: Any,
+                 path: str = "params", code: str = "params-invalid") -> dict[str, str]:
+    """Locate a parameter ValueError at ``params.<name>`` when possible."""
+    text = str(exc)
+    direct = getattr(exc, "param", None)
+    if isinstance(direct, str) and direct:
+        return sp.issue(f"{path}.{direct}", code, text)
+    candidates = []
+    if isinstance(raw, Mapping):
+        candidates.extend(str(key) for key in raw)
+    candidates.extend(str(key) for key in defs)
+    for key in candidates:
+        if key and key in text:
+            return sp.issue(f"{path}.{key}", code, text)
+    return sp.issue(path, code, text)
+
+
+def _instance_param_issues(defs: Mapping[str, Any], raw: Any, outer: Mapping[str, Any], *,
+                            path: str = "params") -> list[dict[str, str]]:
+    """Validate one explicit instance value mapping, reporting every mismatch.
+
+    Unknown keys, missing required values and bad literal/reference values are
+    each reported at ``<path>.<name>`` so an upgrade preview can show all
+    incompatible overrides at once (not merely the first one).
+    """
+    issues: list[dict[str, str]] = []
+    if not isinstance(raw, Mapping):
+        return [sp.issue(path, "params-invalid", "params 必须是对象")]
+    for key in raw:
+        if not isinstance(key, str):
+            issues.append(sp.issue(path, "params-invalid", f"参数名必须是字符串: {key!r}"))
+        elif key not in defs:
+            issues.append(sp.issue(f"{path}.{key}", "params-invalid", f"未知参数: {key}"))
+    for name, definition in defs.items():
+        if name in raw:
+            try:
+                _parameters().resolve_params(
+                    {name: definition}, {name: raw[name]}, outer=outer
+                )
+            except (ValueError, TypeError) as exc:
+                issues.append(_param_issue(exc, {name: definition}, raw, path=path))
+        elif isinstance(definition, Mapping) and "default" not in definition:
+            issues.append(sp.issue(
+                f"{path}.{name}", "params-invalid", f"参数 {name}: 缺少必填参数值",
+            ))
+    return issues
 
 
 # --- scope helpers ----------------------------------------------------------
@@ -144,12 +202,31 @@ def _hash_source(text: str) -> str:
 
 
 def op_fingerprint(name: Any) -> str | None:
-    """Fingerprint a registered operator, or None when it is not registered."""
+    """Fingerprint a registered operator, or None when it is not registered.
+
+    Shape operators carry a source plus an optional parameter schema
+    (``param_defs`` and ``description``).  A schema-less operator keeps the
+    historical ``sha256(source)`` fingerprint, so unchanged beta.2 snapshots
+    behave exactly as before.  Once an operator has a schema, the fingerprint
+    hashes the canonical ``{source, paramDefs, description}`` triple, so
+    changing only help text or a parameter definition is a real mismatch.
+    """
     if not isinstance(name, str) or not name:
         return None
     shape_op = installed_shape_ops().get(name)
     if shape_op is not None:
-        return _hash_source(shape_op.source)
+        source = shape_op.source
+        param_defs = getattr(shape_op, "param_defs", None) or {}
+        description = getattr(shape_op, "description", "") or ""
+        if not param_defs and not description:
+            return _hash_source(source)
+        payload = {
+            "source": source.replace("\r\n", "\n"),
+            "paramDefs": param_defs,
+            "description": description,
+        }
+        canonical = sp.canonical_json(payload)
+        return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     cls = registered().get(name)
     if cls is None:
         return None
@@ -157,10 +234,21 @@ def op_fingerprint(name: Any) -> str | None:
     qualname = getattr(cls, "__qualname__", getattr(cls, "__name__", ""))
     if module.startswith("vari_ai."):
         return f"module:{module}.{qualname}"
+    schema_defs = getattr(cls, "param_defs", None) or {}
+    schema_desc = getattr(cls, "description", "") or ""
     try:
-        return _hash_source(inspect.getsource(cls))
+        source_fp = _hash_source(inspect.getsource(cls))
     except (OSError, TypeError):
         return f"module:{module}.{qualname}"
+    if not schema_defs and not schema_desc:
+        return source_fp
+    payload = {
+        "source": inspect.getsource(cls).replace("\r\n", "\n"),
+        "paramDefs": schema_defs,
+        "description": schema_desc,
+    }
+    canonical = sp.canonical_json(payload)
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _leaf_ops(snapshot):
@@ -387,7 +475,11 @@ def _rewrite_scope(scope, instance_name, placeholder_to_var, reserved) -> dict[s
                 new_modules[mod_name] = walk(node, next_stack)
             else:
                 new_modules[mod_name] = copy.deepcopy(node)
-        return {"variables": new_vars, "modules": new_modules}
+        rebuilt: dict[str, Any] = {"variables": new_vars, "modules": new_modules}
+        for key in ("description", "paramDefs", "params"):
+            if key in current:
+                rebuilt[key] = copy.deepcopy(current[key])
+        return rebuilt
 
     return walk(scope, [])
 
@@ -453,32 +545,54 @@ def _normalize_binding(spec, direction, port, path, issues, label, version):
 # --- planning ---------------------------------------------------------------
 
 
-def plan_insert(doc, scope_path, name, version_record, bindings, *, module_name=None):
-    """Plan inserting a fresh instance of a version; never mutates anything."""
+def plan_insert(doc, scope_path, name, version_record, bindings, *, module_name=None,
+                params: Any = _MISSING, description: Any = _MISSING):
+    """Plan inserting a fresh instance of a version; never mutates anything.
+
+    ``params`` holds explicit instance values only (literals or references to
+    the direct parent subgraph's declared params); omitted means no overrides,
+    so declared defaults apply without ever being written into the node.
+    ``description`` optionally overrides the definition's description.
+    """
     return _plan(doc, scope_path, name, version_record, bindings, upgrade=False,
-                 current_binding=None, current_version_record=None, module_name=module_name)
+                 current_binding=None, current_version_record=None, module_name=module_name,
+                 insert_params=params, insert_description=description)
 
 
 def plan_upgrade(doc, scope_path, name, current_binding, current_version_record,
                  target_version_record, bindings, *, module_name=None):
-    """Plan replacing one bound instance with a newer version of its module."""
+    """Plan replacing one bound instance with a newer version of its module.
+
+    The instance's explicit root params are preserved when the target
+    parameter definitions still accept them; otherwise the plan carries
+    located ``params-invalid`` issues and cannot be applied.  An instance
+    description is preserved when customised, otherwise it follows the
+    definition's new description.
+    """
     return _plan(doc, scope_path, name, target_version_record, bindings, upgrade=True,
                  current_binding=current_binding, current_version_record=current_version_record,
                  module_name=module_name)
 
 
 def _plan(doc, scope_path, name, version_record, bindings, *, upgrade, current_binding,
-          current_version_record, module_name):
+          current_version_record, module_name, insert_params: Any = _MISSING,
+          insert_description: Any = _MISSING):
     issues: list[dict[str, str]] = []
     changes: dict[str, Any] = {"added": [], "removed": [], "renamed": [], "reordered": False, "outputImpacts": []}
     ports: list[dict[str, Any]] = []
     binding_ports: dict[str, str] = {}
     new_variables: list[str] = []
+    meta_params: dict[str, Any] | None = None
+    meta_description: str = ""
+    meta_defs: dict[str, Any] = {}
 
     def result(document=None):
         return {"ok": not issues and document is not None, "issues": issues, "doc": document,
                 "ports": ports, "binding_ports": binding_ports, "new_variables": new_variables,
-                "changes": changes}
+                "changes": changes,
+                "params": copy.deepcopy(meta_params) if meta_params else {},
+                "description": meta_description,
+                "paramDefs": copy.deepcopy(meta_defs)}
 
     try:
         raw = _as_doc(doc)
@@ -500,6 +614,22 @@ def _plan(doc, scope_path, name, version_record, bindings, *, upgrade, current_b
     if not isinstance(snapshot, Mapping) or not isinstance(interface, Mapping):
         issues.append(sp.issue("version", "type", f"模块 {label} v{version} 的版本记录缺少 snapshot/interface"))
         return result()
+    modules_meta = snapshot.get("modules")
+    target_body = modules_meta.get(SNAPSHOT_BODY) if isinstance(modules_meta, Mapping) else None
+    if not isinstance(target_body, Mapping):
+        issues.append(sp.issue(f"modules.{name}", "version", f"模块 {label} v{version} 的快照缺少 body 作用域"))
+        return result()
+    raw_defs = target_body.get("paramDefs", {}) if "paramDefs" in target_body else {}
+    if raw_defs is None:
+        raw_defs = {}
+    if not isinstance(raw_defs, Mapping):
+        issues.append(sp.issue(f"modules.{name}.paramDefs", "param-defs", "paramDefs 必须是对象"))
+    else:
+        try:
+            meta_defs = dict(_parameters().validate_defs(raw_defs))
+        except (ValueError, TypeError) as exc:
+            issues.append(sp.issue(f"modules.{name}.paramDefs", "param-defs", f"paramDefs 无效: {exc}"))
+            meta_defs = {}
 
     current_interface: Mapping[str, Any] = {"inputs": [], "outputs": []}
     if upgrade:
@@ -536,6 +666,64 @@ def _plan(doc, scope_path, name, version_record, bindings, *, upgrade, current_b
         issues.append(sp.issue(f"modules.{name}", "name-exists", f"作用域 {_fmt_scope(path)} 已存在节点 {name}"))
     elif upgrade and (not isinstance(modules.get(name), Mapping) or "op" in modules[name]):
         issues.append(sp.issue(f"modules.{name}", "instance-not-found", f"模块 {label} 的实例 {name} 不在作用域 {_fmt_scope(path)}"))
+
+    # --- instance metadata: params / description -----------------------------
+    try:
+        outer = sp.resolved_scope_params(raw, path)
+    except sp.SubgraphError as exc:
+        issues.extend(exc.issues)
+        outer = {}
+    if not upgrade:
+        raw_desc = target_body.get("description")
+        meta_description = raw_desc if isinstance(raw_desc, str) else ""
+        if insert_description is not _MISSING:
+            try:
+                meta_description = _parameters().validate_description(insert_description)
+            except (ValueError, TypeError) as exc:
+                issues.append(sp.issue("description", "description-invalid", f"description 无效: {exc}"))
+        raw_instance_params = {} if insert_params is _MISSING else insert_params
+        param_issues = _instance_param_issues(meta_defs, raw_instance_params, outer)
+        if param_issues:
+            issues.extend(param_issues)
+        else:
+            meta_params = copy.deepcopy(dict(raw_instance_params)) if raw_instance_params else None
+    else:
+        old_node = modules.get(name)
+        if isinstance(old_node, Mapping) and "op" not in old_node:
+            old_params = old_node.get("params", {}) if "params" in old_node else {}
+            if not isinstance(old_params, Mapping):
+                issues.append(sp.issue(f"modules.{name}.params", "params-invalid", "实例 params 必须是对象"))
+            else:
+                upgrade_issues = _instance_param_issues(
+                    meta_defs, old_params, outer, path=f"modules.{name}.params"
+                )
+                if upgrade_issues:
+                    for located in upgrade_issues:
+                        located["message"] = (
+                            f"模块 {label} v{version} 无法保留实例参数覆盖（{located['message']}）；"
+                            "请先修改或移除不兼容的实例参数，或放弃升级"
+                        )
+                    issues.extend(upgrade_issues)
+                else:
+                    meta_params = copy.deepcopy(dict(old_params)) if old_params else None
+        old_def_desc: str | None = None
+        if isinstance(current_version_record, Mapping):
+            cur_snap = current_version_record.get("snapshot")
+            cur_mods = cur_snap.get("modules") if isinstance(cur_snap, Mapping) else None
+            cur_body = cur_mods.get(SNAPSHOT_BODY) if isinstance(cur_mods, Mapping) else None
+            if (isinstance(cur_body, Mapping) and isinstance(cur_body.get("description"), str)
+                    and cur_body.get("description")):
+                old_def_desc = cur_body["description"]
+        old_desc: str | None = None
+        if (isinstance(old_node, Mapping) and isinstance(old_node.get("description"), str)
+                and old_node.get("description")):
+            old_desc = old_node["description"]
+        raw_new_desc = target_body.get("description")
+        new_def_desc = raw_new_desc if isinstance(raw_new_desc, str) and raw_new_desc else None
+        if old_desc == old_def_desc:
+            meta_description = new_def_desc or ""
+        else:
+            meta_description = old_desc or ""
 
     if bindings is None:
         bindings = {}
@@ -700,11 +888,16 @@ def _plan(doc, scope_path, name, version_record, bindings, *, upgrade, current_b
                 if by_id[port["portId"]]["binding"] is not None:
                     placeholder_to_var[placeholder] = by_id[port["portId"]]["binding"]["name"]
         reserved.update(binding_ports.values())
-        modules_meta = snapshot.get("modules", {})
-        body = modules_meta.get(SNAPSHOT_BODY) if isinstance(modules_meta, Mapping) else None
-        if not isinstance(body, Mapping):
-            sp.fail(sp.issue(f"modules.{name}", "version", f"模块 {label} v{version} 的快照缺少 body 作用域"))
+        body = target_body
         new_node = _rewrite_scope(body, name, placeholder_to_var, reserved)
+        if meta_params is not None:
+            new_node["params"] = copy.deepcopy(meta_params)
+        else:
+            new_node.pop("params", None)
+        if meta_description:
+            new_node["description"] = meta_description
+        else:
+            new_node.pop("description", None)
         target_variables = target.get("variables")
         if not isinstance(target_variables, dict):
             target_variables = target["variables"] = {}

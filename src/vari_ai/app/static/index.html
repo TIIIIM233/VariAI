@@ -14,6 +14,8 @@
   <link rel="stylesheet" href="/canvas-menu.css">
   <link rel="stylesheet" href="/subgraph-view.css">
   <link rel="stylesheet" href="/subgraph-actions.css">
+  <link rel="stylesheet" href="/meta-editor.css">
+  <link rel="stylesheet" href="/note-tips.css">
 </head>
 <body>
   <header id="toolbar">
@@ -109,6 +111,7 @@
         <h2 id="details-title" class="details-title">创建与导入</h2>
         <button id="details-close" class="details-close" type="button" aria-label="收起详情" title="仅收起详情并保留当前选择">×</button>
       </header>
+      <div id="meta-editor-slot" class="meta-editor-slot" hidden></div>
       <section id="selection-panel" class="inspector-group selection-panel" aria-label="选区" hidden>
         <p id="selection-summary" class="selection-summary" aria-live="polite"></p>
         <details id="group-details" class="group-details">
@@ -277,6 +280,7 @@
             <span class="field-label">源码（受限 Python 形状函数）</span>
             <textarea id="op-source" name="source" rows="7" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off" aria-describedby="op-dialog-lead" placeholder="def RowSum(x):&#10;    return x[:-1]"></textarea>
           </label>
+          <div id="op-registration-slot" class="op-registration-slot"></div>
           <div class="op-cases-wrap">
             <div class="op-cases-head">
               <span id="op-cases-label" class="field-label">用例输入形状（按参数顺序，留空 = 标量）</span>
@@ -361,6 +365,7 @@
             <span class="field-label">实例名称</span>
             <input id="insert-name" type="text" autocomplete="off" spellcheck="false" maxlength="64">
           </label>
+          <div id="insert-params-slot" class="insert-params-slot" hidden></div>
           <div id="insert-map" class="subgraph-map">
             <div class="subgraph-map-head">
               <span class="field-label">端口绑定</span>
@@ -417,6 +422,7 @@
             <input id="operator-name" type="text" autocomplete="off" spellcheck="false" maxlength="64">
           </label>
           <div id="operator-fields" class="form-fields operator-fields"></div>
+          <div id="operator-params-slot" class="operator-params-slot" hidden></div>
           <ul id="operator-errors" class="errors op-errors" role="alert"></ul>
           <div class="op-actions form-actions">
             <button id="operator-cancel" type="button">取消</button>

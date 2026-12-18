@@ -22,6 +22,7 @@ from ..document import Document
 INPUT, OUTPUT = sp.INPUT, sp.OUTPUT
 
 _NEW_MODULE = "mod_" + "0" * 12  # placeholder shape; real ids are random
+_MISSING = sx.MISSING
 
 
 # --- small helpers ----------------------------------------------------------
@@ -129,6 +130,22 @@ def _port_table(version_record) -> dict[str, dict[str, Any]]:
     return table
 
 
+def _version_meta(version_record) -> tuple[dict[str, Any], str]:
+    """Return a version snapshot body's (paramDefs, description) for the UI."""
+    if not isinstance(version_record, dict):
+        return {}, ""
+    snapshot = version_record.get("snapshot")
+    modules = snapshot.get("modules") if isinstance(snapshot, dict) else None
+    body = modules.get(sp.SNAPSHOT_BODY) if isinstance(modules, dict) else None
+    if not isinstance(body, dict):
+        return {}, ""
+    raw_defs = body.get("paramDefs")
+    defs = copy.deepcopy(dict(raw_defs)) if isinstance(raw_defs, dict) else {}
+    raw_desc = body.get("description")
+    desc = raw_desc if isinstance(raw_desc, str) else ""
+    return defs, desc
+
+
 def _enrich_ports(plan_ports, version_record):
     table = _port_table(version_record)
     enriched = []
@@ -144,6 +161,43 @@ def _enrich_ports(plan_ports, version_record):
 # --- library ----------------------------------------------------------------
 
 
+def _library_response(library: dict[str, Any]) -> dict[str, Any]:
+    """Build the browser library response from an already-loaded library.
+
+    Pure, read-only conversion: derived metadata is attached to deep copies of
+    the modules, never to the passed library or its version records, and no
+    file is read or written here.  GET /api/library and successful publish
+    responses (including idempotent duplicates) share this view so the palette
+    sees the same ``versionMeta`` immediately after a publish.
+    """
+    # Derived, read-only browser metadata lives beside (never inside) the
+    # stored version records, which stay byte-for-byte what the library file
+    # holds.  ``versionMeta`` aligns one entry per version; the module-level
+    # ``paramDefs``/``description`` conveniences mirror the latest version.
+    enriched: list[dict[str, Any]] = []
+    for module in library.get("modules", []):
+        if not isinstance(module, dict):
+            enriched.append(copy.deepcopy(module))
+            continue
+        entry = copy.deepcopy(module)
+        version_meta: list[dict[str, Any]] = []
+        for record in entry.get("versions", []):
+            if isinstance(record, dict):
+                defs, desc = _version_meta(record)
+                version_meta.append({
+                    "version": record.get("version"),
+                    "paramDefs": defs,
+                    "description": desc,
+                })
+        latest = version_meta[-1] if version_meta else {"paramDefs": {}, "description": ""}
+        entry["versionMeta"] = version_meta
+        entry["paramDefs"] = copy.deepcopy(latest["paramDefs"])
+        entry["description"] = latest["description"]
+        enriched.append(entry)
+    return {"ok": True, "available": True, "warning": None,
+            "modules": enriched}
+
+
 def library_payload(state) -> dict[str, Any]:
     try:
         library = _load_library(state)
@@ -152,8 +206,7 @@ def library_payload(state) -> dict[str, Any]:
             "path": "library.json", "code": "library-unavailable",
             "message": "组合模块图库不可用"}
         return {"ok": True, "available": False, "warning": first, "modules": []}
-    return {"ok": True, "available": True, "warning": None,
-            "modules": library.get("modules", [])}
+    return _library_response(library)
 
 
 # --- publish ----------------------------------------------------------------
@@ -196,6 +249,9 @@ def _evaluate_publish(state, body, library, module_id):
     built = sp.build_snapshot(state.document, path, name)
     candidates = built["candidates"]
     snapshot = built["snapshot"]
+    body = snapshot.get("modules", {}).get(sp.SNAPSHOT_BODY, {})
+    publish_defs = copy.deepcopy(body.get("paramDefs", {})) if isinstance(body, dict) else {}
+    publish_desc = body.get("description", "") if isinstance(body, dict) else ""
     dependencies = sx.collect_dependencies(state.bindings, tuple(path) + (name,))
     ops = sx.collect_ops(snapshot)
     content = sp.content_digest(snapshot, dependencies, ops)
@@ -223,6 +279,8 @@ def _evaluate_publish(state, body, library, module_id):
         "nextVersion": next_version, "previousInterface": previous_interface,
         "candidates": candidates, "duplicate": duplicate,
         "existingVersion": latest_record["version"] if latest_record else None,
+        "description": publish_desc if isinstance(publish_desc, str) else "",
+        "paramDefs": publish_defs if isinstance(publish_defs, dict) else {},
     }
 
 
@@ -301,6 +359,7 @@ def publish_preview(state, body):
         "nextVersion": ev["nextVersion"],
         "duplicate": ev["duplicate"],
         "existingVersion": ev["existingVersion"],
+        "description": ev["description"], "paramDefs": ev["paramDefs"],
         "errors": [], "canApply": True, "token": token,
     }
     return _preview_envelope(preview)
@@ -324,9 +383,13 @@ def publish(state, body):
         expected_latest=token["expectedLatest"],
         expected_digest=token["definitionDigest"],
         expected_semantic=token["semanticDigest"], build=build)
+    # Reuse the library view already returned by the locked store operation:
+    # derive the same browser metadata as GET without rereading files, and
+    # without touching the raw stored version records.
     return {"ok": True, "module": result["module"], "version": result["version"],
             "created": result["created"], "duplicate": result["duplicate"],
-            "definitionDigest": result["definitionDigest"], "library": result["library"]}
+            "definitionDigest": result["definitionDigest"],
+            "library": _library_response(result["library"])}
 
 
 # --- insert -----------------------------------------------------------------
@@ -353,7 +416,9 @@ def insert_preview(state, body):
         state.document, path, module.get("name"))
     plan = sx.plan_insert(
         state.document, path, name, version_record, body.get("bindings") or {},
-        module_name=module.get("name"))
+        module_name=module.get("name"),
+        params=body["params"] if "params" in body else _MISSING,
+        description=body["description"] if "description" in body else _MISSING)
     ports = _enrich_ports(plan["ports"], version_record)
     token = {
         "kind": "insert", **_baselines(state),
@@ -366,6 +431,9 @@ def insert_preview(state, body):
                    "category": module.get("category"), "version": version_record["version"]},
         "name": name, "ports": ports, "errors": plan["issues"],
         "canApply": bool(plan["ok"]), "token": token,
+        "description": plan.get("description", ""),
+        "paramDefs": plan.get("paramDefs", {}),
+        "params": plan.get("params", {}),
     }
     return _preview_envelope(preview)
 
@@ -381,7 +449,9 @@ def insert(state, body):
     name = body.get("name")
     plan = sx.plan_insert(
         state.document, path, name, version_record, body.get("bindings") or {},
-        module_name=module.get("name"))
+        module_name=module.get("name"),
+        params=body["params"] if "params" in body else _MISSING,
+        description=body["description"] if "description" in body else _MISSING)
     if not plan["ok"]:
         sp.fail(plan["issues"])
     candidate = plan["doc"]
@@ -397,7 +467,8 @@ def insert(state, body):
         "kind": "insert", "path": path, "name": name,
         "instanceId": binding["instanceId"], "moduleId": module["moduleId"],
         "toVersion": version_record["version"],
-        "definitionDigest": version_record["definitionDigest"], "modelChanged": True}
+        "definitionDigest": version_record["definitionDigest"], "modelChanged": True,
+        "description": plan.get("description", ""), "params": plan.get("params", {})}
     return payload
 
 
@@ -456,6 +527,9 @@ def upgrade_preview(state, body):
         "diff": {k: changes.get(k) for k in ("added", "removed", "renamed", "reordered")},
         "outputImpacts": changes.get("outputImpacts", []),
         "errors": plan["issues"], "canApply": bool(plan["ok"]), "token": token,
+        "description": plan.get("description", ""),
+        "paramDefs": plan.get("paramDefs", {}),
+        "params": plan.get("params", {}),
     }
     return _preview_envelope(preview)
 
@@ -502,7 +576,8 @@ def upgrade(state, body):
         "kind": "upgrade", "path": path, "name": name,
         "instanceId": binding.get("instanceId"), "moduleId": binding.get("moduleId"),
         "fromVersion": current["version"], "toVersion": target["version"],
-        "definitionDigest": target["definitionDigest"], "modelChanged": model_changed}
+        "definitionDigest": target["definitionDigest"], "modelChanged": model_changed,
+        "description": plan.get("description", ""), "params": plan.get("params", {})}
     return payload
 
 

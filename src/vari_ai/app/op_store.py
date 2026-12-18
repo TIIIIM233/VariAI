@@ -6,16 +6,24 @@ the whole file is validated first and then installed, with no partial
 registration on failure.  Registering writes the file atomically (a temporary
 file in the same directory and a replace) and installs only after the write
 succeeds; an install failure restores the previous bytes.
+
+beta.3 entries may add two optional metadata fields: ``description`` (plain
+multi-line text up to 4096 characters) and ``paramDefs`` (parameter
+definitions shared with parameterized subgraphs).  Both are validated with
+the same rules as the rest of the document before any op is installed, kept on
+the ShapeOp, and surfaced by the catalog.  The sidecar version stays 1 and an
+entry without metadata is stored exactly as before.
 """
 
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
 
+from .. import parameters
 from ..errors import DocumentError
 from ..module import registered
 from ..shape_ops import (
@@ -32,7 +40,7 @@ from ..shape_ops import (
 OPS_VERSION = 1
 
 _OPS_FIELDS = frozenset({"version", "ops"})
-_ENTRY_FIELDS = frozenset({"name", "source"})
+_ENTRY_FIELDS = frozenset({"name", "source", "description", "paramDefs"})
 _MISSING = object()
 
 
@@ -71,13 +79,32 @@ def _raise_issues(issues: list[dict[str, str]]) -> None:
     raise DocumentError(_summarise(issues), issues)
 
 
+def _same_definition(left: ShapeOp, right: ShapeOp) -> bool:
+    """Whether two parsed definitions agree on source, parameters and text."""
+    return (
+        left.source == right.source
+        and getattr(left, "param_defs", {}) == getattr(right, "param_defs", {})
+        and getattr(left, "description", "") == getattr(right, "description", "")
+    )
+
+
+def _metadata_issue(entry_path: str, field: str, message: str) -> dict[str, str]:
+    """Locate one bad metadata value at ops[i].<field>."""
+    return {
+        "path": f"{entry_path}.{field}",
+        "code": "param",
+        "message": message,
+    }
+
+
 def load_ops(model_path: Path) -> dict[str, ShapeOp]:
     """Load, validate, and install the ops sidecar for a model.
 
-    A missing file is an empty table.  Every entry is parsed and checked, and
-    conflicts with builtins, --import modules, or a previously installed op
-    with another source are collected, before any op is installed.  Re-loading
-    the same source already installed in this process is idempotent.
+    A missing file is an empty table.  Every entry (source plus optional
+    description/paramDefs) is parsed and checked, and conflicts with builtins,
+    --import modules, or a previously installed op with another definition are
+    collected, before any op is installed.  Re-loading the same definition
+    already installed in this process is idempotent.
     """
     path = ops_path(model_path)
     try:
@@ -173,14 +200,68 @@ def load_ops(model_path: Path) -> dict[str, ShapeOp]:
                 }
             )
             continue
+        # Metadata is optional, but an explicit null is not a valid value:
+        # optional means the key is absent, never null (storage forbids null).
+        metadata_ok = True
+        if "paramDefs" in raw and raw["paramDefs"] is None:
+            entry_issues.append(
+                _metadata_issue(
+                    entry_path,
+                    "paramDefs",
+                    f"ops[{index}].paramDefs 不能为 null；请省略该字段或给出对象",
+                )
+            )
+            metadata_ok = False
+        if "description" in raw and raw["description"] is None:
+            entry_issues.append(
+                _metadata_issue(
+                    entry_path,
+                    "description",
+                    f"ops[{index}].description 不能为 null；请省略该字段或给出字符串",
+                )
+            )
+            metadata_ok = False
+        if not metadata_ok:
+            continue
+        raw_param_defs = raw.get("paramDefs")
+        raw_description = raw.get("description", "")
         try:
-            op = parse_shape_op(source, check_registry=False)
+            op = parse_shape_op(
+                source,
+                check_registry=False,
+                param_defs=raw_param_defs,
+                description=raw_description,
+            )
         except ShapeOpError as exc:
+            if exc.path is not None:
+                # Parameter definitions and descriptions report their logical
+                # location (paramDefs.width, description) rather than a source
+                # line, so keep that path anchored at the ops entry.
+                entry_issues.append(
+                    {
+                        "path": f"{entry_path}.{exc.path}",
+                        "code": exc.code,
+                        "message": f"算子 {name} 的定义无效: {exc.message}",
+                    }
+                )
+            else:
+                entry_issues.append(
+                    {
+                        "path": _location(path, exc.line, exc.column),
+                        "code": exc.code,
+                        "message": f"算子 {name} 的定义无效: {exc.message}",
+                    }
+                )
+            continue
+        except ValueError as exc:
+            # parameters.validate_defs/validate_description raise ValueError;
+            # normally parse_shape_op wraps them as ShapeOpError, but keep the
+            # sidecar error envelope even if a raw ValueError slips through.
             entry_issues.append(
                 {
-                    "path": _location(path, exc.line, exc.column),
-                    "code": exc.code,
-                    "message": f"算子 {name} 的定义无效: {exc.message}",
+                    "path": entry_path,
+                    "code": "param",
+                    "message": f"算子 {name} 的参数定义或说明无效: {exc}",
                 }
             )
             continue
@@ -215,15 +296,19 @@ def load_ops(model_path: Path) -> dict[str, ShapeOp]:
         op, line, column = parsed[name]
         current = installed.get(name)
         existing_class = registered().get(name)
-        if current is not None and current.source == op.source:
-            # Already installed from the same source in this process.
+        if current is not None and _same_definition(current, op):
+            # Already installed from the same definition in this process.
             continue
         if current is not None or existing_class is not None:
+            if current is not None and current.source == op.source:
+                message = f"算子 {name} 的参数定义或说明与已登记版本不一致"
+            else:
+                message = f"算子名与已登记模块冲突: {name}"
             issues.append(
                 {
                     "path": _location(path, line, column),
                     "code": "op-exists",
-                    "message": f"算子名与已登记模块冲突: {name}",
+                    "message": message,
                 }
             )
             continue
@@ -250,14 +335,56 @@ def load_ops(model_path: Path) -> dict[str, ShapeOp]:
     return {name: parsed[name][0] for name in parsed}
 
 
-def preview_op(source: str, inputs: Sequence[str]) -> dict[str, object]:
-    """Validate source and input shapes and return the previewed output shape.
+def _params_error_path(
+    defs: Mapping[str, object], values: Mapping[str, object], message: str
+) -> str:
+    """Name the offending parameter in a failed value validation, when known."""
+    for name in (*defs.keys(), *values.keys()):
+        if isinstance(name, str) and name and name in message:
+            return f"params.{name}"
+    return "params"
 
-    Pure: nothing is written or registered.  A missing input or an unparsable
-    input shape points at 输入 / 输入 N; source problems keep their source
-    location, except that a name already in use reports op-exists.
+
+def _validate_instance_params(op: ShapeOp, params: object) -> None:
+    """Check optional preview values against the definition without storing them."""
+    if not isinstance(params, Mapping):
+        raise ShapeOpError("param", "params 必须是对象（参数名到值的映射）", path="params")
+    defs = getattr(op, "param_defs", None) or {}
+    values = dict(params)
+    try:
+        parameters.resolve_params(defs, values, outer=None)
+    except ValueError as exc:
+        message = str(exc)
+        # ParameterError carries the offending parameter name directly; fall
+        # back to matching the message for any plain ValueError.
+        param = getattr(exc, "param", None)
+        path = (
+            f"params.{param}"
+            if isinstance(param, str) and param
+            else _params_error_path(defs, values, message)
+        )
+        raise ShapeOpError("param", message, path=path) from None
+
+
+def preview_op(
+    source: str,
+    inputs: Sequence[str],
+    param_defs: Mapping[str, object] | None = None,
+    description: str = "",
+    params: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    """Validate source, parameter definitions and input shapes; return output shape.
+
+    Pure: nothing is written or registered.  ``params`` carries preview instance
+    values for ``paramDefs``; references are resolved relative to no outer
+    scope here (an operator definition is standalone), defaults are applied by
+    the evaluator, and bad, missing, unknown or reference values are rejected.
+    The response keeps the pre-beta.3 keys: ``params`` always names the
+    positional input shapes, never the parameter values.
     """
-    op = parse_shape_op(source)
+    op = parse_shape_op(
+        source, check_registry=True, param_defs=param_defs, description=description
+    )
     if len(inputs) != len(op.params):
         raise ShapeOpError(
             "arity",
@@ -280,7 +407,10 @@ def preview_op(source: str, inputs: Sequence[str]) -> dict[str, object]:
                 column=exc.column,
                 path=label,
             ) from None
-    output = evaluate_shape_op(op, tuple(shapes))
+    if params is not None and not isinstance(params, Mapping):
+        raise ShapeOpError("param", "params 必须是对象（参数名到值的映射）", path="params")
+    values = None if params is None else dict(params)
+    output = evaluate_shape_op(op, tuple(shapes), params=values)
     return {
         "name": op.name,
         "params": list(op.params),
@@ -289,13 +419,18 @@ def preview_op(source: str, inputs: Sequence[str]) -> dict[str, object]:
 
 
 def _dump_ops(ops: Mapping[str, ShapeOp]) -> str:
-    payload = {
-        "version": OPS_VERSION,
-        "ops": [
-            {"name": name, "source": ops[name].source}
-            for name in sorted(ops)
-        ],
-    }
+    entries: list[dict[str, object]] = []
+    for name in sorted(ops):
+        op = ops[name]
+        entry: dict[str, object] = {"name": name, "source": op.source}
+        description = getattr(op, "description", "") or ""
+        if description:
+            entry["description"] = description
+        param_defs = getattr(op, "param_defs", None) or {}
+        if param_defs:
+            entry["paramDefs"] = copy.deepcopy(dict(param_defs))
+        entries.append(entry)
+    payload = {"version": OPS_VERSION, "ops": entries}
     return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
 
 
@@ -314,20 +449,41 @@ def _restore(path: Path, old_bytes: bytes | None) -> None:
             temporary.unlink()
 
 
-def register_op(path: Path, existing: Mapping[str, ShapeOp], source: str) -> ShapeOp:
+def register_op(
+    path: Path,
+    existing: Mapping[str, ShapeOp],
+    source: str,
+    param_defs: Mapping[str, object] | None = None,
+    description: str = "",
+    params: Mapping[str, object] | None = None,
+) -> ShapeOp:
     """Validate, persist, and install one new shape op.
 
-    The caller owns the existing table; it is never mutated here.  The file is
-    written atomically before installation, and if installation fails the
-    previous file bytes (or absence) are restored.
+    ``param_defs``/``description`` become part of the persistent definition and
+    are written only when non-empty, so old definitions keep their canonical
+    shape.  ``params``, when given, are preview instance values: they are
+    validated (including defaults and reference resolution) but never written
+    into the sidecar.  The caller owns the existing table; it is never mutated
+    here.  The file is written atomically before installation, and if
+    installation fails the previous file bytes (or absence) are restored.
     """
     path = Path(path)
-    op = parse_shape_op(source)
+    op = parse_shape_op(
+        source, check_registry=True, param_defs=param_defs, description=description
+    )
     if op.name in existing:
         line, column = definition_position(op.source)
         raise ShapeOpError(
             "op-exists", f"算子已存在: {op.name}", line=line, column=column
         )
+    if params is not None:
+        if not isinstance(params, Mapping):
+            raise ShapeOpError("param", "params 必须是对象（参数名到值的映射）", path="params")
+        # An empty mapping means "no preview values" and is not an instance,
+        # so a definition with required parameters can still be registered;
+        # any supplied values are validated as a complete instance.
+        if params:
+            _validate_instance_params(op, params)
     merged = dict(existing)
     merged[op.name] = op
     text = _dump_ops(merged)

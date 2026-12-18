@@ -49,6 +49,13 @@ export function releaseBlockReason(doc, path, name, options = {}) {
     return "子图「" + target.name + "」的子树内仍有草稿节点「" + draft[draft.length - 1]
       + "」，请先完成连线后再释放到上一级";
   }
+  // Direct params/axis references are resolved when the shell is removed.
+  // Refuse bad or cross-layer references before anything could be rewritten.
+  try {
+    parameterBindingsForRelease(target);
+  } catch (error) {
+    return error && typeof error.message === "string" ? error.message : String(error);
+  }
   return "";
 }
 
@@ -72,6 +79,9 @@ export function planReleaseSubgraph(doc, path, name, options = {}) {
   const scope = target.node;
   const variableOldNames = Object.keys(scope.variables);
   const moduleOldNames = Object.keys(scope.modules);
+  // Resolve the removed layer's direct parameter references before cloning
+  // anything; a bad reference throws and the input document stays untouched.
+  const paramBindings = parameterBindingsForRelease(target);
 
   // Variables: avoid every name visible at the parent (own and ancestor
   // declarations plus boundary names sibling subgraphs expose by wiring),
@@ -155,6 +165,12 @@ export function planReleaseSubgraph(doc, path, name, options = {}) {
   const next = cloneValue(doc);
   const nextParent = scopeAt(next, scopePath);
   const nextScope = nextParent.modules[name];
+
+  // Rewrite the direct children's params/axis references to the values the
+  // removed layer supplied (literal override, parent reference or default).
+  // Descendants are deliberately not visited: their own direct parent stays
+  // intact, so a same-named parameter never leaks across layers.
+  rewriteReleaseParamReferences(nextScope, paramBindings);
 
   // Rewrite every port that still resolves to a renamed private variable,
   // including ports inside nested subgraphs; a nested private declaration of
@@ -321,10 +337,17 @@ function inspectTarget(doc, path, name) {
   if (!isSubgraph(node)) {
     return { reason: "节点「" + name + "」不是普通子图，只有普通子图可以释放到上一级" };
   }
-  const extraFields = Object.keys(node).filter((key) => key !== "variables" && key !== "modules");
-  if (extraFields.length > 0) {
+  // beta.3 scope metadata is understood: paramDefs/params are dissolved by
+  // substituting direct references, and an empty description carries nothing.
+  // Unknown fields and a non-empty description still have no lossless target.
+  const knownFields = ["variables", "modules", "description", "paramDefs", "params"];
+  const lossyFields = Object.keys(node).filter((key) => !knownFields.includes(key));
+  if (Object.hasOwn(node, "description") && node.description !== "") {
+    lossyFields.push("description");
+  }
+  if (lossyFields.length > 0) {
     return {
-      reason: "子图「" + name + "」含有无法无损合并的字段：" + extraFields.join("、") + "，不能释放",
+      reason: "子图「" + name + "」含有无法无损合并的字段：" + lossyFields.join("、") + "，不能释放",
     };
   }
   return {
@@ -367,6 +390,217 @@ function internalBindingReason(bindings, target) {
       + "，被锁定不能释放到上一级";
   }
   return "";
+}
+
+// --- parameter references --------------------------------------------------
+
+/** The parameter name of an exact {"$param": name} reference, else null. */
+function exactParamRefName(value) {
+  if (!isPlainObject(value)) {
+    return null;
+  }
+  const keys = Object.keys(value);
+  if (keys.length !== 1 || keys[0] !== "$param") {
+    return null;
+  }
+  const name = value.$param;
+  return typeof name === "string" && name !== "" ? name : null;
+}
+
+/**
+ * Validate every direct params/axis reference that would change meaning when
+ * this shell is removed, and return the substitution for each referenced shell
+ * parameter.  Bindings are read-only: the document is never mutated here.
+ *
+ * A shell parameter becomes one of:
+ * - its literal instance override (copied as-is, including 0/false/"");
+ * - {"$param": parentKey} when the shell itself forwarded a parent parameter;
+ * - the definition default literal when no instance value was written.
+ * Missing declarations, required values without a value/default, malformed
+ * references and parent references that are not declared and resolvable in the
+ * direct parent are all rejected before any rewrite happens.
+ */
+function parameterBindingsForRelease(target) {
+  const shell = target.node;
+  if (Object.hasOwn(shell, "paramDefs") && !isPlainObject(shell.paramDefs)) {
+    throw new Error("子图「" + target.name + "」的 paramDefs 必须是对象");
+  }
+  if (Object.hasOwn(shell, "params") && !isPlainObject(shell.params)) {
+    throw new Error("子图「" + target.name + "」的 params 必须是对象");
+  }
+  const defs = isPlainObject(shell.paramDefs) ? shell.paramDefs : {};
+  const rawParams = isPlainObject(shell.params) ? shell.params : {};
+  const hasParentScope = target.path.length > 0;
+  const parentScope = target.parent;
+  if (hasParentScope && Object.hasOwn(parentScope, "paramDefs") && !isPlainObject(parentScope.paramDefs)) {
+    throw new Error("父作用域「" + label(target.path) + "」的 paramDefs 必须是对象");
+  }
+  if (hasParentScope && Object.hasOwn(parentScope, "params") && !isPlainObject(parentScope.params)) {
+    throw new Error("父作用域「" + label(target.path) + "」的 params 必须是对象");
+  }
+  const parentDefs = hasParentScope && isPlainObject(parentScope.paramDefs) ? parentScope.paramDefs : null;
+  const parentParams = hasParentScope && isPlainObject(parentScope.params) ? parentScope.params : {};
+  const bindings = new Map();
+
+  function resolveShellParam(key) {
+    if (bindings.has(key)) {
+      return bindings.get(key);
+    }
+    if (!Object.hasOwn(defs, key)) {
+      throw new Error("参数引用「" + key + "」不在子图「" + target.name + "」的 paramDefs 中，不能释放");
+    }
+    const def = defs[key];
+    let binding;
+    if (Object.hasOwn(rawParams, key)) {
+      const raw = rawParams[key];
+      if (raw === null || raw === undefined) {
+        throw new Error("子图「" + target.name + "」的参数「" + key + "」不能为 null");
+      }
+      if (isPlainObject(raw)) {
+        const parentKey = exactParamRefName(raw);
+        if (parentKey === null) {
+          throw new Error("子图「" + target.name + "」的参数「" + key + "」引用不合法：必须是 {\"$param\": 参数名}");
+        }
+        let parentOk = parentDefs !== null && Object.hasOwn(parentDefs, parentKey);
+        if (parentOk) {
+          if (Object.hasOwn(parentParams, parentKey)) {
+            parentOk = parentParams[parentKey] !== null && parentParams[parentKey] !== undefined;
+          } else {
+            const parentDef = parentDefs[parentKey];
+            parentOk = isPlainObject(parentDef) && Object.hasOwn(parentDef, "default");
+          }
+        }
+        if (!parentOk) {
+          throw new Error("子图「" + target.name + "」的参数「" + key + "」引用了父级未声明或无值的参数「" + parentKey
+            + "」：不可越级引用，也不能释放为坏引用");
+        }
+        binding = { kind: "ref", name: parentKey };
+      } else {
+        binding = { kind: "literal", value: cloneValue(raw) };
+      }
+    } else if (isPlainObject(def) && Object.hasOwn(def, "default")) {
+      binding = { kind: "literal", value: cloneValue(def.default) };
+    } else {
+      throw new Error("子图「" + target.name + "」的参数「" + key + "」没有实例值也没有默认值，无法代入直系引用");
+    }
+    bindings.set(key, binding);
+    return binding;
+  }
+
+  // Validate the shell's own instance params even when no child references
+  // them: the shell is about to disappear, so a malformed or unresolvable
+  // reference must not be silently dropped (nor allowed to skip a level).
+  for (const key of Object.keys(rawParams)) {
+    if (!Object.hasOwn(defs, key)) {
+      throw new Error("子图「" + target.name + "」的参数「" + key + "」不在 paramDefs 中，不能释放");
+    }
+    const raw = rawParams[key];
+    if (raw === null || raw === undefined) {
+      throw new Error("子图「" + target.name + "」的参数「" + key + "」不能为 null");
+    }
+    if (isPlainObject(raw)) {
+      resolveShellParam(key);
+    }
+  }
+  for (const key of Object.keys(defs)) {
+    if (Object.hasOwn(rawParams, key)) {
+      continue;
+    }
+    const def = defs[key];
+    if (!(isPlainObject(def) && Object.hasOwn(def, "default"))) {
+      throw new Error("子图「" + target.name + "」的参数「" + key + "」缺少必填参数值且没有默认值，不能释放");
+    }
+  }
+
+  function scanParams(raw, where) {
+    if (!isPlainObject(raw)) {
+      throw new Error(where + " 的 params 必须是对象");
+    }
+    for (const paramKey of Object.keys(raw)) {
+      const value = raw[paramKey];
+      if (value === null || value === undefined) {
+        throw new Error(where + " 的参数「" + paramKey + "」不能为 null");
+      }
+      if (!isPlainObject(value)) {
+        continue;
+      }
+      const refName = exactParamRefName(value);
+      if (refName === null) {
+        throw new Error(where + " 的参数「" + paramKey + "」引用不合法：必须是 {\"$param\": 参数名}");
+      }
+      resolveShellParam(refName);
+    }
+  }
+
+  for (const [childName, child] of Object.entries(shell.modules)) {
+    if (!isPlainObject(child)) {
+      continue;
+    }
+    if (isSubgraph(child)) {
+      if (Object.hasOwn(child, "params")) {
+        scanParams(child.params, "子图「" + childName + "」");
+      }
+      continue;
+    }
+    const where = "模块「" + childName + "」";
+    if (Object.hasOwn(child, "params")) {
+      scanParams(child.params, where);
+    }
+    if (isPlainObject(child.axis)) {
+      const refName = exactParamRefName(child.axis);
+      if (refName === null) {
+        throw new Error(where + " 的 axis 引用不合法：必须是 {\"$param\": 参数名}");
+      }
+      resolveShellParam(refName);
+    }
+  }
+  return bindings;
+}
+
+/**
+ * Apply pre-validated bindings to the direct children of the cloned shell.
+ * Only the shell's direct children change: nested scopes keep referencing
+ * their own direct parent, so nothing is rewritten across layers.
+ */
+function rewriteReleaseParamReferences(scope, bindings) {
+  function replacement(value, where) {
+    const refName = exactParamRefName(value);
+    if (refName === null) {
+      throw new Error(where + " 的引用不合法：必须是 {\"$param\": 参数名}");
+    }
+    const binding = bindings.get(refName);
+    if (binding === undefined) {
+      throw new Error(where + " 引用的参数「" + refName + "」没有可代入的值");
+    }
+    return binding.kind === "ref"
+      ? { $param: binding.name }
+      : cloneValue(binding.value);
+  }
+  function rewriteParams(params, where) {
+    for (const paramKey of Object.keys(params)) {
+      if (isPlainObject(params[paramKey])) {
+        defineOwn(params, paramKey, replacement(params[paramKey], where + " 的参数「" + paramKey + "」"));
+      }
+    }
+  }
+  for (const [childName, child] of Object.entries(scope.modules)) {
+    if (!isPlainObject(child)) {
+      continue;
+    }
+    if (isSubgraph(child)) {
+      if (isPlainObject(child.params)) {
+        rewriteParams(child.params, "子图「" + childName + "」");
+      }
+      continue;
+    }
+    const where = "模块「" + childName + "」";
+    if (isPlainObject(child.params)) {
+      rewriteParams(child.params, where);
+    }
+    if (isPlainObject(child.axis)) {
+      defineOwn(child, "axis", replacement(child.axis, where + " 的 axis"));
+    }
+  }
 }
 
 // --- naming ----------------------------------------------------------------

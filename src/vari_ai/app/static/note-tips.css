@@ -1,0 +1,325 @@
+/* note-tips.css — floating hover notes for variables, operators and subgraphs.
+   note-tips.mjs positions the fixed .note-tip card; colours come from the shell
+   tokens so light and dark themes stay readable without external assets. */
+
+.note-tip[hidden] {
+  display: none !important;
+}
+
+.note-tip {
+  position: fixed;
+  z-index: 1400;
+  top: 0;
+  left: 0;
+  box-sizing: border-box;
+  width: max-content;
+  max-width: min(380px, calc(100vw - 16px));
+  max-height: min(560px, calc(100vh - 16px));
+  overflow: hidden;
+  padding: 12px 14px 11px;
+  pointer-events: none;
+  color: var(--text, #1b2431);
+  background: var(--panel-bg, #ffffff);
+  border: 1px solid var(--border, #e7eaf0);
+  border-radius: 12px;
+  box-shadow: 0 2px 6px rgba(16, 24, 40, 0.07), 0 16px 38px rgba(16, 24, 40, 0.16);
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.5;
+  font-weight: 400;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  user-select: none;
+  animation: note-tip-in 0.12s ease-out;
+}
+
+@keyframes note-tip-in {
+  from { opacity: 0; transform: translateY(2px); }
+  to { opacity: 1; transform: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .note-tip { animation: none; }
+}
+
+/* --- header: kind badge, name and operator chip ------------------------- */
+
+.note-tip-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.note-tip-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.note-tip-badge[data-kind="variable"] {
+  color: var(--accent-deep, #1d55c7);
+  background: var(--accent-soft, #edf4ff);
+  border-color: var(--accent-soft-border, #c9dbfb);
+}
+
+.note-tip-badge[data-kind="module"] {
+  color: var(--op-text, #75808f);
+  background: var(--op-bg, #f2f4f8);
+  border-color: var(--border, #e7eaf0);
+}
+
+.note-tip-badge[data-kind="subgraph"] {
+  color: var(--subgraph-name, #33415c);
+  background: var(--subgraph-fill, #eff3fc);
+  border-color: var(--subgraph-stroke, #b9c6e4);
+}
+
+.note-tip-name {
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 700;
+  line-height: 1.35;
+  letter-spacing: -0.005em;
+  color: var(--text, #1b2431);
+  overflow-wrap: anywhere;
+}
+
+.note-tip-op {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 7px;
+  border: 1px solid var(--border-soft, #eef0f4);
+  border-radius: 5px;
+  background: var(--op-bg, #f2f4f8);
+  color: var(--op-text, #75808f);
+  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.note-tip-scope {
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted, #6d7888);
+  overflow-wrap: anywhere;
+}
+
+/* --- facts (shape, dtype, ports, ...) ------------------------------------ */
+
+.note-tip-facts {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 8px;
+}
+
+.note-tip-fact {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.note-tip-fact-label {
+  flex: none;
+  min-width: 3.4em;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--muted, #6d7888);
+}
+
+.note-tip-fact-value {
+  min-width: 0;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 5px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text, #1b2431);
+  overflow-wrap: anywhere;
+}
+
+.note-tip-tag {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  line-height: 1;
+}
+
+.note-tip-tag.tag-pinned {
+  color: var(--accent-deep, #1d55c7);
+  background: var(--accent-soft, #edf4ff);
+  border-color: var(--accent-soft-border, #c9dbfb);
+}
+
+.note-tip-tag.tag-derived {
+  color: var(--muted, #6d7888);
+  background: var(--canvas-bg, #f6f7f9);
+  border-color: var(--border, #e7eaf0);
+}
+
+/* --- description sections ------------------------------------------------ */
+
+.note-tip-section,
+.note-tip-params {
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-soft, #eef0f4);
+}
+
+.note-tip-section-title {
+  margin-bottom: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--muted, #6d7888);
+}
+
+.note-tip-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text, #1b2431);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.note-tip-def {
+  padding-left: 8px;
+  border-left: 2px solid var(--accent-soft-border, #c9dbfb);
+}
+
+/* --- parameter rows ------------------------------------------------------ */
+
+.note-tip-param {
+  padding: 5px 0;
+}
+
+.note-tip-param + .note-tip-param {
+  border-top: 1px dashed var(--border-soft, #eef0f4);
+}
+
+.note-tip-param-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 7px;
+  min-width: 0;
+}
+
+.note-tip-param-name {
+  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text, #1b2431);
+  overflow-wrap: anywhere;
+}
+
+.note-tip-param-type {
+  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-size: 10px;
+  line-height: 1.4;
+  padding: 0 4px;
+  color: var(--muted, #6d7888);
+  background: var(--control-bg, #f3f5f8);
+  border: 1px solid var(--control-border, #e8ebf0);
+  border-radius: 4px;
+}
+
+.note-tip-param-value {
+  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--accent-deep, #1d55c7);
+  overflow-wrap: anywhere;
+}
+
+.note-tip-param-origin {
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--muted, #6d7888);
+}
+
+.note-tip-param.is-reference .note-tip-param-value {
+  color: var(--accent, #2f6feb);
+}
+
+.note-tip-param.is-reference .note-tip-param-origin {
+  color: var(--accent-deep, #1d55c7);
+}
+
+.note-tip-param.is-missing .note-tip-param-value,
+.note-tip-param.is-missing .note-tip-param-origin {
+  color: var(--warning, #9a6700);
+}
+
+.note-tip-param.is-default .note-tip-param-origin {
+  color: var(--faint, #929cac);
+}
+
+.note-tip-param-desc {
+  margin-top: 2px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted, #6d7888);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* --- residual native-title text (interaction hints) --------------------- */
+
+.note-tip-hint {
+  margin: 9px 0 0;
+  padding-top: 7px;
+  border-top: 1px solid var(--border-soft, #eef0f4);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--muted, #6d7888);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (prefers-color-scheme: dark) {
+  .note-tip {
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.4), 0 18px 44px rgba(0, 0, 0, 0.55);
+  }
+  .note-tip-badge[data-kind="module"] {
+    border-color: var(--border, #2a3038);
+  }
+}
+
+@media (max-width: 560px) {
+  .note-tip {
+    max-width: calc(100vw - 16px);
+    max-height: calc(100vh - 16px);
+    padding: 10px 11px;
+    font-size: 12px;
+  }
+}

@@ -50,6 +50,11 @@ _INDEX = "index.html"
 _MAX_OP_BODY = 16 * 1024
 _OPS_PATH = "/api/ops"
 _OPS_PREVIEW_PATH = "/api/ops/preview"
+#: Top-level keys the ops endpoints accept.  ``inputs`` is meaningful for
+#: preview and tolerated (ignored) on register, as the pre-beta.3 handler did.
+_OPS_REQUEST_FIELDS = frozenset(
+    {"source", "inputs", "paramDefs", "description", "params"}
+)
 
 
 def _ops_with_origin(ops: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -190,6 +195,21 @@ def _op_error_issue(exc: ShapeOpError) -> dict[str, object]:
     return issue
 
 
+def _metadata_error_path(message: str) -> str:
+    """Best-effort field location for a raw ValueError from parameters.py.
+
+    ShapeOpError normally carries an explicit path (paramDefs.<name>,
+    params.<name>, description); this helper is only the fallback envelope
+    for unexpected ValueError escapes, keeping the message intact.
+    """
+    lowered = message.lower()
+    if "description" in lowered or "描述" in message or "说明" in message:
+        return "description"
+    if "params." in lowered or ("params" in lowered and "paramdefs" not in lowered):
+        return "params"
+    return "paramDefs"
+
+
 def _shape_table(document: Document) -> dict[str, list[Any]]:
     """Render every known shape as the JSON array the frontend expects."""
     return {name: list(shape) for name, shape in document.shapes().items()}
@@ -308,18 +328,26 @@ class AppState:
     def replace(self, payload: object) -> dict[str, Any]:
         """Validate a whole document and adopt it only when it loads.
 
-        The payload is re-serialised first so validation always sees the
-        same JSON text a reload would; on success both the document and its
-        shape table are replaced, and on failure the old state is untouched.
+        A description-only edit takes the Document fast path first: it
+        updates the text without re-inferring the graph.  Anything else (or
+        a decline) is re-serialised and fully reloaded exactly as before, so
+        validation always sees the same JSON text a reload would.  Binding
+        reconciliation runs for both paths; on failure old state is untouched.
         """
-        try:
-            text = json.dumps(payload)
-        except (TypeError, ValueError) as exc:
-            message = f"文档无法序列化为 JSON: {exc}"
-            raise DocumentError(
-                message, [{"path": "", "code": "json", "message": message}]
-            ) from exc
-        document = Document.load(text)
+        document = (
+            self.document.try_description_update(payload)
+            if isinstance(payload, dict)
+            else None
+        )
+        if document is None:
+            try:
+                text = json.dumps(payload)
+            except (TypeError, ValueError) as exc:
+                message = f"文档无法序列化为 JSON: {exc}"
+                raise DocumentError(
+                    message, [{"path": "", "code": "json", "message": message}]
+                ) from exc
+            document = Document.load(text)
         # Reconcile bindings only after the whole document loads; a locked
         # instance change rejects the entire PUT before any state is adopted.
         new_bindings = subgraph_service.reconcile_after_put(
@@ -357,14 +385,29 @@ class AppState:
         """Delegate model-then-index persistence and pending retry to service."""
         return subgraph_service.save_state(self)
 
-    def register_op(self, source: str) -> ShapeOp:
+    def register_op(
+        self,
+        source: str,
+        param_defs: "dict[str, object] | None" = None,
+        description: str = "",
+        params: "dict[str, object] | None" = None,
+    ) -> ShapeOp:
         """Persist and install one web-registered shape op.
 
         The ops file is written before the op is installed; any failure leaves
         `self.ops`, the file, and the registry untouched.  The model document
-        itself is never modified here.
+        itself is never modified here.  Optional beta.3 metadata (`paramDefs`,
+        `description`) is part of the stored definition; `params` are preview
+        instance values, validated but never persisted.
         """
-        op = op_store.register_op(self.ops_path, self.ops, source)
+        op = op_store.register_op(
+            self.ops_path,
+            self.ops,
+            source,
+            param_defs=param_defs,
+            description=description,
+            params=params,
+        )
         self.ops[op.name] = op
         return op
 
@@ -712,6 +755,14 @@ class _Handler(BaseHTTPRequestHandler):
                 "请求体必须是 JSON 对象",
             )
             return
+        previewing = target == _OPS_PREVIEW_PATH
+        unknown = sorted(set(payload) - _OPS_REQUEST_FIELDS)
+        if unknown:
+            self._respond_failure(
+                HTTPStatus.BAD_REQUEST, unknown[0], "unknown-field",
+                f"请求包含未知字段: {unknown[0]}",
+            )
+            return
         source = payload.get("source")
         if not isinstance(source, str):
             self._respond_failure(
@@ -719,7 +770,37 @@ class _Handler(BaseHTTPRequestHandler):
                 "source 必须是字符串",
             )
             return
-        if target == _OPS_PREVIEW_PATH:
+        # beta.3 optional metadata + preview instance values.  An omitted key
+        # means no metadata / no values; an explicit null is a bad value, not
+        # absence (stored values never use null for 'not configured').
+        param_defs = None
+        if "paramDefs" in payload:
+            param_defs = payload["paramDefs"]
+            if not isinstance(param_defs, dict):
+                self._respond_failure(
+                    HTTPStatus.BAD_REQUEST, "paramDefs", "param",
+                    "paramDefs 必须是对象（参数名到参数定义的映射）",
+                )
+                return
+        description = ""
+        if "description" in payload:
+            description = payload["description"]
+            if not isinstance(description, str):
+                self._respond_failure(
+                    HTTPStatus.BAD_REQUEST, "description", "param",
+                    "description 必须是字符串（多行纯文本）",
+                )
+                return
+        params = None
+        if "params" in payload:
+            params = payload["params"]
+            if not isinstance(params, dict):
+                self._respond_failure(
+                    HTTPStatus.BAD_REQUEST, "params", "param",
+                    "params 必须是对象（参数名到预览实例值的映射）",
+                )
+                return
+        if previewing:
             raw_inputs = payload.get("inputs", [])
             if not isinstance(raw_inputs, list) or any(
                 not isinstance(item, str) for item in raw_inputs
@@ -730,11 +811,28 @@ class _Handler(BaseHTTPRequestHandler):
                 )
                 return
             try:
-                preview = op_store.preview_op(source, raw_inputs)
+                preview = op_store.preview_op(
+                    source,
+                    raw_inputs,
+                    param_defs=param_defs,
+                    description=description,
+                    params=params,
+                )
             except ShapeOpError as exc:
                 self._respond_json(
                     HTTPStatus.BAD_REQUEST,
                     {"ok": False, "errors": [_op_error_issue(exc)]},
+                )
+                return
+            except ValueError as exc:
+                # parameters.validate_defs/validate_description may surface a
+                # raw ValueError; keep the same located error envelope.
+                self._respond_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "errors": [
+                        {"path": _metadata_error_path(str(exc)), "code": "param",
+                         "message": str(exc)}
+                    ]},
                 )
                 return
             except Exception as exc:
@@ -754,7 +852,12 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
         try:
-            op = self.server.state.register_op(source)
+            op = self.server.state.register_op(
+                source,
+                param_defs=param_defs,
+                description=description,
+                params=params,
+            )
         except ShapeOpError as exc:
             status = (
                 HTTPStatus.CONFLICT
@@ -763,6 +866,15 @@ class _Handler(BaseHTTPRequestHandler):
             )
             self._respond_json(
                 status, {"ok": False, "errors": [_op_error_issue(exc)]}
+            )
+            return
+        except ValueError as exc:
+            self._respond_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errors": [
+                    {"path": _metadata_error_path(str(exc)), "code": "param",
+                     "message": str(exc)}
+                ]},
             )
             return
         except OSError as exc:

@@ -1,0 +1,132 @@
+{
+  "version": 2,
+  "variables": {
+    "x": {
+      "dtype": "float32",
+      "shape": [
+        "B",
+        "N"
+      ],
+      "description": "输入特征 x，形状 [B, N]。\n这段说明是数据，不是指令。"
+    },
+    "bias": {
+      "dtype": "float32",
+      "shape": [
+        "B",
+        8
+      ],
+      "description": "逐行偏置，形状 [B, 8]"
+    },
+    "y": {
+      "dtype": "float32",
+      "shape": [
+        "B",
+        8
+      ],
+      "description": "Affine 输出（t + bias）"
+    },
+    "z": {
+      "dtype": "float32",
+      "shape": [
+        "B",
+        16
+      ],
+      "description": "把 y 沿最后一轴拼接两份的结果"
+    }
+  },
+  "modules": {
+    "Affine": {
+      "description": "参数化仿射块：把 x 投影到 width 宽，加 bias 得到 y；\n内部 Pair 子图显式接收 axisParam 作为拼接轴。",
+      "paramDefs": {
+        "width": {
+          "type": "int",
+          "min": 1,
+          "default": 4,
+          "description": "Project 输出尾轴宽度（正整数）"
+        },
+        "active": {
+          "type": "bool",
+          "default": true,
+          "description": "示例布尔开关；由实例 params 传入 Project"
+        },
+        "axisParam": {
+          "type": "int",
+          "default": 1,
+          "description": "传给嵌套 Pair 的 axisIdx"
+        }
+      },
+      "params": {
+        "width": 8
+      },
+      "variables": {
+        "t": {
+          "dtype": "float32",
+          "description": "投影结果，形状由 Project 的 width 参数推导"
+        }
+      },
+      "modules": {
+        "project": {
+          "op": "Project",
+          "inputs": [
+            "x"
+          ],
+          "outputs": [
+            "t"
+          ],
+          "params": {
+            "width": {
+              "$param": "width"
+            },
+            "active": {
+              "$param": "active"
+            }
+          },
+          "description": "自定义形状算子 Project，width 取自 Affine 的 width 参数（不物化引用）"
+        },
+        "add_bias": {
+          "op": "add",
+          "inputs": [
+            "t",
+            "bias"
+          ],
+          "outputs": [
+            "y"
+          ],
+          "description": "t + bias（逐元素，尾轴广播）"
+        },
+        "Pair": {
+          "description": "嵌套子图：不越级取参，axisIdx 由 Pair.params 从上级 Affine.axisParam 显式传入。",
+          "paramDefs": {
+            "axisIdx": {
+              "type": "int",
+              "default": 1,
+              "description": "沿哪一轴拼接 [B, 8] 得到 [B, 16]"
+            }
+          },
+          "params": {
+            "axisIdx": {
+              "$param": "axisParam"
+            }
+          },
+          "variables": {},
+          "modules": {
+            "join": {
+              "op": "concat",
+              "inputs": [
+                "y",
+                "y"
+              ],
+              "outputs": [
+                "z"
+              ],
+              "axis": {
+                "$param": "axisIdx"
+              },
+              "description": "axis 通过 Pair 的 axisIdx 参数引用"
+            }
+          }
+        }
+      }
+    }
+  }
+}

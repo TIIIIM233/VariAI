@@ -11,7 +11,8 @@
 
 const DOC_VERSION = 2;
 const PORT_KEYS = ["inputs", "outputs"];
-const VARIABLE_KEYS = ["dtype", "shape"];
+const VARIABLE_KEYS = ["dtype", "shape", "description"];
+const MAX_DESCRIPTION_CHARS = 4096;
 const RESERVED_MODULE_KEYS = ["op", ...PORT_KEYS];
 const SCOPE_SEPARATOR = " › ";
 
@@ -74,13 +75,15 @@ export function addVariable(doc, path, name, spec) {
   if (Object.hasOwn(scope.variables, name)) {
     fail(path, `变量 "${name}" 已存在`);
   }
-  scope.variables[name] = normalizeVariableSpec(spec, path, name);
+  setOwn(scope.variables, name, normalizeVariableSpec(spec, path, name));
   return doc;
 }
 
 /**
  * Patch a declared variable: `dtype` replaces the dtype, `shape` replaces the
  * pinned shape, and `shape: null` drops the declaration (shape unknown).
+ * `description` replaces the optional plain-text note (an explicit `undefined`
+ * drops it); editing dtype or shape never discards an existing description.
  */
 export function setVariable(doc, path, name, patch) {
   const scope = getScope(doc, path);
@@ -96,10 +99,15 @@ export function setVariable(doc, path, name, patch) {
   // not leave an already-applied dtype behind.
   const hasDtype = Object.hasOwn(patch, "dtype");
   const hasShape = Object.hasOwn(patch, "shape");
+  const hasDescription = Object.hasOwn(patch, "description");
   const clearsShape = hasShape && (patch.shape === null || patch.shape === undefined);
+  const clearsDescription = hasDescription && patch.description === undefined;
   const nextDtype = hasDtype ? requireDtype(patch.dtype, path, name) : null;
   const nextShape = hasShape && !clearsShape
     ? normalizeShape(patch.shape, path, name)
+    : null;
+  const nextDescription = hasDescription && !clearsDescription
+    ? requireDescription(patch.description, path, name, "description")
     : null;
   if (hasDtype) {
     body.dtype = nextDtype;
@@ -109,6 +117,13 @@ export function setVariable(doc, path, name, patch) {
       delete body.shape;
     } else {
       body.shape = nextShape;
+    }
+  }
+  if (hasDescription) {
+    if (clearsDescription) {
+      delete body.description;
+    } else {
+      body.description = nextDescription;
     }
   }
   return doc;
@@ -214,7 +229,7 @@ export function addModule(doc, path, name, op, inputs, outputs, fields = {}) {
   if (reserved.length > 0) {
     fail(path, `模块 "${name}" 的字段不能使用保留名: ${reserved.join(", ")}`);
   }
-  scope.modules[name] = { op, inputs: inputNames, outputs: outputNames, ...fields };
+  setOwn(scope.modules, name, { op, inputs: inputNames, outputs: outputNames, ...fields });
   return doc;
 }
 
@@ -222,7 +237,7 @@ export function addModule(doc, path, name, op, inputs, outputs, fields = {}) {
 export function addSubgraph(doc, path, name) {
   const scope = getScope(doc, path);
   requireModuleName(scope, path, name);
-  scope.modules[name] = { variables: {}, modules: {} };
+  setOwn(scope.modules, name, { variables: {}, modules: {} });
   return doc;
 }
 
@@ -500,7 +515,7 @@ export function withModules(doc, source, refs) {
     if (from === null || to === null || !Object.hasOwn(from.modules, ref.name)) {
       continue;
     }
-    to.modules[ref.name] = cloneJson(from.modules[ref.name]);
+    setOwn(to.modules, ref.name, cloneJson(from.modules[ref.name]));
   }
   return copy;
 }
@@ -636,18 +651,79 @@ export function groupModulesIntoSubgraph(doc, path, moduleNames, name, drafts = 
     }
   }
 
+  // Moving direct leaf modules under a new subgraph gives their params/axis
+  // references a new direct parent. Bridge only the keys those leaves really
+  // reference: the new subgraph declares the parent's definitions and forwards
+  // each value with {"$param": key}, so nothing is materialised.
+  const referencedParams = new Set();
+  for (const moduleName of selected) {
+    const node = scope.modules[moduleName];
+    if (Object.hasOwn(node, "params") && node.params !== undefined) {
+      if (!isPlainObject(node.params)) {
+        fail(path, `模块 "${moduleName}" 的 params 必须是对象`);
+      }
+      for (const [paramName, value] of Object.entries(node.params)) {
+        if (!isPlainObject(value)) {
+          continue;
+        }
+        const refName = exactParamRefName(value);
+        if (refName === null) {
+          fail(path, `模块 "${moduleName}" 的参数 "${paramName}" 引用不合法：必须是 {"$param": 参数名}`);
+        }
+        referencedParams.add(refName);
+      }
+    }
+    if (isPlainObject(node.axis)) {
+      const refName = exactParamRefName(node.axis);
+      if (refName === null) {
+        fail(path, `模块 "${moduleName}" 的 axis 引用不合法：必须是 {"$param": 参数名}`);
+      }
+      referencedParams.add(refName);
+    }
+  }
+  let bridgeDefs = null;
+  let bridgeParams = null;
+  if (referencedParams.size > 0) {
+    const sourceDefs = path.length > 0 && isPlainObject(scope.paramDefs) ? scope.paramDefs : null;
+    if (Object.hasOwn(scope, "params") && scope.params !== undefined && !isPlainObject(scope.params)) {
+      fail(path, "当前作用域的 params 必须是对象");
+    }
+    const sourceParams = isPlainObject(scope.params) ? scope.params : {};
+    for (const key of referencedParams) {
+      if (sourceDefs === null || !Object.hasOwn(sourceDefs, key)) {
+        fail(path, `模块引用的参数 "${key}" 不在当前作用域的 paramDefs 中`);
+      }
+      const def = sourceDefs[key];
+      const sourceOk = Object.hasOwn(sourceParams, key)
+        ? sourceParams[key] !== null && sourceParams[key] !== undefined
+        : isPlainObject(def) && Object.hasOwn(def, "default");
+      if (!sourceOk) {
+        fail(path, `模块引用的参数 "${key}" 在当前作用域没有可解析的值或默认值`);
+      }
+    }
+    bridgeDefs = {};
+    bridgeParams = {};
+    for (const key of Object.keys(sourceDefs)) {
+      if (!referencedParams.has(key)) {
+        continue;
+      }
+      setOwn(bridgeDefs, key, cloneJson(sourceDefs[key]));
+      setOwn(bridgeParams, key, { $param: key });
+    }
+  }
+
   const next = cloneJson(doc);
   const nextScope = getScope(next, path);
   const privateVariables = {};
   for (const [variable, body] of Object.entries(nextScope.variables)) {
     if (privateSet.has(variable)) {
-      privateVariables[variable] = body;
+      setOwn(privateVariables, variable, body);
     }
   }
   const movedModules = {};
   for (const [moduleName, node] of Object.entries(nextScope.modules)) {
     if (selectedSet.has(moduleName)) {
-      movedModules[moduleName] = node;
+      setOwn(movedModules, moduleName, node);
     }
   }
   for (const variable of Object.keys(privateVariables)) {
@@ -656,7 +732,12 @@ export function groupModulesIntoSubgraph(doc, path, moduleNames, name, drafts = 
   for (const moduleName of Object.keys(movedModules)) {
     delete nextScope.modules[moduleName];
   }
-  nextScope.modules[name] = { variables: privateVariables, modules: movedModules };
+  const newSubgraph = { variables: privateVariables, modules: movedModules };
+  if (bridgeDefs !== null) {
+    newSubgraph.paramDefs = bridgeDefs;
+    newSubgraph.params = bridgeParams;
+  }
+  setOwn(nextScope.modules, name, newSubgraph);
   return next;
 }
 
@@ -752,6 +833,30 @@ function cloneJson(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
+/** The parameter name of an exact {"$param": name} reference, else null. */
+function exactParamRefName(value) {
+  if (!isPlainObject(value)) {
+    return null;
+  }
+  const keys = Object.keys(value);
+  if (keys.length !== 1 || keys[0] !== "$param") {
+    return null;
+  }
+  const name = value.$param;
+  return typeof name === "string" && name !== "" ? name : null;
+}
+
+/** Define an own data property so special names never touch a prototype. */
+function setOwn(target, key, value) {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+  return target;
+}
+
 function scopeAt(doc, path) {
   if (!isScope(doc) || !Array.isArray(path)) {
     return null;
@@ -803,6 +908,32 @@ function requireDtype(dtype, path, name) {
   return dtype;
 }
 
+/** Plain-text description: multi-line string, at most 4096 Unicode characters. */
+function requireDescription(raw, path, name, field) {
+  if (typeof raw !== "string") {
+    fail(path, `${name} 的 ${field} 必须是字符串`);
+  }
+  let count = 0;
+  for (let index = 0; index < raw.length; index += 1) {
+    const code = raw.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = index + 1 < raw.length ? raw.charCodeAt(index + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        index += 1;
+      } else {
+        fail(path, `${name} 的 ${field} 包含非法的 Unicode 代理项字符`);
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      fail(path, `${name} 的 ${field} 包含非法的 Unicode 代理项字符`);
+    }
+    count += 1;
+  }
+  if (count > MAX_DESCRIPTION_CHARS) {
+    fail(path, `${name} 的 ${field} 最多 ${MAX_DESCRIPTION_CHARS} 个字符`);
+  }
+  return raw;
+}
+
 function normalizeVariableSpec(spec, path, name) {
   if (!isPlainObject(spec)) {
     fail(path, `变量 "${name}" 的定义必须是对象`);
@@ -814,6 +945,9 @@ function normalizeVariableSpec(spec, path, name) {
   const body = { dtype: requireDtype(spec.dtype, path, name) };
   if (spec.shape !== null && spec.shape !== undefined) {
     body.shape = normalizeShape(spec.shape, path, name);
+  }
+  if (spec.description !== undefined) {
+    body.description = requireDescription(spec.description, path, name, "description");
   }
   return body;
 }
@@ -903,7 +1037,7 @@ function findVariableReference(scope, name) {
  */
 function renameInScope(scope, oldName, newName) {
   if (Object.hasOwn(scope.variables, oldName)) {
-    scope.variables[newName] = scope.variables[oldName];
+    setOwn(scope.variables, newName, scope.variables[oldName]);
     delete scope.variables[oldName];
   }
   for (const node of Object.values(scope.modules)) {

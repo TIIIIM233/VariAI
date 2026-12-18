@@ -8,11 +8,13 @@ declaration order and ops are sorted by name, so the response is stable.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import types
 import typing
 
 from ..module import registered
+from ..shape_ops import installed_shape_ops
 
 _PORTS = frozenset({"inputs", "outputs"})
 
@@ -25,23 +27,43 @@ _JSON_SCALARS = (bool, int, float, str)
 
 def catalog() -> list[dict[str, object]]:
     """Describe every registered op and its configuration fields."""
+    installed = installed_shape_ops()
     return [
-        _op_schema(op, module_cls)
+        _op_schema(op, module_cls, installed.get(op))
         for op, module_cls in sorted(registered().items())
     ]
 
 
-def _op_schema(op: str, module_cls: type) -> dict[str, object]:
-    """Render one op as its name plus one entry per config field."""
+def _op_schema(
+    op: str, module_cls: type, shape_op: object | None = None
+) -> dict[str, object]:
+    """Render one op as its name, config fields, and optional parameter metadata.
+
+    Web-registered shape ops carry a private ``params`` dataclass field that
+    holds the instance parameter values resolved from their ``paramDefs``.
+    It is never an ordinary configuration field: those instances are edited
+    through ``params`` + ``paramDefs`` metadata instead of a free-form JSON
+    form control, so the field is hidden from ``fields`` even when empty.
+    The definition's own metadata (``paramDefs``/``description``) is copied
+    onto the entry only when present, keeping the pre-parameter catalog shape
+    for every existing op.
+    """
     hints = typing.get_type_hints(module_cls)
-    return {
-        "op": op,
-        "fields": [
-            _field_schema(field, hints.get(field.name))
-            for field in dataclasses.fields(module_cls)
-            if field.name not in _PORTS
-        ],
-    }
+    fields = [
+        _field_schema(field, hints.get(field.name))
+        for field in dataclasses.fields(module_cls)
+        if field.name not in _PORTS
+        and not (shape_op is not None and field.name == "params")
+    ]
+    entry: dict[str, object] = {"op": op, "fields": fields}
+    if shape_op is not None:
+        param_defs = getattr(shape_op, "param_defs", None) or {}
+        description = getattr(shape_op, "description", "") or ""
+        if param_defs:
+            entry["paramDefs"] = copy.deepcopy(param_defs)
+        if description:
+            entry["description"] = description
+    return entry
 
 
 def _field_schema(

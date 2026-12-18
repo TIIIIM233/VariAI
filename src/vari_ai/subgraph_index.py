@@ -44,6 +44,16 @@ class _Locked(Exception):
     pass
 
 
+class _MetaInvalid(Exception):
+    """Root instance params/description failed validation during reconcile."""
+
+    def __init__(self, field: str, message: str, param: str | None = None) -> None:
+        super().__init__(message)
+        self.field = field
+        self.message = message
+        self.param = param
+
+
 def _reject(code: str, message: str) -> None:
     raise _Reject(code, message)
 
@@ -536,15 +546,88 @@ def _rewrite_node(node: Mapping[str, Any], mapping: Mapping[str, str]) -> dict[s
     return walk(node, [])
 
 
+# --- root instance metadata ---------------------------------------------------
+
+
+_ROOT_MUTABLE_FIELDS = ("params", "description")
+
+
+def _without_root_mutable(node: Mapping[str, Any]) -> dict[str, Any]:
+    """The definition-locked core of a bound instance node."""
+    core = copy.deepcopy(dict(node))
+    for key in _ROOT_MUTABLE_FIELDS:
+        core.pop(key, None)
+    return core
+
+
+def _validate_root_meta(doc: Mapping[str, Any], path: Sequence[str], name: Any,
+                        node: Mapping[str, Any]) -> None:
+    """Validate the two root-mutable fields of a bound instance.
+
+    Params are checked against the node's own paramDefs with references
+    resolved in the direct parent subgraph's scope.  Description is plain
+    text.  Any failure becomes :class:`_MetaInvalid` so the PUT is rejected
+    instead of silently bypassing parameter validation.
+    """
+    from . import parameters
+
+    try:
+        raw_defs = node.get("paramDefs", {})
+        if raw_defs is None:
+            raw_defs = {}
+        if not isinstance(raw_defs, Mapping):
+            raise _MetaInvalid("paramDefs", "paramDefs 必须是对象")
+        try:
+            defs = parameters.validate_defs(raw_defs)
+        except (ValueError, TypeError) as exc:
+            raise _MetaInvalid("paramDefs", str(exc)) from exc
+        if "params" in node:
+            raw_params = node["params"]
+            if not isinstance(raw_params, Mapping):
+                raise _MetaInvalid("params", "params 必须是对象")
+        else:
+            raw_params = {}
+        try:
+            outer = sp.resolved_scope_params(doc, path)
+        except sp.SubgraphError as exc:
+            raise _MetaInvalid("params", exc.message) from exc
+        try:
+            parameters.resolve_params(defs, raw_params, outer=outer)
+        except (ValueError, TypeError) as exc:
+            param_name = getattr(exc, "param", None)
+            raise _MetaInvalid("params", str(exc), param_name if isinstance(param_name, str) else None) from exc
+        if "description" in node:
+            raw_desc = node["description"]
+            if raw_desc is None:
+                raise _MetaInvalid("description", "description 不能为 null")
+            try:
+                parameters.validate_description(raw_desc)
+            except (ValueError, TypeError) as exc:
+                raise _MetaInvalid("description", str(exc)) from exc
+    except _MetaInvalid:
+        raise
+
+
+
 def _rename_binding(old_doc: Mapping[str, Any], new_doc: Mapping[str, Any],
                     binding: Mapping[str, Any], old_node: Mapping[str, Any],
                     new_node: Mapping[str, Any]) -> dict[str, Any]:
+    path = _path_list(binding.get("path", []))
+    # The root instance may change only its own params/description.  Anything
+    # else (paramDefs, variables, modules, nested params/description) belongs
+    # to the locked definition core and still trips _Locked below.
+    _validate_root_meta(new_doc, path, binding.get("name"), new_node)
+    old_core = _without_root_mutable(old_node)
+    new_core = _without_root_mutable(new_node)
+    if old_core == new_core:
+        updated = copy.deepcopy(dict(binding))
+        updated["snapshotDigest"] = binding_digest(new_node)
+        return updated
     old_uses = _external_uses(old_node)
     new_uses = _external_uses(new_node)
     raw_ports = binding.get("ports")
-    path = _path_list(binding.get("path", []))
     if not isinstance(raw_ports, Mapping) or not raw_ports:
-        raise _Locked("绑定缺少端口映射，无法识别外层改名")
+        raise _Locked("实例定义内容发生变化，但绑定缺少端口映射，无法识别外层改名")
     new_ports: dict[str, str] = {}
     for port_id, old_var in raw_ports.items():
         if not isinstance(old_var, str):
@@ -590,8 +673,8 @@ def _rename_binding(old_doc: Mapping[str, Any], new_doc: Mapping[str, Any],
     mapping = {old_var: new_ports[port_id] for port_id, old_var in raw_ports.items()
                if isinstance(old_var, str)}
     rewritten = _rewrite_node(old_node, mapping)
-    if rewritten != dict(new_node):
-        raise _Locked("实例内容不是旧节点按端口改名后的等价结果（只接受合法外层改名）")
+    if _without_root_mutable(rewritten) != new_core:
+        raise _Locked("实例定义内容不是旧节点按端口改名后的等价结果（只允许根级 params/description 变化与合法外层改名）")
     updated = copy.deepcopy(dict(binding))
     updated["ports"] = new_ports
     updated["snapshotDigest"] = binding_digest(new_node)
@@ -639,6 +722,15 @@ def reconcile_on_put(old_doc: Any, new_doc: Any,
             continue
         try:
             result_bindings.append(_rename_binding(old, new, binding, old_node, new_node))
+        except _MetaInvalid as exc:
+            located_field = exc.field
+            if getattr(exc, "param", None):
+                located_field = f"{located_field}.{exc.param}"
+            issues.append(sp.issue(
+                f"{_module_label(segments, name)}.{located_field}", "params-invalid",
+                f"实例 {_module_label(segments, name)} 的根 {exc.field} 无效: {exc.message}",
+            ))
+            result_bindings.append(copy.deepcopy(dict(binding)))
         except _Locked as exc:
             issues.append(sp.issue(_module_label(segments, name), "binding-locked",
                                    f"实例 {_module_label(segments, name)} 被锁定: {exc}"))

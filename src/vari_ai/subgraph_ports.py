@@ -68,6 +68,10 @@ _LIBRARY_FIELDS = frozenset(
 _DEFINITION_FIELDS = ("snapshot", "interface", "dependencies", "ops")
 _VERSION_EXTRA_FIELDS = frozenset({"version", "definitionDigest", "semanticDigest"})
 _MISSING = object()
+_SCOPE_META_FIELDS = ("description", "paramDefs", "params")
+_SCOPE_FIELDS = frozenset({"variables", "modules", "description", "paramDefs", "params"})
+_LEAF_FIELDS = frozenset({"op", "inputs", "outputs", "params", "description"})
+_VARIABLE_FIELDS = frozenset({"dtype", "shape", "description"})
 
 
 # --- errors -----------------------------------------------------------------
@@ -223,6 +227,82 @@ def _join(prefix: str, rest: str) -> str:
     return f"{prefix}.{rest}" if prefix else rest
 
 
+def _parameters():
+    """Import the parameter semantics kernel lazily (avoids import cycles)."""
+    from . import parameters
+
+    return parameters
+
+
+def _is_param_ref(value: Any) -> bool:
+    return isinstance(value, Mapping) and len(value) == 1 and "$param" in value
+
+
+def _validate_description(raw: Any, path: str, issues: list[dict[str, str]]) -> None:
+    try:
+        _parameters().validate_description(raw)
+    except (ValueError, TypeError) as exc:
+        issues.append(issue(path, "description", f"description 无效: {exc}"))
+
+
+def _validate_defs(raw: Any, path: str, issues: list[dict[str, str]]) -> dict[str, Any]:
+    """Validate optional paramDefs; return the declared definitions or {}."""
+    if not isinstance(raw, Mapping):
+        issues.append(issue(path, "param-defs", "paramDefs 必须是对象"))
+        return {}
+    try:
+        defs = _parameters().validate_defs(raw)
+    except (ValueError, TypeError) as exc:
+        issues.append(issue(path, "param-defs", f"paramDefs 无效: {exc}"))
+        return {}
+    return dict(defs) if isinstance(defs, Mapping) else {}
+
+
+def _validate_param_entry(defs: Mapping[str, Any], key: str, value: Any, path: str,
+                          parent_names: "frozenset[str] | None", issues: list[dict[str, str]]) -> None:
+    """Validate one raw param value: a literal (against its def) or a direct-parent ref."""
+    if _is_param_ref(value):
+        name = value["$param"]
+        if not isinstance(name, str) or not name.isidentifier():
+            issues.append(issue(f"{path}.$param", "param-ref", f"参数引用的名称必须是合法标识符: {name!r}"))
+            return
+        if parent_names is not None and name not in parent_names:
+            issues.append(issue(
+                path, "param-ref-scope",
+                f"参数 {key} 引用 {name} 不在直接父级子图的 paramDefs 中（不可越级引用）",
+            ))
+        return
+    if isinstance(value, Mapping):
+        issues.append(issue(path, "param-value", "参数值只能是字面值或 {\"$param\": 名称}"))
+        return
+    if key not in defs:
+        return
+    try:
+        _parameters().resolve_params({key: defs[key]}, {key: copy.deepcopy(value)}, outer={})
+    except (ValueError, TypeError) as exc:
+        issues.append(issue(path, "param-value", f"参数 {key} 无效: {exc}"))
+
+
+def _validate_leaf_params(raw: Any, path: str, parent_names: "frozenset[str] | None",
+                          issues: list[dict[str, str]]) -> None:
+    """Check leaf param syntax and direct-parent refs; op schema is checked later."""
+    if not isinstance(raw, Mapping):
+        issues.append(issue(path, "param-value", "params 必须是对象"))
+        return
+    for key in sorted(raw, key=str):
+        key_path = f"{path}.{key}"
+        if not isinstance(key, str) or not key.isidentifier():
+            issues.append(issue(key_path, "param-name", f"参数名必须是合法标识符: {key!r}"))
+            continue
+        value = raw[key]
+        if _is_param_ref(value):
+            _validate_param_entry({}, key, value, key_path, parent_names, issues)
+        elif isinstance(value, Mapping):
+            issues.append(issue(key_path, "param-value", "参数值只能是字面值或 {\"$param\": 名称}"))
+        elif value is None:
+            issues.append(issue(key_path, "param-value", "参数值不能为 null"))
+
+
 def _resolve_dims(raw: list[Any], path: str, issues: list[dict[str, str]]) -> list[Any]:
     """Validate and canonicalise one JSON shape; append located issues."""
     resolved: list[Any] = []
@@ -261,7 +341,7 @@ def _validate_variables(
             issues.append(issue(path, "type", "变量定义必须是对象"))
             continue
         ok = True
-        for key in sorted(set(body) - {"dtype", "shape"}):
+        for key in sorted(set(body) - _VARIABLE_FIELDS):
             issues.append(
                 issue(
                     f"{path}.{key}",
@@ -269,6 +349,8 @@ def _validate_variables(
                     f"变量定义包含未知字段: {key}",
                 )
             )
+        if "description" in body:
+            _validate_description(body["description"], f"{path}.description", issues)
         dtype = body.get("dtype", _MISSING)
         if dtype is _MISSING:
             issues.append(issue(f"{path}.dtype", "missing", "变量定义缺少 dtype"))
@@ -339,10 +421,77 @@ def _doc_from_graph(graph: Any) -> dict[str, Any]:
     }
 
 
+_SCOPE_RAW_META = ("description", "paramDefs", "params")
+_LEAF_RAW_META = ("params", "description", "axis")
+
+
+def _overlay_document_meta(base: dict[str, Any], raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy explicitly written metadata from a dump onto the ownership-preserving base.
+
+    ``_doc_from_graph`` is the structural authority (it keeps boundary variable
+    ownership, lexical shadowing and declared-only shapes, which ``dump()``
+    cannot express for shared boundary variables or never-declared inputs).
+    ``dump()`` is the authority for raw metadata: descriptions, paramDefs, raw
+    params references, axis references, etc.  The two agree on paths, so each
+    explicitly present metadata field is copied by scope/module path; shape and
+    wiring stay from the base.
+    """
+    if not isinstance(base, dict) or not isinstance(raw, Mapping):
+        return base
+    if "solve" in raw:
+        base["solve"] = copy.deepcopy(raw["solve"])
+    raw_vars = raw.get("variables")
+    if isinstance(base.get("variables"), dict) and isinstance(raw_vars, Mapping):
+        for name, body in base["variables"].items():
+            source = raw_vars.get(name)
+            if isinstance(body, dict) and isinstance(source, Mapping) and "description" in source:
+                body["description"] = copy.deepcopy(source["description"])
+    base_mods = base.get("modules")
+    raw_mods = raw.get("modules")
+    if isinstance(base_mods, dict) and isinstance(raw_mods, Mapping):
+        for name, child in base_mods.items():
+            source = raw_mods.get(name)
+            if not isinstance(child, dict) or not isinstance(source, Mapping):
+                continue
+            if "op" in child:
+                for key in _LEAF_RAW_META:
+                    if key in source:
+                        child[key] = copy.deepcopy(source[key])
+                    else:
+                        # A to_dict() default must never be materialised when the
+                        # raw document did not write it (params, description).
+                        child.pop(key, None)
+            else:
+                for key in _SCOPE_RAW_META:
+                    if key in source:
+                        child[key] = copy.deepcopy(source[key])
+                    else:
+                        child.pop(key, None)
+                _overlay_document_meta(child, source)
+    return base
+
+
 def _as_document(doc: Any) -> Mapping[str, Any]:
-    """Accept a loaded Document/graph or a raw canonical document mapping."""
+    """Accept a loaded Document/graph or a raw canonical document mapping.
+
+    A loaded :class:`Document` is read back through ``dump()`` rather than
+    rebuilt from its graph, so descriptions, parameter definitions and raw
+    parameter references survive publishing untouched.  Only bare graph
+    objects fall back to the graph-to-document adapter.
+    """
     if isinstance(doc, Mapping):
         return doc
+    if hasattr(doc, "dump") and callable(doc.dump):
+        try:
+            loaded = json.loads(doc.dump())
+        except (TypeError, ValueError) as exc:
+            fail(issue("doc", "type", f"文档无法序列化为 JSON: {exc}"))
+        if isinstance(loaded, Mapping):
+            graph = getattr(doc, "graph", None)
+            if graph is not None and hasattr(graph, "variables") and hasattr(graph, "modules"):
+                # Ownership-preserving structure base + raw metadata overlay.
+                return _overlay_document_meta(_doc_from_graph(graph), loaded)
+            return loaded
     if hasattr(doc, "graph"):
         return _doc_from_graph(doc.graph)
     if hasattr(doc, "modules") and hasattr(doc, "variables"):
@@ -354,6 +503,57 @@ def _as_document(doc: Any) -> Mapping[str, Any]:
             f"doc 必须是文档对象或映射，收到 {type(doc).__name__}",
         )
     )
+
+
+def resolved_scope_params(doc: Any, path: Any) -> dict[str, Any]:
+    """Resolve the parameters a node placed at scope ``path`` may reference.
+
+    The root scope declares no params (``{}``).  For a path ``[a, b]`` this is
+    the resolved value of subgraph ``b``'s own params inside ``a``: the values
+    a direct child of ``b`` may reference with ``{"$param": name}``.  Each
+    ancestor's raw params are resolved against its own direct parent's values,
+    so nested passing is explicit and never skips a level.
+    """
+    raw = _as_document(doc)
+    if isinstance(path, (str, bytes)) or not isinstance(path, Sequence):
+        fail(issue("path", "type", "path 必须是作用域路径数组"))
+    params_mod = _parameters()
+    # The root document is not a parameterized scope: it declares no params,
+    # so any reference at root level is rejected by resolve_params (outer {}).
+    resolved: dict[str, Any] = {}
+    node: Any = raw
+    seen: list[str] = []
+    for segment in path:
+        if not isinstance(segment, str):
+            fail(issue("path", "type", "path 的元素必须是字符串"))
+        seen.append(segment)
+        location = "modules." + ".modules.".join(seen)
+        modules = node.get("modules") if isinstance(node, Mapping) else None
+        if not isinstance(modules, Mapping) or segment not in modules:
+            fail(issue(location, "scope-missing", f"找不到作用域: {'.'.join(seen)}"))
+        child = modules[segment]
+        if not isinstance(child, Mapping) or "op" in child:
+            fail(issue(location, "scope-missing", f"节点不是子图作用域: {segment}"))
+        raw_defs = child.get("paramDefs", {})
+        if raw_defs is None:
+            raw_defs = {}
+        if not isinstance(raw_defs, Mapping):
+            fail(issue(f"{location}.paramDefs", "param-defs", "paramDefs 必须是对象"))
+        raw_params = child.get("params", {})
+        if raw_params is None:
+            raw_params = {}
+        if not isinstance(raw_params, Mapping):
+            fail(issue(f"{location}.params", "param-value", "params 必须是对象"))
+        try:
+            defs = params_mod.validate_defs(raw_defs)
+            resolved = params_mod.resolve_params(defs, raw_params, outer=resolved)
+        except (ValueError, TypeError) as exc:
+            fail(issue(
+                f"{location}.params", "params-invalid",
+                f"作用域 {'.'.join(seen)} 的参数无效: {exc}",
+            ))
+        node = child
+    return resolved
 
 
 def _locate(
@@ -405,8 +605,16 @@ def _inspect_body(
     depth: int = 1,
     chain: tuple[frozenset[str], ...] = (),
     base_prefix: str | None = None,
+    parent_param_names: "frozenset[str] | None" = frozenset(),
+    definition_root: bool = False,
 ) -> dict[str, Any]:
-    """Validate one snapshot body scope tree and collect uses, ops and limits."""
+    """Validate one snapshot body scope tree and collect uses, ops and limits.
+
+    ``parent_param_names`` is the set of parameters declared by the direct
+    enclosing subgraph scope (``None`` only for the root body of a reusable
+    definition, whose own instance params are supplied by each caller).
+    Parallel parameter references are checked against that direct parent only.
+    """
     if base_prefix is None:
         base_prefix = prefix
     if info is None:
@@ -419,10 +627,50 @@ def _inspect_body(
     if not isinstance(body, Mapping):
         issues.append(issue(prefix or f"modules.{SNAPSHOT_BODY}", "type", "作用域必须是对象"))
         return info
-    for key in sorted(set(body) - {"variables", "modules"}):
+    for key in sorted(set(body) - _SCOPE_FIELDS):
         issues.append(
             issue(_join(prefix, key), "unknown-field", f"作用域包含未知字段: {key}")
         )
+    if "description" in body:
+        _validate_description(body["description"], _join(prefix, "description"), issues)
+    defs: dict[str, Any] = {}
+    scope_param_names: frozenset[str] = frozenset()
+    if "paramDefs" in body:
+        defs = _validate_defs(body["paramDefs"], _join(prefix, "paramDefs"), issues)
+        scope_param_names = frozenset(defs)
+    # This scope's own instance params: values for its own paramDefs, with
+    # references resolved against the direct parent subgraph's declarations.
+    params_path = _join(prefix, "params")
+    if "params" in body:
+        raw_scope_params = body["params"]
+        if not isinstance(raw_scope_params, Mapping):
+            issues.append(issue(params_path, "param-value", "params 必须是对象"))
+        else:
+            for key in sorted(raw_scope_params, key=str):
+                key_path = f"{params_path}.{key}"
+                if not isinstance(key, str) or not key.isidentifier():
+                    issues.append(issue(key_path, "param-name", f"参数名必须是合法标识符: {key!r}"))
+                    continue
+                if key not in defs:
+                    issues.append(issue(key_path, "param-unknown", f"参数 {key} 未在 paramDefs 中声明"))
+                    continue
+                _validate_param_entry(defs, key, raw_scope_params[key], key_path,
+                                      parent_param_names, issues)
+    if not definition_root and defs:
+        # Inside a reusable definition, nested instances must explicitly satisfy
+        # every required parameter of their own definitions.  The definition's
+        # own root params are per-instance values supplied by each caller, so
+        # they are validated only at build/publish/insert time.
+        raw_supplied = body.get("params", {})
+        supplied = raw_supplied if isinstance(raw_supplied, Mapping) else {}
+        for def_name in sorted(defs):
+            def_body = defs[def_name]
+            if (isinstance(def_body, Mapping) and "default" not in def_body
+                    and def_name not in supplied):
+                issues.append(issue(
+                    f"{params_path}.{def_name}", "param-value",
+                    f"参数 {def_name}: 缺少必填参数值",
+                ))
     raw_vars = body.get("variables", {})
     var_base = _join(prefix, "variables")
     if not isinstance(raw_vars, Mapping):
@@ -472,6 +720,11 @@ def _inspect_body(
                         f"快照节点不能包含图库字段: {key}",
                     )
                 )
+            if "description" in node:
+                _validate_description(node["description"], f"{module_path}.description", issues)
+            if "params" in node:
+                _validate_leaf_params(node["params"], f"{module_path}.params",
+                                      scope_param_names, issues)
             for key, kind in (("inputs", "input"), ("outputs", "output")):
                 raw_ports = node.get(key, [])
                 if not isinstance(raw_ports, list):
@@ -538,6 +791,7 @@ def _inspect_body(
                 depth=child_depth,
                 chain=new_chain,
                 base_prefix=base_prefix,
+                parent_param_names=scope_param_names,
             )
     return info
 
@@ -549,8 +803,16 @@ def _copy_scope(
     scope: Mapping[str, Any],
     chain: list[frozenset[str]],
     placeholder_by_name: Mapping[str, str],
+    *,
+    root: bool = False,
 ) -> dict[str, Any]:
-    """Copy a body scope, renaming only real boundary uses to placeholders."""
+    """Copy a body scope, renaming only real boundary uses to placeholders.
+
+    Description, parameter definitions and (for nested scopes) raw parameter
+    references travel with the definition untouched.  The published root's
+    own ``params`` are its instance configuration in the source model, so they
+    are deliberately not frozen into the reusable definition snapshot.
+    """
     variables: dict[str, Any] = {}
     for name in sorted(scope.get("variables", {})):
         variables[name] = copy.deepcopy(scope["variables"][name])
@@ -582,7 +844,13 @@ def _copy_scope(
             modules[module_name] = _copy_scope(
                 node, chain + [child_names], placeholder_by_name
             )
-    return {"variables": variables, "modules": modules}
+    copied: dict[str, Any] = {"variables": variables, "modules": modules}
+    for key in _SCOPE_META_FIELDS:
+        if key == "params" and root:
+            continue
+        if key in scope:
+            copied[key] = copy.deepcopy(scope[key])
+    return copied
 
 
 def _resolve_boundary(
@@ -659,7 +927,13 @@ def build_snapshot(doc: Any, path: Sequence[str], name: str) -> dict[str, Any]:
     raw = _as_document(doc)
     target, ancestors = _locate(raw, path, name)
     issues: list[dict[str, str]] = []
-    info = _inspect_body(target, "", issues)
+    parent_defs: Any = {}
+    if ancestors and len(ancestors) > 1:
+        parent_defs = ancestors[-1].get("paramDefs", {})
+    parent_param_names: "frozenset[str] | None" = (
+        frozenset(parent_defs) if isinstance(parent_defs, Mapping) else frozenset()
+    )
+    info = _inspect_body(target, "", issues, parent_param_names=parent_param_names)
     if issues:
         fail(issues)
 
@@ -728,7 +1002,7 @@ def build_snapshot(doc: Any, path: Sequence[str], name: str) -> dict[str, Any]:
         root_variables[candidate["placeholder"]] = body
     ordered_root = {key: root_variables[key] for key in sorted(root_variables)}
     body_copy = _copy_scope(
-        target, [frozenset(target.get("variables", {}))], placeholder_by_name
+        target, [frozenset(target.get("variables", {}))], placeholder_by_name, root=True
     )
     snapshot = {
         "version": 2,
@@ -1295,7 +1569,10 @@ def _validate_snapshot(
         issues.append(issue("modules", "type", "modules 必须是对象"))
     info: dict[str, Any] | None = None
     if body is not _MISSING:
-        info = _inspect_body(body, f"modules.{SNAPSHOT_BODY}", issues)
+        info = _inspect_body(
+            body, f"modules.{SNAPSHOT_BODY}", issues,
+            parent_param_names=frozenset(), definition_root=True,
+        )
     if issues:
         fail(issues)
     assert info is not None
@@ -1689,6 +1966,7 @@ __all__ = [
     "fail",
     "issue",
     "model_digest",
+    "resolved_scope_params",
     "semantic_digest",
     "validate_definition",
 ]

@@ -6,27 +6,33 @@
       "shape": [
         "B",
         "N"
-      ]
+      ],
+      "description": "根作用域的输入特征 x，形状 B×N；同时供根节点 scale、join 和子图 Block 内的 scale 读取。"
     },
     "b": {
       "dtype": "float32",
       "shape": [
         "B",
         "N"
-      ]
+      ],
+      "description": "根作用域的输入张量 b，形状 B×N，只参与根节点 join 的拼接。子图 Block 内有同名私有变量 b，作用域隔离、互不影响。"
     },
     "gain": {
       "dtype": "float32",
-      "shape": []
+      "shape": [],
+      "description": "根作用域的标量增益 gain，固定形状 []；与 x 逐元素相乘得到 scaled。"
     },
     "scaled": {
-      "dtype": "float32"
+      "dtype": "float32",
+      "description": "根节点 scale 的输出（推导形状 B×N）；被根节点 join 和子图 Block.Inner 内的 sum 读取。"
     },
     "y": {
-      "dtype": "float32"
+      "dtype": "float32",
+      "description": "根输出 y：根节点 join 把 x、b、scaled、sout 沿 axis=1 拼接的结果（推导形状 B×4N）。"
     },
     "sout": {
-      "dtype": "float32"
+      "dtype": "float32",
+      "description": "根作用域声明的输出变量；由子图 Block.Inner 内的 sum（add(b, scaled)）写入，再由根节点 join 读取。"
     }
   },
   "modules": {
@@ -38,7 +44,8 @@
       ],
       "outputs": [
         "scaled"
-      ]
+      ],
+      "description": "根节点 scale：mul(x, gain) 逐元素相乘，标量 gain 广播到 B×N，写入 scaled。"
     },
     "join": {
       "op": "concat",
@@ -51,12 +58,15 @@
       "outputs": [
         "y"
       ],
-      "axis": 1
+      "axis": 1,
+      "description": "根节点 join：concat 把 x、b、scaled、sout 沿 axis=1（最后一维）拼接；四个输入都是 B×N，结果 y 为 B×4N。沿 axis=0 拼接则得 4B×N。"
     },
     "Block": {
+      "description": "普通子图 Block（未绑定组合模块）：内部 scale 把 x*x 写入私有 b（遮蔽根作用域的同名 b）；嵌套子图 Inner 的 sum 读取私有 b 和外层 scaled，写出根变量 sout。双击可进入编辑；「展开子图」只读查看。",
       "variables": {
         "b": {
-          "dtype": "float32"
+          "dtype": "float32",
+          "description": "Block 私有的中间变量 b（推导形状 B×N），只在本子图作用域可见；同名根变量 b 不会被它遮蔽，两者互不影响。"
         }
       },
       "modules": {
@@ -68,16 +78,19 @@
           ],
           "outputs": [
             "b"
-          ]
+          ],
+          "description": "Block 内的叶节点：mul(x, x) 把同一个输入 x 接两次，逐元素平方后写入 Block 的私有变量 b（不是根作用域的同名 b）。"
         },
         "Inner": {
+          "description": "Block 内的嵌套子图 Inner：私有变量 b_2 只属于本层；内部 sum 读取父级 Block 的私有 b 和根作用域的 scaled，写出根变量 sout。",
           "variables": {
             "b_2": {
               "dtype": "float32",
               "shape": [
                 "B",
                 "N"
-              ]
+              ],
+              "description": "Inner 私有变量 b_2，固定形状 B×N，仅在本层可见；用于说明私有声明不会泄漏到父级或根作用域。"
             }
           },
           "modules": {
@@ -89,7 +102,8 @@
               ],
               "outputs": [
                 "sout"
-              ]
+              ],
+              "description": "Inner 内的叶节点：add(b, scaled) 写出根变量 sout；b 来自直接父级 Block 的私有变量，scaled 来自根作用域。只读展开时也能看到这一节点。"
             }
           }
         }

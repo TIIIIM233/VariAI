@@ -1,17 +1,30 @@
 """Load and dump v2 documents: JSON text in, a validated graph out.
 
 A document is the AI-facing face of a model.  The top level owns ``version``
-and an optional ``solve`` switch; every scope owns ``variables`` and
-``modules``, and a subgraph is just a bare scope object.  Loading rebuilds the
-graph by name, re-infers every shape exactly once, and reports any failure as
-a :class:`DocumentError` whose ``issues`` point at the JSON path that caused
-it.  Dumping sorts keys, so loading and re-dumping a document is
-byte-for-byte stable.  Variables declared but not yet wired are kept per
-scope, so the edit flow of declare first and wire later round-trips.
+and an optional ``solve`` switch, plus the root scope's ``variables`` and
+``modules``.  Every nested subgraph is a bare scope object which may also
+carry optional beta.3 metadata: plain-text ``description``, ``paramDefs`` and
+``params``.  Variables and leaf modules may carry ``description`` too, and
+shape-op leaf modules may carry ``params`` bound to their operator schema.
+
+Loading validates parameter definitions before anything is instantiated,
+resolves each scope's own params against the direct parent's already
+resolved values, then resolves leaf ``params`` and concat/split ``axis``
+references against the containing scope before a runtime module is built.
+Runtime modules therefore only ever see resolved JSON values; the raw
+references, defaults and descriptions are kept in a side table beside the
+graph so dumping preserves them without materialising defaults.
+
+Loading rebuilds the graph by name, re-infers every shape exactly once, and
+reports any failure as a :class:`DocumentError` whose ``issues`` point at
+the JSON path that caused it.  Dumping sorts keys, so loading and re-dumping
+a document is byte-for-byte stable.  Variables declared but not yet wired are
+kept per scope, so the edit flow of declare first and wire later round-trips.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 from collections import ChainMap
 from collections.abc import Iterator, Mapping
@@ -19,18 +32,30 @@ from typing import Any
 
 from .errors import CycleError, DocumentError, VariError, WireError
 from .graph import BaseGraph, Graph
-from .module import Module
+from .module import Module, registered
+from .parameters import (
+    ParameterError,
+    resolve_params,
+    resolve_ref,
+    validate_defs,
+    validate_description,
+)
 from .shape import Shape, resolve_dim, resolve_shape
 from .variable import Variable
 
 _VERSION = 2
 
 _TOP_FIELDS = frozenset({"version", "variables", "modules", "solve"})
-_SCOPE_FIELDS = frozenset({"variables", "modules"})
-_VARIABLE_FIELDS = frozenset({"dtype", "shape"})
+_SCOPE_FIELDS = frozenset(
+    {"variables", "modules", "description", "paramDefs", "params"}
+)
+_VARIABLE_FIELDS = frozenset({"dtype", "shape", "description"})
+_UNSAFE_NAMES = frozenset({"__proto__", "constructor", "prototype"})
 
 _Issue = dict[str, str]
 _MISSING = object()
+_ABSENT = object()
+_UNCHANGED = object()
 
 
 def _issue(path: str, code: str, message: str) -> DocumentError:
@@ -53,12 +78,89 @@ def _scope_path(prefix: str) -> str:
     return prefix[:-1] if prefix else ""
 
 
+def _check_model_name(name: object, path: str, kind: str) -> None:
+    """Reject reserved names that could poison prototypes in any consumer."""
+    if not isinstance(name, str):
+        return
+    if name in _UNSAFE_NAMES or (name.startswith("__") and name.endswith("__")):
+        raise _issue(
+            path, "name", f"{kind}名不能使用保留或可能污染原型的名称: {name!r}"
+        )
+
+
+def _read_description(raw: object, path: str) -> str:
+    """Validate one stored description; explicit null is a bad value."""
+    if raw is None:
+        raise _issue(path, "description", "description 必须是字符串，不能为 null")
+    try:
+        return validate_description(raw)
+    except ParameterError as exc:
+        raise _issue(path, "description", exc.message) from exc
+    except ValueError as exc:
+        raise _issue(path, "description", str(exc)) from exc
+
+
+def _param_issue(prefix: str, exc: ParameterError) -> DocumentError:
+    """Locate a parameter-schema/value error inside the document tree."""
+    rel = ".".join(str(part) for part in exc.path) if exc.path else ""
+    return _issue(f"{prefix}{rel}", exc.code or "params", exc.message)
+
+
+class _DocumentMeta:
+    """Raw metadata kept beside the graph so dumps preserve what was written.
+
+    ``scopes`` is keyed by graph object id (root scope and each subgraph),
+    ``variables`` by Variable id, and ``modules`` by leaf Module id.  Only
+    explicitly written fields are stored, so absent fields stay absent and
+    defaults or references are never materialised by a dump.
+    """
+
+    __slots__ = ("scopes", "variables", "modules")
+
+    def __init__(self) -> None:
+        self.scopes: dict[int, dict[str, object]] = {}
+        self.variables: dict[int, str] = {}
+        self.modules: dict[int, dict[str, object]] = {}
+
+    def copy(self) -> _DocumentMeta:
+        cloned = _DocumentMeta()
+        cloned.scopes = copy.deepcopy(self.scopes)
+        cloned.variables = dict(self.variables)
+        cloned.modules = copy.deepcopy(self.modules)
+        return cloned
+
+
+def _canonical_value(value: object) -> object:
+    """Deep-copy one raw JSON value, keeping list order and mapping keys."""
+    if isinstance(value, Mapping):
+        return {str(key): _canonical_value(value[key]) for key in value}
+    if isinstance(value, (list, tuple)):
+        return [_canonical_value(item) for item in value]
+    return value
+
+
+def _canonical_defs(defs: Mapping[str, Mapping[str, object]]) -> dict[str, object]:
+    """Canonical raw paramDefs for stable dumps (names/fields sorted)."""
+    return {
+        name: {key: _canonical_value(body[key]) for key in sorted(body)}
+        for name, body in sorted(defs.items())
+    }
+
+
+def _canonical_params(params: Mapping[str, object]) -> dict[str, object]:
+    """Canonical raw params (names sorted), references left untouched."""
+    return {name: _canonical_value(params[name]) for name in sorted(params)}
+
+
 class Document:
     """A loaded v2 document: one graph plus its optional solve switch."""
 
-    def __init__(self, graph: Graph, solve: bool = False) -> None:
+    def __init__(
+        self, graph: Graph, solve: bool = False, *, _meta: _DocumentMeta | None = None
+    ) -> None:
         self.graph = graph
         self.solve = solve
+        self._meta = _meta
 
     @classmethod
     def load(cls, text: str) -> Document:
@@ -72,9 +174,10 @@ class Document:
         issues = _top_level_issues(payload)
         if issues:
             raise DocumentError(_summarise(issues), issues)
-        scope = {key: payload[key] for key in _SCOPE_FIELDS if key in payload}
+        scope = {key: payload[key] for key in ("variables", "modules") if key in payload}
         paths: dict[int, str] = {}
-        graph = _ScopeLoader(paths).load(scope, "", {})
+        meta = _DocumentMeta()
+        graph = _ScopeLoader(paths, meta).load(scope, "", {}, {})
         _infer(graph, paths)
         solve = payload.get("solve", False)
         conflicts = _conflicts(graph, "", nested=False)
@@ -84,12 +187,20 @@ class Document:
             conflicts = _solve_conflicts(graph, paths)
             if conflicts:
                 raise DocumentError(_summarise(conflicts), conflicts)
-        return cls(graph, solve)
+        return cls(graph, solve, _meta=meta)
 
     def dump(self) -> str:
         """Serialise the graph back to deterministic v2 JSON text."""
-        scope = _sorted_scope(self.graph.to_dict())
-        data: dict[str, Any] = {"version": _VERSION}
+        if self._meta is None:
+            scope = _sorted_scope(self.graph.to_dict())
+            data: dict[str, Any] = {"version": _VERSION}
+            if self.solve:
+                data["solve"] = True
+            data["variables"] = scope["variables"]
+            data["modules"] = scope["modules"]
+            return json.dumps(data, ensure_ascii=False, indent=2)
+        scope = _dump_scope(self.graph, self._meta, nested=False)
+        data = {"version": _VERSION}
         if self.solve:
             data["solve"] = True
         data["variables"] = scope["variables"]
@@ -115,6 +226,57 @@ class Document:
             if variable.declared is not None or variable.shape
         }
 
+    def try_description_update(self, payload: object) -> Document | None:
+        """Fast path for a description-only edit; never re-infers shapes.
+
+        ``payload`` is the proposed decoded document object (a JSON string is
+        accepted as a convenience).  It qualifies only when, after taking
+        away descriptions of variables, leaf modules and subgraph instances
+        (at every nesting level), it is strictly identical to this
+        document's current dump: same keys, same values, same JSON types
+        (``True`` is not ``1``, ``1`` is not ``1.0``), and no unknown fields
+        or changed parameter definitions (a description nested inside a
+        paramDefs entry is not an editable node description).  A qualified
+        payload returns a new Document sharing the already-inferred graph
+        with refreshed metadata; ``self`` is never modified.  Anything else
+        -- invalid descriptions, null, structural edits, malformed input --
+        returns ``None`` so the caller falls back to :meth:`Document.load`
+        for the normal validation and error report.
+        """
+        if self._meta is None:
+            return None
+        if isinstance(payload, (str, bytes, bytearray)):
+            try:
+                payload = json.loads(payload)
+            except (TypeError, ValueError):
+                return None
+        if not isinstance(payload, Mapping):
+            return None
+        try:
+            baseline = json.loads(self.dump())
+            proposed = copy.deepcopy(payload)
+            expected = copy.deepcopy(baseline)
+            if not isinstance(proposed, dict) or not isinstance(expected, dict):
+                return None
+            scope_desc: dict[tuple[object, ...], object] = {}
+            var_desc: dict[tuple[object, ...], object] = {}
+            mod_desc: dict[tuple[object, ...], object] = {}
+            if not _strip_scope_descriptions(
+                proposed, expected, (), scope_desc, var_desc, mod_desc, root=True
+            ):
+                return None
+            if not _strict_equal(proposed, expected):
+                return None
+            meta = self._meta.copy()
+            _apply_description_changes(
+                self.graph, (), meta, scope_desc, var_desc, mod_desc, root=True
+            )
+            return Document(self.graph, self.solve, _meta=meta)
+        except Exception:
+            # The fast path must never raise: anything unexpected declines and
+            # the caller falls back to the normal validating load.
+            return None
+
 
 def _top_level_issues(payload: Mapping[str, Any]) -> list[_Issue]:
     """Validate the document envelope: keys, version, and solve flag."""
@@ -133,18 +295,20 @@ def _top_level_issues(payload: Mapping[str, Any]) -> list[_Issue]:
 
 
 class _ScopeLoader:
-    """Restore one lexical scope, recording the JSON path of each module."""
+    """Restore one lexical scope, recording JSON paths and preserved metadata."""
 
-    def __init__(self, paths: dict[int, str]) -> None:
+    def __init__(self, paths: dict[int, str], meta: _DocumentMeta) -> None:
         self._paths = paths
+        self._meta = meta
 
     def load(
         self,
         scope: Mapping[str, Any],
         prefix: str,
         inherited: Mapping[str, Variable],
+        outer_params: Mapping[str, object] | None = None,
     ) -> Graph:
-        """Rebuild one scope: local variables first, then its nodes."""
+        """Rebuild one scope: metadata/params first, then variables and nodes."""
         if not isinstance(scope, Mapping):
             raise _issue(_scope_path(prefix), "type", "作用域必须是对象")
         unknown = set(scope) - _SCOPE_FIELDS
@@ -152,9 +316,40 @@ class _ScopeLoader:
             key = sorted(unknown)[0]
             raise _issue(f"{prefix}{key}", "unknown-field",
                          f"作用域包含未知字段: {key}")
+        description: object = _MISSING
+        if "description" in scope:
+            description = _read_description(
+                scope["description"], f"{prefix}description"
+            )
+        defs: dict[str, dict[str, object]] = {}
+        if "paramDefs" in scope:
+            raw_defs = scope["paramDefs"]
+            if raw_defs is None:
+                raise _issue(f"{prefix}paramDefs", "type", "paramDefs 必须是对象")
+            try:
+                defs = validate_defs(raw_defs)
+            except ParameterError as exc:
+                raise _param_issue(prefix, exc) from exc
+            except ValueError as exc:
+                raise _issue(f"{prefix}paramDefs", "params", str(exc)) from exc
+        params_present = "params" in scope
+        raw_params: Mapping[str, object] = {}
+        if params_present:
+            raw_value = scope["params"]
+            if not isinstance(raw_value, Mapping):
+                raise _issue(f"{prefix}params", "type", "params 必须是对象")
+            raw_params = raw_value
+        try:
+            resolved_params = resolve_params(defs, raw_params, outer_params)
+        except ParameterError as exc:
+            raise _param_issue(prefix, exc) from exc
+        except ValueError as exc:
+            raise _issue(f"{prefix}params", "params", str(exc)) from exc
         local = self._variables(scope.get("variables", {}), prefix)
         merged = ChainMap(local, inherited)
-        nodes = self._modules(scope.get("modules", {}), prefix, merged)
+        nodes = self._modules(
+            scope.get("modules", {}), prefix, merged, resolved_params
+        )
         # Only wiring failures are caught here; a TypeError from this point
         # on would be an internal bug, not a document problem.
         try:
@@ -162,6 +357,14 @@ class _ScopeLoader:
         except (WireError, CycleError) as exc:
             raise _issue(_scope_path(prefix), exc.code, exc.message) from exc
         _check_declaration_collision(local, graph, prefix)
+        scope_meta: dict[str, object] = {}
+        if description is not _MISSING:
+            scope_meta["description"] = description
+        if "paramDefs" in scope:
+            scope_meta["paramDefs"] = _canonical_defs(defs)
+        if params_present:
+            scope_meta["params"] = _canonical_params(raw_params)
+        self._meta.scopes[id(graph)] = scope_meta
         return graph
 
     def _variables(self, raw: Any, prefix: str) -> dict[str, Variable]:
@@ -170,8 +373,9 @@ class _ScopeLoader:
             raise _issue(f"{prefix}variables", "type", "variables 必须是对象")
         local: dict[str, Variable] = {}
         for name, body in raw.items():
-            local[name] = self._variable(name, body,
-                                         f"{prefix}variables.{name}")
+            path = f"{prefix}variables.{name}"
+            _check_model_name(name, path, "变量")
+            local[name] = self._variable(name, body, path)
         return local
 
     def _variable(self, name: str, body: Any, path: str) -> Variable:
@@ -182,13 +386,20 @@ class _ScopeLoader:
             key = sorted(unknown)[0]
             raise _issue(f"{path}.{key}", "unknown-field",
                          f"变量定义包含未知字段: {key}")
+        description: object = _MISSING
+        if "description" in body:
+            description = _read_description(body["description"], f"{path}.description")
         self._check_shape(body.get("shape"), path)
+        payload = {key: value for key, value in body.items() if key != "description"}
         try:
-            return Variable.from_dict({**body, "name": name})
+            variable = Variable.from_dict({**payload, "name": name})
         except VariError as exc:
             raise _issue(path, exc.code, exc.message) from exc
         except TypeError as exc:
             raise _issue(path, "type", str(exc)) from exc
+        if description is not _MISSING:
+            self._meta.variables[id(variable)] = description
+        return variable
 
     @staticmethod
     def _check_shape(raw: Any, path: str) -> None:
@@ -212,13 +423,15 @@ class _ScopeLoader:
         raw: Any,
         prefix: str,
         merged: Mapping[str, Variable],
+        outer_params: Mapping[str, object],
     ) -> dict[str, Module | BaseGraph]:
         if not isinstance(raw, Mapping):
             raise _issue(f"{prefix}modules", "type", "modules 必须是对象")
         nodes: dict[str, Module | BaseGraph] = {}
         for name, body in raw.items():
             path = f"{prefix}modules.{name}"
-            nodes[name] = self._node(body, path, merged)
+            _check_model_name(name, path, "节点")
+            nodes[name] = self._node(body, path, merged, outer_params)
         return nodes
 
     def _node(
@@ -226,21 +439,23 @@ class _ScopeLoader:
         body: Any,
         path: str,
         merged: Mapping[str, Variable],
+        outer_params: Mapping[str, object],
     ) -> Module | BaseGraph:
         """A node with ``op`` is a module; a bare scope object is a subgraph."""
         if not isinstance(body, Mapping):
             raise _issue(path, "type", "节点必须是对象")
         if "op" in body:
             self._check_ports(body, path)
-            module = self._module(body, path, merged)
+            module, module_meta = self._module(body, path, merged, outer_params)
             self._paths[id(module)] = path
+            self._meta.modules[id(module)] = module_meta
             return module
         unknown = set(body) - _SCOPE_FIELDS
         if unknown:
             key = sorted(unknown)[0]
             raise _issue(f"{path}.{key}", "unknown-field",
                          f"子图节点包含未知字段: {key}")
-        return self.load(body, path + ".", merged)
+        return self.load(body, path + ".", merged, outer_params)
 
     @staticmethod
     def _check_ports(body: Mapping[str, Any], path: str) -> None:
@@ -257,18 +472,103 @@ class _ScopeLoader:
                     raise _issue(f"{path}.{key}[{index}]", "type",
                                  f"{key} 的元素必须是变量名")
 
-    @staticmethod
     def _module(
+        self,
         body: Mapping[str, Any],
         path: str,
         merged: Mapping[str, Variable],
-    ) -> Module:
+        outer_params: Mapping[str, object],
+    ) -> tuple[Module, dict[str, object]]:
+        """Resolve untrusted metadata/params/axis, then build one leaf module."""
+        description: object = _MISSING
+        if "description" in body:
+            description = _read_description(body["description"], f"{path}.description")
+        meta: dict[str, object] = {}
+        if description is not _MISSING:
+            meta["description"] = description
+        data: dict[str, Any] = {
+            key: value for key, value in body.items() if key != "description"
+        }
+        op = body.get("op")
+        module_cls = registered().get(op) if isinstance(op, str) else None
+        shape_def = (
+            _shape_definition(op, module_cls)
+            if module_cls is not None and isinstance(op, str)
+            else None
+        )
+        if shape_def is not None:
+            raw_defs = getattr(shape_def, "param_defs", None)
+            try:
+                param_defs = validate_defs(
+                    raw_defs if isinstance(raw_defs, Mapping) else {}
+                )
+            except ParameterError as exc:
+                raise _param_issue(path + ".", exc) from exc
+            params_present = "params" in body
+            raw_params = body.get("params", {}) if params_present else {}
+            if not isinstance(raw_params, Mapping):
+                raise _issue(f"{path}.params", "type", "params 必须是对象")
+            try:
+                resolved_leaf = resolve_params(param_defs, raw_params, outer_params)
+            except ParameterError as exc:
+                raise _param_issue(path + ".", exc) from exc
+            except ValueError as exc:
+                raise _issue(f"{path}.params", "params", str(exc)) from exc
+            meta["shape_op"] = True
+            if params_present:
+                meta["params"] = _canonical_params(raw_params)
+            if param_defs:
+                # Runtime modules receive only resolved JSON values, never refs.
+                data["params"] = resolved_leaf
+            else:
+                # A schema-less shape op exposes no params field on its class;
+                # an explicit empty params object is still preserved for dump.
+                data.pop("params", None)
+        elif op in ("concat", "split") and "axis" in body:
+            raw_axis = body["axis"]
+            if isinstance(raw_axis, Mapping):
+                try:
+                    resolved_axis = resolve_ref(raw_axis, outer_params)
+                except ParameterError as exc:
+                    raise _issue(f"{path}.axis", exc.code or "params",
+                                 exc.message) from exc
+                except ValueError as exc:
+                    raise _issue(f"{path}.axis", "type", str(exc)) from exc
+                if type(resolved_axis) is not int:
+                    ref_name = raw_axis.get("$param")
+                    detail = (
+                        f"axis 引用 {ref_name!r} 必须解析为整数"
+                        if isinstance(ref_name, str)
+                        else "axis 引用必须解析为整数"
+                    )
+                    raise _issue(f"{path}.axis", "type", detail)
+                data["axis"] = resolved_axis
+                meta["axis_ref"] = _canonical_value(raw_axis)
         try:
-            return Module.from_dict(body, merged)
+            module = Module.from_dict(data, merged)
         except VariError as exc:
             raise _issue(path, exc.code, exc.message) from exc
         except TypeError as exc:
             raise _issue(path, "type", str(exc)) from exc
+        except ValueError as exc:
+            raise _issue(path, "type", str(exc)) from exc
+        return module, meta
+
+
+def _shape_definition(op_name: str, module_cls: type[Module]) -> object | None:
+    """Find the installed ShapeOp schema behind a registered leaf class."""
+    from . import shape_ops
+
+    shape_op = shape_ops.installed_shape_ops().get(op_name)
+    if shape_op is not None:
+        return shape_op
+    # Fallback for a dynamically built class that exposes the same attrs.
+    if (
+        getattr(module_cls, "param_defs", None) is not None
+        and hasattr(module_cls, "description")
+    ):
+        return module_cls
+    return None
 
 
 class _ScopeGraph(Graph):
@@ -305,6 +605,193 @@ class _ScopeGraph(Graph):
                 variables[name] = self._variable_body(name, variable)
             scope["variables"] = variables
         return scope
+
+
+def _scope_variables(
+    graph: BaseGraph, nested: bool
+) -> list[tuple[str, Variable]]:
+    """The variables a scope dump owns, sorted by name (boundary omitted)."""
+    selected: dict[str, Variable] = {}
+    for name, variable in graph.variables.items():
+        if nested and (name in graph.inputs or name in graph.outputs):
+            continue
+        selected[name] = variable
+    for name, variable in getattr(graph, "detached", {}).items():
+        selected[name] = variable
+    return [(name, selected[name]) for name in sorted(selected)]
+
+
+def _dump_scope(
+    graph: BaseGraph, meta: _DocumentMeta, *, nested: bool
+) -> dict[str, object]:
+    """Build one scope body from the graph plus its preserved raw metadata."""
+    variables: dict[str, object] = {}
+    for name, variable in _scope_variables(graph, nested):
+        body = graph._variable_body(name, variable)
+        ordered = {key: body[key] for key in sorted(body)}
+        description = meta.variables.get(id(variable))
+        if description is not None:
+            ordered["description"] = description
+        variables[name] = ordered
+    modules: dict[str, object] = {}
+    for name in sorted(graph.modules):
+        node = graph.modules[name]
+        if isinstance(node, BaseGraph):
+            modules[name] = _dump_scope(node, meta, nested=True)
+            continue
+        body = node.to_dict()
+        module_meta = meta.modules.get(id(node), {})
+        if module_meta.get("shape_op"):
+            if "params" in module_meta:
+                body["params"] = copy.deepcopy(module_meta["params"])
+            else:
+                # Defaults filled for runtime must not be materialised on dump.
+                body.pop("params", None)
+        if "description" in module_meta:
+            body["description"] = module_meta["description"]
+        else:
+            body.pop("description", None)
+        if "axis_ref" in module_meta:
+            body["axis"] = copy.deepcopy(module_meta["axis_ref"])
+        modules[name] = body
+    scope: dict[str, object] = {"variables": variables, "modules": modules}
+    scope_meta = meta.scopes.get(id(graph), {})
+    for key in ("description", "paramDefs", "params"):
+        if key in scope_meta:
+            scope[key] = copy.deepcopy(scope_meta[key])
+    return scope
+
+
+def _strict_equal(left: object, right: object) -> bool:
+    """Structural equality that keeps JSON types apart (True is not 1)."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        if left.keys() != right.keys():
+            return False
+        return all(_strict_equal(left[key], right[key]) for key in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _strict_equal(a, b) for a, b in zip(left, right)
+        )
+    return left == right
+
+
+def _take_description(
+    proposed: dict[str, object],
+    expected: dict[str, object],
+    store: dict[tuple[object, ...], object],
+    key: tuple[object, ...],
+) -> bool:
+    """Remove one editable description from both sides and record the new one."""
+    if "description" in proposed:
+        raw = proposed.pop("description")
+        try:
+            text = validate_description(raw)
+        except (ParameterError, ValueError, TypeError):
+            return False
+        store[key] = text
+    else:
+        store[key] = _ABSENT
+    expected.pop("description", None)
+    return True
+
+
+def _strip_scope_descriptions(
+    proposed: dict[str, object],
+    expected: dict[str, object],
+    scope_path: tuple[object, ...],
+    scope_desc: dict[tuple[object, ...], object],
+    var_desc: dict[tuple[object, ...], object],
+    mod_desc: dict[tuple[object, ...], object],
+    *,
+    root: bool,
+) -> bool:
+    """Validate editable descriptions and strip them for strict comparison."""
+    if not isinstance(proposed, dict) or not isinstance(expected, dict):
+        return False
+    if root:
+        # The root scope owns no description: only its variables/modules do.
+        pass
+    elif not _take_description(proposed, expected, scope_desc, scope_path):
+        return False
+    p_vars = proposed.get("variables")
+    e_vars = expected.get("variables")
+    if not isinstance(p_vars, dict) or not isinstance(e_vars, dict):
+        return False
+    for name, e_body in e_vars.items():
+        if name not in p_vars:
+            return False
+        p_body = p_vars[name]
+        if not isinstance(p_body, dict) or not isinstance(e_body, dict):
+            return False
+        if not _take_description(
+            p_body, e_body, var_desc, (*scope_path, "variables", name)
+        ):
+            return False
+    p_mods = proposed.get("modules")
+    e_mods = expected.get("modules")
+    if not isinstance(p_mods, dict) or not isinstance(e_mods, dict):
+        return False
+    for name, e_body in e_mods.items():
+        if name not in p_mods:
+            return False
+        p_body = p_mods[name]
+        if not isinstance(p_body, dict) or not isinstance(e_body, dict):
+            return False
+        if "op" in e_body:
+            if not _take_description(
+                p_body, e_body, mod_desc, (*scope_path, "modules", name)
+            ):
+                return False
+        else:
+            if not _strip_scope_descriptions(
+                p_body, e_body, (*scope_path, "modules", name),
+                scope_desc, var_desc, mod_desc, root=False,
+            ):
+                return False
+    return True
+
+
+def _apply_description_changes(
+    graph: BaseGraph,
+    scope_path: tuple[object, ...],
+    meta: _DocumentMeta,
+    scope_desc: dict[tuple[object, ...], object],
+    var_desc: dict[tuple[object, ...], object],
+    mod_desc: dict[tuple[object, ...], object],
+    *,
+    root: bool,
+) -> None:
+    """Refresh a cloned metadata table from the validated description edits."""
+    nested = not root
+    scope_meta = meta.scopes.setdefault(id(graph), {})
+    if not root:
+        value = scope_desc.get(scope_path, _UNCHANGED)
+        if value is _ABSENT:
+            scope_meta.pop("description", None)
+        elif value is not _UNCHANGED:
+            scope_meta["description"] = value
+    for name, variable in _scope_variables(graph, nested):
+        value = var_desc.get((*scope_path, "variables", name), _UNCHANGED)
+        if value is _ABSENT:
+            meta.variables.pop(id(variable), None)
+        elif value is not _UNCHANGED:
+            meta.variables[id(variable)] = value  # type: ignore[assignment]
+    for name in graph.modules:
+        node = graph.modules[name]
+        if isinstance(node, BaseGraph):
+            _apply_description_changes(
+                node, (*scope_path, "modules", name), meta,
+                scope_desc, var_desc, mod_desc, root=False,
+            )
+            continue
+        value = mod_desc.get((*scope_path, "modules", name), _UNCHANGED)
+        module_meta = meta.modules.setdefault(id(node), {})
+        if value is _ABSENT:
+            module_meta.pop("description", None)
+        elif value is not _UNCHANGED:
+            module_meta["description"] = value
 
 
 def _check_declaration_collision(

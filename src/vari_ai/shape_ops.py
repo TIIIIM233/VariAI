@@ -29,11 +29,16 @@ from __future__ import annotations
 import ast
 import keyword
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 
-from .errors import ShapeError, WireError
+from .errors import ShapeError, UnknownField, WireError
 from .module import Module, registered
+from .parameters import (
+    resolve_params,
+    validate_defs,
+    validate_description,
+)
 from .shape import Shape, resolve_dim
 
 MAX_SOURCE_CHARS = 4096
@@ -47,6 +52,14 @@ MAX_RANK = 64
 MAX_EVAL_STEPS = 10_000
 MAX_LOOP_LENGTH = 64
 MAX_LOCALS = 16
+MAX_PARAM_NAME = 32
+
+# Declared parameters (paramDefs) that take part in shape computation.
+# The other three types (float, string, enum) are validated and echoed by the
+# schema layer but never enter the shape interpreter static environment.
+_SHAPE_PARAM_TYPES = frozenset({"int", "dim", "bool", "ints"})
+_PARAM_TYPES = frozenset({"int", "float", "bool", "string", "enum", "ints", "dim"})
+_RESERVED_PARAM_NAMES = frozenset({"__proto__", "constructor", "prototype"})
 
 _DEF_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
 _DEF_LABELS = {
@@ -124,11 +137,18 @@ class ShapeOpError(Exception):
 
 @dataclass(frozen=True)
 class ShapeOp:
-    """One validated shape declaration: its op name, parameter order and source."""
+    """One validated shape declaration: op name, positional inputs, source, and schema.
+
+    params keeps only the positional input names (declared parameters do
+    not occupy input ports).  param_defs is the validated paramDefs
+    object and description is the validated definition description.
+    """
 
     name: str
     params: tuple[str, ...]
     source: str
+    param_defs: dict[str, dict[str, object]] = field(default_factory=dict)
+    description: str = ""
 
 
 _INSTALLED: dict[str, ShapeOp] = {}
@@ -224,10 +244,125 @@ def _check_node_count(tree: ast.Module) -> None:
         )
 
 
-def _parse_source(source: str, *, check_registry: bool) -> tuple[ShapeOp, ast.Module]:
+def _normalise_param_defs(raw: object) -> dict[str, dict[str, object]]:
+    """Validate a paramDefs object and return a defensive copy."""
+    if isinstance(raw, Mapping):
+        for raw_name in raw:
+            if (
+                not isinstance(raw_name, str)
+                or not _valid_name(raw_name)
+                or len(raw_name) > MAX_PARAM_NAME
+                or keyword.iskeyword(raw_name)
+                or raw_name in _RESERVED_PARAM_NAMES
+            ):
+                raise ShapeOpError(
+                    "name",
+                    f"参数名不合法: {raw_name!r}",
+                    path=f"paramDefs.{raw_name}",
+                )
+    try:
+        validated = validate_defs(raw)
+    except ValueError as exc:
+        raise ShapeOpError("param", f"paramDefs 无效: {exc}", path="paramDefs") from None
+    except TypeError as exc:
+        raise ShapeOpError("param", f"paramDefs 无效: {exc}", path="paramDefs") from None
+    if not isinstance(validated, Mapping):
+        raise ShapeOpError("param", "paramDefs 必须是对象", path="paramDefs")
+    defs: dict[str, dict[str, object]] = {}
+    for name, body in validated.items():
+        if not isinstance(name, str) or not isinstance(body, Mapping):
+            raise ShapeOpError(
+                "param", f"paramDefs 包含无效定义: {name!r}", path="paramDefs"
+            )
+        typ = body.get("type")
+        if typ not in _PARAM_TYPES:
+            raise ShapeOpError(
+                "param",
+                f"参数 {name} 的类型无效: {typ!r}",
+                path=f"paramDefs.{name}",
+            )
+        defs[name] = dict(body)
+    return defs
+
+
+def _normalise_description(raw: object) -> str:
+    """Validate a definition description; explicit null is not a valid value."""
+    if raw is None:
+        raise ShapeOpError(
+            "param", "description 不能为 null；缺省请省略或传空字符串", path="description"
+        )
+    try:
+        text = validate_description(raw)
+    except ValueError as exc:
+        raise ShapeOpError("param", f"description 无效: {exc}", path="description") from None
+    except TypeError as exc:
+        raise ShapeOpError("param", f"description 无效: {exc}", path="description") from None
+    if not isinstance(text, str):
+        raise ShapeOpError("param", "description 必须是字符串", path="description")
+    return text
+
+
+def _declared_types(
+    param_defs: Mapping[str, Mapping[str, object]],
+) -> dict[str, str]:
+    types: dict[str, str] = {}
+    for name, body in param_defs.items():
+        typ = body.get("type")
+        if isinstance(typ, str):
+            types[name] = typ
+    return types
+
+
+def _check_param_conflicts(
+    input_params: Sequence[str],
+    param_defs: Mapping[str, Mapping[str, object]],
+) -> None:
+    """Reject declared names that collide with inputs, builtins, or Python names."""
+    inputs = frozenset(input_params)
+    for name, body in param_defs.items():
+        if (
+            not isinstance(name, str)
+            or not _valid_name(name)
+            or len(name) > MAX_PARAM_NAME
+            or keyword.iskeyword(name)
+            or name in _RESERVED_PARAM_NAMES
+        ):
+            raise ShapeOpError(
+                "name", f"参数名不合法: {name!r}", path=f"paramDefs.{name}"
+            )
+        if name in _BUILTIN_NAMES:
+            raise ShapeOpError(
+                "name",
+                f"参数名不能与内建名冲突: {name}",
+                path=f"paramDefs.{name}",
+            )
+        if name in inputs:
+            raise ShapeOpError(
+                "name",
+                f"参数名不能与输入形参重名: {name}",
+                path=f"paramDefs.{name}",
+            )
+        typ = body.get("type")
+        if typ not in _PARAM_TYPES:
+            raise ShapeOpError(
+                "param",
+                f"参数 {name} 的类型无效: {typ!r}",
+                path=f"paramDefs.{name}",
+            )
+
+
+def _parse_source(
+    source: str,
+    *,
+    check_registry: bool,
+    param_defs: object = None,
+    description: object = "",
+) -> tuple[ShapeOp, ast.Module]:
     if not isinstance(source, str):
         raise ShapeOpError("syntax", "源码必须是字符串", line=1, column=1)
     _check_limits(source)
+    normalised_defs = _normalise_param_defs(param_defs)
+    normalised_description = _normalise_description(description)
     try:
         tree = ast.parse(source, mode="exec")
     except SyntaxError as exc:
@@ -244,13 +379,20 @@ def _parse_source(source: str, *, check_registry: bool) -> tuple[ShapeOp, ast.Mo
             "syntax", f"无法解析源码: {exc}", line=1, column=1
         ) from None
     _check_node_count(tree)
-    op, def_node = _parse_module(tree, source)
+    op, def_node = _parse_module(
+        tree, source, normalised_defs, normalised_description
+    )
     if check_registry and op.name in registered():
         raise _node_error("op-exists", f"算子名已存在: {op.name}", def_node)
     return op, tree
 
 
-def _parse_module(tree: ast.Module, source: str) -> tuple[ShapeOp, ast.AST]:
+def _parse_module(
+    tree: ast.Module,
+    source: str,
+    param_defs: Mapping[str, Mapping[str, object]] | None = None,
+    description: str = "",
+) -> tuple[ShapeOp, ast.AST]:
     body = tree.body
     if not body:
         raise ShapeOpError(
@@ -267,10 +409,15 @@ def _parse_module(tree: ast.Module, source: str) -> tuple[ShapeOp, ast.AST]:
         raise _node_error(
             "unsupported", "顶层只允许一个 def 函数", body[1]
         )
-    return _parse_function(first, source), first
+    return _parse_function(first, source, param_defs, description), first
 
 
-def _parse_function(node: ast.FunctionDef, source: str) -> ShapeOp:
+def _parse_function(
+    node: ast.FunctionDef,
+    source: str,
+    param_defs: Mapping[str, Mapping[str, object]] | None = None,
+    description: str = "",
+) -> ShapeOp:
     if node.decorator_list:
         raise _node_error("unsupported", "不支持装饰器", node.decorator_list[0])
     if node.returns is not None or getattr(node, "type_comment", None):
@@ -329,10 +476,18 @@ def _parse_function(node: ast.FunctionDef, source: str) -> ShapeOp:
             "limit", f"形参过多（上限 {MAX_PARAMS} 个）", node
         )
 
+    defs = dict(param_defs or {})
+    _check_param_conflicts(params, defs)
     body = node.body
-    checker = _StaticChecker(params)
+    checker = _StaticChecker(params, _declared_types(defs))
     checker.check_function(body)
-    return ShapeOp(name=name, params=tuple(params), source=source)
+    return ShapeOp(
+        name=name,
+        params=tuple(params),
+        source=source,
+        param_defs=defs,
+        description=description,
+    )
 
 
 _NUMERIC_TYPES = ("dim", "int")
@@ -351,9 +506,21 @@ class _StaticChecker:
     evaluator can enforce integer/dimension bounds after arithmetic.
     """
 
-    def __init__(self, params: Sequence[str]) -> None:
+    def __init__(
+        self,
+        params: Sequence[str],
+        param_types: Mapping[str, str] | None = None,
+    ) -> None:
         self._params = tuple(params)
         self._param_set = frozenset(params)
+        self._declared_types = dict(param_types or {})
+        self._declared_set = frozenset(self._declared_types)
+        self._all_param_set = self._param_set | self._declared_set
+        self._opaque = {
+            name: typ
+            for name, typ in self._declared_types.items()
+            if typ not in _SHAPE_PARAM_TYPES
+        }
         self._locals: set[str] = set()
         self._maybe: set[str] = set()
         self._retired: set[str] = set()
@@ -362,6 +529,9 @@ class _StaticChecker:
 
     def check_function(self, body: Sequence[ast.stmt]) -> None:
         env = {name: "shape" for name in self._params}
+        for name, typ in self._declared_types.items():
+            if typ in _SHAPE_PARAM_TYPES:
+                env[name] = typ
         terminated, _ = self._check_block(body, env)
         if not terminated:
             raise _node_error(
@@ -410,7 +580,7 @@ class _StaticChecker:
             if node.value is None:
                 raise _node_error("shape", "函数必须返回一个形状元组", node)
             value_type = self._check_expr(node.value, env)
-            if value_type != "shape":
+            if value_type not in ("shape", "ints"):
                 raise _node_error(
                     "shape",
                     "return 必须返回一个形状元组（不能返回单个维度或字面量）",
@@ -430,8 +600,8 @@ class _StaticChecker:
         self, target: ast.Name, typ: str, env: dict[str, str]
     ) -> None:
         name = target.id
-        if name in self._param_set:
-            raise _node_error("unsupported", f"不能给形参赋值: {name}", target)
+        if name in self._all_param_set:
+            raise _node_error("unsupported", f"不能给参数赋值: {name}", target)
         if name in _BUILTIN_NAMES:
             raise _node_error("unsupported", f"不能给内建名赋值: {name}", target)
         if name not in env and name not in self._locals:
@@ -455,8 +625,8 @@ class _StaticChecker:
                 target,
             )
         name = target.id
-        if name in self._param_set:
-            raise _node_error("unsupported", f"不能给形参赋值: {name}", target)
+        if name in self._all_param_set:
+            raise _node_error("unsupported", f"不能给参数赋值: {name}", target)
         if name in _BUILTIN_NAMES:
             raise _node_error("unsupported", f"不能给内建名赋值: {name}", target)
         if not isinstance(node.op, (ast.Add, ast.Mult)):
@@ -527,14 +697,19 @@ class _StaticChecker:
             loop_type = "int"
         else:
             iter_type = self._check_expr(node.iter, env)
-            if iter_type != "shape":
+            if iter_type == "shape":
+                loop_type = "dim"
+            elif iter_type == "ints":
+                loop_type = "int"
+            else:
                 raise _node_error(
-                    "shape", "for 只能迭代形状元组或 range(...)", node.iter
+                    "shape",
+                    "for 只能迭代形状元组、整数数组或 range(...)",
+                    node.iter,
                 )
-            loop_type = "dim"
         name = target.id
-        if name in self._param_set:
-            raise _node_error("unsupported", f"不能给形参赋值: {name}", target)
+        if name in self._all_param_set:
+            raise _node_error("unsupported", f"不能给参数赋值: {name}", target)
         if name in _BUILTIN_NAMES:
             raise _node_error("unsupported", f"不能给内建名赋值: {name}", target)
         # A loop variable is scoped to its own loop and is dropped when the
@@ -578,6 +753,8 @@ class _StaticChecker:
             return left
         if left in _NUMERIC_TYPES and right in _NUMERIC_TYPES:
             return "int" if left == "int" and right == "int" else "dim"
+        if left in ("shape", "ints") and right in ("shape", "ints"):
+            return "shape"
         raise _node_error(
             "shape",
             f"控制流汇合处局部变量 {name} 的类型不一致（{left} / {right}）",
@@ -588,6 +765,13 @@ class _StaticChecker:
         name = node.id
         if name in env:
             return env[name]
+        if name in self._opaque:
+            raise _node_error(
+                "unsupported",
+                f"参数 {name}（类型 {self._opaque[name]}）不参与形状计算；"
+                "只有 int、dim、bool、ints 参数可以在形状函数中使用",
+                node,
+            )
         if name in self._retired:
             raise _node_error("name", f"循环变量只能在循环内使用: {name}", node)
         if name in self._maybe:
@@ -680,12 +864,14 @@ class _StaticChecker:
     ) -> str:
         numeric = left in _NUMERIC_TYPES and right in _NUMERIC_TYPES
         if isinstance(op, ast.Add):
-            if left == "shape" and right == "shape":
+            if left in ("shape", "ints") and right in ("shape", "ints"):
                 return "shape"
             if numeric:
                 return "int" if left == "int" and right == "int" else "dim"
             raise _node_error(
-                "shape", "+ 只能拼接两个形状元组，或对两个维度/整数相加", node
+                "shape",
+                "+ 只能拼接两个形状元组或整数数组，或对两个维度/整数相加",
+                node,
             )
         if isinstance(op, ast.Mult):
             if numeric:
@@ -745,8 +931,10 @@ class _StaticChecker:
             if len(node.args) != 1:
                 raise _node_error("arity", "len 需要 1 个形状参数", node)
             arg = self._check_expr(node.args[0], env)
-            if arg != "shape":
-                raise _node_error("shape", "len 只接受形状元组", node.args[0])
+            if arg not in ("shape", "ints"):
+                raise _node_error(
+                    "shape", "len 只接受形状元组或整数数组", node.args[0]
+                )
             return "int"
         if name in ("min", "max"):
             if not 2 <= len(node.args) <= 8:
@@ -766,21 +954,35 @@ class _StaticChecker:
         self, node: ast.Subscript, env: Mapping[str, str]
     ) -> str:
         base = self._check_expr(node.value, env)
-        if base != "shape":
-            raise _node_error(
-                "index", "只有形状元组可以下标；维度不能再次下标", node.value
-            )
-        part = node.slice
-        if isinstance(part, ast.Slice):
-            if part.step is not None:
-                raise _node_error("unsupported", "切片不支持步长", part.step)
-            if part.lower is not None:
-                self._check_index_expr(part.lower, env, "切片边界")
-            if part.upper is not None:
-                self._check_index_expr(part.upper, env, "切片边界")
-            return "shape"
-        self._check_index_expr(part, env, "下标")
-        return "dim"
+        if base == "shape":
+            part = node.slice
+            if isinstance(part, ast.Slice):
+                if part.step is not None:
+                    raise _node_error("unsupported", "切片不支持步长", part.step)
+                if part.lower is not None:
+                    self._check_index_expr(part.lower, env, "切片边界")
+                if part.upper is not None:
+                    self._check_index_expr(part.upper, env, "切片边界")
+                return "shape"
+            self._check_index_expr(part, env, "下标")
+            return "dim"
+        if base == "ints":
+            part = node.slice
+            if isinstance(part, ast.Slice):
+                if part.step is not None:
+                    raise _node_error("unsupported", "切片不支持步长", part.step)
+                if part.lower is not None:
+                    self._check_index_expr(part.lower, env, "切片边界")
+                if part.upper is not None:
+                    self._check_index_expr(part.upper, env, "切片边界")
+                return "ints"
+            self._check_index_expr(part, env, "下标")
+            return "int"
+        raise _node_error(
+            "index",
+            "只有形状元组或整数数组可以下标；维度不能再次下标",
+            node.value,
+        )
 
     def _check_index_expr(
         self, node: ast.AST, env: Mapping[str, str], what: str
@@ -1014,10 +1216,24 @@ class _Evaluator:
         ast.Mod: "%",
     }
 
-    def __init__(self, tree: ast.Module, op: ShapeOp, shapes: Sequence[Shape]):
+    def __init__(
+        self,
+        tree: ast.Module,
+        op: ShapeOp,
+        shapes: Sequence[Shape],
+        params: Mapping[str, object] | None = None,
+    ):
         self._tree = tree
         self._op = op
         self._env: dict[str, object] = dict(zip(op.params, shapes))
+        for name, value in (params or {}).items():
+            definition = op.param_defs.get(name, {})
+            if definition.get("type") == "ints":
+                # JSON values stay lists in the schema layer; the interpreter
+                # works on immutable tuples so no parameter array is shared.
+                self._env[name] = tuple(value)  # type: ignore[arg-type]
+            else:
+                self._env[name] = value
         self._steps = 0
 
     def run(self) -> Shape:
@@ -1128,7 +1344,9 @@ class _Evaluator:
             sequence = self._interpret(node.iter)
             if not isinstance(sequence, tuple):
                 raise _node_error(
-                    "shape", "for 只能迭代形状元组或 range(...)", node.iter
+                    "shape",
+                    "for 只能迭代形状元组、整数数组或 range(...)",
+                    node.iter,
                 )
             length = len(sequence)
             if length > MAX_LOOP_LENGTH:
@@ -1269,7 +1487,9 @@ class _Evaluator:
         if name == "len":
             value = self._interpret(node.args[0])
             if not isinstance(value, tuple):
-                raise _node_error("index", "len 只接受形状元组", node.args[0])
+                raise _node_error(
+                    "index", "len 只接受形状元组或整数数组", node.args[0]
+                )
             return len(value)
         if name in ("min", "max"):
             values = [self._interpret(arg) for arg in node.args]
@@ -1290,7 +1510,9 @@ class _Evaluator:
     def _interpret_subscript(self, node: ast.Subscript) -> object:
         base = self._interpret(node.value)
         if not isinstance(base, tuple):
-            raise _node_error("index", "只有形状元组可以下标", node.value)
+            raise _node_error(
+                "index", "只有形状元组或整数数组可以下标", node.value
+            )
         part = node.slice
         if isinstance(part, ast.Slice):
             lower = None if part.lower is None else self._interpret_bound(part.lower)
@@ -1513,18 +1735,178 @@ def _coerce_input(index: int, shape: object) -> Shape:
     return shape
 
 
-def evaluate_shape_op(op: ShapeOp, inputs: Sequence[Shape]) -> Shape:
+def _same_param_defs(left: object, right: object) -> bool:
+    """Compare two paramDefs mappings by content, tolerating bad values."""
+    try:
+        return dict(left) == dict(right)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+
+
+def _same_shape_op(left: ShapeOp, right: ShapeOp) -> bool:
+    return (
+        left.name == right.name
+        and left.params == right.params
+        and left.source == right.source
+        and left.description == right.description
+        and _same_param_defs(left.param_defs, right.param_defs)
+    )
+
+
+def _param_error_path(
+    message: str, param_defs: Mapping[str, Mapping[str, object]]
+) -> str:
+    for name in sorted(param_defs, key=len, reverse=True):
+        if name and name in message:
+            return f"params.{name}"
+    return "params"
+
+
+def _check_resolved_value(
+    name: str,
+    typ: str,
+    value: object,
+    definition: Mapping[str, object],
+) -> object:
+    """Defensive checks for values that enter the shape interpreter."""
+    path = f"params.{name}"
+    if typ == "int":
+        if type(value) is not int:
+            raise ShapeOpError("param", f"参数 {name} 必须是整数", path=path)
+        if abs(value) > (1 << 53) - 1:
+            raise ShapeOpError(
+                "param", f"参数 {name} 超出安全整数范围", path=path
+            )
+        return value
+    if typ == "dim":
+        if type(value) is int:
+            if value < 1:
+                raise ShapeOpError(
+                    "param",
+                    f"参数 {name} 必须是正整数或单个合法符号",
+                    path=path,
+                )
+            if value > MAX_DIM_LITERAL:
+                raise ShapeOpError(
+                    "limit",
+                    f"参数 {name} 的维度 {value} 超过上限 {MAX_DIM_LITERAL}",
+                    path=path,
+                )
+            return value
+        if (
+            isinstance(value, str)
+            and _valid_name(value)
+            and len(value) <= _MAX_SYMBOL_CHARS
+            and not keyword.iskeyword(value)
+        ):
+            return value
+        raise ShapeOpError(
+            "param",
+            f"参数 {name} 必须是正整数或单个合法符号",
+            path=path,
+        )
+    if typ == "bool":
+        if type(value) is not bool:
+            raise ShapeOpError("param", f"参数 {name} 必须是布尔值", path=path)
+        return value
+    if typ == "ints":
+        if not isinstance(value, (list, tuple)):
+            raise ShapeOpError(
+                "param", f"参数 {name} 必须是整数数组", path=path
+            )
+        if len(value) > MAX_TUPLE_ITEMS:
+            raise ShapeOpError(
+                "limit",
+                f"参数 {name} 的整数数组最多 {MAX_TUPLE_ITEMS} 项",
+                path=path,
+            )
+        for item in value:
+            if type(item) is not int:
+                raise ShapeOpError(
+                    "param",
+                    f"参数 {name} 的整数数组只能包含整数",
+                    path=path,
+                )
+        return list(value)
+    # float, string and enum are schema-only: validated by parameters.py and
+    # never exposed to the shape interpreter.
+    return value
+
+
+def _resolve_instance_params(
+    op: ShapeOp, params: object
+) -> dict[str, object]:
+    """Validate one instance params mapping and fill defaults, without outer refs."""
+    if params is None:
+        raw: Mapping[str, object] = {}
+    elif isinstance(params, Mapping):
+        raw = params
+    else:
+        raise ShapeOpError("param", "params 必须是对象", path="params")
+    for key in raw:
+        if not isinstance(key, str):
+            raise ShapeOpError(
+                "param", f"params 的参数名必须是字符串: {key!r}", path="params"
+            )
+    unknown = sorted(str(key) for key in raw if key not in op.param_defs)
+    if unknown:
+        name = unknown[0]
+        raise ShapeOpError("param", f"未知参数: {name}", path=f"params.{name}")
+    try:
+        resolved = resolve_params(op.param_defs, dict(raw), None)
+    except ValueError as exc:
+        message = str(exc)
+        raise ShapeOpError(
+            "param",
+            f"参数值无效: {message}",
+            path=_param_error_path(message, op.param_defs),
+        ) from None
+    except TypeError as exc:
+        raise ShapeOpError(
+            "param", f"参数值无效: {exc}", path="params"
+        ) from None
+    if not isinstance(resolved, Mapping):
+        raise ShapeOpError(
+            "param", "resolve_params 必须返回参数对象", path="params"
+        )
+    result: dict[str, object] = {}
+    for name, definition in op.param_defs.items():
+        if name not in resolved:
+            raise ShapeOpError(
+                "param", f"缺少参数值: {name}", path=f"params.{name}"
+            )
+        result[name] = _check_resolved_value(
+            name,
+            str(definition.get("type")),
+            resolved[name],
+            definition,
+        )
+    return result
+
+
+def evaluate_shape_op(
+    op: ShapeOp,
+    inputs: Sequence[Shape],
+    params: Mapping[str, object] | None = None,
+) -> Shape:
     """Interpret op over input shapes in parameter order.
 
     The source is re-validated against the whitelist before evaluation, so a
     hand-built ShapeOp cannot smuggle in unchecked syntax.  Failures carry the
     same code/location contract as parsing; input-count and input-shape errors
-    point at 输入 / 输入 N.
+    point at 输入 / 输入 N.  params is the instance value mapping; it is
+    validated against op.param_defs (unknown keys, missing required values,
+    bad values and references without a direct parent all raise code param).
     """
     if not isinstance(op, ShapeOp):
         raise ShapeOpError("shape", "op 必须是 ShapeOp")
-    checked, tree = _parse_source(op.source, check_registry=False)
-    if checked.name != op.name or checked.params != op.params:
+    checked, tree = _parse_source(
+        op.source,
+        check_registry=False,
+        param_defs=op.param_defs,
+        description=op.description,
+    )
+    if not _same_shape_op(checked, op):
         raise ShapeOpError(
             "shape", "ShapeOp 与它的源码不一致", line=1, column=1
         )
@@ -1537,7 +1919,8 @@ def evaluate_shape_op(op: ShapeOp, inputs: Sequence[Shape]) -> Shape:
             path="输入",
         )
     shapes = tuple(_coerce_input(index, shape) for index, shape in enumerate(raw))
-    return _Evaluator(tree, op, shapes).run()
+    resolved = _resolve_instance_params(checked, params)
+    return _Evaluator(tree, checked, shapes, resolved).run()
 
 
 # --- installing as a Module -------------------------------------------------
@@ -1553,6 +1936,16 @@ def _format_infer_error(op: ShapeOp, exc: ShapeOpError) -> str:
 
 
 def _build_module_class(op: ShapeOp) -> type[Module]:
+    """Build the Module class for one installed op.
+
+    Only an op with declared parameters gets a dataclass params field; the
+    class inherits the base serialisation unchanged so no builtin module ever
+    grows a params key.  Each instance owns its params dict and inference is
+    a stateless call with that instance values, so one definition can serve
+    any number of independently configured instances.
+    """
+    has_params = bool(op.param_defs)
+
     def __post_init__(self) -> None:
         Module.__post_init__(self)
         if len(self.outputs) != 1:
@@ -1564,46 +1957,80 @@ def _build_module_class(op: ShapeOp) -> type[Module]:
                 f"形状算子 {op.name} 需要 {len(op.params)} 个输入，"
                 f"收到 {len(self.inputs)} 个"
             )
+        if has_params:
+            if not isinstance(self.params, Mapping):
+                raise WireError(
+                    f"形状算子 {op.name} 的 params 必须是对象，收到 "
+                    f"{type(self.params).__name__}"
+                )
+            try:
+                _resolve_instance_params(op, self.params)
+            except ShapeOpError as exc:
+                if exc.code == "param" and (
+                    "未知参数" in exc.message or "缺少" in exc.message
+                ):
+                    raise UnknownField(
+                        f"形状算子 {op.name} 的 params 无效: {exc.message}"
+                    ) from None
+                raise WireError(
+                    f"形状算子 {op.name} 的参数无效: {exc.message}"
+                ) from None
 
     def infer(self) -> None:
         shapes = tuple(port.resolve_shape() for port in self.inputs)
         try:
-            shape = evaluate_shape_op(op, shapes)
+            shape = evaluate_shape_op(
+                op, shapes, self.params if has_params else None
+            )
         except ShapeOpError as exc:
             raise ShapeError(_format_infer_error(op, exc)) from None
         self.set_output(0, shape)
 
-    return type(
-        op.name,
-        (Module,),
-        {
-            "__module__": __name__,
-            "__doc__": f"Web-registered restricted shape op {op.name!r}.",
-            "name": op.name,
-            "__post_init__": __post_init__,
-            "infer": infer,
-        },
-    )
+    def to_dict(self) -> dict[str, object]:
+        data = Module.to_dict(self)
+        if has_params and not self.params:
+            data.pop("params", None)
+        return data
+
+    namespace: dict[str, object] = {
+        "__module__": __name__,
+        "__doc__": f"Web-registered restricted shape op {op.name!r}.",
+        "name": op.name,
+        "__post_init__": __post_init__,
+        "infer": infer,
+    }
+    if has_params:
+        namespace["to_dict"] = to_dict
+        namespace["__annotations__"] = {"params": dict}
+        namespace["params"] = field(default_factory=dict)
+        return dataclass(type(op.name, (Module,), namespace))
+    return type(op.name, (Module,), namespace)
 
 
 def install_shape_op(op: ShapeOp) -> type[Module]:
     """Register op as a config-less Module and return its class.
 
-    Installing the same name and source again is idempotent (the existing
-    class is returned).  Any other name conflict raises op-exists and leaves
-    the registry untouched.
+    Installing the same definition again is idempotent (the existing class is
+    returned).  Source, paramDefs, and description all form the definition,
+    so changing only the schema is a conflict.  Any other name conflict raises
+    op-exists and leaves the registry untouched.
     """
     if not isinstance(op, ShapeOp):
         raise ShapeOpError("shape", "op 必须是 ShapeOp")
-    checked, _ = _parse_source(op.source, check_registry=False)
-    if checked.name != op.name or checked.params != op.params:
+    checked, _ = _parse_source(
+        op.source,
+        check_registry=False,
+        param_defs=op.param_defs,
+        description=op.description,
+    )
+    if not _same_shape_op(checked, op):
         raise ShapeOpError(
             "shape", "ShapeOp 与它的源码不一致", line=1, column=1
         )
     installed = _INSTALLED.get(op.name)
     existing_class = registered().get(op.name)
     if installed is not None:
-        if installed.source == op.source and existing_class is not None:
+        if _same_shape_op(installed, checked) and existing_class is not None:
             return existing_class
         line, column = definition_position(op.source)
         raise ShapeOpError(
@@ -1618,28 +2045,41 @@ def install_shape_op(op: ShapeOp) -> type[Module]:
             column=column,
         )
     try:
-        cls = _build_module_class(op)
+        cls = _build_module_class(checked)
     except WireError as exc:
         line, column = definition_position(op.source)
         raise ShapeOpError(
             "op-exists", exc.message, line=line, column=column
         ) from None
-    _INSTALLED[op.name] = op
+    _INSTALLED[op.name] = checked
     return cls
 
 
 # --- public parsing API -----------------------------------------------------
 
 
-def parse_shape_op(source: str, *, check_registry: bool = True) -> ShapeOp:
+def parse_shape_op(
+    source: str,
+    *,
+    check_registry: bool = True,
+    param_defs: object = None,
+    description: object = "",
+) -> ShapeOp:
     """Parse and statically validate one shape function.
 
     The name is also checked against the global module registry, so a
     definition that would collide with a builtin, an --import module or an
     already installed shape op fails here with op-exists.  Internal callers
-    that resolve conflicts themselves pass check_registry=False.
+    that resolve conflicts themselves pass check_registry=False.  param_defs
+    declares optional parameters visible to the restricted interpreter;
+    description is validated plain text and has no effect on shapes.
     """
-    op, _ = _parse_source(source, check_registry=check_registry)
+    op, _ = _parse_source(
+        source,
+        check_registry=check_registry,
+        param_defs=param_defs,
+        description=description,
+    )
     return op
 
 

@@ -1,0 +1,120 @@
+{
+  "version": 2,
+  "variables": {
+    "x": {
+      "dtype": "float32",
+      "shape": [
+        "B",
+        "N"
+      ]
+    },
+    "left_scale": {
+      "dtype": "float32",
+      "shape": [
+        "B",
+        "N"
+      ]
+    },
+    "left_bias": {
+      "dtype": "float32",
+      "shape": [
+        "B",
+        "N"
+      ]
+    },
+    "right_scale": {
+      "dtype": "float32",
+      "shape": [
+        "B",
+        "N"
+      ]
+    },
+    "right_bias": {
+      "dtype": "float32",
+      "shape": [
+        "B",
+        "N"
+      ]
+    },
+    "left_out": {
+      "dtype": "float32"
+    },
+    "right_out": {
+      "dtype": "float32"
+    },
+    "y": {
+      "dtype": "float32"
+    }
+  },
+  "modules": {
+    "Left": {
+      "variables": {
+        "t": {
+          "dtype": "float32"
+        }
+      },
+      "modules": {
+        "scale": {
+          "op": "mul",
+          "inputs": [
+            "x",
+            "left_scale"
+          ],
+          "outputs": [
+            "t"
+          ]
+        },
+        "bias": {
+          "op": "add",
+          "inputs": [
+            "t",
+            "left_bias"
+          ],
+          "outputs": [
+            "left_out"
+          ]
+        }
+      }
+    },
+    "Right": {
+      "variables": {
+        "t": {
+          "dtype": "float32"
+        }
+      },
+      "modules": {
+        "scale": {
+          "op": "mul",
+          "inputs": [
+            "x",
+            "right_scale"
+          ],
+          "outputs": [
+            "t"
+          ]
+        },
+        "bias": {
+          "op": "add",
+          "inputs": [
+            "t",
+            "right_bias"
+          ],
+          "outputs": [
+            "right_out"
+          ]
+        }
+      }
+    },
+    "join": {
+      "op": "concat",
+      "inputs": [
+        "left_out",
+        "right_out"
+      ],
+      "outputs": [
+        "y"
+      ],
+      "axis": 1
+    }
+  }
+}

@@ -179,6 +179,16 @@ import { appendSubgraphView } from "./subgraph-view.mjs";
 import { confirmRelease } from "./subgraph-actions.mjs";
 import { releaseBlockReason, planReleaseSubgraph, releaseOriginHints } from "./subgraph-release.mjs";
 import { releasePlacement } from "./subgraph-placement.mjs";
+import { createMetaEditor } from "./meta-editor.mjs";
+import {
+  createParamValuesForm,
+  descriptionIssue,
+  isPlainObject,
+  validateDefs as validateSchemaDefs,
+  validateParams as validateSchemaParams,
+  validateAxisControl,
+} from "./param-schema.mjs";
+import { installNoteTips } from "./note-tips.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -323,6 +333,19 @@ const state = {
   // Cache key for the module field list so unrelated repaints never rebuild
   // (and blur) inputs that are currently being edited.
   fieldRenderKey: null,
+  // Metadata edits (description/params) take the same serialized PUT path
+  // as every other document change: while one is in flight every mutation and
+  // save waits, and the editor is refreshed after the accepted reply.
+  metaSaving: false,
+  // Bumps on every metadata edit (including local draft edits) so the meta
+  // editor refreshes without making descriptions part of the graph signature.
+  metaRevision: 0,
+  // Every successful metadata render/apply keyed by context and document
+  // revision so unrelated repaints never rebuild the editor's inputs.
+  metaRenderKey: null,
+  // The op catalog changed (load or a new registration): refresh metadata
+  // forms that read operator paramDefs/description.
+  opsRevision: 0,
 };
 
 const els = {
@@ -426,6 +449,7 @@ const els = {
   operatorOpName: document.getElementById("operator-op-name"),
   operatorName: document.getElementById("operator-name"),
   operatorFields: document.getElementById("operator-fields"),
+  operatorParamsSlot: document.getElementById("operator-params-slot"),
   operatorErrors: document.getElementById("operator-errors"),
   operatorSubmit: document.getElementById("operator-submit"),
   operatorCancel: document.getElementById("operator-cancel"),
@@ -486,7 +510,14 @@ const els = {
   outerVariableWrap: document.getElementById("outer-variable-wrap"),
   outerVariable: document.getElementById("outer-variable"),
   outerVariableHint: document.getElementById("outer-variable-hint"),
+  metaEditorSlot: document.getElementById("meta-editor-slot"),
+  opRegistrationSlot: document.getElementById("op-registration-slot"),
+  insertParamsSlot: document.getElementById("insert-params-slot"),
 };
+
+// The inspector's stable metadata editor. `onApply` is a hoisted declaration
+// below; the factory only builds DOM when render(ctx) is called.
+const metaEditor = createMetaEditor({ onApply: applyMetaPatch });
 
 const svg = document.createElementNS(SVG_NS, "svg");
 svg.setAttribute("class", "graph");
@@ -787,6 +818,7 @@ async function load() {
       );
       rememberKnownShapeOps(ops);
       state.ops = annotateOpOrigins(ops);
+      state.opsRevision += 1;
     }
   } else {
     errors.push(issue("", `无法加载算子目录: ${messageOf(opsResult.reason)}`));
@@ -1175,6 +1207,7 @@ function locateOpLine(line) {
 function setOpBusy(busy, label) {
   opDialog.busy = busy;
   els.opSource.disabled = busy;
+  setContainerControlsBusy(els.opRegistrationSlot, busy);
   for (const button of [
     els.opPreview,
     els.opSubmit,
@@ -1193,11 +1226,65 @@ function resetOpDialogTransient() {
   setOpBusy(false, "");
   clearOpErrors();
   els.opPreviewResult.textContent = "";
+  if (metaEditor && typeof metaEditor.resetRegistration === "function") {
+    try {
+      metaEditor.resetRegistration();
+    } catch {
+      // A stale registration form must never prevent the dialog from closing.
+    }
+  }
 }
 
 function showOpStatus(text) {
   els.opStatus.textContent = text;
   els.opStatus.hidden = !text;
+}
+
+/**
+ * Read the registration form owned by the metadata editor. The result never
+ * mutates the dialog: preview and register both send the definitions, the
+ * plain-text description and the explicit preview instance values, and omit
+ * `params` while it is empty so no default is materialised on the wire.
+ */
+function readOperatorRegistration() {
+  let registration = null;
+  try {
+    registration = metaEditor && typeof metaEditor.readRegistration === "function"
+      ? metaEditor.readRegistration()
+      : null;
+  } catch (error) {
+    renderErrors([issue("", `无法读取算子参数表单: ${messageOf(error)}`)]);
+    return null;
+  }
+  const raw = registration && typeof registration === "object" ? registration : {};
+  const paramDefs = raw.paramDefs && typeof raw.paramDefs === "object" && !Array.isArray(raw.paramDefs)
+    ? raw.paramDefs
+    : {};
+  const description = typeof raw.description === "string" ? raw.description : "";
+  const params = raw.params && typeof raw.params === "object" && !Array.isArray(raw.params)
+    ? raw.params
+    : {};
+  const valid = raw.valid !== false;
+  const errors = (Array.isArray(raw.errors) ? raw.errors : [])
+    .map((entry) => (typeof entry === "string"
+      ? issue("", entry)
+      : issue(typeof entry?.path === "string" ? entry.path : "",
+        typeof entry?.message === "string" ? entry.message : String(entry))))
+    .filter((entry) => entry.message !== "");
+  return { paramDefs, description, params, valid, errors };
+}
+
+/** The bounded POST body shared by preview and register. */
+function opMetadataBody(registration, extra = {}) {
+  const body = {
+    ...extra,
+    paramDefs: registration.paramDefs,
+    description: registration.description,
+  };
+  if (Object.keys(registration.params).length > 0) {
+    body.params = registration.params;
+  }
+  return body;
 }
 
 /** Open the modal: focus the editor and clear any previous errors. */
@@ -1208,6 +1295,13 @@ function openOpDialog() {
   resetOpDialogTransient();
   els.opStatus.hidden = true;
   els.opStatus.textContent = "";
+  if (els.opRegistrationSlot && metaEditor && typeof metaEditor.registration === "function") {
+    try {
+      metaEditor.registration(els.opRegistrationSlot);
+    } catch (error) {
+      renderErrors([issue("", `无法显示算子参数表单: ${messageOf(error)}`)]);
+    }
+  }
   if (opCaseCount() === 0) {
     addOpCase("");
   }
@@ -1256,6 +1350,16 @@ async function previewShapeOp() {
   }
   const source = els.opSource.value;
   const inputs = collectOpCaseInputs();
+  const registration = readOperatorRegistration();
+  if (registration === null) {
+    return;
+  }
+  if (registration.valid === false) {
+    showOpErrors(registration.errors.length > 0
+      ? registration.errors
+      : [issue("", "算子参数表单尚未通过校验，请先修正后预览")]);
+    return;
+  }
   clearOpErrors();
   els.opPreviewResult.textContent = "";
   setOpBusy(true, "正在预览形状…");
@@ -1265,7 +1369,7 @@ async function previewShapeOp() {
     payload = await fetchJson("/api/ops/preview", {
       method: "POST",
       headers: opHeaders(),
-      body: JSON.stringify({ source, inputs }),
+      body: JSON.stringify(opMetadataBody(registration, { source, inputs })),
     });
   } catch (error) {
     failure = [issue("", `无法预览形状: ${messageOf(error)}`)];
@@ -1295,6 +1399,16 @@ async function registerShapeOp(event) {
     return;
   }
   const source = els.opSource.value;
+  const registration = readOperatorRegistration();
+  if (registration === null) {
+    return;
+  }
+  if (registration.valid === false) {
+    showOpErrors(registration.errors.length > 0
+      ? registration.errors
+      : [issue("", "算子参数表单尚未通过校验，请先修正后注册")]);
+    return;
+  }
   clearOpErrors();
   setOpBusy(true, "正在注册算子…");
   let payload = null;
@@ -1303,7 +1417,7 @@ async function registerShapeOp(event) {
     payload = await fetchJson("/api/ops", {
       method: "POST",
       headers: opHeaders(),
-      body: JSON.stringify({ source }),
+      body: JSON.stringify(opMetadataBody(registration, { source })),
     });
   } catch (error) {
     failure = [issue("", `无法注册算子: ${messageOf(error)}`)];
@@ -1335,10 +1449,25 @@ async function registerShapeOp(event) {
         : []),
     ];
   state.ops = annotateOpOrigins(ops);
+  state.opsRevision += 1;
   renderOpPicker();
   renderPalette();
+  if (metaEditor && typeof metaEditor.resetRegistration === "function") {
+    try {
+      metaEditor.resetRegistration();
+    } catch {
+      // The dialog is closing; a reset problem must not hide the registration.
+    }
+  }
   closeOpDialog();
   resetUndo();
+  if (metaEditor && typeof metaEditor.focus === "function") {
+    try {
+      metaEditor.focus();
+    } catch {
+      // Focus is a convenience; a stale selection must not undo registration.
+    }
+  }
   showOpStatus(
     name
       ? `已注册算子 ${name}，可直接在算子下拉中使用。`
@@ -1982,7 +2111,8 @@ function isDirty() {
     || state.drafts.size > 0
     || state.editBase !== null
     || state.putInFlight > 0
-    || state.varSaving;
+    || state.varSaving
+    || state.metaSaving;
 }
 
 function formatSavedAt(date) {
@@ -2030,6 +2160,7 @@ function documentBusy() {
     || state.fieldTimer !== null
     || state.editBase !== null
     || state.varSaving
+    || state.metaSaving
     || state.saving;
 }
 
@@ -2081,6 +2212,9 @@ function markerSignature() {
 function busyMessage() {
   if (state.saving) {
     return "正在保存模型…";
+  }
+  if (state.metaSaving) {
+    return "正在保存属性描述与参数…";
   }
   if (state.varSaving) {
     return "正在应用变量…";
@@ -3223,6 +3357,7 @@ function renderInspector() {
   renderScopeCounts();
   const mode = panelMode(state.detailsOpen, state.selection);
   syncDetailsChrome();
+  renderMetaEditor();
   const lockedContext = mode === "overview" && Boolean(isLockedView());
   if (els.detailsTitle) {
     els.detailsTitle.textContent = lockedContext ? "锁定视图" : panelTitle(mode, state.selection);
@@ -3445,6 +3580,12 @@ function fieldHint(text) {
 }
 
 /** One catalog field as a labelled input carrying `data-field`. */
+function isParamReferenceValue(value) {
+  return isPlainObject(value) && Object.keys(value).length === 1
+    && metaOwn(value, "$param") && typeof value.$param === "string"
+    && value.$param.trim() !== "";
+}
+
 function fieldRow(node, field) {
   const type = fieldType(field);
   const label = document.createElement("label");
@@ -3458,6 +3599,35 @@ function fieldRow(node, field) {
   input.autocomplete = "off";
   input.spellcheck = false;
   const value = currentFieldValue(node, field);
+  if (isParamReferenceValue(value)) {
+    // A saved parameter reference such as axis={"$param":"axisParam"} is
+    // read-only here: rendering and editing any sibling field never turns it
+    // into a string or a materialised literal. Only the explicit restore
+    // button replaces it with a literal default.
+    const holder = document.createElement("div");
+    holder.className = "field field-reference";
+    const refCaption = document.createElement("span");
+    refCaption.className = "field-label";
+    refCaption.textContent = field.name + " · 参数引用";
+    const refInput = document.createElement("input");
+    refInput.type = "text";
+    refInput.dataset.field = field.name;
+    refInput.dataset.type = "reference";
+    refInput.dataset.refParam = value.$param;
+    refInput.readOnly = true;
+    refInput.value = "引用上级参数：" + value.$param;
+    refInput.title = "当前为参数引用，编辑其他字段不会改写它";
+    refInput.autocomplete = "off";
+    refInput.spellcheck = false;
+    const restore = document.createElement("button");
+    restore.type = "button";
+    restore.className = "field-reference-restore";
+    restore.dataset.fieldRestore = field.name;
+    restore.textContent = "改为字面量";
+    restore.title = "把 " + field.name + " 的参数引用替换为可编辑的字面值";
+    holder.append(refCaption, refInput, restore, fieldHint("引用参数 " + value.$param + " 时不会被表单改写；点击按钮才恢复字面值"));
+    return holder;
+  }
   if (type === "bool") {
     input.type = "checkbox";
     input.checked = Boolean(value);
@@ -3729,6 +3899,9 @@ function moduleNode(module, node) {
     class: classes.join(" "),
     "data-kind": module.kind,
     "data-name": module.name,
+    "data-note-kind": isSubgraph ? "subgraph" : "module",
+    "data-note-name": module.name,
+    "data-note-path": JSON.stringify(state.path),
     "data-bound": boundBinding ? "true" : null,
     "data-instance": boundBinding ? boundBinding.instanceId : null,
   });
@@ -3888,6 +4061,9 @@ function variableNode(variable, body) {
     "aria-label": accessibleLabel,
     "data-kind": "variable",
     "data-name": variable.name,
+    "data-note-kind": "variable",
+    "data-note-name": variable.name,
+    "data-note-path": JSON.stringify(state.path),
     "data-pinned": pinned ? "true" : null,
   });
   group.addEventListener("click", (event) => {
@@ -6620,6 +6796,9 @@ function refreshFieldInputs() {
     if (!field) {
       continue;
     }
+    if (input.dataset.type === "reference") {
+      continue;
+    }
     const type = fieldType(field);
     const value = currentFieldValue(selected.node, field);
     if (type === "bool") {
@@ -6630,21 +6809,75 @@ function refreshFieldInputs() {
   }
 }
 
+/**
+ * Commit one already-parsed catalog field value: seed missing catalog fields,
+ * apply to a clone, and either keep a draft edit local or debounce one PUT.
+ * Returns true when the value was committed to state.
+ */
+function commitModuleFieldValue(selected, fieldName, value) {
+  const fields = catalogFields(selected.node.op);
+  let draft;
+  try {
+    draft = cloneDoc(state.doc);
+    seedModuleFields(draft, state.path, selected.name, fields, fieldName);
+    setModuleField(draft, state.path, selected.name, fieldName, value);
+  } catch (error) {
+    renderErrors([issue("", messageOf(error))]);
+    return false;
+  }
+  if (isDraft(state.path, selected.name)) {
+    // R7: edits to a local draft stay local until Task 9 promotes it.
+    const undoBefore = undoSnapshot();
+    const undoEpoch = state.history.epoch;
+    const undoPath = [...state.path];
+    state.doc = draft;
+    renderErrors([]);
+    recordDraftFieldUndo(fieldName, selected.name, undoBefore, undoPath, undoEpoch);
+    return true;
+  }
+  if (state.editBase === null) {
+    state.editBase = snapshotLocal();
+    state.fieldTarget = { path: [...state.path], name: selected.name };
+    state.fieldUndoBefore = undoSnapshot();
+    state.fieldUndoEpoch = state.history.epoch;
+    state.fieldUndoPath = [...state.path];
+  }
+  state.doc = draft;
+  state.docVersion += 1;
+  state.fieldPending = true;
+  renderErrors([]);
+  scheduleFieldFlush();
+  renderBusy();
+  return true;
+}
+
+function fieldEditAllowed(selected) {
+  if (fieldMutationBlocked(selected)) {
+    if (isLockedView()) {
+      renderErrors([issue("", "锁定视图只读，不能修改模块参数")]);
+    }
+    renderBusy();
+    return false;
+  }
+  return true;
+}
+
 /** One field input: seed missing catalog fields, apply, and debounce a PUT. */
 function applyFieldInput(event) {
   const input = event.target;
   if (!(input instanceof HTMLElement) || !input.dataset || !input.dataset.field) {
     return;
   }
+  if (input.dataset.type === "reference") {
+    // A parameter reference is shown read-only and never rewritten by the
+    // ordinary edit event; the explicit restore button changes it instead.
+    return;
+  }
   const selected = selectedModule();
   if (!selected || !state.doc) {
     return;
   }
-  if (fieldMutationBlocked(selected)) {
-    if (isLockedView()) {
-      renderErrors([issue("", "锁定视图只读，不能修改模块参数")]);
-    }
-    renderBusy();
+  if (!fieldEditAllowed(selected)) {
     return;
   }
   const fieldName = input.dataset.field;
@@ -6656,6 +6889,8 @@ function applyFieldInput(event) {
     renderErrors([issue("", messageOf(error))]);
     return;
   }
+  // Keep the original draft/field-PUT state machine inline: the static
+  // contract asserts this function owns recordDraftFieldUndo and the seed.
   const fields = catalogFields(selected.node.op);
   let draft;
   try {
@@ -6692,6 +6927,39 @@ function applyFieldInput(event) {
 }
 
 /**
+ * Explicitly turn a parameter-reference field into an editable literal. The
+ * reference is never touched until this button is pressed; when the catalog
+ * reports a null default (optional int axis), the literal starts at a safe
+ * type-appropriate empty value instead of materialising null.
+ */
+function restoreFieldReference(button) {
+  const fieldName = button && button.dataset ? button.dataset.fieldRestore : "";
+  const selected = selectedModule();
+  if (!fieldName || !selected || !state.doc) {
+    return;
+  }
+  if (!fieldEditAllowed(selected)) {
+    return;
+  }
+  const field = catalogFields(selected.node.op).find((entry) => entry.name === fieldName);
+  if (!field) {
+    return;
+  }
+  const type = fieldType(field);
+  let literal = catalogFieldDefault(field);
+  if (literal === null || literal === undefined) {
+    literal = emptyFieldValue(type);
+  }
+  const committed = commitModuleFieldValue(selected, fieldName, literal);
+  if (committed) {
+    // The row type changed from a read-only reference to a literal input, so
+    // rebuild the cached field list once (this button is not a typing event).
+    state.fieldRenderKey = null;
+    render();
+  }
+}
+
+/**
  * R9: a field edit may continue only on the module that owns the pending
  * field edit; every other document mutation waits for it to finish.
  */
@@ -6722,6 +6990,491 @@ function fieldMutationBlocked(selected) {
  * server's built-in arity checks reject until wiring exists, so the node is a
  * local draft (R6/R7): it stays out of PUT payloads and appears immediately.
  */
+// --- metadata: descriptions and parameter values ---------------------------
+
+function metaOwn(object, key) {
+  return Object.prototype.hasOwnProperty.call(object, key);
+}
+
+/** Shared schema validators own type/range/name rules; errors become thrown text. */
+function metaSchemaErrors(result, fallback) {
+  const messages = (Array.isArray(result && result.errors) ? result.errors : [])
+    .map((entry) => (typeof entry === "string" ? entry : entry && entry.message))
+    .filter((text) => typeof text === "string" && text !== "");
+  return messages.length > 0 ? messages.join("；") : fallback;
+}
+
+function metaCheckDescription(raw) {
+  if (raw === null) {
+    throw new Error("描述必须是字符串");
+  }
+  const problem = descriptionIssue(raw);
+  if (problem !== null) {
+    throw new Error(problem);
+  }
+  return raw;
+}
+
+/** Normalise the shared parameter form's error list into app issues. */
+function normalizeFormIssues(errors) {
+  return (Array.isArray(errors) ? errors : [])
+    .map((entry) => {
+      if (typeof entry === "string") {
+        return issue("", entry);
+      }
+      if (!entry || typeof entry !== "object") {
+        return null;
+      }
+      const path = typeof entry.path === "string" && entry.path !== ""
+        ? entry.path
+        : (typeof entry.name === "string" && entry.name !== "" ? "params." + entry.name : "");
+      const message = typeof entry.message === "string" ? entry.message : String(entry);
+      return issue(path, message);
+    })
+    .filter((entry) => entry !== null && entry.message !== "");
+}
+
+/**
+ * Reference declarations for a new node/subgraph inserted into the current
+ * scope: only a nested subgraph's paramDefs are a valid direct parent source.
+ * The root scope is not a subgraph, so callers pass null to disable references.
+ */
+function paramFormOuterDefs() {
+  if (!state.doc || state.path.length === 0) {
+    return null;
+  }
+  let scope = null;
+  try {
+    scope = currentScope();
+  } catch {
+    scope = null;
+  }
+  if (!scope || !isPlainObject(scope.paramDefs) || Object.keys(scope.paramDefs).length === 0) {
+    return null;
+  }
+  return scope.paramDefs;
+}
+
+/** Disable a shared form's controls while its preview/register request runs. */
+function setContainerControlsBusy(container, busy) {
+  if (!container || typeof container.querySelectorAll !== "function") {
+    return;
+  }
+  for (const control of container.querySelectorAll("input, textarea, select, button")) {
+    if (busy) {
+      if (!control.disabled) {
+        control.dataset.busyWasEnabled = "1";
+        control.disabled = true;
+      }
+    } else if (control.dataset.busyWasEnabled === "1") {
+      control.disabled = false;
+      delete control.dataset.busyWasEnabled;
+    }
+  }
+}
+
+/** The single selected editable item in the current scope, or null. */
+function metaSelectedTarget() {
+  if (!state.doc) {
+    return null;
+  }
+  const variable = soleSelection(state.selection, "variable") ? selectedVariable() : null;
+  if (variable !== null && variable !== undefined) {
+    return { kind: "variable", name: variable.name, path: [...state.path], node: variable.body };
+  }
+  const module = soleSelection(state.selection, "module") ? selectedModule() : null;
+  if (module !== null && module !== undefined) {
+    return { kind: "module", name: module.name, path: [...state.path], node: module.node };
+  }
+  const subgraph = soleSelection(state.selection, "subgraph") ? selectedSubgraph() : null;
+  if (subgraph !== null && subgraph !== undefined) {
+    return { kind: "subgraph", name: subgraph.name, path: [...state.path], node: subgraph.node };
+  }
+  return null;
+}
+
+function metaTargetKey(target) {
+  return target ? JSON.stringify([target.kind, ...target.path, target.name]) : "";
+}
+
+function metaBindingFor(target) {
+  if (!target || target.kind !== "subgraph") {
+    return null;
+  }
+  return bindingAt(state.bindings, target.path, target.name) || null;
+}
+
+/** Stable read-only context for the metadata editor (no DOM is touched here). */
+function metaEditorContext() {
+  const target = metaSelectedTarget();
+  const base = {
+    container: els.metaEditorSlot,
+    doc: state.doc,
+    ops: state.ops,
+    path: [...state.path],
+    locked: Boolean(isLockedView()),
+    instanceOnly: false,
+  };
+  if (!target) {
+    return { ...base, kind: "none", name: "", node: null };
+  }
+  const binding = metaBindingFor(target);
+  return {
+    ...base,
+    kind: target.kind,
+    name: target.name,
+    node: target.node,
+    path: [...target.path],
+    instanceOnly: Boolean(binding),
+  };
+}
+
+/**
+ * A content key for the metadata panel. It hashes only what the editor shows
+ * (the selected body's metadata/axis, the matching catalog entry and the
+ * direct-parent declarations), never the whole document version. A save,
+ * field edit or selection-only repaint therefore leaves the editor's inputs and
+ * any pending text in place, while an accepted metadata edit, undo/redo or
+ * registration changes this key and refreshes the panel.
+ */
+function metaEditorSignature(target) {
+  if (!target) {
+    return "none";
+  }
+  const node = target.node || {};
+  const entry = target.kind === "module" ? catalogEntry(node.op) : null;
+  let scopeDefs = null;
+  if (target.path.length > 0 && state.doc) {
+    try {
+      const scope = getScope(state.doc, target.path);
+      if (scope && isPlainObject(scope.paramDefs)) {
+        scopeDefs = scope.paramDefs;
+      }
+    } catch {
+      scopeDefs = null;
+    }
+  }
+  const pick = (value) => (value === undefined ? null : value);
+  try {
+    return JSON.stringify([
+      target.kind,
+      target.path,
+      target.name,
+      Boolean(isLockedView()),
+      Boolean(metaBindingFor(target)),
+      pick(node.description),
+      pick(node.params),
+      pick(node.paramDefs),
+      pick(node.axis),
+      target.kind === "module" ? String(node.op || "") : "",
+      entry ? [entry.op, pick(entry.description), pick(entry.paramDefs), pick(entry.fields)] : null,
+      scopeDefs,
+    ]);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Paint the metadata panel for the current single selection. The render key
+ * is content-based, so save/field/selection-only repaints do not rebuild
+ * inputs while an accepted metadata edit, undo/redo or registration refreshes them.
+ * Descriptions never enter the graph signature: changing only a description
+ * hits the cached graph and never re-routes.
+ */
+function renderMetaEditor() {
+  const slot = els.metaEditorSlot;
+  if (!slot || !metaEditor || typeof metaEditor.render !== "function") {
+    return;
+  }
+  const target = metaSelectedTarget();
+  const active = Boolean(target);
+  slot.hidden = !active;
+  const key = metaEditorSignature(target);
+  if (state.metaRenderKey === key) {
+    return;
+  }
+  const context = metaEditorContext();
+  try {
+    metaEditor.render(context);
+    state.metaRenderKey = key;
+  } catch (error) {
+    state.metaRenderKey = null;
+    renderErrors([issue("", "无法显示属性面板: " + messageOf(error))]);
+  }
+}
+/** Validate and sanitise the incremental patch returned by the metadata editor. */
+function metaValidateAxisPatch(clean, refDefs) {
+  if (!metaOwn(clean, "axis") || clean.axis === undefined) {
+    return;
+  }
+  const rawAxis = clean.axis;
+  if (isPlainObject(rawAxis)) {
+    if (Object.keys(rawAxis).length !== 1 || !metaOwn(rawAxis, "$param")) {
+      throw new Error("axis 参数引用必须恰好是 {\"$param\": 参数名}");
+    }
+    const axisCheck = validateAxisControl({ mode: "ref", ref: rawAxis.$param }, refDefs);
+    if (!axisCheck.ok) {
+      throw new Error(axisCheck.error);
+    }
+    clean.axis = { $param: rawAxis.$param };
+    return;
+  }
+  if (typeof rawAxis !== "number" || !Number.isSafeInteger(rawAxis)) {
+    throw new Error("axis 必须是安全整数或 {\"$param\": 参数名} 引用");
+  }
+}
+
+function metaCleanPatch(patch, target, instanceOnly) {
+  if (!isPlainObject(patch)) {
+    throw new Error("属性修改必须是对象");
+  }
+  const allowed = target.kind === "variable"
+    ? ["description"]
+    : target.kind === "module"
+      ? ["description", "params", "axis"]
+      : instanceOnly
+        ? ["description", "params"]
+        : ["description", "params", "paramDefs"];
+  const allowedSet = new Set(allowed);
+  const clean = {};
+  for (const key of Object.keys(patch)) {
+    if (!allowedSet.has(key)) {
+      if (target.kind === "variable") {
+        throw new Error("变量只支持修改描述，不支持属性 \"" + key + "\"");
+      }
+      if (instanceOnly) {
+        throw new Error("绑定实例只允许修改描述和实例参数，不能修改 \"" + key + "\"");
+      }
+      throw new Error("不支持的属性 \"" + key + "\"");
+    }
+    const raw = patch[key];
+    if (raw === undefined) {
+      clean[key] = undefined;
+      continue;
+    }
+    if (key === "description") {
+      clean.description = metaCheckDescription(raw);
+      continue;
+    }
+    if (key === "axis") {
+      // axis is an integer, a {"$param": name} reference, or undefined to
+      // unset it; it is validated below by the shared axis control helper.
+      clean.axis = raw;
+      continue;
+    }
+    if (!isPlainObject(raw)) {
+      throw new Error((key === "params" ? "实例参数" : "参数定义") + "必须是对象");
+    }
+    const entries = {};
+    for (const name of Object.keys(raw)) {
+      if (raw[name] === undefined) {
+        continue;
+      }
+      entries[name] = raw[name];
+    }
+    clean[key] = entries;
+  }
+  if (target.kind === "variable") {
+    return clean;
+  }
+  let scope;
+  try {
+    scope = getScope(state.doc, target.path);
+  } catch (error) {
+    throw new Error(messageOf(error));
+  }
+  // References in a node's params resolve against the direct parent
+  // subgraph's declarations (the scope that owns the selected node). The root
+  // scope is not a subgraph, so no references are allowed there.
+  const refDefs = target.path.length > 0 && scope && isPlainObject(scope.paramDefs)
+    ? scope.paramDefs
+    : {};
+  const hasParams = metaOwn(clean, "params");
+  const values = hasParams
+    ? (clean.params === undefined ? {} : clean.params)
+    : (isPlainObject(target.node.params) ? target.node.params : {});
+  if (target.kind === "module") {
+    const hasParamsPatch = metaOwn(clean, "params");
+    if (!hasParamsPatch && isDraft(target.path, target.name)) {
+      // A local draft may be configured before it is valid: a description-
+      // or axis-only edit must not be blocked by yet-unfilled parameters.
+      metaValidateAxisPatch(clean, refDefs);
+      return clean;
+    }
+    const entry = catalogEntry(target.node.op);
+    const rawDefs = entry && isPlainObject(entry.paramDefs) ? entry.paramDefs : {};
+    const defsResult = validateSchemaDefs(rawDefs);
+    if (!defsResult.ok) {
+      throw new Error(metaSchemaErrors(defsResult, "算子参数定义不合法"));
+    }
+    const checked = validateSchemaParams(defsResult.defs, values, { refDefs });
+    if (!checked.ok) {
+      throw new Error(metaSchemaErrors(checked, "实例参数不合法"));
+    }
+    metaValidateAxisPatch(clean, refDefs);
+    return clean;
+  }
+  const hasDefs = metaOwn(clean, "paramDefs");
+  const rawDefs = hasDefs
+    ? (clean.paramDefs === undefined ? {} : clean.paramDefs)
+    : (isPlainObject(target.node.paramDefs) ? target.node.paramDefs : {});
+  const defsResult = validateSchemaDefs(rawDefs);
+  if (!defsResult.ok) {
+    throw new Error(metaSchemaErrors(defsResult, "参数定义不合法"));
+  }
+  const checked = validateSchemaParams(defsResult.defs, values, { refDefs });
+  if (!checked.ok) {
+    throw new Error(metaSchemaErrors(checked, "实例参数不合法"));
+  }
+  return clean;
+}
+
+/** Apply already-validated incremental metadata to one cloned document. */
+function metaMergeIntoDoc(doc, target, clean) {
+  const scope = getScope(doc, target.path);
+  let body;
+  if (target.kind === "variable") {
+    body = scope.variables[target.name];
+    if (!body || typeof body !== "object") {
+      throw new Error("变量 \"" + target.name + "\" 不存在");
+    }
+  } else {
+    body = scope.modules[target.name];
+    if (!body || typeof body !== "object") {
+      throw new Error("节点 \"" + target.name + "\" 不存在");
+    }
+  }
+  for (const key of Object.keys(clean)) {
+    const value = clean[key];
+    if (value === undefined) {
+      if (metaOwn(body, key)) {
+        delete body[key];
+      }
+    } else {
+      Object.defineProperty(body, key, {
+        value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+  }
+  return doc;
+}
+
+/**
+ * The metadata editor's onApply. Mirrors the variable-edit flow: validate the
+ * whole patch before state changes, wait for any pending field burst, refuse
+ * while a save/lock/release is active, PUT the whole non-draft document through
+ * the serialized chain, adopt the reply, and record one undo step. A local
+ * draft module keeps its metadata edit local until promotion. Errors reject so
+ * the editor keeps the user's input; they are also listed in the app errors.
+ */
+async function applyMetaPatch(patch) {
+  if (!state.doc) {
+    throw new Error("模型尚未加载");
+  }
+  if (state.releasePending) {
+    throw new Error("正在释放子图，请稍候…");
+  }
+  if (isLockedView()) {
+    throw new Error("锁定视图只读，不能修改属性描述或参数");
+  }
+  const requested = metaSelectedTarget();
+  if (!requested) {
+    throw new Error("没有选中的可编辑项");
+  }
+  if (requested.kind === "variable" && !isLocalVariable(requested.name)) {
+    throw new Error("这是外层作用域的变量，只能在外层修改");
+  }
+  if (state.editBase !== null || state.fieldTimer !== null) {
+    const flushed = await flushFieldEdits();
+    if (!flushed || !state.doc) {
+      throw new Error("当前字段修改尚未通过校验，请先修正后再编辑属性");
+    }
+  }
+  if (state.releasePending || isLockedView()) {
+    throw new Error("当前视图只读或正在切换，不能修改属性");
+  }
+  if (state.saving) {
+    throw new Error("正在保存模型，请稍候…");
+  }
+  if (documentBusy()) {
+    throw new Error(busyMessage());
+  }
+  const target = metaSelectedTarget();
+  if (!target || metaTargetKey(target) !== metaTargetKey(requested)) {
+    throw new Error("当前选择已变化，请重新编辑属性");
+  }
+  if (target.kind === "variable" && !isLocalVariable(target.name)) {
+    throw new Error("这是外层作用域的变量，只能在外层修改");
+  }
+  const instanceOnly = Boolean(metaBindingFor(target));
+  let clean;
+  try {
+    clean = metaCleanPatch(patch, target, instanceOnly);
+  } catch (error) {
+    throw new Error(messageOf(error));
+  }
+  if (Object.keys(clean).length === 0) {
+    return undefined;
+  }
+  const undoBefore = undoSnapshot();
+  const undoEpoch = state.history.epoch;
+  const undoPath = [...target.path];
+  let local;
+  try {
+    local = metaMergeIntoDoc(cloneDoc(state.doc), target, clean);
+  } catch (error) {
+    throw new Error(messageOf(error));
+  }
+  if (target.kind === "module" && isDraft(target.path, target.name)) {
+    // R7: edits to a local draft stay local until wiring promotes it.
+    state.doc = local;
+    state.metaRevision += 1;
+    renderErrors([]);
+    render();
+    recordUndo("编辑属性", undoBefore, undoPath, undoEpoch);
+    return undefined;
+  }
+  state.metaSaving = true;
+  renderErrors([]);
+  renderBusy();
+  let reported = false;
+  try {
+    const payload = await putModel(() => {
+      const body = withoutDrafts(state.doc);
+      return metaMergeIntoDoc(body, target, clean);
+    }, "meta");
+    if (!accepted(payload)) {
+      const errors = payloadErrors(payload, "无法更新属性");
+      renderErrors(errors);
+      reported = true;
+      const message = errors.map((entry) => entry.message).filter(Boolean).join("；");
+      throw new Error(message || "无法更新属性");
+    }
+    adoptShapes(payload);
+    state.doc = withDrafts(payload.doc, state.doc);
+    state.docVersion += 1;
+    state.metaRevision += 1;
+    state.metaSaving = false;
+    render();
+    recordUndo("编辑属性", undoBefore, undoPath, undoEpoch);
+    return undefined;
+  } catch (error) {
+    if (!reported) {
+      const message = messageOf(error);
+      renderErrors([issue("", message.startsWith("无法") ? message : "无法更新属性: " + message)]);
+    }
+    throw error instanceof Error ? error : new Error(messageOf(error));
+  } finally {
+    state.metaSaving = false;
+    renderBusy();
+  }
+}
+
+
 async function createNode() {
   if (!state.doc || editBlocked()) {
     return;
@@ -7561,7 +8314,7 @@ function round(value) {
 // --- versioned subgraph library, publish and insert (Task 5) -------------
 
 const publishUI = { busy: false, ctx: null };
-const insertUI = { busy: false, ctx: null };
+const insertUI = { busy: false, ctx: null, paramForm: null };
 let insertPreviewTimer = null;
 
 function publishDialogOpen() {
@@ -8388,7 +9141,24 @@ function closeOperatorDialog(force) {
     return;
   }
   clearPendingDrop();
+  resetOperatorParamForm();
   els.operatorDialog.close();
+}
+
+/** Destroy the add-operator parameter form and clear its stable slot. */
+function resetOperatorParamForm() {
+  if (operatorUI.paramForm && typeof operatorUI.paramForm.destroy === "function") {
+    try {
+      operatorUI.paramForm.destroy();
+    } catch {
+      // A disposed form must never keep the dialog from closing.
+    }
+  }
+  operatorUI.paramForm = null;
+  if (els.operatorParamsSlot) {
+    els.operatorParamsSlot.hidden = true;
+    els.operatorParamsSlot.replaceChildren();
+  }
 }
 
 /** A short catalog-type hint under each operator field, e.g. 整数 · 可留空. */
@@ -8450,6 +9220,28 @@ function openOperatorDialog(op, point) {
   } else {
     els.operatorFields.replaceChildren(...rows);
   }
+  // Parameterised shape ops expose no ordinary catalog fields for params.
+  // Render the shared value form so required-without-default values can be
+  // filled before the draft is created instead of blocking on a missing field.
+  resetOperatorParamForm();
+  const paramDefs = entry && isPlainObject(entry.paramDefs) ? entry.paramDefs : {};
+  if (els.operatorParamsSlot && Object.keys(paramDefs).length > 0) {
+    try {
+      operatorUI.paramForm = createParamValuesForm({
+        container: els.operatorParamsSlot,
+        defs: paramDefs,
+        values: {},
+        outerDefs: paramFormOuterDefs(),
+        description: "",
+        showDescription: false,
+      });
+      operatorUI.paramForm.render();
+      els.operatorParamsSlot.hidden = false;
+    } catch (error) {
+      resetOperatorParamForm();
+      showOperatorErrors([issue("", "无法显示算子参数表单: " + messageOf(error))]);
+    }
+  }
   els.operatorDialog.showModal();
   els.operatorName.focus();
   els.operatorName.select();
@@ -8506,12 +9298,39 @@ function submitOperatorDialog(event) {
     showOperatorErrors(result.issues.map((entry) => issue(entry.field, entry.message)));
     return;
   }
+  let params = {};
+  if (operatorUI.paramForm) {
+    let read = null;
+    try {
+      read = operatorUI.paramForm.read();
+    } catch (error) {
+      showOperatorErrors([issue("", messageOf(error))]);
+      return;
+    }
+    if (!read || read.valid === false) {
+      const issues = normalizeFormIssues(read && read.errors);
+      showOperatorErrors(issues.length > 0
+        ? issues
+        : [issue("", "实例参数不合法或缺少必填参数")]);
+      return;
+    }
+    params = isPlainObject(read.params) ? read.params : {};
+  }
   const undoBefore = undoSnapshot();
   const undoEpoch = state.history.epoch;
   const undoPath = [...state.path];
   const draft = cloneDoc(state.doc);
   try {
     addModule(draft, state.path, name, ctx.op, [], [], result.values);
+    if (Object.keys(params).length > 0) {
+      const added = getScope(draft, state.path).modules[name];
+      Object.defineProperty(added, "params", {
+        value: params,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
   } catch (error) {
     showOperatorErrors([issue("", messageOf(error))]);
     return;
@@ -9158,6 +9977,7 @@ function setInsertBusy(busy) {
   for (const control of els.insertRows.querySelectorAll("input,select,button")) {
     control.disabled = busy;
   }
+  setContainerControlsBusy(els.insertParamsSlot, busy);
   if (busy) {
     els.insertSubmit.disabled = true;
   } else {
@@ -9217,7 +10037,48 @@ function renderInsertRows(rows, visible) {
   }
 }
 
-function insertRequestBody() {
+/** Destroy the insert dialog's shared parameter form and clear its slot. */
+function resetInsertParamForm() {
+  if (insertUI.paramForm && typeof insertUI.paramForm.destroy === "function") {
+    try {
+      insertUI.paramForm.destroy();
+    } catch {
+      // Disposal is best-effort; the slot below is always cleared.
+    }
+  }
+  insertUI.paramForm = null;
+  if (els.insertParamsSlot) {
+    els.insertParamsSlot.hidden = true;
+    els.insertParamsSlot.replaceChildren();
+  }
+}
+
+/** Read the insert parameter/description form; empty values stay omitted. */
+function readInsertParams() {
+  if (!insertUI.paramForm) {
+    return { ok: true, params: {}, description: "" };
+  }
+  let read = null;
+  try {
+    read = insertUI.paramForm.read();
+  } catch (error) {
+    return { ok: false, errors: [issue("", messageOf(error))] };
+  }
+  const errors = normalizeFormIssues(read && read.errors);
+  if (!read || read.valid === false) {
+    return {
+      ok: false,
+      errors: errors.length > 0 ? errors : [issue("", "实例参数不合法或缺少必填参数")],
+    };
+  }
+  return {
+    ok: true,
+    params: isPlainObject(read.params) ? read.params : {},
+    description: typeof read.description === "string" ? read.description : "",
+  };
+}
+
+function insertRequestBody(parameters) {
   const ctx = insertUI.ctx;
   const bindings = {};
   for (const row of ctx.rows) {
@@ -9225,13 +10086,23 @@ function insertRequestBody() {
       bindings[row.portId] = row.binding;
     }
   }
-  return {
+  const body = {
     path: ctx.path,
     moduleId: ctx.moduleId,
     version: ctx.version,
     name: els.insertName.value.trim(),
     bindings,
   };
+  // Explicit values only: omitted `params` lets definitions' defaults apply
+  // and omitted `description` inherits the definition's description instead of
+  // writing a copied custom value onto every new instance.
+  if (parameters && Object.keys(parameters.params).length > 0) {
+    body.params = parameters.params;
+  }
+  if (parameters && parameters.description !== "") {
+    body.description = parameters.description;
+  }
+  return body;
 }
 
 function scheduleInsertPreview() {
@@ -9250,9 +10121,19 @@ async function requestInsertPreview() {
     return;
   }
   const seq = ++ctx.seq;
+  const parameters = readInsertParams();
+  if (!parameters.ok) {
+    clearInsertErrors();
+    showInsertErrors(parameters.errors);
+    ctx.token = null;
+    ctx.canApply = false;
+    ctx.body = null;
+    syncInsertSubmit();
+    return;
+  }
   setInsertBusy(true);
   clearInsertErrors();
-  const body = insertRequestBody();
+  const body = insertRequestBody(parameters);
   let payload = null;
   let failure = null;
   try {
@@ -9373,6 +10254,43 @@ function openInsertDialog(moduleId, version, drop = null) {
   els.insertVersion.textContent = "v" + resolvedVersion;
   els.insertName.value = instanceName;
   renderInsertRows(rows, visible);
+  resetInsertParamForm();
+  // GET /api/library keeps version records byte-compatible with the library
+  // file. Derived metadata for each version lives in module.versionMeta.
+  const versionMeta = Array.isArray(mod.versionMeta)
+    ? mod.versionMeta.find((entry) => entry && String(entry.version) === String(resolvedVersion)) || null
+    : null;
+  const paramDefs = isPlainObject(versionMeta && versionMeta.paramDefs)
+    ? versionMeta.paramDefs
+    : (isPlainObject(versionRecord.paramDefs) ? versionRecord.paramDefs : {});
+  const definitionDescription = versionMeta && typeof versionMeta.description === "string"
+    ? versionMeta.description
+    : (typeof versionRecord.description === "string" ? versionRecord.description : "");
+  const hasDefinitionDescription = definitionDescription !== "";
+  if (els.insertParamsSlot && (Object.keys(paramDefs).length > 0 || hasDefinitionDescription)) {
+    els.insertParamsSlot.hidden = false;
+    try {
+      insertUI.paramForm = createParamValuesForm({
+        container: els.insertParamsSlot,
+        defs: paramDefs,
+        values: {},
+        outerDefs: paramFormOuterDefs(),
+        description: "",
+        showDescription: true,
+        onChange: () => {
+          if (!insertUI.ctx || insertUI.busy) {
+            return;
+          }
+          markInsertDirty();
+          scheduleInsertPreview();
+        },
+      });
+      insertUI.paramForm.render();
+    } catch (error) {
+      resetInsertParamForm();
+      showInsertErrors([issue("", "无法显示实例参数表单: " + messageOf(error))]);
+    }
+  }
   clearInsertErrors();
   els.insertSubmit.disabled = true;
   els.insertDialog.showModal();
@@ -9392,6 +10310,7 @@ function closeInsertDialog(force) {
     insertPreviewTimer = null;
   }
   clearPendingDrop();
+  resetInsertParamForm();
   els.insertDialog.close();
 }
 
@@ -9983,6 +10902,21 @@ function point(clientX, clientY) {
   return canvasPointFromClient(clientX, clientY) ?? { x: clientX, y: clientY };
 }
 
+/**
+ * Read-only context for the hover note layer. Shapes are the same per-scope
+ * tables the canvas already adopted; the note layer computes a note lazily on
+ * hover and never triggers a layout or inference pass.
+ */
+function notesContext() {
+  return {
+    doc: state.doc,
+    path: [...state.path],
+    ops: state.ops,
+    shapes: state.shapes || {},
+    scopeShapes: state.scopeShapes || {},
+  };
+}
+
 /** Show a Chinese notice through the existing error/status list. */
 function notify(message) {
   renderErrors([issue("", typeof message === "string" ? message : String(message))]);
@@ -10205,6 +11139,13 @@ function act(action, data) {
         return false;
       }
       setDetailsOpen(true);
+      if (metaEditor && typeof metaEditor.focus === "function") {
+        try {
+          metaEditor.focus();
+        } catch {
+          // Focusing the property panel is best-effort; it must not fail the action.
+        }
+      }
       return true;
     case "undo":
       return undoHistory();
@@ -10525,6 +11466,15 @@ els.removeNode.addEventListener("click", deleteSelectedModule);
 els.opPicker.addEventListener("change", () => setPendingOp(els.opPicker.value));
 els.nodeOp.addEventListener("change", () => setPendingOp(els.nodeOp.value));
 els.fieldList.addEventListener("input", applyFieldInput);
+els.fieldList.addEventListener("click", (event) => {
+  const target = event.target instanceof Element
+    ? event.target.closest("[data-field-restore]")
+    : null;
+  if (target && els.fieldList.contains(target)) {
+    event.preventDefault();
+    restoreFieldReference(target);
+  }
+});
 els.save.addEventListener("click", saveModel);
 els.undo.addEventListener("click", undoHistory);
 if (els.redo) {
@@ -10665,6 +11615,7 @@ els.operatorDialog.addEventListener("cancel", (event) => {
 els.operatorDialog.addEventListener("close", () => {
   operatorUI.ctx = null;
   operatorUI.busy = false;
+  resetOperatorParamForm();
   clearOperatorErrors();
   clearPendingDrop();
   restorePaletteReturnFocus();
@@ -10722,6 +11673,7 @@ els.insertDialog.addEventListener("close", () => {
   insertUI.ctx = null;
   insertUI.busy = false;
   setInsertBusy(false);
+  resetInsertParamForm();
   clearInsertErrors();
   clearPendingDrop();
   restorePaletteReturnFocus();
@@ -10735,6 +11687,12 @@ window.addEventListener("blur", () => {
 if (typeof ResizeObserver === "function") {
   const canvasResizeObserver = new ResizeObserver(() => viewChanged());
   canvasResizeObserver.observe(els.canvas);
+}
+
+// Hover notes are a read-only, delegated layer over the stable canvas; they
+// never rebuild marks, mutate the document or take part in undo/save state.
+if (typeof installNoteTips === "function") {
+  installNoteTips({ root: els.canvas, getContext: notesContext });
 }
 
 load().catch((error) => {
