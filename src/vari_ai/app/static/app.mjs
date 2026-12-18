@@ -2693,9 +2693,10 @@ function onGlobalKeydown(event) {
 }
 
 /**
- * Delete the selected item through the document's own delete rules. A module
- * that another module still reads and a variable that any port still wires
- * both surface a located error instead of a bad PUT.
+ * Delete the selected item through the document's own delete rules. Deleting
+ * a leaf operator is never blocked by its readers: its output variables stay
+ * declared and every connection is kept. A variable that any port still wires
+ * surfaces a located error instead of a bad PUT.
  */
 function deleteSelected() {
   if (state.wireDrag || state.pointerDrag) {
@@ -7629,10 +7630,12 @@ async function addSubgraphFromForm(event) {
 }
 
 /**
- * Delete the selected module or subgraph box. Draft nodes are removed locally
- * only (R7); a real module or subgraph is deleted optimistically, with the PUT
- * body stripped of drafts. A rejected PUT restores the old document only when
- * no newer edit landed.
+ * Delete the selected module or subgraph box. Deleting a leaf removes only
+ * the operator: the output variable declarations and every downstream
+ * connection are kept, readers included. Draft nodes are removed locally only
+ * (R7); a real module or subgraph is deleted optimistically, with the PUT body
+ * stripped of drafts. A rejected PUT restores the old document only when no
+ * newer edit landed.
  */
 async function deleteSelectedModule() {
   const initial = selectedNode();
@@ -7972,10 +7975,12 @@ async function removePortAt(target) {
     removePort(draft, state.path, target.module, target.kind, target.index);
   } catch (error) {
     const message = messageOf(error);
-    // Removing an output still read by another module is refused locally; keep
-    // the reader reason and add the one rewire step that unblocks it.
+    // Right-click removes one port only. Keep the reader reason and spell out
+    // that deleting the whole operator is a separate action which keeps the
+    // variable and downstream connections; only then add the rewire step for
+    // removing this output port specifically.
     const readerHint = target.kind === "outputs" && /仍被模块|读取/.test(message)
-      ? " 请先改接读取它的输入端口，再移除该输出端口。"
+      ? " 右键仅移除端口。要删除整个算子，请单击算子框后按 Delete 或点『删除节点』，变量和下游连接会保留。若要保留算子而只移除该输出端口，请先改接读取它的输入端口。"
       : "";
     renderErrors([issue("", message + readerHint)]);
     return;

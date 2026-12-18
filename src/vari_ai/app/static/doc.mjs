@@ -297,9 +297,12 @@ export function setPort(doc, path, moduleName, kind, index, variableName) {
 /**
  * Remove one port from a module. `kind` is "inputs" or "outputs" and
  * `index` must address an existing port. Removing an output is refused while
- * another module in the same scope still reads that variable, because the
- * document would then hold a reader with no writer. Ports after the removed
- * one shift down, so an index is never silently reused.
+ * another module in the same scope still reads that variable: this operation
+ * detaches only the output port, so its readers would lose that connection
+ * while the variable and the module stay. Rewire those readers first, or
+ * delete the whole leaf module with `removeModule`, which keeps both the
+ * variable and every downstream connection. Ports after the removed one
+ * shift down, so an index is never silently reused.
  */
 export function removePort(doc, path, moduleName, kind, index) {
   const scope = getScope(doc, path);
@@ -458,29 +461,18 @@ export function seedModuleFields(doc, path, name, fields, target = null) {
 }
 
 /**
- * Delete a module or a whole subgraph. A module whose output is still read by
- * another module in the same scope stays, because dropping it would orphan
- * that input; a subgraph is one node and always goes as a whole.
+ * Delete a module or a whole subgraph. Deleting a leaf removes only that
+ * module node: outputs name independently declared variables, so the variable
+ * declarations stay and every downstream reader keeps its connections exactly
+ * as written, including repeated inputs, extra metadata and readers in nested
+ * scopes. Reading an output therefore never blocks operator deletion; only
+ * `removePort` guards the output port itself. A subgraph is one node and
+ * always goes as a whole.
  */
 export function removeModule(doc, path, name) {
   const scope = getScope(doc, path);
   if (!Object.hasOwn(scope.modules, name)) {
     fail(path, `模块 "${name}" 不存在`);
-  }
-  const node = scope.modules[name];
-  if (!isSubgraph(node)) {
-    const outputs = Array.isArray(node.outputs) ? node.outputs : [];
-    for (const [otherName, other] of Object.entries(scope.modules)) {
-      if (otherName === name || isSubgraph(other)) {
-        continue;
-      }
-      const inputs = Array.isArray(other.inputs) ? other.inputs : [];
-      for (const output of outputs) {
-        if (inputs.includes(output)) {
-          fail(path, `模块 "${name}" 的输出 "${output}" 仍被模块 "${otherName}" 读取`);
-        }
-      }
-    }
   }
   delete scope.modules[name];
   return doc;

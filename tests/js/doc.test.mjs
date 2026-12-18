@@ -38,7 +38,7 @@ test("modules and subgraphs have distinct scopes", () => {
   assert.throws(() => removeVariable(doc, [], "x"));
 });
 
-test("shadowed names and module removal are guarded", () => {
+test("shadowed names are guarded and removing a leaf keeps its readers", () => {
   const doc = emptyDoc();
   addVariable(doc, [], "x", { dtype: "float32" });
   addSubgraph(doc, [], "block");
@@ -47,9 +47,15 @@ test("shadowed names and module removal are guarded", () => {
   addVariable(doc, [], "y", { dtype: "float32" });
   addModule(doc, [], "copy", "add", ["x", "x"], ["y"], {});
   addModule(doc, [], "read", "mul", ["y", "y"], [], {});
-  assert.throws(() => removeModule(doc, [], "copy"));
-  removeModule(doc, [], "read");
+  // A reader never blocks deleting its producer: the output is an independently
+  // declared variable and the reader's connection, duplicates included, stays.
   removeModule(doc, [], "copy");
+  assert.deepEqual(Object.keys(getScope(doc, []).modules), ["block", "read"]);
+  assert.deepEqual(getScope(doc, []).modules.read.inputs, ["y", "y"]);
+  assert.deepEqual(getScope(doc, []).variables.y, { dtype: "float32" });
+  // Variable deletion still refuses while any port wires the variable.
+  assert.throws(() => removeVariable(doc, [], "y"), /仍被模块 "read"/);
+  removeModule(doc, [], "read");
   removeModule(doc, [], "block");
   assert.deepEqual(Object.keys(getScope(doc, []).modules), []);
 });
