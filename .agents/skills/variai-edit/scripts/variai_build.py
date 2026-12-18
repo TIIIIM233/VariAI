@@ -22,11 +22,12 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 import variai_edit as core
+import variai_params as vp
 
 BUILD_SCHEMA = "variai-build-1"
 TOKEN_PREFIX = "vb1-"
 OPS_FIELDS = frozenset(("version", "ops"))
-OPS_ENTRY_FIELDS = frozenset(("name", "source"))
+OPS_ENTRY_FIELDS = frozenset(("name", "source", "description", "paramDefs"))
 OPS_VERSION = 1
 ROLE_LABELS = {"ops": "算子(ops)", "layout": "布局(layout)"}
 
@@ -216,6 +217,21 @@ def _parse_ops_candidate(data, label):
         if not isinstance(source, str):
             raise core.Failure("算子定义 ops[" + str(index) + "].source 必须是字符串。",
                                issues=[core.issue(where, "ops 源码字段类型无效")])
+        if "description" in item:
+            try:
+                vp.validate_description(item["description"])
+            except ValueError as exc:
+                raise core.Failure("算子定义 ops[" + str(index) + "].description 无效: " + str(exc),
+                                   issues=[core.issue(where, "ops 说明字段无效: " + str(exc))])
+        if "paramDefs" in item:
+            if item["paramDefs"] is None:
+                raise core.Failure("算子定义 ops[" + str(index) + "].paramDefs 无效: paramDefs 必须是对象，不能为 null（无定义请省略该字段）。",
+                                   issues=[core.issue(where, "ops 参数定义不能为 null")])
+            try:
+                vp.validate_defs(item["paramDefs"])
+            except ValueError as exc:
+                raise core.Failure("算子定义 ops[" + str(index) + "].paramDefs 无效: " + str(exc),
+                                   issues=[core.issue(where, "ops 参数定义无效: " + str(exc))])
         if name in seen:
             raise core.Failure("算子定义重名: " + name[:80],
                                issues=[core.issue(where, "ops 名称重复")])
@@ -795,7 +811,7 @@ def build_parser():
         p.add_argument("--checker", required=True, metavar="EXE",
                        help="受信任 VariAI 校验程序的绝对路径；不经 shell 调用 check")
         p.add_argument("--ops", metavar="OPS", default=None,
-                       help='独立新文件中的完整 ops 候选 JSON: {"version":1,"ops":[{"name":"...","source":"def ..."}]}')
+                       help='独立新文件中的完整 ops 候选 JSON: {"version":1,"ops":[{"name":"...","source":"def ...","description":"...","paramDefs":{...}}]}')
         p.add_argument("--layout", metavar="LAYOUT", default=None,
                        help="完整布局候选 JSON（version:1、positions、edgeStyles，可省略 model）；严格校验后写入副本")
         p.add_argument("--from", dest="from_path", metavar="MODEL", default=None,

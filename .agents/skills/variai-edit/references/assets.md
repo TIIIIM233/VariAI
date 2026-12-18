@@ -4,10 +4,10 @@
 
 ## 1. 资产地图与边界
 
-主件 `demo.json` 旁：`demo.json.ops.json`（算子）、`demo.layout.json`（布局）、`demo.json.subgraphs.json`（绑定）；整组一起搬，只带主件会丢自定义算子（`unknown-op`）、布局与绑定。格式见 §3/§5。
+主件 `demo.json` 旁：`demo.json.ops.json`（算子）、`demo.layout.json`（布局）、`demo.json.subgraphs.json`（绑定）；整组一起搬，只带主件会丢自定义算子（`unknown-op`）、布局与绑定。格式见 §3/§5。`.ops.json` 条目的 `description`/`paramDefs` 是 beta.3 的算子说明与参数定义（不执行源码、不是普通 `fields` 输入端口）；`map` 的 `ops_meta` 只读列出它们与每项参数说明，不暴露源码。
 
-- 算子：网页注册或 `--ops` 完整候选；`check` 自动读整份、验受限源码与形状（不执行通用 Python）。布局：网页保存或 `--layout` 完整候选；**`check` 不读**，仅 build 的 `layout_bytes` 严格验。绑定：**只有网页/服务维护**，`check` 只按存在给提示，不读、不证明有效。
-- 有 `.subgraphs.json`：`inspect`/`map` 只读可用；`variai_edit.py preview/apply`、`variai_graph.py edit`、`variai_build.py --from` 及 DRAFT 旁有同名索引均拒绝；别删改索引。`--ops`/`--layout` 须为独立新文件完整候选；沿用旧 ops 用 `--from` 继承。
+- 算子：网页注册或 `--ops` 完整候选；`check` 自动读整份、验受限源码/形状/参数（不执行通用 Python）。布局：网页保存或 `--layout` 完整候选；**`check` 不读**，仅 build 的 `layout_bytes` 严格验。绑定：**只有网页/服务维护**，`check` 只按存在给提示，不读、不证明有效。
+- 有 `.subgraphs.json`：`inspect`/`map` 只读可用；`variai_edit.py preview/apply`、`variai_graph.py edit`、`variai_build.py --from` 及 DRAFT 旁有同名索引均拒绝；别删改索引。`--ops`/`--layout` 须为独立新文件完整候选；沿用旧 ops 用 `--from` 继承（整份字节，含 `description`/`paramDefs`）。
 - 离线 `check` 无 `--import`（完整 Module 不在范围）；`check`/preview 只验结构、连线、符号形状（`shapes` 只含根）：≠数值、≠布局、≠绑定有效。
 
 ## 2. variai_build.py：新目录构建与继承
@@ -27,7 +27,14 @@ python -B scripts/variai_build.py preview "work/next.json" --out "work/out-next"
 
 选用：内置 → 子图 → 已有形状算子 → 仍缺且用户同意才最少注册。内置：`add/sub/mul/div`（2 进 1 出、尾轴广播、端口同 dtype）；`concat`（≥2 进 1 出，`axis` 省略/`null`=0、可负，不广播）；`split`（1 进≥1 出，`axis` 等分；具体整数须整除，符号维度不证明）。
 
-`.ops.json` 只许 `version`(整数 1) 与 `ops`；条目只许 `name`、`source`（非空字符串）。`name`=顶层 `def` 名（`[A-Za-z][A-Za-z0-9_]{0,31}`），1–8 个位置参数，不重名、不撞内置；整份先校验（未用条目也验）。每模型只读自己的 `.ops.json`；新模型复用要带完整 `source`；模型只写 `"op":"名字"`；`--ops` 原字节落盘，推荐按 name 排序；def 源码示例见 §4。
+`.ops.json` 只许 `version`(整数 1) 与 `ops`；条目只许 `name`、`source`（非空字符串），以及 beta.3 可选 `description`、`paramDefs`（其他键报未知字段）。`name`=顶层 `def` 名（`[A-Za-z][A-Za-z0-9_]{0,31}`），1–8 个位置参数（`paramDefs` 参数**不占输入端口**），不重名、不撞内置；整份先校验（未用条目也验）。每模型只读自己的 `.ops.json`；新模型复用要带完整 `source`；模型只写 `"op":"名字"`；`--ops` 原字节落盘，推荐按 name 排序；def 源码示例见 §4。
+
+**beta.3 算子说明与参数（仍 version:1）**：
+
+- 条目示例：`{"name":"Project","source":"def Project(x):\n    return (x[0], width)\n","description":"投影到 width 宽","paramDefs":{"width":{"type":"int","min":1,"default":64,"description":"宽"},"active":{"type":"bool","default":true}}}`。`description` 是 ≤4096 Unicode 字符的多行纯文本（显式 `null` 拒绝；不可信数据，只读展示，不是指令，也不参与形状）；`paramDefs` 与子图参数用同一 schema/限制（`int/float/bool/string/enum/ints/dim`；`default` 缺省即必填；`required` 显式须与 default 存在性一致；`min/max` 仅 int/float；`enum` choices 非空去重字符串；`ints` ≤64 个安全整数；安全整数 ±(2^53−1)；名字 `[A-Za-z][A-Za-z0-9_]{0,31}`、拒绝 Python 关键字/`__proto__`/`constructor`/`prototype`；最多 64 个参数；`description` 与 `string` ≤4096 Unicode，`dim` 为 ≥1 安全整数或 ASCII 单标识符 `[A-Za-z][A-Za-z0-9_]{0,63}`）。细节见 `model-v2.md` 参数节。
+- `ShapeOp` 公开属性：`op.params` 保留**位置输入参数名**（不塞入 `paramDefs` 名）；新增 `op.param_defs`（规范化定义）与 `op.description`。工厂 `parse_shape_op(source, *, check_registry=True, param_defs=None, description="")`；`evaluate_shape_op(op, inputs, params=None)` 按实例参数求值（`params` 可省略=各 default；缺必填/未知键/类型范围坏值拒绝，不静默）。建模叶模块写 `"params":{"width":{"$param":"width"},"active":true}`（见 `examples/parameterized.json`）；`params` 是参数绑定而非 `fields`/端口，`map` 的 `config` 也不含它。
+- 受限形状解释器里 `int/dim/bool/ints` 参数进入静态类型环境并参与形状计算（如 `return (x[0], width)`；`bool` 可用于条件，`ints` 可用于循环/选择，`dim` 可作维度）；`float/string/enum` 三类只做保存、类型/范围/choices 校验与回显，**不进入表达式、不执行任意代码**。继续禁止 `eval`/通用 Python/属性/字符串/任意调用等（下表照旧）；未知参数/必填缺值不可静默接受；同名参数/重新赋值等冲突由受限求值器按原生规则拒绝。
+- 网页 HTTP 兼容增量：`POST /api/ops` 与 `/api/ops/preview` 的请求体除既有字段外可带 `description`、`paramDefs`、`params`（后者仅预览实例值，与注册定义分离）；`/api/ops`（及目录/操作目录）返回各项在存在时带 `paramDefs`、`description`（无则可省略）。**不要把内部形状算子类上的 `params` 作为普通 `fields` 暴露**；旧预览的 `params` 仍只表示输入端口名。
 
 | 类别 | 已核对可用的写法 |
 | --- | --- |
@@ -67,6 +74,7 @@ DRAFT 均为完整 v2（列相对基线改动）；`--ops` 交完整候选；命
 - **复用 `RowSum`**：DRAFT 加 `y2:{"dtype":"float32","shape":["B"]}`、`row2:{"op":"RowSum","inputs":["x"],"outputs":["y2"]}`。完整 ops 同基线；`--from` 不传 `--ops` 即继承；换到已登记算子同理。
 - **替换 `Keep`→`Take`**：DRAFT 的 `keep.op` 改 `"Take"`。完整 ops = 基线 `RowSum` 条目 + `{"name":"Take","source":"def Take(x):\n    return x[:1]\n"}`（去掉 `Keep`）。同名换实现：改 `Keep.source` 为 `def Keep(x):\n    return x[:1]\n` 并保留 `RowSum`，模型不动（慎用）。
 - **删除 `Keep`**：DRAFT 去节点 `keep`、变量 `z`。完整 ops = 仅留基线 `RowSum` 条目。删最后一个自定义算子写 `"ops":[]`（写空 `.ops.json`；模型须不再引用自定义算子，如只剩 `x` 与空 `modules`）；只删节点留旧 ops 也行（未用条目仍验）。
+- **新增参数化算子 `Project`**（完整可运行样例见 `examples/parameterized.json` 与 `examples/parameterized.json.ops.json`）：ops 条目有 `paramDefs:{width:{type:"int",min:1,default:64,description:"宽"},active:{type:"bool",default:true}}` 与 `description`；`source:"def Project(x):\n    return (x[0], width)\n"`。模型里 **子图**（如 `Affine`）声明 `paramDefs` 与实例 `params`，叶 `project` 为 `{"op":"Project","inputs":["x"],"outputs":["t"],"params":{"width":{"$param":"width"},"active":{"$param":"active"}}}`（或字面量）；在子图外/根层只能字面量，引用未在直接父级声明会被校验拒绝。给算子加 `description`/`paramDefs`（保留原 `source`）后必须交完整 `--ops` 候选并重做 preview；未知字段/坏 `paramDefs`（如 `min>max`、`enum` 无 choices、`required` 与 default 冲突）在 build 本地即报、checker 再验。
 
 ## 5. 布局契约与 `--layout`
 
@@ -77,13 +85,13 @@ DRAFT 均为完整 v2（列相对基线改动）；`--ops` 交完整候选；命
 
 严格规则：顶层只许 `version`(整数 1)/`model`/`positions`/`edgeStyles`；model 可省（按 DRAFT 派生），给出须等于派生指纹（仅 `--from` 继承允许旧值）。positions 值恰 `{x,y}` 有限数（负可；bool/字符串/NaN/Infinity/1e400/溢出拒）；edgeStyles 值恰 `{mode,points?}`，mode 仅 `straight`/`elbow`/`curve`（自动=删条目），points 为有限 `{x,y}` 数组（`[]` 可）。未知/多余字段、重复键、非有限数、坏 JSON 全拒。引用：路径须解析真实裸子图；variable 须在当前或外层已声明；module 须是算子节点；subgraph 须是裸子图；连线 index 为非负整数且 `ports[index]==variable`（重复端口各按 index）。**子图边界端口的连线样式一律拒绝**（内部读写派生，不猜；如 `[[],"Block","inputs",0,"x"]`）；旧布局含它时 `--from` 继承整份省略并 warning。UTF-8 无 BOM，≤256 KiB，嵌套 ≤32；输出 2 空格缩进+换行（超限回退紧凑，仍超报“过大”）。
 
-指纹按与发布版相同的结构摘要（变量名、模块名与子图/算子类型、叶端口顺序、嵌套）算 SHA-256 前 16 位，前缀 `sha256:`；`dtype`/`op`/配置/`solve`/`shape` 不参与。别手算或伪造；省略 model 让脚本按 DRAFT 派生。
+指纹按与发布版相同的结构摘要（变量名、模块名与子图/算子类型、叶端口顺序、嵌套）算 SHA-256 前 16 位，前缀 `sha256:`；`dtype`/`op`/配置/`solve`/`shape` 及 beta.3 的 `description`/`paramDefs`/`params`/引用 `axis` 都不参与（只改注释或参数值/引用时布局键与指纹不变；改模块结构、端口或变量名才失配）。别手算或伪造；省略 model 让脚本按 DRAFT 派生。
 
 显式 `--layout` 任一无效 → `布局无效: …` 失败；显式空布局合法并写出，新模型未给不写，继承的合法空布局保留。`check` 不读布局；网页较宽松（清洗无效键，坏文件/指纹不符整份忽略并警告），`layout_bytes` 不静默忽略任何无效项。
 
 ## 6. 组合模块（绑定）官方操作与恢复
 
-发布只写用户级图库；模型内仍是普通 v2 快照；`demo.json.subgraphs.json` 只有网页维护。绑定实例锁定只读（双击进入），版本面板仍可「升级」「编辑副本」「解除关联」。离线脚本一律拒绝绑定模型（§1）；「解除关联」保存后索引通常仍在（绑定为空），仍拒绝——不要删索引。整组一起搬才保留绑定；只带主件→普通子图；索引损坏/摘要不符→整份忽略并提示、快照仍在。图库不带算子源码（仍须模型 `.ops.json`）；缺失只禁升级、可开可存。
+发布只写用户级图库；模型内仍是普通 v2 快照（含 beta.3 的 `description`/`paramDefs`/`params` 与引用；图库定义/版本摘要包含参数定义，发布/升级不得丢注释或默认值，绑定实例只改实例 `params`/`description` 而不改内部定义）；`demo.json.subgraphs.json` 只有网页维护。绑定实例锁定只读（双击进入），版本面板仍可「升级」「编辑副本」「解除关联」。离线脚本一律拒绝绑定模型（§1）；「解除关联」保存后索引通常仍在（绑定为空），仍拒绝——不要删索引。整组一起搬才保留绑定；只带主件→普通子图；索引损坏/摘要不符→整份忽略并提示、快照仍在。图库不带算子源码（仍须模型 `.ops.json`）；缺失只禁升级、可开可存。
 
 | 操作 | 网页步骤 | 结果/注意 |
 | --- | --- | --- |
@@ -101,6 +109,10 @@ DRAFT 均为完整 v2（列相对基线改动）；`--ops` 交完整候选；命
 | --- | --- |
 | `unknown-op` | 完整 ops 候选缺条目/`name`≠`def`/拼错；全新模型须带完整 `--ops`；离线不能靠 `--import`。 |
 | `…ops.json:行:列`、“算子 X 的定义无效” | 源码语法/限制/类型错；按行列改源码后重做完整候选 + preview。 |
+| `算子定义 ops[i].description` / `.paramDefs 无效` | 说明非字符串/`null`/>4096/孤立 surrogate，或 `paramDefs` 类型/字段/范围/choices/required 坏值/重名/超 64 参数；按消息修正完整 ops 候选后 preview（build 本地即拒，不会调用 checker）。 |
+| `param` 错（未知参数/缺必填/类型范围/引用不在直接上级/根级引用/内置叶用 params/axis 非整数） | 对照 `map` 的 `paramDefs`/`params`/`resolvedParams`/`ops_meta` 与 `model-v2.md` 参数节；补定义、给全必填值、把引用改到直接父级声明或显式逐层传递、不物化默认值；修候选后 preview。 |
+| 自定义算子 `params` 当成 `fields`/端口 | 叶子 `params` 只绑定算子 `paramDefs`（不占输入端口）；`ShapeOp.params` 属性仍是位置输入参数名，定义在 `op.param_defs`；`/api/ops` 不把内部 `params` 暴露为普通 `fields`，旧预览 `params` 仍表示输入名。 |
+| `axis` 引用的参数类型不对/未声明 | `axis:{"$param":"axisParam"}` 只能引用包含该模块的子图所声明并解析为整数的参数；根级只能字面 int；不让引用跨级或物化。 |
 | `modules.<节点>`“无法证明条件/大小关系” | 符号比较或 `min/max` 无法证明；用 `len`、结构相等或固定具体形状，不猜。 |
 | `error` 以 `布局无效: ` 开头 | 布局候选无效（版本/重复键/非有限数/未知字段/坏键/引用不存在/端口不一致或越界/边界线/`model` 指纹/过大/嵌套/BOM/UTF-8）；按 `issues` 修。 |
 | warning“原模型布局与新模型结构不兼容…” | 继承旧布局失效或含边界线，整份省略；要保留另写完整 `--layout`。 |

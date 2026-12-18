@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "ops": [
+    {
+      "name": "Project",
+      "source": "def Project(x):\n    return (x[0], width)\n",
+      "description": "Project：把 x 的尾轴换成 paramDefs 里的 width（int）；active 是保存/校验并回显的布尔参数。",
+      "paramDefs": {
+        "width": {
+          "type": "int",
+          "min": 1,
+          "default": 64,
+          "description": "输出尾轴宽度"
+        },
+        "active": {
+          "type": "bool",
+          "default": true,
+          "description": "布尔开关（不参与形状计算）"
+        }
+      }
+    }
+  ]
+}
