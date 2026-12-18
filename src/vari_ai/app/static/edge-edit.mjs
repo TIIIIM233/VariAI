@@ -10,7 +10,7 @@
  * conservatively refuse unsafe local edits. No DOM, no app import.
  */
 
-import { getScope, isSubgraph, setPort, removePort } from "./doc.mjs";
+import { getScope, isSubgraph, setPort, removePort, portUsers } from "./doc.mjs";
 
 function isPlainObject(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -86,28 +86,8 @@ function resolveTarget(scope, drop, edgeKind) {
   return { m1, k1, node1 };
 }
 
-/** Leaf-module names in this scope whose inputs read `variable` (excluding one module). */
-function readersOf(scope, variable, excludeModule) {
-  const names = [];
-  for (const [name, node] of Object.entries(scope.modules)) {
-    if (name === excludeModule || isSubgraph(node)) continue;
-    const inputs = Array.isArray(node.inputs) ? node.inputs : [];
-    if (inputs.includes(variable)) names.push(name);
-  }
-  return names;
-}
-
-/** Every leaf-module output port currently writing `variable`, as {module,index}. */
-function writersOf(scope, variable) {
-  const hits = [];
-  for (const [name, node] of Object.entries(scope.modules)) {
-    if (isSubgraph(node)) continue;
-    const outputs = Array.isArray(node.outputs) ? node.outputs : [];
-    outputs.forEach((value, index) => {
-      if (value === variable) hits.push({ module: name, index });
-    });
-  }
-  return hits;
+function listNames(names) {
+  return names.map((name) => `"${name}"`).join("、");
 }
 
 /**
@@ -141,17 +121,17 @@ export function planReconnect(doc, path, edge, drop, drafts) {
     }
 
     if (k0 === "outputs") {
-      // Moving a writer off v0 while readers still use it would orphan those readers.
-      const readers = readersOf(scope, v0, m0);
+      // A variable-end rename is a standalone port change: dropping v0 from this
+      // output would orphan every visible reader (also in nested/ancestor layers).
+      // Readers of a same-variable + migration are NOT orphaned and are allowed below.
+      const readers = portUsers(doc, path, v0).readers;
       if (readers.length > 0) {
-        const list = readers.map((n) => `"${n}"`).join("、");
-        throw new Error(`变量 "${v0}" 仍被模块 ${list} 读取，不能改接输出端口`);
+        throw new Error(`变量 "${v0}" 仍被模块 ${listNames(readers)} 读取，不能改接输出端口（请改拖到同向输出端口迁移写入，或先改接读取它的输入）`);
       }
-      // Cross-module duplicate writer: setPort only checks within one module.
-      const otherWriters = writersOf(scope, vnew)
-        .filter((w) => !(w.module === m0 && w.index === i0));
-      if (otherWriters.length > 0) {
-        throw new Error(`变量 "${vnew}" 已有写入者，不能重复写入`);
+      // Duplicate writer across any visible layer: setPort only checks one module.
+      const occupied = portUsers(doc, path, vnew).writers;
+      if (occupied.length > 0) {
+        throw new Error(`变量 "${vnew}" 已有写入者（模块 ${listNames(occupied)}），不能重复写入`);
       }
     }
 
@@ -199,17 +179,29 @@ export function planReconnect(doc, path, edge, drop, drafts) {
       }
 
       if (k0 === "outputs") {
-        // The swap transfers each writer 1:1; refuse if either variable has an extra
-        // writer that would coexist with the transferred one (duplicate write / 抢写).
-        const extraV0 = writersOf(scope, v0)
-          .filter((w) => !(w.module === m0 && w.index === i0));
-        if (extraV0.length > 0) {
-          throw new Error(`变量 "${v0}" 存在其他写入者，交换会造成重复写，已保守拒绝`);
+        // The swap transfers each writer 1:1; refuse if either variable has an
+        // extra writer (or none) in any visible layer that would coexist with the
+        // moved one. Count the whole visible writer set: no display-name filtering,
+        // so a located cross-layer name can never collide with a plain module name.
+        const writersV0 = portUsers(doc, path, v0).writers;
+        if (writersV0.length !== 1) {
+          const prefix = writersV0.length > 1 ? `变量 "${v0}" 存在其他写入者` : `变量 "${v0}" 没有写入者`;
+          throw new Error(`${prefix}（当前：${listNames(writersV0)}），交换会造成重复写或失去写入者，已保守拒绝`);
         }
-        const extraV1 = writersOf(scope, v1)
-          .filter((w) => !(w.module === m1 && w.index === i1));
-        if (extraV1.length > 0) {
-          throw new Error(`变量 "${v1}" 存在其他写入者，交换会造成重复写，已保守拒绝`);
+        const writersV1 = portUsers(doc, path, v1).writers;
+        if (writersV1.length !== 1) {
+          const prefix = writersV1.length > 1 ? `变量 "${v1}" 存在其他写入者` : `变量 "${v1}" 没有写入者`;
+          throw new Error(`${prefix}（当前：${listNames(writersV1)}），交换会造成重复写或失去写入者，已保守拒绝`);
+        }
+        // After the swap each target output receives the other variable; it must
+        // not also read that variable as an input (same-module self-read).
+        const inputs0 = Array.isArray(scope.modules[m0].inputs) ? scope.modules[m0].inputs : [];
+        if (inputs0.includes(v1)) {
+          throw new Error(`模块 "${m0}" 的输入已读取 "${v1}"，输出不能与输入同变量（同时是输入；同模块自读会形成回路）`);
+        }
+        const inputs1 = Array.isArray(scope.modules[m1].inputs) ? scope.modules[m1].inputs : [];
+        if (inputs1.includes(v0)) {
+          throw new Error(`模块 "${m1}" 的输入已读取 "${v0}"，输出不能与输入同变量（同时是输入；同模块自读会形成回路）`);
         }
       }
 
@@ -222,6 +214,12 @@ export function planReconnect(doc, path, edge, drop, drafts) {
         const tmp = arr[i0];
         arr[i0] = arr[i1];
         arr[i1] = tmp;
+      } else if (k0 === "outputs") {
+        // Both directions are validated above (sole writers, no self-read), so
+        // transfer:true lets the two atomic output writes bypass the transient
+        // global portUsers checks for orphaned readers / duplicate writers.
+        setPort(next, path, m0, k0, i0, v1, { transfer: true });
+        setPort(next, path, m1, k1, i1, v0, { transfer: true });
       } else {
         setPort(next, path, m0, k0, i0, v1);
         setPort(next, path, m1, k1, i1, v0);
@@ -255,17 +253,28 @@ export function planReconnect(doc, path, edge, drop, drafts) {
     }
 
     if (k0 === "outputs") {
-      const extra = writersOf(scope, v0)
-        .filter((w) => !(w.module === m0 && w.index === i0));
-      if (extra.length > 0) {
-        throw new Error(`变量 "${v0}" 存在其他写入者，迁移会造成重复写，已保守拒绝`);
+      // Moving to a same-direction + port keeps the variable and transfers its
+      // sole writer, so existing readers remain attached and are not a disconnect.
+      // The whole visible writer set must be exactly the current port: count it
+      // rather than subtracting a display name (cross-layer labels may collide).
+      const writers = portUsers(doc, path, v0).writers;
+      if (writers.length !== 1) {
+        const prefix = writers.length > 1 ? `变量 "${v0}" 存在其他写入者` : `变量 "${v0}" 没有写入者`;
+        throw new Error(`${prefix}（当前：${listNames(writers)}），迁移会造成重复写或失去写入者，已保守拒绝`);
       }
     }
 
     const next = cloneJson(doc);
-    // removePort enforces output reader protection (throws while readers exist) and
-    // splices the source index; indices after it shift down.
-    removePort(next, path, m0, k0, i0);
+    if (k0 === "outputs") {
+      // Do not call removePort here: it (correctly) refuses to detach an output
+      // while readers exist, but this append move reattaches the same variable on
+      // the target port, so readers stay connected. Splice only the clone after
+      // validation; the original document is never touched.
+      getScope(next, path).modules[m0].outputs.splice(i0, 1);
+    } else {
+      // Inputs have no reader protection; removePort also splices the index.
+      removePort(next, path, m0, k0, i0);
+    }
     const targetNode = getScope(next, path).modules[m1];
     const targetList = Array.isArray(targetNode[k1]) ? targetNode[k1] : [];
     const appendIndex = targetList.length;

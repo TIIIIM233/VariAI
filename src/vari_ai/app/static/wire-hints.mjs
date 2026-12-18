@@ -6,7 +6,7 @@
 // 与提交流程。拖动中同一悬停目标只校验一次（记忆化），避免每帧克隆全图；clear/结束/Esc/
 // 失焦/切作用域由 edge-ui 或 app 调用 clear 彻底清理。
 
-import { getScope, isSubgraph } from "./doc.mjs";
+import { getScope, isSubgraph, portUsers } from "./doc.mjs";
 import { planReconnect, edgeKey } from "./edge-edit.mjs";
 
 export const WIRE_TONE = {
@@ -80,30 +80,6 @@ function builtinLimits(node) {
   return spec ? { key, ...spec } : null;
 }
 
-
-function writersOf(scope, variable, exclude) {
-  const hits = [];
-  for (const [name, node] of Object.entries((scope && scope.modules) || {})) {
-    if (isSubgraph(node)) continue;
-    const outputs = Array.isArray(node.outputs) ? node.outputs : [];
-    outputs.forEach((value, index) => {
-      if (value !== variable) return;
-      if (exclude && exclude.module === name && exclude.index === index) return;
-      hits.push({ module: name, index });
-    });
-  }
-  return hits;
-}
-
-function readersOf(scope, variable, excludeModule) {
-  const hits = [];
-  for (const [name, node] of Object.entries((scope && scope.modules) || {})) {
-    if (name === excludeModule || isSubgraph(node)) continue;
-    const inputs = Array.isArray(node.inputs) ? node.inputs : [];
-    if (inputs.includes(variable)) hits.push(name);
-  }
-  return hits;
-}
 
 function portKindText(kind) {
   return kind === "inputs" ? "输入" : "输出";
@@ -341,12 +317,13 @@ function classifyNewOutput({ sourceVar, target, ctx }) {
       return { tone: MUTED, label: "该输出端口已写入此变量，无需改动" };
     }
     // 已有写者：同一变量在全层只能有一个写入者。
-    const otherWriters = writersOf(scope, sourceVar, { module: target.module, index: idx });
+    const otherWriters = portUsers(doc, path, sourceVar).writers;
     if (otherWriters.length > 0) {
-      return { tone: INVALID, label: `变量 "${sourceVar}" 已有写入者（模块 "${otherWriters[0].module}"），不能重复写入` };
+      return { tone: INVALID, label: `变量 "${sourceVar}" 已有写入者（模块 "${otherWriters[0]}"），不能重复写入` };
     }
-    // 输出读者：换掉旧写入变量前，确认没有其他模块还读取它。
-    const readers = readersOf(scope, current, target.module);
+    // 输出读者：换掉旧写入变量前，确认全层（含跨层可见读者）没有模块还读取它。
+    // 不按展示名过滤，避免跨层定位串与同层模块名冲突而漏报。
+    const readers = portUsers(doc, path, current).readers;
     if (readers.length > 0) {
       return { tone: INVALID, label: `变量 "${current}" 仍被模块 "${readers[0]}" 读取，替换该输出端口会使其失去写入者` };
     }
@@ -375,9 +352,9 @@ function classifyNewOutput({ sourceVar, target, ctx }) {
   if (!Number.isInteger(idx) || idx !== expected) {
     return { tone: INVALID, label: `追加端口下标非法：追加位应在第 ${expected} 个输出端口后` };
   }
-  const existingWriters = writersOf(scope, sourceVar, null);
+  const existingWriters = portUsers(doc, path, sourceVar).writers;
   if (existingWriters.length > 0) {
-    return { tone: INVALID, label: `变量 "${sourceVar}" 已有写入者（模块 "${existingWriters[0].module}"），不能重复写入` };
+    return { tone: INVALID, label: `变量 "${sourceVar}" 已有写入者（模块 "${existingWriters[0]}"），不能重复写入` };
   }
   if (spec) {
     const afterCount = outputs.length + 1;

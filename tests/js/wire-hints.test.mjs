@@ -174,7 +174,7 @@ test("draft/formal cross-module mixing is red with the draft reason", () => {
   assert.match(r.label, /草稿/);
 });
 
-test("moving an output writer while readers still use it is red", () => {
+test("moving an output writer to a same-direction + port keeps its readers and is green", () => {
   const doc = baseDoc();
   addModule(doc, [], "src", "op", [], ["x"], {});
   addModule(doc, [], "dst", "op", ["x"], [], {});
@@ -184,8 +184,13 @@ test("moving an output writer while readers still use it is red", () => {
     side: "module", edge, variable: "x",
     target: portTarget("tgt", "outputs", 0, true), ctx: ctx(doc),
   });
-  assert.equal(r.tone, "invalid");
-  assert.match(r.label, /读取|不能移除|断开/);
+  assert.equal(r.tone, "ok");
+  assert.match(r.label, /迁移|追加/);
+  const plan = planReconnect(doc, [], edge, { module: "tgt", kind: "outputs", index: 0, append: true }, new Set());
+  assert.ok(plan);
+  assert.deepEqual(plan.doc.modules.src.outputs, []);
+  assert.deepEqual(plan.doc.modules.tgt.outputs, ["x"]);
+  assert.deepEqual(plan.doc.modules.dst.inputs, ["x"]);
 });
 
 test("unknown shapes downgrade an otherwise valid reconnect to amber pending", () => {
@@ -597,4 +602,138 @@ test("append reconnect: cross-draft append is refused as draft mixing, not blame
   assert.equal(r.tone, "invalid");
   assert.match(r.label, /草稿/);
   assert.doesNotMatch(r.label, /至少需要|低于下限|服务端会拒绝/);
+});
+
+test("append reconnect: Split output move with readers to another module stays amber pending, never red", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "s", "split", ["x"], ["y", "z"], {});
+  addModule(doc, [], "r1", "op", ["y"], [], {});
+  addModule(doc, [], "r2", "op", ["z"], [], {});
+  addModule(doc, [], "tgt", "op", [], [], {});
+  const edge = { module: "s", kind: "outputs", index: 0, variable: "y" };
+  const target = portTarget("tgt", "outputs", 0, true);
+  const r = classifyWireHint({ side: "module", edge, variable: "y", target, ctx: ctx(doc) });
+  assert.equal(r.tone, "pending");
+  assert.match(r.label, /推导|兼容|服务端/);
+  const plan = planReconnect(doc, [], edge, { module: "tgt", kind: "outputs", index: 0, append: true }, new Set());
+  assert.ok(plan);
+  assert.deepEqual(plan.doc.modules.s.outputs, ["z"]);
+  assert.deepEqual(plan.doc.modules.tgt.outputs, ["y"]);
+  assert.deepEqual(plan.doc.modules.r1.inputs, ["y"]);
+  assert.deepEqual(plan.doc.modules.r2.inputs, ["z"]);
+});
+
+test("append reconnect: Split multi-output same-module reorder with readers stays amber pending, never red", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "s", "split", ["x"], ["y", "z"], {});
+  addModule(doc, [], "r1", "op", ["y"], [], {});
+  addModule(doc, [], "r2", "op", ["z"], [], {});
+  const edge = { module: "s", kind: "outputs", index: 0, variable: "y" };
+  const target = portTarget("s", "outputs", 2, true);
+  const r = classifyWireHint({ side: "module", edge, variable: "y", target, ctx: ctx(doc) });
+  assert.equal(r.tone, "pending");
+  assert.match(r.label, /推导|兼容|服务端/);
+  const plan = planReconnect(doc, [], edge, { module: "s", kind: "outputs", index: 2, append: true }, new Set());
+  assert.ok(plan);
+  assert.deepEqual(plan.doc.modules.s.outputs, ["z", "y"]);
+  assert.deepEqual(plan.doc.modules.r1.inputs, ["y"]);
+  assert.deepEqual(plan.doc.modules.r2.inputs, ["z"]);
+});
+
+test("append reconnect: a reader in a nested layer does not block a safe custom output move", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "src", "op", [], ["x"], {});
+  addModule(doc, [], "tgt", "op", [], [], {});
+  addSubgraph(doc, [], "g1");
+  addModule(doc, ["g1"], "deep", "op", ["x"], [], {});
+  const edge = { module: "src", kind: "outputs", index: 0, variable: "x" };
+  const r = classifyWireHint({
+    side: "module", edge, variable: "x",
+    target: portTarget("tgt", "outputs", 0, true), ctx: ctx(doc),
+  });
+  assert.equal(r.tone, "ok");
+  assert.match(r.label, /迁移|追加/);
+});
+
+test("append reconnect: a duplicate writer in a nested layer keeps an output move red", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "src", "op", [], ["x"], {});
+  addModule(doc, [], "tgt", "op", [], [], {});
+  addSubgraph(doc, [], "g1");
+  addModule(doc, ["g1"], "other", "op", [], ["x"], {});
+  const edge = { module: "src", kind: "outputs", index: 0, variable: "x" };
+  const r = classifyWireHint({
+    side: "module", edge, variable: "x",
+    target: portTarget("tgt", "outputs", 0, true), ctx: ctx(doc),
+  });
+  assert.equal(r.tone, "invalid");
+  assert.match(r.label, /写入者|重复写/);
+});
+
+test("append reconnect: cross-layer display-name collision is still counted as a duplicate writer", () => {
+  const doc = baseDoc();
+  const trickyName = "top › g1 › other";
+  addModule(doc, [], trickyName, "op", [], ["x"], {});
+  addModule(doc, [], "tgt", "op", [], [], {});
+  addSubgraph(doc, [], "g1");
+  addModule(doc, ["g1"], "other", "op", [], ["x"], {});
+  const edge = { module: trickyName, kind: "outputs", index: 0, variable: "x" };
+  const r = classifyWireHint({
+    side: "module", edge, variable: "x",
+    target: portTarget("tgt", "outputs", 0, true), ctx: ctx(doc),
+  });
+  assert.equal(r.tone, "invalid");
+  assert.match(r.label, /写入者|重复写/);
+});
+
+test("append reconnect: moving an output into a module that already reads it is red self-read", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "src", "op", [], ["x"], {});
+  addModule(doc, [], "tgt", "op", ["x"], [], {});
+  const edge = { module: "src", kind: "outputs", index: 0, variable: "x" };
+  const r = classifyWireHint({
+    side: "module", edge, variable: "x",
+    target: portTarget("tgt", "outputs", 0, true), ctx: ctx(doc),
+  });
+  assert.equal(r.tone, "invalid");
+  assert.match(r.label, /同时是输入|输出|自读|回路/);
+});
+
+test("variable-end reconnect: renaming an output while a nested reader uses it stays red", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "src", "op", [], ["x"], {});
+  addSubgraph(doc, [], "g1");
+  addModule(doc, ["g1"], "deep", "op", ["x"], [], {});
+  const edge = { module: "src", kind: "outputs", index: 0, variable: "x" };
+  const r = classifyWireHint({
+    side: "variable", edge, variable: "x", target: varTarget("y"), ctx: ctx(doc),
+  });
+  assert.equal(r.tone, "invalid");
+  assert.match(r.label, /读取|不能移除|断开/);
+});
+
+test("new connection: binding output when a nested layer already writes the variable is red", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "d", "op", [], [], {});
+  addSubgraph(doc, [], "g1");
+  addModule(doc, ["g1"], "other", "op", [], ["x"], {});
+  const r = classifyWireHint({
+    side: "new", edge: null, variable: "x",
+    target: portTarget("d", "outputs", 0, true), ctx: ctx(doc),
+  });
+  assert.equal(r.tone, "invalid");
+  assert.match(r.label, /写入者|重复写/);
+});
+
+test("new connection: replacing an output writer whose old variable is read in a nested layer is red", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "tgt", "op", [], ["y"], {});
+  addSubgraph(doc, [], "g1");
+  addModule(doc, ["g1"], "deep", "op", ["y"], [], {});
+  const r = classifyWireHint({
+    side: "new", edge: null, variable: "x",
+    target: portTarget("tgt", "outputs", 0, false), ctx: ctx(doc),
+  });
+  assert.equal(r.tone, "invalid");
+  assert.match(r.label, /读取|失去写入者/);
 });

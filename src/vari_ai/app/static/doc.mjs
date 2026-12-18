@@ -46,6 +46,62 @@ export function visibleVariables(doc, path) {
   return visible;
 }
 
+/**
+ * Every leaf module that reads or writes the declaration of `variable` visible
+ * from `path`, in document order. The walk starts at that declaration's scope,
+ * so it covers the current layer, its ancestors, sibling branches and its
+ * descendants; a descendant scope that privately declares the same name
+ * shadows the declaration and its whole subtree is skipped. Modules in the
+ * current layer are reported by plain name, modules at other paths by their
+ * located `top › ... › module` label. Each leaf is visited once, so repeated
+ * ports of the same module produce one entry; display names may collide when
+ * a current-layer module is literally named like another path's located label.
+ * Returns empty lists when the name has no visible declaration.
+ */
+export function portUsers(doc, path, variable) {
+  const chain = scopeChain(doc, path);
+  let declaredAt = -1;
+  for (let index = chain.length - 1; index >= 0; index -= 1) {
+    if (Object.hasOwn(chain[index].variables, variable)) {
+      declaredAt = index;
+      break;
+    }
+  }
+  if (declaredAt < 0) {
+    return { readers: [], writers: [] };
+  }
+  const readers = [];
+  const writers = [];
+  const walk = (scope, scopePath) => {
+    const sameLayer = scopePath.length === path.length
+      && scopePath.every((segment, index) => segment === path[index]);
+    for (const [moduleName, node] of Object.entries(scope.modules)) {
+      if (isSubgraph(node)) {
+        continue;
+      }
+      const located = sameLayer
+        ? moduleName
+        : `${label(scopePath)}${SCOPE_SEPARATOR}${moduleName}`;
+      const inputs = Array.isArray(node.inputs) ? node.inputs : [];
+      if (inputs.includes(variable)) {
+        readers.push(located);
+      }
+      const outputs = Array.isArray(node.outputs) ? node.outputs : [];
+      if (outputs.includes(variable)) {
+        writers.push(located);
+      }
+    }
+    for (const [moduleName, node] of Object.entries(scope.modules)) {
+      if (!isSubgraph(node) || Object.hasOwn(node.variables, variable)) {
+        continue;
+      }
+      walk(node, [...scopePath, moduleName]);
+    }
+  };
+  walk(chain[declaredAt], path.slice(0, declaredAt));
+  return { readers, writers };
+}
+
 /** A scope node is a plain object carrying `variables` and `modules`. */
 export function isSubgraph(node) {
   return isScope(node) && !Object.hasOwn(node, "op");
@@ -246,8 +302,16 @@ export function addSubgraph(doc, path, name) {
  * "outputs"; an `index` equal to the current port count appends a port,
  * which is how a fresh draft node (empty ports) starts getting wired. Any
  * other out-of-range index is an error.
+ *
+ * Setting the same value is a no-op. Writing an output also guards the whole
+ * visible declaration: replacing an old output is refused while any leaf
+ * module still reads the old variable, and any output write is refused when
+ * another leaf already writes the new variable (so a second writer cannot be
+ * created across layers or by appending). `transfer` skips only these two
+ * global checks, for the atomic output exchange edge-edit has already
+ * validated; visibility, self-read and same-module duplicate checks still run.
  */
-export function setPort(doc, path, moduleName, kind, index, variableName) {
+export function setPort(doc, path, moduleName, kind, index, variableName, { transfer = false } = {}) {
   const scope = getScope(doc, path);
   if (!PORT_KEYS.includes(kind)) {
     fail(path, `模块 "${moduleName}" 的端口类型必须是 inputs 或 outputs`);
@@ -283,6 +347,26 @@ export function setPort(doc, path, moduleName, kind, index, variableName) {
       fail(path, `模块 "${moduleName}" 的输出 "${variableName}" 同时是输入`);
     }
   }
+  if (kind === "outputs") {
+    const replaced = index < ports.length ? ports[index] : undefined;
+    if (index < ports.length && replaced === variableName) {
+      return doc;
+    }
+    if (!transfer) {
+      if (index < ports.length && typeof replaced === "string") {
+        const readers = portUsers(doc, path, replaced).readers;
+        if (readers.length > 0) {
+          const list = readers.map((name) => `"${name}"`).join("、");
+          fail(path, `变量 "${replaced}" 仍被模块 ${list} 读取，不能替换输出端口`);
+        }
+      }
+      const writers = portUsers(doc, path, variableName).writers;
+      if (writers.length > 0) {
+        const list = writers.map((name) => `"${name}"`).join("、");
+        fail(path, `变量 "${variableName}" 已有写入者（模块 ${list}），不能重复写入`);
+      }
+    }
+  }
   if (index === ports.length) {
     ports.push(variableName);
   } else {
@@ -297,12 +381,13 @@ export function setPort(doc, path, moduleName, kind, index, variableName) {
 /**
  * Remove one port from a module. `kind` is "inputs" or "outputs" and
  * `index` must address an existing port. Removing an output is refused while
- * another module in the same scope still reads that variable: this operation
- * detaches only the output port, so its readers would lose that connection
- * while the variable and the module stay. Rewire those readers first, or
- * delete the whole leaf module with `removeModule`, which keeps both the
- * variable and every downstream connection. Ports after the removed one
- * shift down, so an index is never silently reused.
+ * any visible leaf module still reads that variable, in this scope or in an
+ * ancestor, sibling or descendant scope that resolves the name to the same
+ * declaration: this operation detaches only the output port, so its readers
+ * would lose that connection while the variable and the module stay. Rewire
+ * those readers first, or delete the whole leaf module with `removeModule`,
+ * which keeps both the variable and every downstream connection. Ports after
+ * the removed one shift down, so an index is never silently reused.
  */
 export function removePort(doc, path, moduleName, kind, index) {
   const scope = getScope(doc, path);
@@ -324,18 +409,11 @@ export function removePort(doc, path, moduleName, kind, index) {
     fail(path, `模块 "${moduleName}" 的 ${kind} 端口下标 ${index} 越界`);
   }
   const removed = ports[index];
-  if (kind === "outputs") {
-    for (const [otherName, other] of Object.entries(scope.modules)) {
-      if (otherName === moduleName || isSubgraph(other)) {
-        continue;
-      }
-      const inputs = Array.isArray(other.inputs) ? other.inputs : [];
-      if (inputs.includes(removed)) {
-        fail(
-          path,
-          `变量 "${removed}" 仍被模块 "${otherName}" 读取，不能移除输出端口`,
-        );
-      }
+  if (kind === "outputs" && typeof removed === "string") {
+    const readers = portUsers(doc, path, removed).readers;
+    if (readers.length > 0) {
+      const list = readers.map((name) => `"${name}"`).join("、");
+      fail(path, `变量 "${removed}" 仍被模块 ${list} 读取，不能移除输出端口`);
     }
   }
   ports.splice(index, 1);

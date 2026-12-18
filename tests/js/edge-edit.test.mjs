@@ -163,7 +163,7 @@ test("append (+) move removes the source port and appends at the target end", ()
   assert.deepEqual(doc, before);
 });
 
-test("output append-move is refused while readers use the variable, and stays atomic", () => {
+test("output append-move keeps readers attached and is atomic; duplicate writers are still refused", () => {
   const doc = baseDoc();
   addModule(doc, [], "src", "op", [], ["x"], {});
   addModule(doc, [], "dst", "op", ["x"], [], {});
@@ -172,25 +172,188 @@ test("output append-move is refused while readers use the variable, and stays at
 
   const edge = { module: "src", kind: "outputs", index: 0, variable: "x" };
   const drop = { module: "tgt", kind: "outputs", index: 0, append: true };
-  assert.throws(() => planReconnect(doc, [], edge, drop, new Set()), /读取|不能移除|断开/);
-  // Failure atomicity: original document is byte-for-byte unchanged.
+  const result = planReconnect(doc, [], edge, drop, new Set());
+  assert.ok(result, "a sole writer can move even while readers use the variable");
+  assert.deepEqual(result.edge, { module: "tgt", kind: "outputs", index: 0, variable: "x" });
+  assert.deepEqual(result.doc.modules.src.outputs, []);
+  assert.deepEqual(result.doc.modules.tgt.outputs, ["x"]);
+  // The reader is untouched and still reads the same variable, now written by tgt.
+  assert.deepEqual(result.doc.modules.dst.inputs, ["x"]);
   assert.deepEqual(doc, before);
-  assert.deepEqual(doc.modules.src.outputs, ["x"]);
-  assert.deepEqual(doc.modules.tgt.outputs, []);
-  assert.deepEqual(doc.modules.dst.inputs, ["x"]);
 
-  // Without readers the same output move is allowed.
-  const quiet = baseDoc();
-  addModule(quiet, [], "src", "op", [], ["x"], {});
-  addModule(quiet, [], "tgt", "op", [], [], {});
-  const ok = planReconnect(
-    quiet, [], { module: "src", kind: "outputs", index: 0, variable: "x" },
-    { module: "tgt", kind: "outputs", index: 0, append: true }, new Set(),
+  // A duplicate writer discovered in a nested layer is still refused atomically.
+  const duplicate = baseDoc();
+  addModule(duplicate, [], "src", "op", [], ["x"], {});
+  addModule(duplicate, [], "tgt", "op", [], [], {});
+  addSubgraph(duplicate, [], "g1");
+  addModule(duplicate, ["g1"], "other", "op", [], ["x"], {});
+  const dupBefore = clone(duplicate);
+  assert.throws(
+    () => planReconnect(
+      duplicate, [], { module: "src", kind: "outputs", index: 0, variable: "x" },
+      { module: "tgt", kind: "outputs", index: 0, append: true }, new Set(),
+    ),
+    /写入者|重复写/,
   );
-  assert.ok(ok);
-  assert.deepEqual(ok.doc.modules.src.outputs, []);
-  assert.deepEqual(ok.doc.modules.tgt.outputs, ["x"]);
-  assert.deepEqual(ok.edge, { module: "tgt", kind: "outputs", index: 0, variable: "x" });
+ assert.deepEqual(duplicate, dupBefore);
+});
+
+test("split multi-output append migration keeps readers at every layer and transfers the sole writer", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "s", "split", ["x"], ["y", "z"], {});
+  addModule(doc, [], "rY", "op", ["y"], [], {});
+  addModule(doc, [], "rZ", "op", ["z"], [], {});
+  addModule(doc, [], "tgt", "op", [], [], {});
+  addSubgraph(doc, [], "g1");
+  addModule(doc, ["g1"], "deepReader", "op", ["y"], [], {});
+  const before = clone(doc);
+
+  const edge = { module: "s", kind: "outputs", index: 0, variable: "y" };
+  const drop = { module: "tgt", kind: "outputs", index: 0, append: true };
+  const result = planReconnect(doc, [], edge, drop, new Set());
+  assert.ok(result);
+  assert.deepEqual(result.changed, ["s", "tgt"]);
+  assert.deepEqual(result.edge, { module: "tgt", kind: "outputs", index: 0, variable: "y" });
+  assert.deepEqual(result.doc.modules.s.outputs, ["z"]);
+  assert.deepEqual(result.doc.modules.tgt.outputs, ["y"]);
+  assert.deepEqual(result.doc.modules.rY.inputs, ["y"]);
+  assert.deepEqual(result.doc.modules.rZ.inputs, ["z"]);
+  assert.deepEqual(result.doc.modules.g1.modules.deepReader.inputs, ["y"]);
+  assert.deepEqual(doc, before);
+});
+
+test("split multi-output same-module append reorder with readers preserves outputs and readers", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "s", "split", ["x"], ["y", "z"], {});
+  addModule(doc, [], "rY", "op", ["y"], [], {});
+  addModule(doc, [], "rZ", "op", ["z"], [], {});
+  const before = clone(doc);
+
+  const edge = { module: "s", kind: "outputs", index: 0, variable: "y" };
+  const drop = { module: "s", kind: "outputs", index: 2, append: true };
+  const result = planReconnect(doc, [], edge, drop, new Set());
+  assert.ok(result);
+  assert.deepEqual(result.changed, ["s"]);
+  assert.deepEqual(result.edge, { module: "s", kind: "outputs", index: 1, variable: "y" });
+  assert.deepEqual(result.doc.modules.s.outputs, ["z", "y"]);
+  assert.deepEqual(result.doc.modules.rY.inputs, ["y"]);
+  assert.deepEqual(result.doc.modules.rZ.inputs, ["z"]);
+  assert.deepEqual(doc, before);
+});
+
+test("variable-end output rename still refuses to orphan readers, including nested ones", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "src", "op", [], ["x"], {});
+  addSubgraph(doc, [], "g1");
+  addModule(doc, ["g1"], "reader", "op", ["x"], [], {});
+  const before = clone(doc);
+  assert.throws(
+    () => planReconnect(
+      doc, [], { module: "src", kind: "outputs", index: 0, variable: "x" },
+      { variable: "y" }, new Set(),
+    ),
+    /读取|不能移除|断开/,
+  );
+  assert.deepEqual(doc, before);
+});
+
+test("variable-end output rename refuses a new variable already written in another layer", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "src", "op", [], ["x"], {});
+  addSubgraph(doc, [], "g1");
+  addModule(doc, ["g1"], "other", "op", [], ["y"], {});
+  const before = clone(doc);
+  assert.throws(
+    () => planReconnect(
+      doc, [], { module: "src", kind: "outputs", index: 0, variable: "x" },
+      { variable: "y" }, new Set(),
+    ),
+    /写入者|重复写/,
+  );
+  assert.deepEqual(doc, before);
+});
+
+test("writer uniqueness counts leaves even when a cross-layer label equals a same-layer module name", () => {
+  const doc = baseDoc();
+  const trickyName = "top › g1 › other";
+  addModule(doc, [], trickyName, "op", [], ["x"], {});
+  addModule(doc, [], "tgt", "op", [], [], {});
+  addSubgraph(doc, [], "g1");
+  addModule(doc, ["g1"], "other", "op", [], ["x"], {});
+  const before = clone(doc);
+  // Two distinct leaves are visible writers; their located labels happen to be
+  // identical, so a check that filters one display name would miss the duplicate.
+  assert.throws(
+    () => planReconnect(
+      doc, [], { module: trickyName, kind: "outputs", index: 0, variable: "x" },
+      { module: "tgt", kind: "outputs", index: 0, append: true }, new Set(),
+    ),
+    /写入者|重复写/,
+  );
+  assert.deepEqual(doc, before);
+});
+
+test("occupied output swap refuses duplicate writers discovered in another layer, atomically", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "a", "op", [], ["x"], {});
+  addModule(doc, [], "b", "op", [], ["y"], {});
+  addSubgraph(doc, [], "g1");
+  addModule(doc, ["g1"], "shadowWriter", "op", [], ["x"], {});
+  const before = clone(doc);
+  assert.throws(
+    () => planReconnect(
+      doc, [], { module: "a", kind: "outputs", index: 0, variable: "x" },
+      { module: "b", kind: "outputs", index: 0, append: false }, new Set(),
+    ),
+    /写入者|重复写/,
+  );
+  assert.deepEqual(doc, before);
+});
+
+test("illegal output and input migration targets throw without mutating the document", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "src", "op", [], ["x"], {});
+  addModule(doc, [], "sink", "op", ["x"], [], {});
+  const before = clone(doc);
+
+  // Output append into a module that already reads the variable would self-read.
+  assert.throws(
+    () => planReconnect(
+      doc, [], { module: "src", kind: "outputs", index: 0, variable: "x" },
+      { module: "sink", kind: "outputs", index: 0, append: true }, new Set(),
+    ),
+    /同时是输入|输出|自读|回路/,
+  );
+  assert.deepEqual(doc, before);
+
+  // Moving an input into a module that outputs that variable is also self-read.
+  const inputDoc = baseDoc();
+  addModule(inputDoc, [], "src", "op", ["x"], [], {});
+  addModule(inputDoc, [], "tgt", "op", [], ["x"], {});
+  const inputBefore = clone(inputDoc);
+  assert.throws(
+    () => planReconnect(
+      inputDoc, [], { module: "src", kind: "inputs", index: 0, variable: "x" },
+      { module: "tgt", kind: "inputs", index: 0, append: true }, new Set(),
+    ),
+    /同时是输入|输出|自读|回路/,
+  );
+  assert.deepEqual(inputDoc, inputBefore);
+});
+
+test("changing an input to a variable that already has a writer is allowed (a reader is not a duplicate writer)", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "writer", "op", [], ["y"], {});
+  addModule(doc, [], "reader", "op", ["x"], [], {});
+  const before = clone(doc);
+  const result = planReconnect(
+    doc, [], { module: "reader", kind: "inputs", index: 0, variable: "x" },
+    { variable: "y" }, new Set(),
+  );
+  assert.ok(result);
+  assert.deepEqual(result.doc.modules.reader.inputs, ["y"]);
+  assert.deepEqual(result.doc.modules.writer.outputs, ["y"]);
+  assert.deepEqual(doc, before);
 });
 
 test("append (+) rejects an index not equal to the original port count, without mutation", () => {

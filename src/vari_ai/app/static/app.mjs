@@ -67,6 +67,12 @@ import {
   withModules,
   withoutModules,
 } from "./doc.mjs";
+import {
+  draftKeysInSubtree,
+  prunePositionsForDelete,
+  restoreLocalAfterFailedDelete,
+  withoutDraftSubtree,
+} from "./delete-state.mjs";
 import { chipLabels, layoutScope } from "./layout.mjs";
 import { resolveErrorPath } from "./paths.mjs";
 import {
@@ -166,6 +172,7 @@ import {
 } from "./history.mjs";
 import { createEdgeEditor } from "./edge-ui.mjs";
 import { edgeKey, planReconnect, pruneEdgeStyles } from "./edge-edit.mjs";
+import { reconnectEdgeStyles, removePortStyles, wireEdgeStyles } from "./edge-style-move.mjs";
 import { createAlignment } from "./alignment.mjs";
 import { createWireHints } from "./wire-hints.mjs";
 import { createFlowLens } from "./flow-lens.mjs";
@@ -654,26 +661,14 @@ async function edgeReconnect(edge, drop) {
     return; // identical target: no document change, no PUT or history step
   }
   const { doc: nextDoc, edge: newEdge, changed } = planned;
-  const oldKey = edgeKey(state.path, edge);
-  const newKey = edgeKey(state.path, newEdge);
-  const migrated = state.edgeStyles.get(oldKey);
+  const previousStyles = state.edgeStyles;
+  const nextStyles = reconnectEdgeStyles(previousStyles, state.path, edge, drop, newEdge, state.doc);
   const rollbackStyleMigration = () => {
-    if (oldKey === newKey) {
-      return;
-    }
-    state.edgeStyles.delete(newKey);
-    if (migrated !== undefined) {
-      state.edgeStyles.set(oldKey, migrated);
-    }
+    state.edgeStyles = previousStyles;
   };
-  // Optimistic local document plus style identity migration; rolled back on failure.
+  // Optimistic local document plus whole-Map style migration; rolled back on failure.
   state.doc = nextDoc;
-  if (oldKey !== newKey) {
-    state.edgeStyles.delete(oldKey);
-    if (migrated !== undefined) {
-      state.edgeStyles.set(newKey, migrated);
-    }
-  }
+  state.edgeStyles = nextStyles;
   renderErrors([]);
   const draftNames = (changed || []).filter((name) => isDraft(state.path, name));
   if (draftNames.length > 0) {
@@ -3472,14 +3467,16 @@ function renderModuleForm() {
   const selected = mode === "module" ? selectedModule() : null;
   const key = selected
     ? JSON.stringify([state.path, selected.name, selected.node.op, catalogEntry(selected.node.op) || null])
-    : "create";
+    : JSON.stringify([state.path, "create"]);
   if (state.fieldRenderKey === key) {
     renderModuleControls();
     return;
   }
   state.fieldRenderKey = key;
+  els.nodeName.dataset.scope = JSON.stringify(state.path);
   if (selected) {
     els.nodeName.value = selected.name;
+    els.nodeName.dataset.autoName = selected.name;
     const fields = catalogFields(selected.node.op);
     if (fields.length === 0) {
       const known = catalogEntry(selected.node.op) !== null;
@@ -3493,6 +3490,7 @@ function renderModuleForm() {
     }
   } else {
     els.nodeName.value = "";
+    delete els.nodeName.dataset.autoName;
     els.fieldList.replaceChildren(
       fieldHint("点击模块框编辑参数，双击子图框进入"),
     );
@@ -6148,40 +6146,9 @@ function isDraft(path, name) {
   return state.drafts.has(draftKey(path, name));
 }
 
-/**
- * Drop the manual positions owned by a deleted item: a variable's own key,
- * or a module/subgraph's box and every nested scope below it (a same-named
- * variable at the same scope is a separate item and keeps its entry).
- */
+/** Drop the manual positions owned by a deleted item and its nested scopes. */
 function forgetPositionsForDelete(path, name, kind) {
-  if (!(state.positions instanceof Map) || state.positions.size === 0) {
-    return;
-  }
-  const next = new Map(state.positions);
-  if (kind === "variable") {
-    next.delete(positionKey(path, "variable", name));
-  } else {
-    next.delete(positionKey(path, "module", name));
-    next.delete(positionKey(path, "subgraph", name));
-    const root = [...path, name];
-    for (const key of [...next.keys()]) {
-      let segments;
-      try {
-        segments = JSON.parse(key);
-      } catch {
-        continue;
-      }
-      if (!Array.isArray(segments) || segments.length < 4) {
-        continue;
-      }
-      const scopePart = segments.slice(0, -2);
-      if (scopePart.length >= root.length
-        && root.every((segment, index) => scopePart[index] === segment)) {
-        next.delete(key);
-      }
-    }
-  }
-  state.positions = next;
+  state.positions = prunePositionsForDelete(state.positions, path, name, kind);
 }
 
 function draftRefsFrom(keys) {
@@ -7484,11 +7451,25 @@ async function createNode() {
   if (!flushed || !state.doc) {
     return;
   }
+  const name = els.nodeName.value.trim();
+  const op = els.nodeOp.value || state.pendingOp;
+  // A blank name or the name shown for the selected module is not a new
+  // name: open the existing operator dialog so its unique candidate, fields
+  // and params can be confirmed. Only a name typed in this scope is explicit.
+  const scopeKey = JSON.stringify(state.path);
+  const autoName = name !== "" && els.nodeName.dataset.autoName === name;
+  const carriedOver = els.nodeName.dataset.scope !== scopeKey;
+  if (name === "" || autoName || carriedOver) {
+    const dialogOp = op || (state.ops[0] ? state.ops[0].op : "");
+    if (dialogOp !== op) {
+      setPendingOp(dialogOp);
+    }
+    openOperatorDialog(dialogOp, null);
+    return;
+  }
   const undoBefore = undoSnapshot();
   const undoEpoch = state.history.epoch;
   const undoPath = [...state.path];
-  const name = els.nodeName.value.trim();
-  const op = els.nodeOp.value || state.pendingOp;
   let draft;
   try {
     draft = cloneDoc(state.doc);
@@ -7661,10 +7642,12 @@ async function deleteSelectedModule() {
   const previous = snapshotLocal();
   const previousVersion = state.docVersion;
   const previousPositions = new Map(state.positions);
+  let removedDrafts = new Set();
   let draft;
   try {
     draft = cloneDoc(previous.doc);
     removeModule(draft, state.path, selected.name);
+    removedDrafts = draftKeysInSubtree(state.drafts, deletedPath);
   } catch (error) {
     renderErrors([issue("", messageOf(error))]);
     return;
@@ -7672,23 +7655,27 @@ async function deleteSelectedModule() {
   state.editBase = null;
   renderErrors([]);
   if (isDraft(state.path, selected.name)) {
-    state.drafts.delete(draftKey(state.path, selected.name));
+    state.drafts = withoutDraftSubtree(state.drafts, deletedPath);
     pruneOriginHints(state.originHints, deletedPath);
     forgetPositionsForDelete(state.path, selected.name, selected.kind);
     state.doc = draft;
+    state.edgeStyles = pruneEdgeStyles(state.edgeStyles, state.doc);
     setSelection(emptySelection(), "delete");
     recordUndo("删除草稿", undoBefore, undoPath, undoEpoch);
     return;
   }
   state.doc = draft;
   state.docVersion = previousVersion + 1;
+  state.drafts = withoutDraftSubtree(state.drafts, deletedPath);
   forgetPositionsForDelete(state.path, selected.name, selected.kind);
   setSelection(emptySelection(), "delete");
   const deleteVersion = state.docVersion;
   try {
     const payload = await putModel(() => withoutDrafts(state.doc), "delete");
     if (!accepted(payload)) {
-      restoreAfterFailedDelete(previous, selected, deleteVersion, previousPositions);
+      restoreAfterFailedDelete(
+        previous, selected, deleteVersion, previousPositions, removedDrafts,
+      );
       renderErrors(payloadErrors(payload, "无法删除节点"));
       return;
     }
@@ -7698,10 +7685,13 @@ async function deleteSelectedModule() {
       state.doc = withDrafts(payload.doc, state.doc);
       state.docVersion += 1;
     }
+    state.edgeStyles = pruneEdgeStyles(state.edgeStyles, state.doc);
     render();
     recordUndo("删除节点", undoBefore, undoPath, undoEpoch);
   } catch (error) {
-    restoreAfterFailedDelete(previous, selected, deleteVersion, previousPositions);
+    restoreAfterFailedDelete(
+      previous, selected, deleteVersion, previousPositions, removedDrafts,
+    );
     renderErrors([issue("", `无法删除节点: ${messageOf(error)}`)]);
   }
 }
@@ -7709,13 +7699,20 @@ async function deleteSelectedModule() {
 /**
  * Undo an optimistic delete only when no newer server-relevant edit landed
  * while the PUT was in flight; otherwise keep the newer state and selection.
- * Drafts created during the flight are preserved either way.
+ * Drafts created during the flight are preserved, and subtree drafts removed
+ * optimistically with the delete are restored from the snapshot.
  */
-function restoreAfterFailedDelete(previous, selected, deleteVersion, previousPositions = null) {
+function restoreAfterFailedDelete(
+  previous, selected, deleteVersion, previousPositions = null, removedDrafts = new Set(),
+) {
   if (state.docVersion !== deleteVersion) {
     return;
   }
-  state.doc = restoreLocal(previous, state.doc);
+  const restored = restoreLocalAfterFailedDelete(
+    previous, state.doc, state.drafts, removedDrafts,
+  );
+  state.doc = restored.doc;
+  state.drafts = restored.drafts;
   state.docVersion += 1;
   if (previousPositions instanceof Map) {
     state.positions = new Map(previousPositions);
@@ -7884,15 +7881,24 @@ async function wireVariable(variableName, target) {
   const undoEpoch = state.history.epoch;
   const undoPath = [...state.path];
   const previous = snapshotLocal();
+  const previousStyles = state.edgeStyles;
   let draft;
+  let nextStyles;
   try {
     draft = cloneDoc(state.doc);
+    const oldNode = Object.hasOwn(getScope(draft, state.path).modules, target.module)
+      ? getScope(draft, state.path).modules[target.module]
+      : null;
+    const oldPorts = oldNode && Array.isArray(oldNode[target.kind]) ? oldNode[target.kind] : [];
+    const previousVariable = oldPorts[target.index];
     setPort(draft, state.path, target.module, target.kind, target.index, variableName);
+    nextStyles = wireEdgeStyles(previousStyles, state.path, target, previousVariable, variableName);
   } catch (error) {
     renderErrors([issue("", messageOf(error))]);
     return;
   }
   state.doc = draft;
+  state.edgeStyles = nextStyles;
   renderErrors([]);
   if (isDraft(state.path, target.module)) {
     // R7: draft-targeted wiring is local until promotion accepts it.
@@ -7907,6 +7913,9 @@ async function wireVariable(variableName, target) {
   try {
     const payload = await putModel(() => withoutDrafts(state.doc), "wire");
     if (!accepted(payload)) {
+      if (state.docVersion === wireVersion) {
+        state.edgeStyles = previousStyles;
+      }
       restoreAfterFailedWire(previous, wireVersion, payloadErrors(payload, "无法连线"));
       return;
     }
@@ -7918,6 +7927,9 @@ async function wireVariable(variableName, target) {
     render();
     recordUndo("连线", undoBefore, undoPath, undoEpoch);
   } catch (error) {
+    if (state.docVersion === wireVersion) {
+      state.edgeStyles = previousStyles;
+    }
     restoreAfterFailedWire(previous, wireVersion, [issue("", `无法连线: ${messageOf(error)}`)]);
   }
 }
@@ -7969,10 +7981,13 @@ async function removePortAt(target) {
   const undoEpoch = state.history.epoch;
   const undoPath = [...state.path];
   const previous = snapshotLocal();
+  const previousStyles = state.edgeStyles;
   let draft;
+  let nextStyles;
   try {
     draft = cloneDoc(state.doc);
     removePort(draft, state.path, target.module, target.kind, target.index);
+    nextStyles = removePortStyles(previousStyles, state.path, target);
   } catch (error) {
     const message = messageOf(error);
     // Right-click removes one port only. Keep the reader reason and spell out
@@ -7986,6 +8001,7 @@ async function removePortAt(target) {
     return;
   }
   state.doc = draft;
+  state.edgeStyles = nextStyles;
   state.docVersion += 1;
   renderErrors([]);
   if (isDraft(state.path, target.module)) {
@@ -8001,6 +8017,9 @@ async function removePortAt(target) {
   try {
     const payload = await putModel(() => withoutDrafts(state.doc), "port");
     if (!accepted(payload)) {
+      if (state.docVersion === removeVersion) {
+        state.edgeStyles = previousStyles;
+      }
       restoreAfterFailedWire(previous, removeVersion, withPortRewireHint(payloadErrors(payload, "无法移除端口")));
       return;
     }
@@ -8013,6 +8032,9 @@ async function removePortAt(target) {
     state.edgeStyles = pruneEdgeStyles(state.edgeStyles, state.doc);
     recordUndo("移除端口", undoBefore, undoPath, undoEpoch);
   } catch (error) {
+    if (state.docVersion === removeVersion) {
+      state.edgeStyles = previousStyles;
+    }
     restoreAfterFailedWire(previous, removeVersion, [
       issue("", `无法移除端口: ${messageOf(error)}`),
     ]);
@@ -11470,6 +11492,10 @@ els.nodeDelete.addEventListener("click", deleteSelectedModule);
 els.removeNode.addEventListener("click", deleteSelectedModule);
 els.opPicker.addEventListener("change", () => setPendingOp(els.opPicker.value));
 els.nodeOp.addEventListener("change", () => setPendingOp(els.nodeOp.value));
+els.nodeName.addEventListener("input", () => {
+  delete els.nodeName.dataset.autoName;
+  els.nodeName.dataset.scope = JSON.stringify(state.path);
+});
 els.fieldList.addEventListener("input", applyFieldInput);
 els.fieldList.addEventListener("click", (event) => {
   const target = event.target instanceof Element
