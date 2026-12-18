@@ -1,0 +1,917 @@
+"""Isolated fake-stream tests for the native window session (task-213).
+
+No real Window.exe, subprocess, Tk window, socket or browser is ever started.
+All models are tiny synthetic documents in a temp dir; LOCALAPPDATA and the
+VariAI library dir point at unique temp locations. The host process, its
+stdin/stdout pipes, the LocalTransport boundary and the gui helpers are faked.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+# Run from the worktree root with PYTHONPATH=src; make the worktree importable
+# even when invoked as `python -m unittest tests.test_native_window`.
+_WT = Path(__file__).resolve().parent.parent
+if str(_WT) not in sys.path:
+    sys.path.insert(0, str(_WT))
+
+import desktop.native_window as nw  # noqa: E402
+
+
+VALID = {"version": 2, "variables": {}, "modules": {}}
+
+
+class ModelLockError(Exception):
+    pass
+
+
+class WelcomeUnavailable(Exception):
+    pass
+
+
+class ImportModelError(Exception):
+    pass
+
+
+class FakeLock:
+    def __init__(self, path, release_log):
+        self.path = Path(path)
+        self._release_log = release_log
+        self.released = False
+
+    def release(self):
+        if not self.released:
+            self.released = True
+            self._release_log.append(str(self.path))
+
+
+class FakeGui:
+    """Module-like stand-in for desktop.gui, recording lock/registry/welcome."""
+
+    ACTION_OPEN = "open"
+    ACTION_NEW = "new"
+    ACTION_DEMO = "demo"
+    ACTION_MANAGE = "manage"
+    ACTION_VISUAL = "visual"
+    ACTION_AI = "ai"
+    IMPORT_ACTION = "import"
+    NEW_MODEL_TEXT = json.dumps(VALID, ensure_ascii=False, indent=2)
+
+    ModelLockError = ModelLockError
+    WelcomeUnavailable = WelcomeUnavailable
+    ImportModelError = ImportModelError
+
+    def __init__(self, *, locked_paths=(), preflight_fail_paths=()):
+        self.locked_paths = {str(Path(p)) for p in locked_paths}
+        self.preflight_fail_paths = {str(Path(p)) for p in preflight_fail_paths}
+        self.release_log = []
+        self.baseline_restores = 0
+        self.ops_loaded = []
+        self.welcome_created = []
+        self.import_copies = []
+        self.validated = []
+        self.locks_held = {}
+
+    def default_data_root(self, environ=None):
+        env = environ or os.environ
+        return Path(env.get("LOCALAPPDATA", tempfile.gettempdir())) / "VariAI"
+
+    def readable(self, exc):
+        return str(exc)
+
+    def acquire_path_lock(self, path):
+        p = Path(path)
+        if str(p) in self.locked_paths:
+            raise ModelLockError("already open: " + str(p))
+        lock = FakeLock(p, self.release_log)
+        self.locks_held[str(p)] = lock
+        return lock
+
+    def restore_baseline_registries(self):
+        self.baseline_restores += 1
+
+    def ensure_welcome(self, base, resource_root):
+        base = Path(base)
+        base.mkdir(parents=True, exist_ok=True)
+        target = base / "Welcome.json"
+        if not target.exists():
+            target.write_text(json.dumps(VALID), encoding="utf-8")
+            self.welcome_created.append(str(target))
+        return target
+
+    def validate_model_text(self, text):
+        self.validated.append(text)
+        try:
+            doc = json.loads(text)
+        except (ValueError, TypeError) as exc:
+            raise ImportModelError("bad json: " + str(exc))
+        if not isinstance(doc, dict) or "variables" not in doc or "modules" not in doc:
+            raise ImportModelError("not a complete v2 model")
+        return doc
+
+    def write_import_copy(self, base, text):
+        imports = Path(base) / "Imports"
+        imports.mkdir(parents=True, exist_ok=True)
+        path = imports / ("import-copy-%d.json" % (len(self.import_copies) + 1))
+        with open(path, "xb") as fh:
+            fh.write(text.encode("utf-8"))
+        resolved = path.resolve()
+        self.import_copies.append(str(resolved))
+        return resolved
+
+
+class FakeServices:
+    def __init__(self, *, order=None, open_path=None, save_path=None,
+                 confirm_switch=True, confirm_stop=True):
+        self.order = order if order is not None else []
+        self.open_path = open_path
+        self.save_path = save_path
+        self._confirm_switch = confirm_switch
+        self._confirm_stop = confirm_stop
+        self.calls = []
+        self.errors = []
+        self.infos = []
+        self.view_docs = []
+        self.copied = []
+        self.switch_confirms = []
+
+    def ask_open_model(self):
+        self.calls.append("ask_open_model")
+        self.order.append("dialog:ask_open_model")
+        return Path(self.open_path) if self.open_path else None
+
+    def ask_save_new(self, default_name, initial_dir):
+        self.calls.append("ask_save_new")
+        return Path(self.save_path) if self.save_path else None
+
+    def ask_save_demo(self, default_name, initial_dir):
+        self.calls.append("ask_save_demo")
+        return Path(self.save_path) if self.save_path else None
+
+    def confirm_switch(self, old_path, new_path):
+        self.switch_confirms.append((str(old_path), str(new_path)))
+        self.calls.append("confirm_switch")
+        return self._confirm_switch
+
+    def confirm_stop(self, model_path):
+        self.calls.append("confirm_stop")
+        return self._confirm_stop
+
+    def show_error(self, title, message):
+        self.errors.append((title, message))
+        self.calls.append("show_error")
+
+    def show_info(self, title, message):
+        self.infos.append((title, message))
+        self.calls.append("show_info")
+
+    def restore_window(self):
+        self.calls.append("restore_window")
+
+    def copy_text(self, text):
+        self.copied.append(text)
+        self.calls.append("copy_text")
+
+    def view_doc(self, kind, resource_root):
+        self.view_docs.append((kind, str(resource_root)))
+        self.calls.append("view_doc:" + kind)
+
+    def open_url(self, uri):  # must never be used by the native session
+        self.calls.append("open_url")
+        raise AssertionError("native session must not launch an external browser: " + str(uri))
+
+
+class FakeTransport:
+    def __init__(self, dispatch, path, *, fail=False):
+        self.dispatch = dispatch
+        self.path = Path(path)
+        self.fail = fail
+        self.requests = []
+
+    def request(self, message):
+        self.requests.append(message)
+        if self.fail:
+            raise RuntimeError("transport boom")
+        mid = message.get("id")
+        path = message.get("path", "")
+        method = message.get("method", "GET")
+        headers = {"Content-Type": "application/json"}
+        if path == "/api/desktop/action" and method == "POST":
+            payload = json.loads(message.get("body") or "{}")
+            action = payload.get("action")
+            self.dispatch(action)
+            body = json.dumps({"ok": True, "action": action}, ensure_ascii=False)
+        elif path == "/api/desktop/import" and method == "POST":
+            self.dispatch(("import", message.get("body") or ""))
+            body = json.dumps({"ok": True, "queued": "import"}, ensure_ascii=False)
+        else:
+            body = json.dumps({"ok": True, "path": path}, ensure_ascii=False)
+        return {"id": mid, "status": 200, "headers": headers, "body": body}
+
+
+class FakeTransportFactory:
+    def __init__(self, gui, *, fail_paths=()):
+        self.gui = gui
+        self.fail_paths = {str(Path(p)) for p in fail_paths}
+        self.transports = []
+
+    def __call__(self, dispatch, path, library_dir=None):
+        p = Path(path)
+        if str(p) in self.fail_paths:
+            raise RuntimeError("cannot build state for " + str(p))
+        t = FakeTransport(dispatch, p)
+        t.library_dir = library_dir
+        self.transports.append(t)
+        return t
+
+    def for_path(self, path):
+        p = str(Path(path))
+        for t in self.transports:
+            if str(t.path) == p:
+                return t
+        return None
+
+
+class FakeStdin:
+    def __init__(self, order):
+        self.buf = bytearray()
+        self.order = order
+        self.closed = False
+
+    def write(self, data):
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        self.buf.extend(data)
+        try:
+            obj = json.loads(data.decode("utf-8").strip())
+            self.order.append(("write", obj.get("id"), obj.get("status") or obj.get("event")))
+        except Exception:
+            self.order.append(("write-raw", len(data)))
+        return len(data)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+class FakeStdout:
+    def __init__(self, lines):
+        self._lines = list(lines)
+        self.closed = False
+
+    def readline(self):
+        if not self._lines:
+            return b""
+        item = self._lines.pop(0)
+        if isinstance(item, (bytes, bytearray)):
+            return bytes(item)
+        return (json.dumps(item, ensure_ascii=False) + "\n").encode("utf-8")
+
+    def close(self):
+        self.closed = True
+
+
+class FakeProcess:
+    def __init__(self, lines, order, exit_code=0):
+        self.stdin = FakeStdin(order)
+        self.stdout = FakeStdout(lines)
+        self.terminated = []
+        self.waited = []
+        self.pid = None  # the session must never rely on a pid
+        self.returncode = exit_code
+        self._exit_code = exit_code
+
+    def terminate(self):
+        self.terminated.append("terminate")
+
+    def kill(self):
+        self.terminated.append("kill")
+
+    def wait(self, timeout=None):
+        self.waited.append(timeout)
+        self.returncode = self._exit_code
+        return self._exit_code
+
+    def poll(self):
+        return 0
+
+
+def fake_isolation(log):
+    @contextlib.contextmanager
+    def _cm():
+        log.append("enter")
+        try:
+            yield
+        finally:
+            log.append("exit")
+    return _cm
+
+
+class NativeWindowTestBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="variai-native-test-")
+        self.root = Path(self.tmp.name)
+        self.local = self.root / "local"
+        self.lib = self.root / "lib"
+        self.base = self.root / "base"
+        self.static = self.root / "static"
+        self.profile = self.root / "profile"
+        self.webview = self.root / "webview"
+        for d in (self.local, self.lib, self.base, self.static, self.profile, self.webview):
+            d.mkdir(parents=True, exist_ok=True)
+        self.model_a = self.root / "A.json"
+        self.model_b = self.root / "B.json"
+        self.model_a.write_text(json.dumps(VALID), encoding="utf-8")
+        self.model_b.write_text(json.dumps(VALID), encoding="utf-8")
+        (self.static / "index.html").write_text(
+            "<!doctype html><html><head></head><body>app</body></html>", encoding="utf-8")
+        self.exe = self.webview / "VariAI.Window.exe"
+        self.exe.write_bytes(b"")  # existence only; never executed by fakes
+        self.environ = {
+            "LOCALAPPDATA": str(self.local),
+            "VARI_AI_LIBRARY_DIR": str(self.lib),
+            "PATH": os.environ.get("PATH", ""),
+        }
+        self.iso_log = []
+        self.isolation = fake_isolation(self.iso_log)
+        self.activate_calls = []
+        # Precise global op-registry isolation for every case: snapshot the live
+        # vari_ai registries (including custom ops other test modules register at
+        # import, e.g. test_subgraph_expand.sg_expand_double) and restore the exact
+        # contents in cleanup, so real load_ops/restore_baseline calls cannot leak
+        # WvRegOp or wipe ops registered by unrelated modules.
+        from vari_ai import module as _vari_module
+        import vari_ai.shape_ops as _shape_ops
+        self._reg_snapshot_shape = dict(_shape_ops._INSTALLED)
+        self._reg_snapshot_module = dict(_vari_module._REGISTRY)
+        self.addCleanup(self._restore_global_registries)
+
+    def _restore_global_registries(self):
+        from vari_ai import module as _vari_module
+        import vari_ai.shape_ops as _shape_ops
+        with contextlib.suppress(Exception):
+            _shape_ops._INSTALLED.clear()
+            _shape_ops._INSTALLED.update(self._reg_snapshot_shape)
+        with contextlib.suppress(Exception):
+            _vari_module._REGISTRY.clear()
+            _vari_module._REGISTRY.update(self._reg_snapshot_module)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def make_gui(self, **kw):
+        return FakeGui(**kw)
+
+    def make_services(self, order, **kw):
+        return FakeServices(order=order, **kw)
+
+    def popen_for(self, lines, order, calls, exit_code=0):
+        proc = FakeProcess(lines, order, exit_code=exit_code)
+        def _popen(argv, **kwargs):
+            calls.append((list(argv), kwargs))
+            return proc
+        return proc, _popen
+
+    def run_native(self, *, gui, services, popen, transport_factory, lines=None,
+                   exe_path=None, model=None, registry_isolation=None, activate_ops=None, static_dir=None):
+        activate = activate_ops
+        if activate is None:
+            activate = lambda p: self.activate_calls.append(str(p))
+        return nw.run_native(
+            model if model is not None else self.model_a,
+            self.root,
+            gui=gui,
+            transport_factory=transport_factory,
+            popen=popen,
+            services=services,
+            registry_isolation=registry_isolation if registry_isolation is not None else self.isolation,
+            activate_ops=activate,
+            exe_path=exe_path if exe_path is not None else self.exe,
+            static_dir=static_dir if static_dir is not None else self.static,
+            profile_dir=self.profile,
+            data_root=self.base,
+            library_dir=self.lib,
+            environ=self.environ,
+        )
+
+    def written(self, proc):
+        out = []
+        for raw in bytes(proc.stdin.buf).decode("utf-8").splitlines():
+            raw = raw.strip()
+            if raw:
+                out.append(json.loads(raw))
+        return out
+
+
+class FramingAndLifecycleTests(NativeWindowTestBase):
+    def test_01_framing_id_echo_utf8_no_bom(self):
+        order = []
+        gui = self.make_gui()
+        services = self.make_services(order)
+        factory = FakeTransportFactory(gui)
+        msg = {"id": 7, "method": "GET", "path": "/api/model", "headers": {}, "body": ""}
+        proc, popen = self.popen_for([msg], order, [])
+        rc = self.run_native(gui=gui, services=services, popen=popen,
+                            transport_factory=factory, lines=[msg])
+        self.assertEqual(rc, 0)
+        raw = bytes(proc.stdin.buf)
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "response must have no UTF-8 BOM")
+        self.assertTrue(raw.endswith(b"\n"), "JSON lines must be newline terminated")
+        objs = self.written(proc)
+        self.assertEqual(objs[0].get("event"), "title", "host must receive an initial title event")
+        self.assertEqual(objs[0].get("title"), self.model_a.name)
+        resp = [o for o in objs if o.get("id") == 7]
+        self.assertEqual(len(resp), 1)
+        self.assertEqual(resp[0]["status"], 200)
+        self.assertIn("body", resp[0])
+        self.assertEqual(factory.transports[0].requests[0]["path"], "/api/model")
+
+    def test_02_response_written_before_menu_drain(self):
+        order = []
+        gui = self.make_gui()
+        services = self.make_services(order, open_path=self.model_b, confirm_switch=True)
+        factory = FakeTransportFactory(gui)
+        calls = []
+        action = {"id": 1, "method": "POST", "path": "/api/desktop/action",
+                  "headers": {"X-VariAI-Request": "1"},
+                  "body": json.dumps({"action": "open"})}
+        proc, popen = self.popen_for([action], order, calls)
+        self.run_native(gui=gui, services=services, popen=popen,
+                        transport_factory=factory, lines=[action])
+        # The 200 response to the action POST must be flushed before the modal
+        # file dialog (a drain side effect) runs, so the host UI never blocks.
+        write_idx = next(i for i, e in enumerate(order) if e[0] == "write" and e[1] == 1 and e[2] == 200)
+        dialog_idx = next(i for i, e in enumerate(order) if e == "dialog:ask_open_model")
+        self.assertLess(write_idx, dialog_idx, "response must precede menu/drain side effects")
+
+    def test_03_eof_releases_lock_restores_and_closes_pipe_no_kill(self):
+        order = []
+        gui = self.make_gui()
+        services = self.make_services(order)
+        factory = FakeTransportFactory(gui)
+        calls = []
+        proc, popen = self.popen_for([], order, calls)
+        rc = self.run_native(gui=gui, services=services, popen=popen,
+                            transport_factory=factory, lines=[])
+        self.assertEqual(rc, 0)
+        self.assertEqual(gui.release_log, [str(self.model_a)])
+        self.assertGreaterEqual(gui.baseline_restores, 1)
+        self.assertTrue(proc.stdin.closed)
+        self.assertTrue(proc.stdout.closed)
+        self.assertEqual(proc.terminated, [], "session must never kill the host process")
+        self.assertTrue(proc.waited, "EOF should wait on our own Popen handle to reap the return code")
+        self.assertIsNotNone(proc.waited[0], "reap wait should use a short timeout")
+
+    def test_04_missing_exe_chinese_error_no_popen_no_browser(self):
+        order = []
+        gui = self.make_gui()
+        services = self.make_services(order)
+        factory = FakeTransportFactory(gui)
+        popen_calls = []
+        missing = self.root / "nope" / "VariAI.Window.exe"
+        rc = self.run_native(gui=gui, services=services,
+                            popen=lambda argv, **kw: popen_calls.append(argv) or None,
+                            transport_factory=factory, exe_path=missing)
+        self.assertEqual(rc, 2)
+        self.assertEqual(popen_calls, [])
+        self.assertEqual(services.calls.count("open_url"), 0)
+        self.assertTrue(services.errors, "missing host executable must report an error")
+        self.assertTrue(
+            any(("VariAI.Window.exe" in m or "窗口宿主" in m or "找不到窗口宿主" in m)
+                for _, m in services.errors),
+            services.errors)
+
+    def test_05_popen_oserror_chinese_error_no_browser(self):
+        order = []
+        gui = self.make_gui()
+        services = self.make_services(order)
+        factory = FakeTransportFactory(gui)
+        release_before = list(gui.release_log)
+        def bad_popen(argv, **kw):
+            raise OSError("cannot start host runtime")
+        rc = self.run_native(gui=gui, services=services, popen=bad_popen,
+                            transport_factory=factory)
+        self.assertEqual(rc, 2)
+        self.assertEqual(services.calls.count("open_url"), 0)
+        # lock acquired before launch is released on the launch failure path
+        self.assertIn(str(self.model_a), gui.release_log)
+
+    def test_06_launch_argv_assets_profile_no_shell(self):
+        order = []
+        gui = self.make_gui()
+        services = self.make_services(order)
+        factory = FakeTransportFactory(gui)
+        calls = []
+        proc, popen = self.popen_for([], order, calls)
+        self.run_native(gui=gui, services=services, popen=popen,
+                        transport_factory=factory, lines=[])
+        self.assertEqual(len(calls), 1)
+        argv, kw = calls[0]
+        self.assertEqual(argv[0], str(self.exe))
+        self.assertIn("--assets", argv)
+        self.assertEqual(argv[argv.index("--assets") + 1], str(self.static))
+        self.assertIn("--profile", argv)
+        self.assertEqual(argv[argv.index("--profile") + 1], str(self.profile))
+        self.assertNotIn("shell", kw)
+
+
+class SwitchGenerationTests(NativeWindowTestBase):
+    def _action_open(self, gen=None):
+        msg = {"id": 1, "method": "POST", "path": "/api/desktop/action",
+               "headers": {"X-VariAI-Request": "1"},
+               "body": json.dumps({"action": "open"})}
+        if gen is not None:
+            msg["generation"] = gen
+        return msg
+
+    def test_07_switch_success_reload_generation_and_stale_writes_rejected(self):
+        order = []
+        gui = self.make_gui()
+        services = self.make_services(order, open_path=self.model_b, confirm_switch=True)
+        factory = FakeTransportFactory(gui)
+        stale_put = {"id": 2, "method": "PUT", "path": "/api/model", "generation": 0, "body": "{}"}
+        stale_layout = {"id": 3, "method": "POST", "path": "/api/layout", "generation": 0, "body": "{}"}
+        fresh_put = {"id": 4, "method": "PUT", "path": "/api/model", "generation": 1, "body": "{}"}
+        nogen_layout = {"id": 5, "method": "POST", "path": "/api/layout", "body": "{}"}
+        lines = [self._action_open(), stale_put, stale_layout, fresh_put, nogen_layout]
+        proc, popen = self.popen_for(lines, order, [])
+        rc = self.run_native(gui=gui, services=services, popen=popen,
+                            transport_factory=factory, lines=lines)
+        self.assertEqual(rc, 0)
+        raw_all = bytes(proc.stdin.buf)
+        self.assertFalse(raw_all.startswith(b"\\xef\\xbb\\xbf"), "no UTF-8 BOM on the pipe")
+        self.assertIn("模型已切换".encode("utf-8"), raw_all, "Chinese must be raw UTF-8, not ASCII escapes")
+        objs = self.written(proc)
+        by_id = {o.get("id"): o for o in objs if "id" in o}
+        events = [o for o in objs if o.get("event")]
+        # reload event carries the new generation and title
+        reloads = [e for e in events if e["event"] == "reload"]
+        self.assertEqual(len(reloads), 1)
+        self.assertEqual(reloads[0]["generation"], 1)
+        self.assertEqual(reloads[0]["title"], self.model_b.name)
+        # stale lagging writes are rejected, never forwarded to the new transport
+        self.assertEqual(by_id[2]["status"], 409)
+        self.assertEqual(by_id[3]["status"], 409)
+        new_t = factory.for_path(self.model_b)
+        old_t = factory.for_path(self.model_a)
+        self.assertIsNotNone(new_t)
+        new_ids = [m["id"] for m in new_t.requests]
+        old_ids = [m["id"] for m in old_t.requests]
+        self.assertNotIn(2, new_ids)
+        self.assertNotIn(3, new_ids)
+        self.assertIn(4, new_ids)
+        self.assertIn(5, new_ids)
+        self.assertIn(1, old_ids)
+        # old lock released after successful switch; new lock held then released at EOF
+        self.assertIn(str(self.model_a), gui.release_log)
+        self.assertIn(str(self.model_b), gui.release_log)
+
+    def test_08_switch_cancel_preserves_old_lock_transport_no_reload(self):
+        order = []
+        gui = self.make_gui()
+        services = self.make_services(order, open_path=self.model_b, confirm_switch=False)
+        factory = FakeTransportFactory(gui)
+        after_cancel = {"id": 2, "method": "PUT", "path": "/api/model", "generation": 0, "body": "{}"}
+        lines = [self._action_open(), after_cancel]
+        proc, popen = self.popen_for(lines, order, [])
+        rc = self.run_native(gui=gui, services=services, popen=popen,
+                            transport_factory=factory, lines=lines)
+        self.assertEqual(rc, 0)
+        objs = self.written(proc)
+        reloads = [o for o in objs if o.get("event") == "reload"]
+        self.assertEqual(reloads, [], "cancelled switch must not send reload")
+        # new lock acquired then released on cancel; old lock NOT released at switch
+        self.assertIn(str(self.model_b), gui.release_log)
+        self.assertNotIn(str(self.model_a), [p for p in gui.release_log if p == str(self.model_a)][:-1] or [])
+        # the post-cancel request still goes to the original transport/model A
+        old_t = factory.for_path(self.model_a)
+        new_t = factory.for_path(self.model_b)
+        self.assertIn(2, [m["id"] for m in old_t.requests])
+        self.assertEqual(new_t.requests, [], "discarded candidate transport serves no requests")
+        self.assertEqual(services.switch_confirms[0][0], str(self.model_a))
+        self.assertEqual(services.switch_confirms[0][1], str(self.model_b))
+
+    def test_09_switch_lock_failure_preserves_old(self):
+        order = []
+        gui = self.make_gui(locked_paths=[self.model_b])
+        services = self.make_services(order, open_path=self.model_b, confirm_switch=True)
+        factory = FakeTransportFactory(gui)
+        lines = [self._action_open()]
+        proc, popen = self.popen_for(lines, order, [])
+        rc = self.run_native(gui=gui, services=services, popen=popen,
+                            transport_factory=factory, lines=lines)
+        self.assertEqual(rc, 0)
+        objs = self.written(proc)
+        self.assertEqual([o for o in objs if o.get("event") == "reload"], [])
+        self.assertTrue(services.errors, "lock failure must show an error")
+        old_t = factory.for_path(self.model_a)
+        self.assertIsNotNone(old_t)
+        self.assertEqual(factory.for_path(self.model_b), None, "no transport built when lock fails")
+        # old lock still held until EOF cleanup
+        self.assertIn(str(self.model_a), gui.release_log)
+
+    def test_10_switch_preflight_failure_preserves_old(self):
+        order = []
+        gui = self.make_gui()
+        services = self.make_services(order, open_path=self.model_b, confirm_switch=True)
+        factory = FakeTransportFactory(gui, fail_paths=[self.model_b])
+        lines = [self._action_open()]
+        proc, popen = self.popen_for(lines, order, [])
+        rc = self.run_native(gui=gui, services=services, popen=popen,
+                            transport_factory=factory, lines=lines)
+        self.assertEqual(rc, 0)
+        objs = self.written(proc)
+        self.assertEqual([o for o in objs if o.get("event") == "reload"], [])
+        self.assertTrue(services.errors)
+        self.assertIn(str(self.model_b), gui.release_log, "new lock released after preflight failure")
+        old_t = factory.for_path(self.model_a)
+        self.assertIsNotNone(old_t)
+        self.assertIn(1, [m["id"] for m in old_t.requests])
+        self.assertEqual(self.iso_log, ["enter", "exit"], "isolation context must always close (rollback)")
+
+
+class MenuAndHelpTests(NativeWindowTestBase):
+    def test_11_help_visual_ai_uses_native_viewer_not_browser(self):
+        order = []
+        gui = self.make_gui()
+        services = self.make_services(order)
+        factory = FakeTransportFactory(gui)
+        def action(a, mid):
+            return {"id": mid, "method": "POST", "path": "/api/desktop/action",
+                    "headers": {"X-VariAI-Request": "1"}, "body": json.dumps({"action": a})}
+        lines = [action("visual", 1), action("ai", 2), action("manage", 3)]
+        proc, popen = self.popen_for(lines, order, [])
+        rc = self.run_native(gui=gui, services=services, popen=popen,
+                            transport_factory=factory, lines=lines)
+        self.assertEqual(rc, 0)
+        kinds = [k for k, _ in services.view_docs]
+        self.assertIn("visual", kinds)
+        self.assertIn("ai", kinds)
+        self.assertNotIn("open_url", services.calls)
+        manage_infos = [m for _, m in services.infos]
+        self.assertTrue(any(str(self.model_a) in m for m in manage_infos), manage_infos)
+        self.assertTrue(any(("Ctrl+S" in m or "保存" in m) for m in manage_infos), manage_infos)
+
+    def test_12_import_invalid_does_not_switch_or_copy(self):
+        order = []
+        gui = self.make_gui()
+        services = self.make_services(order, confirm_switch=True)
+        factory = FakeTransportFactory(gui)
+        bad_text = "{ not a valid model"
+        imp = {"id": 1, "method": "POST", "path": "/api/desktop/import",
+               "headers": {"X-VariAI-Request": "1", "Origin": "https://variai.invalid"},
+               "body": bad_text}
+        proc, popen = self.popen_for([imp], order, [])
+        rc = self.run_native(gui=gui, services=services, popen=popen,
+                            transport_factory=factory, lines=[imp])
+        self.assertEqual(rc, 0)
+        objs = self.written(proc)
+        self.assertEqual([o for o in objs if o.get("event") == "reload"], [])
+        self.assertTrue(services.errors, "invalid import must report an error")
+        self.assertEqual(gui.import_copies, [])
+        old_t = factory.for_path(self.model_a)
+        self.assertIn(1, [m["id"] for m in old_t.requests])
+
+    def test_13_new_model_writes_and_switches(self):
+        order = []
+        gui = self.make_gui()
+        new_path = self.root / "NewModel.json"
+        services = self.make_services(order, save_path=new_path, confirm_switch=True)
+        factory = FakeTransportFactory(gui)
+        action = {"id": 1, "method": "POST", "path": "/api/desktop/action",
+                  "headers": {"X-VariAI-Request": "1"}, "body": json.dumps({"action": "new"})}
+        lines = [action]
+        proc, popen = self.popen_for(lines, order, [])
+        rc = self.run_native(gui=gui, services=services, popen=popen,
+                            transport_factory=factory, lines=lines)
+        self.assertEqual(rc, 0)
+        self.assertTrue(new_path.is_file(), "new model file must be created")
+        objs = self.written(proc)
+        reloads = [o for o in objs if o.get("event") == "reload"]
+        self.assertEqual(len(reloads), 1)
+        self.assertEqual(reloads[0]["title"], new_path.name)
+        self.assertIsNotNone(factory.for_path(new_path))
+
+
+class StaticContractTests(NativeWindowTestBase):
+    def test_14_native_path_has_no_server_socket_thread_pid_or_browser(self):
+        src = (_WT / "desktop" / "native_window.py").read_text(encoding="utf-8")
+        for forbidden in (
+            "serve_forever", "import socket", "socket.socket", "HTTPServer",
+            "http.server", "create_server", "import threading", "threading.",
+            "webbrowser", "os.kill", "taskkill", "Stop-Process", "shell=True",
+            ".terminate(", ".kill(", "startfile",
+        ):
+            self.assertNotIn(forbidden, src, "native session must not use: " + forbidden)
+        self.assertIn("def run_native(", src)
+        self.assertIn("Popen", src)
+        self.assertIn("--assets", src)
+        self.assertIn("--profile", src)
+        self.assertIn("shell=False", src)
+
+
+
+class DocExtractionTests(unittest.TestCase):
+    def test_html_to_text_removes_script_style_images_and_tags(self):
+        html = """<html><head><style>body{color:red}</style><script>var s="base64data";alert(1)</script></head><body><h1>标题</h1><p>正文 <b>加粗</b></p><img src="data:image/png;base64,iVBORw0KG" alt="示意图"><p>末尾</p></body></html>"""
+        text = nw._html_to_text(html)
+        self.assertIn("标题", text)
+        self.assertIn("正文", text)
+        self.assertIn("加粗", text)
+        self.assertIn("示意图", text)
+        self.assertIn("末尾", text)
+        low = text.lower()
+        self.assertNotIn("<", text)
+        self.assertNotIn("script", low)
+        self.assertNotIn("base64", low)
+        self.assertNotIn("ivbor", low)
+        self.assertNotIn("color:red", low)
+
+
+class RegistryCommitTests(NativeWindowTestBase):
+    """Real temp .ops.json sidecars and real global registries; no window/EXE/LocalTransport."""
+
+    def setUp(self):
+        super().setUp()
+        import uuid
+        from vari_ai.app.op_store import load_ops
+        from vari_ai.shape_ops import installed_shape_ops
+        from vari_ai.module import registered as registered_modules
+        import desktop.gui as real_gui_mod
+        self.load_ops = load_ops
+        self.installed_shape_ops = installed_shape_ops
+        self.registered_modules = registered_modules
+        self.real_gui_mod = real_gui_mod
+        self.op_name = "WvRegOp" + uuid.uuid4().hex[:8]
+        self.op_source = "def " + self.op_name + "(x):\n    return x[:-1]\n"
+        self.ops_file = self.model_b.with_name(self.model_b.name + ".ops.json")
+        self.ops_file.write_text(json.dumps({
+            "version": 1,
+            "ops": [{"name": self.op_name, "source": self.op_source}],
+        }, ensure_ascii=False), encoding="utf-8")
+
+        outer = self
+
+        class RegGui(FakeGui):
+            def restore_baseline_registries(self_inner):
+                super().restore_baseline_registries()
+                real_gui_mod.restore_baseline_registries()
+
+        self.gui = RegGui()
+
+        class OpsTransport(FakeTransport):
+            def request(self_inner, message):
+                self_inner.live_ops = sorted(installed_shape_ops().keys())
+                self_inner.live_modules = sorted(registered_modules().keys())
+                return super().request(message)
+
+        class OpsFactory(FakeTransportFactory):
+            def __call__(self_inner, dispatch, path, library_dir=None):
+                p = Path(path)
+                load_ops(p)
+                t = OpsTransport(dispatch, p)
+                t.library_dir = library_dir
+                self_inner.transports.append(t)
+                return t
+
+        self.factory = OpsFactory(self.gui)
+
+    def tearDown(self):
+        with contextlib.suppress(Exception):
+            self.real_gui_mod.restore_baseline_registries()
+        super().tearDown()
+
+    def _open_action(self):
+        return {"id": 1, "method": "POST", "path": "/api/desktop/action",
+                "headers": {"X-VariAI-Request": "1"},
+                "body": json.dumps({"action": "open"})}
+
+    def test_success_commits_sidecar_ops_to_live_registry(self):
+        order = []
+        services = self.make_services(order, open_path=self.model_b, confirm_switch=True)
+        after = {"id": 4, "method": "GET", "path": "/api/model", "generation": 1}
+        lines = [self._open_action(), after]
+        proc, popen = self.popen_for(lines, order, [])
+        rc = self.run_native(gui=self.gui, services=services, popen=popen,
+                            transport_factory=self.factory, lines=lines,
+                            registry_isolation=nw._real_registry_isolation,
+                            activate_ops=nw._real_activate_ops)
+        self.assertEqual(rc, 0)
+        b_t = self.factory.for_path(self.model_b)
+        a_t = self.factory.for_path(self.model_a)
+        self.assertIsNotNone(b_t)
+        self.assertIn(self.op_name, getattr(b_t, "live_ops", []),
+                      "committed new model op must be live while serving B")
+        self.assertNotIn(self.op_name, getattr(a_t, "live_ops", []))
+        objs = self.written(proc)
+        reloads = [o for o in objs if o.get("event") == "reload"]
+        self.assertEqual(len(reloads), 1)
+        self.assertEqual(reloads[0]["generation"], 1)
+
+    def test_cancel_keeps_old_registry_and_discards_new_ops(self):
+        order = []
+        services = self.make_services(order, open_path=self.model_b, confirm_switch=False)
+        after = {"id": 2, "method": "PUT", "path": "/api/model", "generation": 0, "body": "{}"}
+        lines = [self._open_action(), after]
+        proc, popen = self.popen_for(lines, order, [])
+        rc = self.run_native(gui=self.gui, services=services, popen=popen,
+                            transport_factory=self.factory, lines=lines,
+                            registry_isolation=nw._real_registry_isolation,
+                            activate_ops=nw._real_activate_ops)
+        self.assertEqual(rc, 0)
+        objs = self.written(proc)
+        self.assertEqual([o for o in objs if o.get("event") == "reload"], [])
+        a_t = self.factory.for_path(self.model_a)
+        b_t = self.factory.for_path(self.model_b)
+        self.assertIn(2, [m["id"] for m in a_t.requests])
+        self.assertEqual(getattr(b_t, "requests", []), [])
+        self.assertNotIn(self.op_name, getattr(a_t, "live_ops", []))
+        self.assertNotIn(self.op_name, self.installed_shape_ops())
+
+    def test_preflight_failure_rolls_back_new_ops(self):
+        self.ops_file.write_text("{ not valid json", encoding="utf-8")
+        order = []
+        services = self.make_services(order, open_path=self.model_b, confirm_switch=True)
+        after = {"id": 2, "method": "GET", "path": "/api/model"}
+        lines = [self._open_action(), after]
+        proc, popen = self.popen_for(lines, order, [])
+        rc = self.run_native(gui=self.gui, services=services, popen=popen,
+                            transport_factory=self.factory, lines=lines,
+                            registry_isolation=nw._real_registry_isolation,
+                            activate_ops=nw._real_activate_ops)
+        self.assertEqual(rc, 0)
+        objs = self.written(proc)
+        self.assertEqual([o for o in objs if o.get("event") == "reload"], [])
+        self.assertTrue(services.errors)
+        a_t = self.factory.for_path(self.model_a)
+        self.assertIn(2, [m["id"] for m in a_t.requests])
+        self.assertNotIn(self.op_name, getattr(a_t, "live_ops", []))
+        self.assertNotIn(self.op_name, self.installed_shape_ops())
+        self.assertIsNone(self.factory.for_path(self.model_b))
+
+
+
+class EarlyExitAndAssetTests(NativeWindowTestBase):
+    def test_16_missing_index_html_errors_before_lock_or_popen(self):
+        order = []
+        gui = self.make_gui()
+        services = self.make_services(order)
+        factory = FakeTransportFactory(gui)
+        calls = []
+        no_assets = self.root / "noassets"
+        no_assets.mkdir(parents=True, exist_ok=True)
+        proc, popen = self.popen_for([], order, calls)
+        rc = self.run_native(gui=gui, services=services, popen=popen,
+                            transport_factory=factory, lines=[], static_dir=no_assets)
+        self.assertEqual(rc, 2)
+        self.assertEqual(calls, [])
+        self.assertTrue(services.errors, "missing index.html must report an error")
+        self.assertTrue(
+            any(("index.html" in m or "界面资源" in m or "静态资源" in m) for _, m in services.errors),
+            services.errors)
+        self.assertEqual(gui.release_log, [], "must fail before acquiring the model lock")
+
+    def test_17_host_rc3_eof_reaps_no_duplicate_dialog_nonzero(self):
+        import io
+        order = []
+        gui = self.make_gui()
+        services = self.make_services(order)
+        factory = FakeTransportFactory(gui)
+        calls = []
+        proc, popen = self.popen_for([], order, calls, exit_code=3)
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            rc = self.run_native(gui=gui, services=services, popen=popen,
+                                transport_factory=factory, lines=[])
+        self.assertEqual(rc, 3)
+        self.assertTrue(proc.waited, "must reap our own host handle")
+        self.assertEqual(proc.terminated, [], "never kill the host")
+        self.assertEqual(services.errors, [], "rc3 host already showed its native dialog; no Python duplicate")
+        self.assertIn("3", buf.getvalue())
+
+    def test_18_host_generic_nonzero_eof_hints_and_returns_nonzero(self):
+        order = []
+        gui = self.make_gui()
+        services = self.make_services(order)
+        factory = FakeTransportFactory(gui)
+        calls = []
+        proc, popen = self.popen_for([], order, calls, exit_code=1)
+        rc = self.run_native(gui=gui, services=services, popen=popen,
+                            transport_factory=factory, lines=[])
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(proc.waited)
+        self.assertEqual(proc.terminated, [], "never kill the host")
+        self.assertTrue(services.errors, "generic host failure should show one Python hint")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

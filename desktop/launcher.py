@@ -2,19 +2,21 @@
 
 Commands
 --------
-VariAI.exe                      open the Chinese desktop GUI (run_gui)
-VariAI.exe <model.json>         open the GUI with a dragged-in model path
+VariAI.exe                      open the native desktop window (run_native)
+VariAI.exe <model.json>         open the native window with a dragged-in model path
 VariAI.exe check <model.json>   read-only validation, one JSON object on stdout
 VariAI.exe serve <model.json> [--port 0]
                                 loopback-only local server, URL on first line
 VariAI.exe self-test            isolated resource/server smoke test, no GUI
 VariAI.exe library <command>    service-free library channel (see library --help)
 
-The GUI is imported lazily (desktop.gui, owned by the desktop window group) so
-that check/serve/self-test/library work before that module exists. This
-launcher adds no application state beyond parsing argv and dispatching to the
-real backend; the library channel lives in desktop.library_cli and shares
-AppState/subgraph_service with the server.
+The native window is imported lazily (desktop.native_window, owned by the
+desktop window group); the retired desktop.gui launch chain and the
+browser/serve fallback are never used, and a missing host/runtime is a hard
+error. check/serve/self-test/library work before the compiled host or window
+module exist. This launcher adds no application state beyond parsing argv and
+dispatching to the real backend; the library channel lives in
+desktop.library_cli and shares AppState/subgraph_service with the server.
 """
 
 from __future__ import annotations
@@ -330,22 +332,79 @@ def run_self_test(args=None):
     return 0
 
 
-def run_gui_action(model):
-    """Lazily import the real GUI and hand over (initial_model, resource_root)."""
-    root = resource_root()
+def _gui_error_box(message, title="VariAI"):
+    """Show a native error dialog only for the frozen Windows GUI build.
+
+    The packaged exe is built with --hide-console, so a stderr-only message is
+    invisible after a double-click. In a source checkout, the tests, and on
+    non-Windows platforms this is a no-op: the error stays on stderr and no
+    dialog or GUI toolkit is loaded. Returns True when a box was shown.
+    """
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return False
     try:
-        from desktop.gui import run_gui
-    except Exception as exc:
-        print(
-            f"无法启动图形界面：desktop.gui 暂不可用（{type(exc).__name__}: {exc}）。"
-            "可使用 check、serve、self-test 命令行模式。",
-            file=sys.stderr,
+        import ctypes
+
+        # MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST
+        flags = 0x00000000 | 0x00000010 | 0x00010000 | 0x00040000
+        ctypes.windll.user32.MessageBoxW(0, message, title, flags)
+        return True
+    except Exception:
+        # A dialog failure must never mask the original startup error.
+        return False
+
+
+def run_gui_action(model):
+    """Launch the native WebView2 window via desktop.native_window.run_native.
+
+    The old Tk desktop.gui launch chain and the browser/serve fallback are
+    retired: a missing native host/runtime is a hard, explicit error. The
+    native_window module is imported lazily so check/serve/library work from a
+    source checkout before the compiled host or window module exist. GUI
+    startup errors also raise a native message box only in the frozen Windows
+    build (--hide-console); source/test runs report on stderr without a box.
+    """
+    root = resource_root()
+    host_exe = root / "desktop" / "webview" / "VariAI.Window.exe"
+
+    def runtime_message():
+        return (
+            "无法启动 VariAI 桌面窗口：缺少桌面运行时宿主程序（VariAI.Window.exe）。\n"
+            f"预期位置：{host_exe}\n"
+            "请使用完整打包的 VariAI（desktop/webview 目录需包含 VariAI.Window.exe），"
+            "并确认已安装 Microsoft Edge WebView2 Runtime 与 .NET Framework 4.6.2 或更高版本（x64）。\n"
+            "程序不会自动改用浏览器或旧版窗口；如需命令行模式，请显式运行 check、serve 或 library。"
         )
+
+    if not host_exe.is_file():
+        msg = runtime_message()
+        print(msg, file=sys.stderr)
+        _gui_error_box(msg)
         return 2
     try:
-        result = run_gui(model, root)
+        from desktop.native_window import run_native
+    except ImportError as exc:
+        msg = (
+            "无法加载桌面窗口组件 desktop.native_window"
+            f"（{type(exc).__name__}: {exc}）。桌面主界面仅支持原生窗口，"
+            "不会自动回退到浏览器或旧版窗口；命令行可显式运行 check、serve、library。"
+        )
+        print(msg, file=sys.stderr)
+        _gui_error_box(msg)
+        return 2
+    try:
+        result = run_native(model, root)
     except Exception as exc:
-        print(f"图形界面运行失败: {type(exc).__name__}: {exc}", file=sys.stderr)
+        # Any failure from the native session, including a missing model or
+        # library FileNotFoundError, is a launch/session failure. Only the
+        # host-exe pre-check reports the host/runtime as missing, so an
+        # unrelated FileNotFoundError is never mislabelled as a missing host.
+        msg = (
+            f"桌面窗口运行失败: {type(exc).__name__}: {exc}。"
+            "不会自动改用浏览器；如需命令行模式请显式运行 check、serve、library。"
+        )
+        print(msg, file=sys.stderr)
+        _gui_error_box(msg)
         return 1
     return int(result) if result is not None else 0
 

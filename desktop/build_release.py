@@ -62,6 +62,21 @@ REPO_LICENSE_FILES = {
     "z3-solver": Z3_LICENSE_REL,
 }
 
+# --- 便携版技能包白名单（task-211）-----------------------------------------
+# 仅把仓库内 .agents/skills/variai-edit 的白名单文件复制到 ZIP 顶层
+# VariAI-Portable/skills/variai-edit/；绝不带缓存（__pycache__/*.pyc）或真实模型
+# （examples 下只允许三个参数化示例，禁止 examples/model.json 等样例/用户模型）。
+SKILL_BUNDLE_REL = pathlib.Path(".agents") / "skills" / "variai-edit"
+SKILL_DEST_REL = pathlib.Path("skills") / "variai-edit"
+SKILL_REQUIRED_FILES = ("SKILL.md", "references/library.md")
+SKILL_REFERENCE_GLOB = "references/*.md"
+SKILL_SCRIPT_GLOB = "scripts/*.py"
+SKILL_EXAMPLE_FILES = (
+    "branches.json",
+    "parameterized.json",
+    "parameterized.json.ops.json",
+)
+
 
 class BuildError(Exception):
     """可预期的构建失败：消息面向用户，不包含调用栈。"""
@@ -279,6 +294,9 @@ def build_pyinstaller_argv(*, python_exe, root, generated_dir, distpath, workpat
         "--hidden-import", "tkinter",
         "--hidden-import", "desktop.gui",
         "--hidden-import", "desktop.bridge",
+        "--hidden-import", "desktop.library_cli",
+        "--hidden-import", "desktop.native_window",
+        "--hidden-import", "desktop.local_transport",
         "--distpath", str(distpath),
         "--workpath", str(workpath),
         "--specpath", str(specpath),
@@ -533,6 +551,76 @@ def copy_resource_items(dest_dir, items):
             raise BuildError(f"缺少打包资源: {src}")
         shutil.copy2(src, dest_dir / arcname)
     return dest_dir
+
+
+def copy_portable_skills(*, root, stage_top):
+    """把 variai-edit 技能白名单复制到 <stage_top>/skills/variai-edit/。
+
+    技能目录整体缺失时返回 skipped（仅旧 fixture 模拟构建/精简检出允许跳过）；
+    目录存在时 SKILL.md 与 references/library.md 为必需（实际交付必须含 library.md），
+    其余按 references/*.md、scripts/*.py 与三个 examples 白名单复制；缓存与真实模型
+    因不在白名单内而天然排除。
+    """
+    root = pathlib.Path(root)
+    stage_top = pathlib.Path(stage_top)
+    src = root / SKILL_BUNDLE_REL
+    if not src.is_dir():
+        return {"skipped": True, "reason": "skill-dir-absent", "files": [], "dest": None}
+
+    for req in SKILL_REQUIRED_FILES:
+        if not (src / req).is_file():
+            raise BuildError(
+                f"技能包不完整，缺少必需文件 {req}: {src}；"
+                "实际便携版交付必须包含 SKILL.md 与 references/library.md。"
+            )
+
+    dest = stage_top / SKILL_DEST_REL
+    dest.mkdir(parents=True, exist_ok=True)
+    copied: list[str] = []
+
+    def _copy_rel(rel: pathlib.Path) -> None:
+        source = src / rel
+        if not source.is_file():
+            return
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+        copied.append(rel.as_posix())
+
+    _copy_rel(pathlib.Path("SKILL.md"))
+    for md in sorted(src.glob(SKILL_REFERENCE_GLOB)):
+        _copy_rel(md.relative_to(src))
+    for py in sorted(src.glob(SKILL_SCRIPT_GLOB)):
+        _copy_rel(py.relative_to(src))
+    for ex in SKILL_EXAMPLE_FILES:
+        _copy_rel(pathlib.Path("examples") / ex)
+
+    return {"skipped": False, "dest": str(dest), "files": sorted(set(copied))}
+
+
+def find_forbidden_zip_examples(names, *, top_dir):
+    """返回 ZIP 名列表中“未白名单的 examples”条目。
+
+    旧守卫是宽泛的 any("examples" in n)，会误杀技能包自带的
+    skills/variai-edit/examples/{branches,parameterized,...}.json。这里仅放行
+    技能白名单的三个示例（必须位于 <top>/skills/variai-edit/examples/ 下且为单层文件名），
+    其余 examples（应用 examples/model.json、_internal 内第三方 examples、技能目录里的
+    非白名单文件如真实模型）仍视为违禁。
+    """
+    top = str(top_dir).strip("/").replace("\\", "/")
+    allowed = {
+        f"{top}/skills/variai-edit/examples/{fname}"
+        for fname in SKILL_EXAMPLE_FILES
+    }
+    forbidden = []
+    for raw in names:
+        normalized = str(raw).replace("\\", "/")
+        if "examples" not in normalized:
+            continue
+        if normalized in allowed:
+            continue
+        forbidden.append(normalized)
+    return forbidden
 
 
 def stage_release(stage_variai_dir, *, root, generated_dir, exe_path, probe):

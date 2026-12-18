@@ -261,28 +261,41 @@ class GuiDispatchTests(unittest.TestCase):
         self.calls = []
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        fake = types.ModuleType("desktop.gui")
+        # task-210: the launcher starts the native WebView2 host via
+        # desktop.native_window.run_native; the old desktop.gui chain is
+        # retired. Provide a synthetic packaged resource root (host marker)
+        # and a fake native seam so no real exe or GUI is started.
+        self.host_exe = Path(self._tmp.name) / "desktop" / "webview" / "VariAI.Window.exe"
+        self.host_exe.parent.mkdir(parents=True, exist_ok=True)
+        self.host_exe.write_bytes(b"")
+        self._root_patcher = mock.patch.object(
+            launcher, "resource_root", return_value=Path(self._tmp.name)
+        )
+        self._root_patcher.start()
+        self.addCleanup(self._root_patcher.stop)
 
-        def run_gui(initial_model, resource_root):
+        fake = types.ModuleType("desktop.native_window")
+
+        def run_native(initial_model, resource_root):
             self.calls.append((initial_model, resource_root))
             return 0
 
-        fake.run_gui = run_gui
-        sys.modules["desktop.gui"] = fake
+        fake.run_native = run_native
+        sys.modules["desktop.native_window"] = fake
         import desktop
-        desktop.gui = fake
+        desktop.native_window = fake
         self.addCleanup(self._cleanup_fake)
 
     def _cleanup_fake(self):
-        sys.modules.pop("desktop.gui", None)
+        sys.modules.pop("desktop.native_window", None)
         try:
             import desktop
-            if hasattr(desktop, "gui"):
-                delattr(desktop, "gui")
+            if hasattr(desktop, "native_window"):
+                delattr(desktop, "native_window")
         except Exception:
             pass
 
-    def test_no_args_calls_run_gui_with_none_and_root(self):
+    def test_no_args_calls_run_native_with_none_and_root(self):
         code = launcher.main([])
         self.assertEqual(code, 0)
         self.assertEqual(len(self.calls), 1)

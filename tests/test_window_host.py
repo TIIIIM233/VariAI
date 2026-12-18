@@ -1,0 +1,201 @@
+"""Static contract tests for the native WebView2 host (task-212).
+
+Never starts the host, an EXE, a browser or a service. Reads the C# source and
+Win32 manifest and asserts the wire/security contract from the embedded plan.
+"""
+from __future__ import annotations
+
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+WEBVIEW_DIR = ROOT / "desktop" / "webview"
+CS_PATH = WEBVIEW_DIR / "Window.cs"
+MANIFEST_PATH = WEBVIEW_DIR / "Window.manifest"
+BRIDGE_PATH = ROOT / "desktop" / "bridge.py"
+
+VIRTUAL_HOST = "variai.invalid"
+HOME_URL = "https://variai.invalid/"
+Q = chr(34)
+
+
+class WindowHostSourceTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.cs_exists = CS_PATH.is_file()
+        cls.manifest_exists = MANIFEST_PATH.is_file()
+        cls.cs = CS_PATH.read_text(encoding="utf-8-sig") if cls.cs_exists else ""
+        cls.manifest = MANIFEST_PATH.read_text(encoding="utf-8-sig") if cls.manifest_exists else ""
+        cls.bridge = BRIDGE_PATH.read_text(encoding="utf-8") if BRIDGE_PATH.is_file() else ""
+
+    def test_01_files_present(self):
+        self.assertTrue(self.cs_exists, "missing desktop/webview/Window.cs")
+        self.assertTrue(self.manifest_exists, "missing desktop/webview/Window.manifest")
+
+    def test_02_no_compiled_artifacts_in_source_tree(self):
+        if not WEBVIEW_DIR.is_dir():
+            self.skipTest("desktop/webview not created")
+        artifacts = sorted(
+            p.name for p in WEBVIEW_DIR.iterdir()
+            if p.is_file() and p.suffix.lower() in {".exe", ".dll", ".pdb", ".obj", ".lib", ".exp"}
+        )
+        self.assertEqual(artifacts, [], "source tree must not contain build outputs")
+
+    def test_03_argv_assets_and_profile(self):
+        self.assertIn("--assets", self.cs)
+        self.assertIn("--profile", self.cs)
+        self.assertTrue("string[] args" in self.cs or "GetCommandLineArgs" in self.cs)
+
+    def test_04_virtual_host_mapping(self):
+        self.assertIn("SetVirtualHostNameToFolderMapping", self.cs)
+        self.assertIn(VIRTUAL_HOST, self.cs)
+        self.assertIn(HOME_URL, self.cs)
+        self.assertIn("CoreWebView2HostResourceAccessKind", self.cs)
+        self.assertIn("DenyCors", self.cs)
+        self.assertIn("Navigate(", self.cs)
+
+    def test_05_interception_filters_mjs_and_async_deferral(self):
+        self.assertIn("AddWebResourceRequestedFilter", self.cs)
+        self.assertIn("WebResourceRequested", self.cs)
+        self.assertIn("/api/", self.cs)
+        self.assertIn("/index.html", self.cs)
+        self.assertIn(HOME_URL, self.cs)
+        self.assertIn("CoreWebView2WebResourceContext.Document", self.cs)
+        self.assertIn(".mjs", self.cs)
+        self.assertIn("application/javascript", self.cs)
+        self.assertIn("GetDeferral", self.cs)
+        self.assertIn("Complete()", self.cs)
+
+    def test_06_homepage_forwarded_to_python_injection_no_csharp_copy(self):
+        # The host forwards / and /index.html over the pipe; Python bridge injects the menu.
+        self.assertIn("isApi", self.cs)
+        self.assertIn("isDoc", self.cs)
+        self.assertIn("isApi || isDoc", self.cs)
+        self.assertIn("forwardToParent", self.cs)
+        self.assertIn("PathAndQuery", self.cs)
+        # No duplicated bridge fragment / invented close route in the C# host.
+        for removed in ("vai-dsk-menu", "__VAI_DSK_NAME__", "InjectMenu", "Injection", "/api/desktop/close"):
+            self.assertNotIn(removed, self.cs, "host must not duplicate/invent: " + removed)
+        # The single source of the file menu remains the Python bridge.
+        self.assertIn("/api/desktop/action", self.bridge)
+        self.assertIn("/api/desktop/import", self.bridge)
+        self.assertIn("vai-dsk-menu", self.bridge)
+
+    def test_07_security_blocks(self):
+        self.assertIn("NavigationStarting", self.cs)
+        self.assertIn("Cancel = true", self.cs)
+        self.assertIn("NewWindowRequested", self.cs)
+        self.assertIn("Handled = true", self.cs)
+        self.assertIn("DownloadStarting", self.cs)
+        self.assertIn(VIRTUAL_HOST, self.cs)
+        self.assertIn("https://", self.cs)
+        for forbidden in ("HttpListener", "TcpListener", "Process.Start", "GetProcessById", ".Kill(", "cmd.exe"):
+            self.assertNotIn(forbidden, self.cs, "host must not contain " + forbidden)
+
+    def test_08_pipe_protocol_background_writer(self):
+        self.assertIn("OpenStandardInput", self.cs)
+        self.assertIn("OpenStandardOutput", self.cs)
+        self.assertIn("UTF8Encoding(false)", self.cs)
+        self.assertIn("ReadLine", self.cs)
+        for name in ("id", "generation", "method", "path", "headers", "body"):
+            self.assertIn(Q + name + Q, self.cs, "request missing field " + name)
+        for token in ("status", "reload", "title", "close", "event"):
+            self.assertIn(Q + token + Q, self.cs, "protocol missing " + token)
+        self.assertTrue(
+            "Application.Exit" in self.cs or "Environment.Exit" in self.cs or "Form.Close" in self.cs,
+            "host must exit on EOF / close event")
+        self.assertNotIn("Console.WriteLine", self.cs)
+        self.assertNotIn("Console.Write(", self.cs)
+        # Serial background write queue so a paused Python reader never blocks the UI thread.
+        self.assertIn("BlockingCollection", self.cs)
+        self.assertIn("GetConsumingEnumerable", self.cs)
+        self.assertIn("_writeQueue", self.cs)
+        self.assertIn("WriterLoop", self.cs)
+
+    def test_09_generation_captured_before_body_read_and_stale_discarded(self):
+        self.assertIn("generation", self.cs)
+        self.assertIn("reload", self.cs)
+        self.assertIn("_pending", self.cs)
+        self.assertIn(".Remove(", self.cs)
+        gi = self.cs.find("requestGeneration = _generation")
+        ri = self.cs.find("ReadToEndAsync")
+        self.assertNotEqual(gi, -1, "generation must be captured into requestGeneration")
+        self.assertNotEqual(ri, -1, "request body must be read async")
+        self.assertLess(gi, ri, "generation must be captured before await ReadToEndAsync")
+        self.assertIn("requestGeneration != _generation", self.cs)
+        self.assertIn("AbortStale", self.cs)
+
+    def test_10_local_close_confirmation_and_parent_exit(self):
+        # Local native Yes/No confirmation (default No); no invented Python close route.
+        self.assertIn("MessageBox.Show(this,", self.cs)
+        self.assertIn("MessageBoxButtons.YesNo", self.cs)
+        self.assertIn("MessageBoxDefaultButton.Button2", self.cs)
+        self.assertIn("未保存", self.cs)
+        self.assertNotIn("/api/desktop/close", self.cs)
+        # Parent close event / pipe EOF exits directly without prompting.
+        self.assertIn(Q + "close" + Q, self.cs)
+        self.assertIn("_allowClose = true", self.cs)
+        self.assertTrue("BeginShutdownFromEof" in self.cs or "Application.Exit" in self.cs)
+
+    def test_11_manifest_as_invoker_dpi_supported_os(self):
+        self.assertTrue(self.manifest_exists, "Window.manifest missing")
+        root = ET.fromstring(self.manifest)
+        tags = [el.tag.rsplit("}", 1)[-1] for el in root.iter()]
+        self.assertIn("assembly", tags)
+        self.assertIn("requestedExecutionLevel", tags)
+        level = None
+        for el in root.iter():
+            if el.tag.endswith("requestedExecutionLevel"):
+                level = el.attrib.get("level")
+        self.assertEqual(level, "asInvoker")
+        os_ids = [el.attrib.get("Id", "") for el in root.iter() if el.tag.endswith("supportedOS")]
+        self.assertTrue(any("{8e0f7a12" in i for i in os_ids), str(os_ids))
+        dpi = [el for el in root.iter() if el.tag.endswith("dpiAware") or el.tag.endswith("dpiAwareness")]
+        self.assertTrue(dpi, "manifest must declare DPI awareness")
+
+    def test_12_strict_origin_port_userinfo_and_host_fallback(self):
+        # Strict origin validation before any request is forwarded to Python.
+        self.assertIn("Uri.TryCreate", self.cs)
+        self.assertIn("UriKind.Absolute", self.cs)
+        self.assertIn('parsed.Scheme, "https"', self.cs)
+        self.assertIn("parsed.Host", self.cs)
+        self.assertIn("parsed.Port != 443", self.cs)
+        self.assertIn("parsed.UserInfo", self.cs)
+        # LocalTransport requires Host; default it from Authority only when absent, never overwrite.
+        guard = '!headers.ContainsKey("Host")'
+        assign = 'headers["Host"] = parsed.Authority'
+        self.assertIn(guard, self.cs)
+        self.assertIn(assign, self.cs)
+        gi = self.cs.find(guard)
+        ai = self.cs.find(assign)
+        self.assertNotEqual(gi, -1)
+        self.assertNotEqual(ai, -1)
+        self.assertLess(gi, ai, "Host guard must precede the Authority assignment")
+        # Origin and every request header are copied unchanged; no header is stripped.
+        self.assertIn("foreach (KeyValuePair<string, string> hv in req.Headers)", self.cs)
+        self.assertIn('headers[hv.Key] = hv.Value ?? ""', self.cs)
+        self.assertNotIn("headers.Remove", self.cs)
+        # Existing cross-origin / navigation / download / popup defenses remain in place.
+        self.assertIn("DenyCors", self.cs)
+        self.assertIn("NavigationStarting", self.cs)
+        self.assertIn("NewWindowRequested", self.cs)
+        self.assertIn("DownloadStarting", self.cs)
+
+    def test_13_kiosk_shortcuts_context_menu_devtools_hardening(self):
+        # WebView2 master switches for browser feature keys, native default menu and DevTools.
+        self.assertIn("_core.Settings", self.cs)
+        self.assertIn("AreDevToolsEnabled = false", self.cs)
+        self.assertIn("AreDefaultContextMenusEnabled = false", self.cs)
+        self.assertIn("AreBrowserAcceleratorKeysEnabled = false", self.cs)
+        # Settings-only hardening: no host key/mouse interceptor and no WinForms host context menu
+        # that could swallow DOM shortcuts or replace the in-page custom (canvas-menu) menu.
+        self.assertNotIn("AcceleratorKeyPressed", self.cs)
+        self.assertNotIn("ContextMenuStrip", self.cs)
+        # Host-controlled navigation/reload path is retained (Python reload event -> Navigate).
+        self.assertIn('ev == "reload"', self.cs)
+        self.assertIn(".Navigate(", self.cs)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

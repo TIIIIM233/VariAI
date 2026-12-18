@@ -101,6 +101,8 @@ assert y.resolve_shape({"N": 3}) == ("B", 6)
 
 ## 本地网页
 
+> **默认桌面与显式服务：** Windows 免安装版双击 `VariAI.exe`（或把模型拖到 EXE / 快捷方式）直接打开内置原生窗口（WebView2），不起本地服务、不占端口、也不打开外部浏览器，关窗始终弹出确认、确认后退出。该窗口需要 Microsoft Edge WebView2 Runtime 与 .NET Framework 4.6.2 或更高版本（x64）；缺少宿主或运行时时给出明确中文错误，不会静默回退到浏览器或旧版窗口。命令行 `VariAI.exe serve <模型> [--port 0]` 才显式启动下面的回环网页服务；`check`、`library`、`self-test` 也是显式子命令。源码开发态没有编译宿主时，可用下面的网页服务，或 `python -B desktop/launcher.py check|serve|library ...`。
+
 同一个模型也能在浏览器里看和改。服务端只用标准库，前端是原生 ES 模块，**没有构建步骤，也不需要 npm**：
 
 ```bash

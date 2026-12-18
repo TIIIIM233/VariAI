@@ -1,0 +1,777 @@
+"""Native WebView2 window session for VariAI (desktop phase two, task-213).
+
+`run_native(initial_model, resource_root)` is the no-service desktop entry:
+the C# host (``desktop/webview/VariAI.Window.exe``) is started over private
+anonymous pipes instead of a loopback port, and the parent speaks UTF-8 JSON
+lines with it.  Requests are handled in memory by
+``desktop.local_transport.LocalTransport(state, dispatch)`` (task-214); this
+module owns the pipe loop, the file-menu queue, model switching with unsaved
+confirmation and lock/registry rollback, generation-guarded reload events,
+EOF lock release and the hidden-Tk native dialog/doc viewer.
+
+The old ``desktop.gui`` startup chain (management Tk main loop, accept loop,
+external browser auto-open) is not used; only its locks, welcome/import,
+registry baseline and file-dialog helpers are reused.  The real host EXE,
+LocalTransport and launcher rewiring land in parallel tasks (212/214/210);
+every side effect is injectable so this module is fully testable with fake
+streams and never opens a real window or subprocess in unit tests.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import queue
+import sys
+from html.parser import HTMLParser
+from pathlib import Path
+
+# Wire protocol action names; identical to desktop.bridge._DESKTOP_ACTIONS and
+# the desktop.gui action constants.  Kept as literals so the session does not
+# depend on the old controller lifecycle.
+ACTION_OPEN = "open"
+ACTION_NEW = "new"
+ACTION_DEMO = "demo"
+ACTION_MANAGE = "manage"
+ACTION_VISUAL = "visual"
+ACTION_AI = "ai"
+IMPORT_ACTION = "import"
+
+WRITE_METHODS = frozenset({"PUT", "POST", "PATCH", "DELETE"})
+
+HOST_EXE_REL = ("desktop", "webview", "VariAI.Window.exe")
+STATIC_REL = ("vari_ai", "app", "static")
+
+
+def _readable(gui, exc):
+    fn = getattr(gui, "readable", None)
+    if callable(fn):
+        try:
+            return str(fn(exc))
+        except Exception:
+            pass
+    return str(exc)
+
+
+def _same_path(x, y):
+    try:
+        return Path(x).resolve() == Path(y).resolve()
+    except Exception:
+        return str(x).lower() == str(y).lower()
+
+
+def _parse_message(line):
+    if isinstance(line, (bytes, bytearray)):
+        raw = bytes(line)
+        try:
+            text = raw.decode("utf-8-sig")  # tolerate a stray BOM on read
+        except UnicodeDecodeError:
+            text = raw.decode("utf-8", errors="replace")
+    else:
+        text = str(line)
+    text = text.strip()
+    if not text:
+        return None
+    try:
+        msg = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    return msg if isinstance(msg, dict) else None
+
+
+def _error_response(mid, status, code, message):
+    body = json.dumps(
+        {"ok": False, "errors": [{"path": "", "code": code, "message": message}]},
+        ensure_ascii=False,
+    )
+    return {
+        "id": mid,
+        "status": status,
+        "headers": {"Content-Type": "application/json"},
+        "body": body,
+    }
+
+
+class _ManualTextParser(HTMLParser):
+    """Visible manual text only: skips script/style and images (incl. base64)."""
+
+    _BLOCK = {"p", "div", "li", "tr", "section", "article", "h1", "h2", "h3", "h4", "h5", "h6", "br"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self._parts = []
+        self._skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        low = tag.lower()
+        if low in ("script", "style"):
+            self._skip += 1
+        elif low == "img":
+            alt = next((v for k, v in attrs if k == "alt" and v), "")
+            if alt:
+                self._parts.append(alt)
+        elif low in self._BLOCK:
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag):
+        low = tag.lower()
+        if low in ("script", "style"):
+            self._skip = max(0, self._skip - 1)
+        elif low in self._BLOCK:
+            self._parts.append("\n")
+
+    def handle_data(self, data):
+        if self._skip <= 0 and data:
+            self._parts.append(data)
+
+    def text(self):
+        out = "".join(self._parts)
+        lines = [" ".join(ln.split()) for ln in out.splitlines()]
+        return "\n".join(ln for ln in lines if ln).strip()
+
+
+def _html_to_text(raw):
+    parser = _ManualTextParser()
+    try:
+        parser.feed(raw or "")
+        parser.close()
+    except Exception:
+        pass
+    return parser.text()
+
+
+def _read_doc_text(path):
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    if path.suffix.lower() in (".html", ".htm"):
+        return _html_to_text(raw)
+    return raw
+
+
+def _real_gui():
+    from desktop import gui as _gui
+    return _gui
+
+
+def _resolve_static_dir(resource_root):
+    """Absolute path of the read-only static assets handed to the host."""
+    try:
+        import vari_ai
+        pkg_static = Path(vari_ai.__file__).resolve().parent / "app" / "static"
+        if pkg_static.is_dir():
+            return pkg_static
+    except Exception:
+        pass
+    root = Path(resource_root) if resource_root is not None else Path.cwd()
+    candidates = (root.joinpath(*STATIC_REL), root / "src" / "vari_ai" / "app" / "static")
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return root.joinpath(*STATIC_REL)
+
+
+def _real_popen(argv, **_kwargs):
+    import subprocess
+    # Private anonymous pipes, no shell, absolute EXE path.  The host self-exits
+    # when its stdin reaches EOF; the parent never signals or reaps by PID.
+    return subprocess.Popen(
+        list(argv),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        shell=False,
+        close_fds=True,
+    )
+
+
+_HOST_EXIT_WAIT_TIMEOUT = 5.0
+
+
+def _wait_host_exit(proc):
+    """Reap only the host handle this process started; never kill or PID-wait."""
+    if proc is None:
+        return 0
+    wait = getattr(proc, "wait", None)
+    if not callable(wait):
+        return 0
+    try:
+        return wait(timeout=_HOST_EXIT_WAIT_TIMEOUT)
+    except Exception:
+        code = getattr(proc, "returncode", None)
+        return code if isinstance(code, int) else None
+
+
+@contextlib.contextmanager
+def _real_registry_isolation():
+    """Snapshot op registries, validate the target in isolation, restore on exit."""
+    from vari_ai import module as _module
+    import vari_ai.shape_ops as _shape_ops
+    from desktop import gui as _gui
+    saved_shape = dict(getattr(_shape_ops, "_INSTALLED", {}))
+    saved_module = dict(getattr(_module, "_REGISTRY", {}))
+    try:
+        _gui.restore_baseline_registries()
+        yield
+    finally:
+        with contextlib.suppress(Exception):
+            _shape_ops._INSTALLED.clear()
+            _shape_ops._INSTALLED.update(saved_shape)
+        with contextlib.suppress(Exception):
+            _module._REGISTRY.clear()
+            _module._REGISTRY.update(saved_module)
+
+
+def _real_activate_ops(path):
+    """Commit a model sidecar ops file into the live global registry.
+
+    Called after a successful switch once the builtin baseline is active.
+    Unlike the isolated preflight load (which is rolled back), these
+    registrations are intentionally kept for the newly active model.
+    Re-loading the same definition is idempotent.
+    """
+    from vari_ai.app.op_store import load_ops
+    load_ops(path)
+
+
+def _real_transport_factory(dispatch, path, library_dir=None):
+    """Build in-memory AppState + LocalTransport for one model path.
+
+    LocalTransport is task-214 (desktop.local_transport); AppState constructs
+    without binding a port.  Imported lazily so fake tests do not require that
+    parallel module to be present.
+    """
+    from vari_ai.app.server import AppState
+    from desktop.local_transport import LocalTransport
+    state = AppState(path, library_dir=library_dir)
+    return LocalTransport(state, dispatch)
+
+
+def _build_native_services(gui, resource_root):
+    """Hidden Tk root plus reused file dialogs; docs open in a native text window."""
+    import tkinter as tk
+    from desktop.gui import TkServices, visual_doc, ai_doc
+
+    class NativeTkServices(TkServices):
+        def _front(self):
+            try:
+                self.root.withdraw()
+            except Exception:
+                pass
+
+        def open_url(self, uri):
+            # The native host is the only window; never hand a URI to a browser.
+            return False
+
+        def confirm_switch(self, old_path, new_path):
+            from tkinter import messagebox
+            return bool(messagebox.askyesno(
+                parent=self.root,
+                title="切换模型",
+                message=("切换前请先在当前编辑窗口按 Ctrl+S 保存。\n"
+                         "若有尚未保存的修改，切换后将会丢失。\n\n"
+                         "确定要切换模型吗？"),
+            ))
+
+        def view_doc(self, kind, doc_root):
+            try:
+                path = visual_doc(doc_root) if kind == ACTION_VISUAL else ai_doc(doc_root)
+            except Exception:
+                path = None
+            if path is None or not Path(path).is_file():
+                self.show_info("说明书未生成", "内置说明书尚未生成。")
+                return
+            text = _read_doc_text(Path(path))
+            if not text.strip():
+                text = "（说明书内容为空）"
+            self._show_text_window(Path(path).name, text)
+
+        def _show_text_window(self, title, text):
+            try:
+                top = tk.Toplevel(self.root)
+                top.title(title)
+                # The owner root is withdrawn/hidden; transient() would inherit
+                # that hidden state and can stall wait_window. Show it directly.
+                with contextlib.suppress(Exception):
+                    top.deiconify()
+                    top.lift()
+                frame = tk.Frame(top)
+                frame.pack(fill="both", expand=True)
+                scroll = tk.Scrollbar(frame)
+                scroll.pack(side="right", fill="y")
+                box = tk.Text(frame, wrap="word", width=88, height=34,
+                              yscrollcommand=scroll.set)
+                box.insert("1.0", text)
+                box.configure(state="disabled")
+                scroll.config(command=box.yview)
+                box.pack(side="left", fill="both", expand=True)
+                tk.Button(top, text="关闭", command=top.destroy).pack(pady=6)
+                top.protocol("WM_DELETE_WINDOW", top.destroy)
+                with contextlib.suppress(Exception):
+                    top.grab_set()
+                top.focus_set()
+                top.wait_window(top)
+            except Exception:
+                with contextlib.suppress(Exception):
+                    self.show_info(title, text[:4000])
+
+    root = tk.Tk()
+    root.withdraw()
+    return NativeTkServices(root)
+
+
+class NativeSession:
+    """Single-threaded pipe, menu queue and switch state for one host."""
+
+    def __init__(self, *, gui, services, transport, transport_factory, dispatch,
+                 queue_obj, model_path, lock, resource_root, base, library_dir,
+                 registry_isolation, activate_ops=None):
+        self.gui = gui
+        self.services = services
+        self.transport = transport
+        self.transport_factory = transport_factory
+        self.dispatch = dispatch
+        self.queue = queue_obj
+        self.model_path = Path(model_path) if model_path is not None else None
+        self.lock = lock
+        self.resource_root = Path(resource_root) if resource_root is not None else None
+        self.base = Path(base) if base is not None else None
+        self.library_dir = library_dir
+        self.registry_isolation = registry_isolation
+        self.activate_ops = activate_ops
+        self.generation = 0
+        self.proc = None
+
+    def run_loop(self, proc):
+        self.proc = proc
+        stdin = proc.stdin
+        stdout = proc.stdout
+        if self.model_path is not None:
+            self._write(stdin, {"event": "title", "title": self.model_path.name})
+        while True:
+            try:
+                line = stdout.readline()
+            except (OSError, ValueError):
+                break
+            if not line:
+                break  # host closed stdout after the user confirmed close
+            msg = _parse_message(line)
+            if msg is None:
+                continue
+            mid = msg.get("id")
+            if self._is_stale_write(msg):
+                self._write(stdin, _error_response(
+                    mid, 409, "stale-generation",
+                    "模型已切换，旧页面滞后的保存或布局请求已忽略；请使用新窗口。"))
+                continue
+            try:
+                resp = self.transport.request(msg)
+            except Exception as exc:
+                resp = _error_response(mid, 500, "desktop",
+                                       "请求处理失败: " + _readable(self.gui, exc))
+            if not isinstance(resp, dict):
+                resp = _error_response(mid, 502, "transport", "传输层返回了无效响应。")
+            resp["id"] = mid
+            resp.setdefault("status", 200)
+            resp.setdefault("headers", {"Content-Type": "application/json"})
+            resp.setdefault("body", "")
+            # Reply is flushed before any modal menu/dialog work runs.
+            self._write(stdin, resp)
+            for ev in self._drain_queue():
+                if ev.get("event") == "reload":
+                    ev["generation"] = self.generation
+                self._write(stdin, ev)
+        return 0
+
+    def cleanup(self, proc=None):
+        p = proc or self.proc
+        if p is not None:
+            for stream in (getattr(p, "stdin", None), getattr(p, "stdout", None)):
+                if stream is not None:
+                    with contextlib.suppress(Exception):
+                        stream.close()
+        if self.lock is not None:
+            with contextlib.suppress(Exception):
+                self.lock.release()
+            self.lock = None
+        with contextlib.suppress(Exception):
+            self.gui.restore_baseline_registries()
+
+    def _write(self, stdin, obj):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n"
+        try:
+            stdin.write(data)
+            stdin.flush()
+        except (OSError, ValueError):
+            pass  # host gone; the next readline reaches EOF and exits
+
+    def _is_stale_write(self, msg):
+        if not isinstance(msg, dict):
+            return False
+        method = str(msg.get("method", "")).upper()
+        if method not in WRITE_METHODS:
+            return False
+        gen = msg.get("generation")
+        if isinstance(gen, bool) or not isinstance(gen, int):
+            return False  # absent generation stays compatible with older hosts
+        return gen < self.generation
+
+    def _drain_queue(self):
+        events = []
+        while True:
+            try:
+                item = self.queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                ev = self._dispatch_item(item)
+            except Exception as exc:
+                ev = None
+                with contextlib.suppress(Exception):
+                    self.services.show_error("操作失败", _readable(self.gui, exc))
+            if ev:
+                events.append(ev)
+        return events
+
+    def _dispatch_item(self, item):
+        if isinstance(item, tuple):
+            if item and item[0] == IMPORT_ACTION:
+                text = item[1] if len(item) > 1 else ""
+                return self._handle_import(text)
+            return None
+        if not isinstance(item, str):
+            return None
+        if item == ACTION_OPEN:
+            return self._action_open()
+        if item == ACTION_NEW:
+            return self._action_new()
+        if item == ACTION_DEMO:
+            return self._action_demo()
+        if item == ACTION_MANAGE:
+            self._show_manage_info()
+            return None
+        if item == ACTION_VISUAL:
+            self.services.view_doc(ACTION_VISUAL, self.resource_root)
+            return None
+        if item == ACTION_AI:
+            self.services.view_doc(ACTION_AI, self.resource_root)
+            return None
+        return None
+
+    def _show_manage_info(self):
+        name = str(self.model_path) if self.model_path is not None else "尚未选择模型"
+        with contextlib.suppress(Exception):
+            self.services.show_info(
+                "当前模型",
+                "模型文件：" + name
+                + "\n\n切换、新建或关闭窗口前，请先在编辑窗口按 Ctrl+S 保存；未保存的修改可能丢失。")
+
+    def _action_open(self):
+        chosen = self.services.ask_open_model()
+        if not chosen:
+            return None
+        path = Path(chosen)
+        if not path.is_file():
+            with contextlib.suppress(Exception):
+                self.services.show_error("模型不存在", "请选择已有的 .json 模型文件：" + str(path))
+            return None
+        if self._switch_model(path) == "switched":
+            return {"event": "reload", "title": self.model_path.name}
+        return None
+
+    def _action_new(self):
+        initial_dir = self.model_path.parent if self.model_path else None
+        chosen = self.services.ask_save_new("新模型.json", initial_dir)
+        if not chosen:
+            return None
+        path = Path(chosen)
+        if path.exists() or self._has_companions(path):
+            with contextlib.suppress(Exception):
+                self.services.show_error("拒绝覆盖", "文件或其伴随文件已存在，新建只写全新路径：" + str(path))
+            return None
+        try:
+            with open(path, "xb") as fh:
+                fh.write(self.gui.NEW_MODEL_TEXT.encode("utf-8"))
+        except OSError as exc:
+            with contextlib.suppress(Exception):
+                self.services.show_error("写入失败", _readable(self.gui, exc))
+            return None
+        if self._switch_model(path) == "switched":
+            return {"event": "reload", "title": path.name}
+        return None
+
+    def _action_demo(self):
+        initial_dir = self.model_path.parent if self.model_path else None
+        chosen = self.services.ask_save_demo("Starter.json", initial_dir)
+        if not chosen:
+            return None
+        path = Path(chosen)
+        if path.exists() or self._has_companions(path):
+            with contextlib.suppress(Exception):
+                self.services.show_error("拒绝覆盖", "示例只另存为全新文件，不覆盖已有文件：" + str(path))
+            return None
+        starter = None
+        fn = getattr(self.gui, "starter_path", None)
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                starter = fn(self.resource_root)
+        if starter is None or not Path(starter).is_file():
+            with contextlib.suppress(Exception):
+                self.services.show_error("示例资源缺失", "内置示例不存在：" + str(starter))
+            return None
+        try:
+            data = Path(starter).read_bytes()
+            with open(path, "xb") as fh:
+                fh.write(data)
+        except OSError as exc:
+            with contextlib.suppress(Exception):
+                self.services.show_error("写入失败", _readable(self.gui, exc))
+            return None
+        if self._switch_model(path) == "switched":
+            return {"event": "reload", "title": path.name}
+        return None
+
+    def _handle_import(self, text):
+        try:
+            with self.registry_isolation():
+                self.gui.validate_model_text(text)
+        except self.gui.ImportModelError as exc:
+            with contextlib.suppress(Exception):
+                self.services.show_error("无法导入独立副本", _readable(self.gui, exc))
+            return None
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                self.services.show_error("无法导入独立副本", _readable(self.gui, exc))
+            return None
+        try:
+            path = self.gui.write_import_copy(self.base, text)
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                self.services.show_error("创建副本失败", _readable(self.gui, exc))
+            return None
+        with contextlib.suppress(Exception):
+            self.services.copy_text(str(path))
+            self.services.show_info(
+                "已创建独立副本",
+                "副本绝对路径已复制：" + str(path) + "。副本不含布局、自定义算子和版本绑定。")
+        if self._switch_model(Path(path), is_import=True) == "switched":
+            return {"event": "reload", "title": Path(path).name}
+        return None
+
+    def _has_companions(self, path):
+        fn = getattr(self.gui, "has_companions", None)
+        if callable(fn):
+            try:
+                return bool(fn(path))
+            except Exception:
+                return False
+        p = Path(path)
+        for suf in (".ops.json", ".layout.json", ".subgraphs.json"):
+            if Path(str(p) + suf).exists():
+                return True
+        return False
+
+    def _switch_model(self, new_path, *, is_import=False):
+        new_path = Path(new_path)
+        if self.model_path is not None and _same_path(new_path, self.model_path):
+            with contextlib.suppress(Exception):
+                self.services.show_info("已在当前模型", "当前已打开该模型：" + str(self.model_path))
+            return "same"
+        # New cross-process lock first; failure leaves old model/lock/transport intact.
+        try:
+            new_lock = self.gui.acquire_path_lock(new_path)
+        except self.gui.ModelLockError as exc:
+            with contextlib.suppress(Exception):
+                self.services.show_error("模型已在其他进程打开", _readable(self.gui, exc))
+            return "locked"
+        # Isolated preflight plus candidate transport/state; registries roll back on failure.
+        new_transport = None
+        try:
+            with self.registry_isolation():
+                new_transport = self.transport_factory(
+                    self.dispatch, new_path, library_dir=self.library_dir)
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                new_lock.release()
+            with contextlib.suppress(Exception):
+                self.services.show_error(
+                    "无法打开模型", _readable(self.gui, exc) + " 当前模型与未保存内容保持不变。")
+            return "error"
+        # Explicit unsaved-changes confirmation before the old model is swapped.
+        if self.transport is not None and self.model_path is not None:
+            try:
+                confirmed = self.services.confirm_switch(self.model_path, new_path)
+            except Exception:
+                confirmed = False
+            if not confirmed:
+                with contextlib.suppress(Exception):
+                    new_lock.release()
+                with contextlib.suppress(Exception):
+                    self.services.show_info("已取消切换", "当前模型与未保存内容保持不变。")
+                return "cancelled"
+        old_lock = self.lock
+        old_path = self.model_path
+        try:
+            self.gui.restore_baseline_registries()
+            # Commit: the new model sidecar ops become the live registrations.
+            # Unlike the isolated preflight load, these are intentionally kept.
+            if callable(self.activate_ops):
+                self.activate_ops(new_path)
+            self.transport = new_transport
+            self.model_path = new_path
+            self.lock = new_lock
+            self.generation += 1
+        except Exception as exc:
+            # Activation failed after the baseline reset: best-effort restore
+            # the previous model registrations and keep the old transport/lock.
+            with contextlib.suppress(Exception):
+                self.gui.restore_baseline_registries()
+                if old_path is not None and callable(self.activate_ops):
+                    self.activate_ops(old_path)
+            with contextlib.suppress(Exception):
+                new_lock.release()
+            with contextlib.suppress(Exception):
+                self.services.show_error("无法切换模型", _readable(self.gui, exc))
+            return "error"
+        if old_lock is not None and old_lock is not new_lock:
+            with contextlib.suppress(Exception):
+                old_lock.release()
+        return "switched"
+
+
+def run_native(initial_model=None, resource_root=None, *,
+               gui=None, transport_factory=None, popen=None, services=None,
+               registry_isolation=None, activate_ops=None, exe_path=None, static_dir=None,
+               profile_dir=None, data_root=None, library_dir=None, environ=None):
+    """Launch the native WebView2 host and drive one JSON-lines session.
+
+    Returns 0 on host EOF/clean close, 2 when the host executable/runtime is
+    missing or cannot start, 1 for model/state startup failure.  Never falls
+    back to an external browser or a loopback service.
+    """
+    environ = environ if environ is not None else dict(os.environ)
+    root = Path(resource_root) if resource_root is not None else Path.cwd()
+    if gui is None:
+        gui = _real_gui()
+    base = Path(data_root) if data_root is not None else gui.default_data_root(environ)
+    if library_dir is None:
+        library_dir = environ.get("VARI_AI_LIBRARY_DIR")
+    exe = Path(exe_path) if exe_path is not None else root.joinpath(*HOST_EXE_REL)
+    static = Path(static_dir) if static_dir is not None else _resolve_static_dir(root)
+    profile = Path(profile_dir) if profile_dir is not None else (base / "webview2-profile")
+
+    if not exe.is_file():
+        msg = ("找不到窗口宿主 VariAI.Window.exe：" + str(exe)
+               + "。请确认桌面组件完整；命令行 check/serve/library 模式仍可使用。")
+        print(msg, file=sys.stderr)
+        if services is not None:
+            with contextlib.suppress(Exception):
+                services.show_error("无法启动原生窗口", msg)
+        return 2
+
+    if services is None:
+        try:
+            services = _build_native_services(gui, root)
+        except Exception as exc:
+            print("无法初始化原生窗口对话框：" + str(exc), file=sys.stderr)
+            return 1
+
+    assets_index = static / "index.html"
+    if not assets_index.is_file():
+        msg = ("界面资源缺失：未找到 " + str(assets_index)
+               + "，请确认桌面组件与 vari_ai/app/static 资源完整。")
+        print(msg, file=sys.stderr)
+        with contextlib.suppress(Exception):
+            services.show_error("无法启动原生窗口", msg)
+        return 2
+
+    model_path = None
+    if initial_model is not None:
+        candidate = Path(initial_model)
+        if candidate.is_file():
+            model_path = candidate
+        else:
+            with contextlib.suppress(Exception):
+                services.show_error("无法打开模型", "模型文件不存在或不是文件：" + str(candidate))
+            chosen = services.ask_open_model()
+            if chosen is not None and Path(chosen).is_file():
+                model_path = Path(chosen)
+            else:
+                return 0
+    else:
+        try:
+            model_path = gui.ensure_welcome(base, root)
+        except gui.WelcomeUnavailable as exc:
+            with contextlib.suppress(Exception):
+                services.show_error("欢迎模型初始化失败", _readable(gui, exc))
+            chosen = services.ask_open_model()
+            if chosen is not None and Path(chosen).is_file():
+                model_path = Path(chosen)
+            else:
+                return 0
+
+    try:
+        lock = gui.acquire_path_lock(model_path)
+    except gui.ModelLockError as exc:
+        with contextlib.suppress(Exception):
+            services.show_error("模型已在其他进程打开", _readable(gui, exc))
+        return 1
+
+    q = queue.Queue()
+    dispatch = q.put
+    if transport_factory is None:
+        transport_factory = _real_transport_factory
+    try:
+        transport = transport_factory(dispatch, model_path, library_dir=library_dir)
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            lock.release()
+        with contextlib.suppress(Exception):
+            services.show_error("无法启动原生会话", _readable(gui, exc))
+        print("原生会话初始化失败：" + _readable(gui, exc), file=sys.stderr)
+        return 1
+
+    if registry_isolation is None:
+        registry_isolation = _real_registry_isolation
+    if activate_ops is None:
+        activate_ops = _real_activate_ops
+    if popen is None:
+        popen = _real_popen
+
+    argv = [str(exe), "--assets", str(static), "--profile", str(profile)]
+
+    session = NativeSession(
+        gui=gui, services=services, transport=transport,
+        transport_factory=transport_factory, dispatch=dispatch, queue_obj=q,
+        model_path=model_path, lock=lock, resource_root=root, base=base,
+        library_dir=library_dir, registry_isolation=registry_isolation,
+        activate_ops=activate_ops)
+
+    proc = None
+    try:
+        try:
+            profile.mkdir(parents=True, exist_ok=True)
+            proc = popen(argv)
+        except OSError as exc:
+            msg = "无法启动窗口宿主或其运行时：" + _readable(gui, exc)
+            print(msg, file=sys.stderr)
+            with contextlib.suppress(Exception):
+                services.show_error("无法启动原生窗口", msg)
+            return 2
+        loop_rc = session.run_loop(proc)
+    finally:
+        session.cleanup(proc)
+
+    exit_code = _wait_host_exit(proc)
+    if exit_code:
+        msg = "窗口宿主已退出，返回代码 " + str(exit_code) + "；如窗口未正常显示，请检查桌面组件。"
+        print(msg, file=sys.stderr)
+        # Host code 3 is its own runtime failure whose native dialog was already
+        # shown by the C# host; do not pop a duplicate Python modal for that code.
+        if exit_code != 3 and services is not None:
+            with contextlib.suppress(Exception):
+                services.show_error("窗口宿主异常退出", msg)
+        return int(exit_code) if isinstance(exit_code, int) and exit_code > 0 else 1
+    return int(loop_rc) if loop_rc else 0

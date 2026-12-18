@@ -33,6 +33,17 @@ except ImportError:  # 以脚本方式（python desktop/build_portable_dir.py）
             sys.path.insert(0, str(_here))
         import build_release as br
 
+try:  # 原生窗口宿主离线构建（task-211），与 build_release 相同的包/脚本回退导入
+    from . import build_window as bw
+except ImportError:
+    try:
+        import build_window as bw
+    except ImportError:
+        _here = pathlib.Path(__file__).resolve().parent
+        if str(_here) not in sys.path:
+            sys.path.insert(0, str(_here))
+        import build_window as bw
+
 
 PORTABLE_DIRNAME = "VariAI-Portable"
 PORTABLE_ZIP_FILENAME = "VariAI-Portable-x64.zip"
@@ -173,6 +184,24 @@ def run_portable_build(argv=None, *, runner=None) -> int:
 
         br.gather_licenses(stage_top / "第三方许可", probe, root)
 
+        # --- 原生窗口宿主运行时 + 便携版技能包（task-211）---
+        # onedir 冻结态 resource_root 为 PyInstaller 的 _internal（sys._MEIPASS），
+        # 宿主按 <resource_root>/desktop/webview/VariAI.Window.exe 查找，故暂存到 _internal 下。
+        stage_internal = stage_top / "_internal"
+        win = bw.prepare_window_runtime(
+            repo_root=root, build_tmp=tmp,
+            stage_resource_root=stage_internal, runner=runner)
+        if win.get("skipped"):
+            print("[P4b/5] 未发现 desktop/webview/Window.cs，跳过原生宿主编译/暂存（旧 fixture/精简检出兼容）。")
+        else:
+            print("[P4b/5] 原生窗口宿主已暂存到 _internal/desktop/webview：" + ", ".join(win.get("files", [])))
+
+        skill = br.copy_portable_skills(root=root, stage_top=stage_top)
+        if skill.get("skipped"):
+            print("[P4c/5] 未发现 .agents/skills/variai-edit，跳过技能打包（仅旧 fixture 模拟构建允许）。")
+        else:
+            print("[P4c/5] 技能包已复制到 skills/variai-edit（%d 个文件，含 references/library.md）。" % len(skill.get("files", [])))
+
         zip_tmp = tmp / PORTABLE_ZIP_FILENAME
         br.make_zip(stage_top, zip_tmp, top_dir=PORTABLE_TOP)
         with zipfile.ZipFile(zip_tmp) as zf:
@@ -183,8 +212,9 @@ def run_portable_build(argv=None, *, runner=None) -> int:
             raise br.BuildError(f"便携 ZIP 缺少根 {PORTABLE_TOP}/{args.name}.exe")
         if not any(n.startswith(PORTABLE_TOP + "/_internal/") for n in names):
             raise br.BuildError("便携 ZIP 缺少 _internal/ 内容")
-        if any("examples" in n for n in names):
-            raise br.BuildError("内部错误: 便携 ZIP 混入 examples")
+        forbidden_examples = br.find_forbidden_zip_examples(names, top_dir=PORTABLE_TOP)
+        if forbidden_examples:
+            raise br.BuildError("内部错误: 便携 ZIP 混入未白名单 examples: " + "; ".join(forbidden_examples[:5]))
         print("[P5/5] ZIP 校验完成，提升到 dist ...")
 
         if final_dir.exists() or final_zip.exists():
@@ -197,7 +227,7 @@ def run_portable_build(argv=None, *, runner=None) -> int:
         print("  文件夹: " + str(final_dir))
         print("  ZIP   : " + str(final_zip))
         return 0
-    except br.BuildError as exc:
+    except (br.BuildError, bw.WindowBuildError) as exc:
         print("[构建失败] " + str(exc), file=sys.stderr)
         return 2
     finally:

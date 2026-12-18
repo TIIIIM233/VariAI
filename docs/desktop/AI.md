@@ -9,7 +9,7 @@
 ```text
 你是 VariAI 模型编辑助手。规则：
 1. 只处理用户明确提供的单个模型 .json 及其同目录伴随文件；未经同意，不要读取、上传或修改 examples、用户图库、%LOCALAPPDATA%\VariAI 下的其他数据或任何真实模型。
-2. 修改前确认用户已在网页 Ctrl+S 保存并停止该模型的本地服务/管理窗口；不要在两个进程同时打开同一模型时写文件。
+2. 修改前确认用户已在 VariAI 窗口 Ctrl+S 保存并关闭该模型窗口（默认内置窗口关窗始终确认；显式 serve 模式在终端 Ctrl+C 停服、不另弹确认）；不要在两个进程同时打开同一模型时写文件。
 3. 先备份整个模型目录（主 .json 加同名 .ops.json、.subgraphs.json、.layout.json），再做最小范围修改；不整体重排、不手改推导形状、不添加未知字段、不提升 version。允许维护的字段见第 3 节：description（变量、叶模块、各级子图实例）、子图的 paramDefs/params、叶模块的 params；根层不写这些字段。保存时不要物化 default 或 {"$param":...} 引用。
 4. 不要手写或盲写 .ops.json、.subgraphs.json、.layout.json 或版本绑定；这些由网页/服务管理（.ops.json 仍是 version 1，条目可带可选 description、paramDefs、ports；ports 仅新端口模式）。缺算子、缺索引或绑定问题时，建议用户用网页「打开模型」处理。
 5. 改完用 VariAI.exe check "文件.json" 只读校验：stdout 是单个 UTF-8 JSON，ok 为 true 且退出码 0 才算通过；失败按 issues 的 path/message 小步修正。
@@ -27,23 +27,23 @@
 
 ### 2.1 双击直达，不先弹选择器
 
-- 双击 `VariAI.exe`，或安装后的「开始菜单 / 桌面」快捷方式：不先弹文件选择器，最小化的「VariAI」管理窗口会直接开启原网页画布并打开默认模型。
-- 无参数默认文件：`%LOCALAPPDATA%\VariAI\Projects\Welcome.json`。首次运行只在该文件不存在时，用内置 `Starter.json` 初始化一次；已存在绝不覆盖。初始化失败时，管理窗口给出安全的文件选择入口。
+- 双击 `VariAI.exe`，或安装后的「开始菜单 / 桌面」快捷方式：不先弹文件选择器，直接打开 VariAI 内置原生窗口（WebView2）显示画布与默认模型，不起本地服务、不占端口、也不打开外部浏览器；需要 Microsoft Edge WebView2 Runtime 与 .NET Framework 4.6.2 或更高版本（x64），缺少宿主 `VariAI.Window.exe` 或运行时时给出明确中文错误，不会静默回退到浏览器或旧版窗口，命令行可显式用 `check`、`serve`、`library`（见 2.5、第 4 节）。
+- 无参数默认文件：`%LOCALAPPDATA%\VariAI\Projects\Welcome.json`。首次运行只在该文件不存在时，用内置 `Starter.json` 初始化一次；已存在绝不覆盖。初始化失败时，程序经隐藏文件对话框给出安全的文件选择入口。
 - 把一个已有模型 `.json` 直接拖到 `VariAI.exe` 或其快捷方式图标上：以原路径打开该模型，编辑后 Ctrl+S 就地保存到原文件。
 
 ### 2.2 网页「文件」菜单
 
-网页左上角「文件」菜单包含：「打开模型…」「新建模型…」「体验示例…」「管理窗口」「人工编辑说明」「AI 编辑说明」。
+窗口左上角「文件」菜单包含：「打开模型…」「新建模型…」「体验示例…」「当前模型信息」「人工编辑说明」「AI 编辑说明」。
 
 - 「打开模型…」「新建模型…」「体验示例…」都会呼起本机系统文件管理器。
 - 打开模型必须选择已存在的 `.json`；新建模型与体验示例只写入一个全新路径，拒绝覆盖已有文件。
-- 「人工编辑说明」「AI 编辑说明」在网页内打开对应手册；「管理窗口」切回任务栏的 VariAI 管理窗口。
+- 「人工编辑说明」「AI 编辑说明」在窗口内打开对应手册，仅在显式点击时查阅、不打开外部浏览器；「当前模型信息」显示当前模型路径与保存提醒，不是服务面板，默认内置窗口没有「停止服务」。服务生命周期见 2.3 与第 4 节的显式 `serve`。
 
-### 2.3 管理窗口、服务与不要双开
+### 2.3 默认内置窗口、显式 serve 与不要双开
 
-- 关闭浏览器标签页不等于退出程序：服务仍在运行，任务栏的「VariAI」管理窗口提供「打开画布」「停止服务」。
-- 关闭管理窗口或停止服务前，若网页有未保存改动，请先回到网页 Ctrl+S；切换或关闭时程序也会提醒先保存。
-- 同一时间不要用两个进程（两个 EXE 实例，或 EXE 与开发态服务）打开并写同一个模型文件，避免后保存者覆盖先保存者。
+- 默认双击 / 拖放打开的是内置原生窗口，没有后台服务或独立管理面板；关窗始终弹出确认（提醒先保存、未保存会丢失），确认后退出并释放模型锁。仅显式 `serve` 终端模式跑回环网页服务，该模式下关闭浏览器标签不等于停服，在终端 Ctrl+C 直接停止、不另弹确认。
+- 关窗始终弹出确认、切换模型在有未保存改动时也会确认，确认前可先 Ctrl+S；serve 终端 Ctrl+C 直接停止、不另弹确认，停止前请自行保存。
+- 同一时间不要用两个进程（两个 EXE 实例、两个内置窗口，或 EXE 与 serve / 开发态服务）打开并写同一个模型；AI 交接前先关窗，或在 serve 终端停服、保存并备份（见第 6 节），避免后保存者覆盖先保存者。
 
 ### 2.4 网页拖入 = 导入独立副本；拖到 EXE = 编辑原件
 
@@ -51,7 +51,7 @@
 
 - 仅接受单个 UTF-8 JSON 模型，大小上限 8 MiB。
 - 网页明确提示：「导入独立副本，不含布局、自定义算子和版本绑定；要编辑原件请用文件→打开模型或拖到快捷方式」。
-- 只经本地回环接口处理；成功后由管理窗口在 `%LOCALAPPDATA%\VariAI\Imports` 下生成自动命名的独立副本并打开，原文件保留不动；在网页 Ctrl+S 保存的是这个副本。
+- 导入在窗口内完成、不经外部浏览器或网络；成功后由桌面宿主在 `%LOCALAPPDATA%\VariAI\Imports` 下生成自动命名的独立副本并打开（提示「将在此窗口打开独立副本」），原文件保留不动；在窗口 Ctrl+S 保存的是这个副本。显式 serve 模式下该流程才走本地回环接口。
 - 副本不携带布局、网页注册算子（`.ops.json`）与版本绑定（`.subgraphs.json`）。若模型无效、缺少伴随文件或缺少自定义算子，网页提示改用「打开模型」；导入不会覆盖或替换当前正在编辑的内容。
 - 要就地编辑原件：用「文件→打开模型」，或把原件拖到 `VariAI.exe` / 快捷方式上。
 
@@ -67,6 +67,7 @@
 - `check` 只校验已存在的文件，不写文件、不访问用户图库；详见第 4 节。
 - `serve` 仅绑定 `127.0.0.1` 回环地址，没有鉴权，不要暴露到网络；`--port 0` 由系统分配空闲端口，实际地址以首行打印的 URL 为准；Ctrl+C 停止。
 - `self-test` 在隔离临时目录验证内置资源与样例，可用于自动验收，不需要桌面操作。
+- 离线无服务的 `library` 通道服务组合模块图库与内嵌变量（Agent / 脚本）：`VariAI.exe library list|show|inspect|publish|insert|embedded|upgrade ...`，stdout 单个 JSON，preview 只读给 token、apply 需同一请求体加 `--token-file`/`--token` 与人工 `--stopped`，退出码 0/1/2/3；`--library DIR` 与 `--model FILE` 显式给出。详见 3.7 与随包 `skills/variai-edit/references/library.md`。
 
 ### 2.6 安装位置、ZIP 与数据目录
 
@@ -298,6 +299,14 @@
 - `parse_shape_op(source, *, check_registry=True, param_defs=None, description="", ports=None)`；`evaluate_shape_op(op, inputs, params=None)`（旧模式保持原样；`params` 省略时用各 `default`，缺必填、未知键、坏类型 / 范围 / 引用都拒绝；新端口模式仅在恰好 1 个输出时作为便利返回该形状，多输出会报 `arity`）与 `evaluate_shape_outputs(op, inputs, params=None, *, output_count=None) -> tuple[Shape, ...]`（新端口模式返回全部输出；`outputs.dynamic` 必传实际 `output_count`，其他模式由定义/实例参数决定，传入须相等；与旧接口共用白名单、预算）。`ShapeOp.params` 仍是位置输入参数名，`ShapeOp.param_defs` 与 `ShapeOp.description` 是定义元数据，`ShapeOp.ports` 是新端口模式的规范普通 dict（旧模式 `None`）。
 - HTTP：`GET /api/ops` 返回目录，各项在存在时带 `paramDefs`、`description`、`ports`（无则可省略；`ports` 仅新端口模式）。`POST /api/ops` 注册与 `POST /api/ops/preview` 预览在既有字段之外接受 `ports`、`paramDefs`、`description`、`params`（`params` 仅是预览实例值，不持久化进 `.ops.json`）；预览在 `outputs.mode="dynamic"` 时另传 `outputCount`（其他模式可省，传则须等值）。带 `ports` 的预览响应保留首项 `output` 并给 `outputs` 形状数组（全部输出）；旧模式响应不变。**不要把 ShapeOp 的内部 `params` 再当普通 `fields` 暴露**；内置算子 / 形状算子的可配置参数走 `paramDefs` + 叶 `params`。
 
+### 3.7 内嵌变量与离线 library 通道（组合模块库）
+
+组合模块库的部分输入可在**发布时**勾选为内嵌变量，而不是对外端口。原图 `Y=XW+b` 的输入为 `X`、`W`、`b`：发布版本时勾选 `W`、`b` 内嵌，该版本对外只暴露 `X`，`W`/`b` 成为每个库实例可单独配置的本层变量；模型与库快照用可选字符串 `embedded` 记录发布时的稳定原输入标识（如 `"W"`），未标记字段省略。内嵌变量仍是子图内没有写者的输入，只从对外 `inputs` 与绑定端口排除，不进父图、不与同名父变量连接，也不保存张量数值；`dtype`/`shape` 是实例当前值，未写 `shape` 沿用原生推断。
+
+- **界面：**发布对话框逐项选外部端口或内嵌（输出不变），重复预览保留完整输入候选、已内嵌项不进端口；插入实例与在父作用域选中实例时可填内嵌值，`{"dtype":"float32","shape":[64,256]}` 整体替换 dtype/shape、`null` 恢复该版本默认、缺键不动；形状冲突在预览 / 校验中明确报错且不写盘，保存后随模型写回。普通 PUT 不放宽绑定保护，不要用它改内嵌值。
+- **Agent / 脚本走离线 `library` 子命令，不手改绑定：**`VariAI.exe library list|show|inspect` 只读查询；`publish preview/apply`（`--embedded-inputs W,b`）、`insert preview/apply`（`--embedded-values`）、`embedded preview/apply`（`--instance-id`、批量值与 `null` 恢复）、`upgrade preview/apply`（保留真实覆盖、不兼容显式失败）。preview 只读并给 token，apply 需同一请求体、`--token-file`/`--token` 与人工 `--stopped` 授权；退出码 0 成功 / 1 业务拒绝 / 2 用法或授权 / 3 过期冲突。`library` 的 `--library DIR`、`--model FILE` 必须显式给出，不回退默认图库或环境变量、不探测或结束进程；网页 / 服务的默认图库位置仍可用 `VARI_AI_LIBRARY_DIR` 覆盖（见 2.6）。完整 flags、字段与错误码见随包 `skills/variai-edit/SKILL.md` 与 `skills/variai-edit/references/library.md`（源仓库 `.agents/skills/variai-edit/`）。
+- **绝不手改** `.subgraphs.json`、`library.json`、模型快照里的 `embedded`/绑定/指纹，也不删索引绕过绑定锁；绑定与内嵌值只经界面或 `library` 受控 preview→apply 写入。
+
 ## 4. 只读校验 check、serve 与 self-test
 
 ### 4.1 调用与输出
@@ -472,7 +481,7 @@ Write-Host "PASS: 临时副本 join.axis 已改为 0，y = [$($y -join ", ")]；
 
 ### 6.1 改前：停服务、保存、备份整目录
 
-1. 在网页 Ctrl+S 保存，确认没有未保存改动；通过管理窗口「停止服务」或关闭管理窗口来停止该模型的本地服务。不要让两个进程同时打开同一模型。
+1. 在窗口 Ctrl+S 保存，确认没有未保存改动；默认内置窗口直接关闭（关窗始终确认），显式 serve 模式在该终端 Ctrl+C 停服、不另弹确认。不要让两个进程同时打开同一模型。
 2. 备份整个模型所在目录，或至少把主 `.json` 与三类同名伴随文件一起复制到带时间戳的副本：`network.json`、`network.json.ops.json`、`network.json.subgraphs.json`、`network.layout.json`。只复制主 `.json` 会丢网页算子、绑定与布局。
 3. AI 与网页不要同时写同一个文件；外部编辑器或 AI 改完并通过 check 后，再在网页重新打开或刷新。服务运行时不要从外部覆盖文件，以免服务内存状态在下次保存时覆盖外部修改。
 
@@ -520,7 +529,7 @@ Write-Host "PASS: 临时副本 join.axis 已改为 0，y = [$($y -join ", ")]；
 | check 提示文件不存在 | check 只校验已有文件。先在网页新建或另存，或确认路径与中文、空格、引号；不要用 check 创建文件。 |
 | serve 无法监听 / 非回环 | 端口被占用，或试图绑定非回环地址。用 `--port 0` 或换端口；只允许 127.0.0.1，不要暴露到网络。 |
 | 控制台中文乱码 | 终端代码页不是 UTF-8。check 的 JSON 本身是 UTF-8；PowerShell 可执行 `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8` 或 `chcp 65001` 后再查看。 |
-| 两个进程同开同一模型 | 后保存会覆盖先保存。停止多余服务或管理窗口，只保留一个进程；改前 Ctrl+S 并备份。 |
+| 两个进程同开同一模型 | 后保存会覆盖先保存。关闭多余内置窗口，或停掉多余的显式 serve 终端，只保留一个进程；改前 Ctrl+S 并备份。 |
 | 拖入网页后是副本且缺算子或绑定 | 导入副本不含布局、`.ops.json`、`.subgraphs.json`。要编辑原件用「文件→打开模型」或拖到快捷方式；副本仅用于独立查看或另存。
 
 ## 8. 隐私与不上传敏感数据
@@ -531,7 +540,7 @@ Write-Host "PASS: 临时副本 join.axis 已改为 0，y = [$($y -join ", ")]；
 
 ## 9. 开发态、成品与构建产物
 
-- 开发态：仓库根目录，`$env:PYTHONPATH="src"`，入口 `python -m desktop.launcher check|serve|self-test ...`；仅网页服务可用 `python -m vari_ai.app "模型.json"`。资源根在开发态为仓库根，包含 `desktop/Starter.json`、`docs/desktop/visual.html`、`docs/desktop/ai.html`；`ai.html` 未生成时回退到本文件 `docs/desktop/AI.md`。参数校验统一在 `src/vari_ai/parameters.py`，端口声明/数量校验在 `src/vari_ai/port_schema.py`；受限形状算子在 `src/vari_ai/shape_ops.py` 与 `src/vari_ai/dynamic_shapes.py`，`.ops.json` 读写在校验 `src/vari_ai/app/op_store.py`；网页的元数据/参数表单与悬停层在 `src/vari_ai/app/static/` 的 `meta-editor.mjs`、`param-schema.mjs`、`note-tips.mjs`。
+- 开发态：仓库根目录，`$env:PYTHONPATH="src"`，入口 `python -B desktop/launcher.py check|serve|self-test|library ...`（无参数 / 拖放走 `run_gui_action` 懒加载 `desktop.native_window.run_native(initial_model, resource_root)`，需 `desktop/webview/VariAI.Window.exe` 与 WebView2 Runtime / .NET 4.6.2+，缺宿主或运行时硬报错、不回退浏览器或旧窗口）；仅显式网页服务可用 `python -m vari_ai.app "模型.json"`。资源根在开发态为仓库根，包含 `desktop/Starter.json`、`docs/desktop/visual.html`、`docs/desktop/ai.html`；`ai.html` 未生成时回退到本文件 `docs/desktop/AI.md`。参数校验统一在 `src/vari_ai/parameters.py`，端口声明/数量校验在 `src/vari_ai/port_schema.py`；受限形状算子在 `src/vari_ai/shape_ops.py` 与 `src/vari_ai/dynamic_shapes.py`，`.ops.json` 读写在校验 `src/vari_ai/app/op_store.py`；网页的元数据/参数表单与悬停层在 `src/vari_ai/app/static/` 的 `meta-editor.mjs`、`param-schema.mjs`、`note-tips.mjs`。
 - 成品：Windows x64 单文件 `VariAI.exe`（PyInstaller onefile，console 模式 `--hide-console hide-early`），运行时资源根为 `_MEIPASS`，内置 Starter 与手册，不依赖外置文件即可运行。安装版 MSI 内为该 onefile 单文件 EXE；免安装文件夹版（`VariAI-Portable-x64.zip`）为 PyInstaller `--onedir` 产物，`VariAI.exe` 与同目录 `_internal/` 一起分发，运行时直接从 `_internal/` 加载、不像 onefile 那样解压到临时 TEMP，因此不能只复制 `VariAI.exe`。
 - 本文件 `docs/desktop/AI.md` 是 AI 编辑说明书的唯一 Markdown 源；构建用通用 Markdown（表格、fenced code）生成离线 `ai.html`，并在 ZIP/安装目录中以 `AI编辑说明书.md`、`AI编辑说明书.html` 交付；不要手改生成的 HTML。人工可视化手册源为 `docs/desktop/visual.html`，成品为 `人工可视化编辑说明书.html`。
 - 解压后的发布文件夹与安装目录 `%LOCALAPPDATA%\Programs\VariAI` 中，`VariAI.exe` 与全部手册、`Starter.json`、`快速开始.txt`、`第三方许可` 同目录；用户数据与自选模型在 `%LOCALAPPDATA%\VariAI`，升级或卸载不删除。

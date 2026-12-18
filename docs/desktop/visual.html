@@ -101,7 +101,7 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
     <li><a href="#library">8 · 组合模块库：绑定、锁定与版本</a></li>
     <li><a href="#companions">9 · 模型文件与伴随文件</a></li>
     <li><a href="#aihandoff">10 · 与 AI 交接：防覆盖安全流程</a></li>
-    <li><a href="#service">11 · 管理窗口、服务与单进程</a></li>
+    <li><a href="#service">11 · 内置窗口、服务与单进程</a></li>
     <li><a href="#troubleshoot">12 · 常见故障</a></li>
     <li><a href="#cli">13 · 命令行：check / serve / self-test</a></li>
     <li><a href="#shortcuts">14 · 快捷键与注意事项速查</a></li>
@@ -121,31 +121,31 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 </ul>
 
 <h3>1.2 双击直达画布</h3>
-<p>双击 <code>VariAI.exe</code>，或双击安装后生成的桌面 / 开始菜单快捷方式：<strong>无须先选择模型文件</strong>。系统会打开一个最小化的「VariAI」管理窗口，并直接用默认浏览器打开画布网页。</p>
+<p>双击 <code>VariAI.exe</code>，或双击安装后生成的桌面 / 开始菜单快捷方式：<strong>无须先选择模型文件</strong>。系统直接打开 VariAI 内置窗口（WebView2）显示画布，<strong>不起本地服务、不占端口、也不打开外部浏览器</strong>；需要 Microsoft Edge WebView2 Runtime 与 .NET Framework 4.6.2 或更高版本（x64），缺少宿主或运行时时给出明确中文错误，不会静默回退到浏览器或旧版窗口，命令行可显式用 <code>check</code>、<code>serve</code>、<code>library</code>（见第 13 章）。</p>
 <p>不带参数启动时，使用默认工作文件 <code>%LOCALAPPDATA%\VariAI\Projects\Welcome.json</code>。第一次运行只会用内置教学示例 <code>Starter.json</code> 初始化一次：</p>
 <ul>
 <li>如果 <code>Welcome.json</code> 还不存在，就从 <code>Starter.json</code> 复制生成；</li>
 <li>如果它已经存在，就直接使用已有文件，<strong>不会覆盖</strong>你的内容；</li>
-<li>万一首次初始化失败，管理窗口会给出安全选择入口（选择一个已有模型，或另存为新文件），而不是直接退出或覆盖数据。</li>
+<li>万一首次初始化失败，程序会经隐藏文件对话框给出安全选择入口（选择一个已有模型，或另存为新文件），而不是直接退出或覆盖数据。</li>
 </ul>
 
 <h3>1.3 直接打开已有模型</h3>
 <p>在文件管理器里把一个已有的模型 <code>.json</code> 拖到 <code>VariAI.exe</code> 或它的快捷方式图标上，就会以<strong>原路径</strong>打开该模型；之后在画布里按 <kbd>Ctrl</kbd>+<kbd>S</kbd> 保存，会就地写回这个原文件。</p>
 
-<div class="callout note"><p><strong>记住：</strong>关闭浏览器标签页<strong>不等于</strong>退出服务。任务栏上的「VariAI」管理窗口仍在，可用它重新打开画布或停止服务（见第 11 章）。同一时间不要用两个进程打开同一个模型，以免互相覆盖。</p></div>
-<div class="callout tip"><p><strong>零基础建议：</strong>第一次先点网页左上角「文件 → 体验示例…」，把内置教学图另存为一个全新文件后跟着本手册操作；可以随便改、随时撤销，不会影响原始示例。</p></div>
+<div class="callout note"><p><strong>记住：</strong>默认内置窗口没有后台服务；关窗始终弹出确认（提醒先保存、未保存修改会丢失），确认后退出。只有显式命令行 <code>serve</code> 模式才在终端跑回环服务，该模式下关闭浏览器标签不等于停服，在该终端 <kbd>Ctrl</kbd>+<kbd>C</kbd> 直接停止、不另弹确认（见第 11、13 章）。同一时间不要用两个进程打开同一个模型，以免互相覆盖。</p></div>
+<div class="callout tip"><p><strong>零基础建议：</strong>第一次先点窗口左上角「文件 → 体验示例…」，把内置教学图另存为一个全新文件后跟着本手册操作；可以随便改、随时撤销，不会影响原始示例。</p></div>
 </section>
 <section id="files">
 <h2><span class="num">2</span>文件菜单：打开、新建、体验与拖入</h2>
-<p class="lead">网页左上角的「文件」菜单是文件入口：打开已有模型、新建空白模型、载入教学示例，以及调出管理窗口和两份说明书。</p>
+<p class="lead">窗口左上角的「文件」菜单是文件入口：打开已有模型、新建空白模型、载入教学示例，以及查看当前模型信息和两份说明书。</p>
 
 <h3>2.1 「文件」菜单的六项</h3>
-<p>安装版的画布网页左上角有一个「文件」菜单，包含下面六项：</p>
+<p>安装版的画布窗口左上角有一个「文件」菜单，包含下面六项：</p>
 <ol>
 <li><strong>打开模型…</strong>：呼起本机系统文件管理器，选择一个已经存在的 <code>.json</code> 模型打开；之后保存会就地写回该文件。所选文件必须已经存在。</li>
 <li><strong>新建模型…</strong>：呼起系统保存对话框，只写一个全新的 <code>.json</code> 路径；如果目标文件已经存在，会拒绝覆盖，请换一个新文件名。</li>
 <li><strong>体验示例…</strong>：载入内置教学示例 <code>Starter.json</code>，但同样先让你把它另存为一个全新的 <code>.json</code>（拒绝覆盖已有文件），然后在这个副本上练习。</li>
-<li><strong>管理窗口</strong>：调出任务栏上最小化的「VariAI」管理窗口，可用其中的「打开画布」「停止服务」（见第 11 章）。</li>
+<li><strong>当前模型信息</strong>：显示当前模型的完整路径与保存提醒；它不是服务面板，默认内置窗口没有「停止服务」或「打开画布」。关闭窗口始终弹出确认；显式 <code>serve</code> 模式的服务在终端用 <kbd>Ctrl</kbd>+<kbd>C</kbd> 直接停止、不另弹确认（见第 11、13 章）。</li>
 <li><strong>人工编辑说明</strong>：打开本人工可视化编辑说明书。</li>
 <li><strong>AI 编辑说明</strong>：打开单独的 AI 编辑指南。本手册只讲人工可视化操作，不展开 AI 指南的内容，也不链接它的文件。</li>
 </ol>
@@ -162,7 +162,7 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 </ul>
 <blockquote class="confirm-quote">导入独立副本，不含布局、自定义算子和版本绑定；要编辑原件请用文件→打开模型或拖到快捷方式</blockquote>
 <ul>
-<li>整个过程只经过本地回环接口（<code>127.0.0.1</code>）。成功后由管理窗口在 <code>%LOCALAPPDATA%\VariAI\Imports</code> 下新建一个名称自动生成的独立副本，原文件保留不动，并在画布打开这份副本；按 <kbd>Ctrl</kbd>+<kbd>S</kbd> 保存的是这个副本。</li>
+<li>导入在窗口内完成，不经过外部浏览器或网络；成功后由桌面宿主在 <code>%LOCALAPPDATA%\VariAI\Imports</code> 下新建名称自动生成的独立副本，原文件保留不动，并在画布打开这份副本；按 <kbd>Ctrl</kbd>+<kbd>S</kbd> 保存的是这个副本。（显式 <code>serve</code> 模式下该流程走本地回环 <code>127.0.0.1</code>。）</li>
 <li>如果拖入的是无效模型、伴随文件（<code>.layout.json</code>、<code>.ops.json</code>、<code>.subgraphs.json</code> 等），或模型缺少所需的自定义算子，会提示改用「打开模型」，并且<strong>不覆盖、也不替换当前正在编辑的内容</strong>。</li>
 </ul>
 <div class="callout tip"><p><strong>想改的是原件？</strong>网页拖入得到的是 <code>Imports</code> 下的独立副本，不含布局、自定义算子和版本绑定。要就地编辑原文件，请用「文件 → 打开模型…」，或把原件拖到 <code>VariAI.exe</code> / 快捷方式上。</p></div>
@@ -207,7 +207,7 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 <li><strong>作用域（选中子图时）：</strong>「保存为组合模块」「展开子图 / 收起子图」「释放到上一级」等。</li>
 </ul>
 <p>教学图的根作用域里：<code>scale = mul(x, gain → scaled)</code>；<code>join = concat(x, b, scaled, sout → y)</code>，<code>axis = 1</code>，把四个 <code>B × N</code> 沿最后一维拼成 <code>y</code>，所以 <code>y</code> 的形状是 <code>B, 4 * N</code>；<strong>Block</strong> 是一个子图，<code>sout</code> 来自它内部。暂时无法确定的形状显示为 <code>?</code>（如图中的 <code>gain</code>）。</p>
-<div class="callout note"><p><strong>界面范围说明：</strong>截图展示的是浏览器内的画布与画布工具栏，截于较早版本，没有包含新的顶部「属性与参数」区与悬停卡片；操作以正文为准。安装版网页左上角另有「文件」菜单（第 2 章），服务的启动、停止与关闭确认由独立的「VariAI」管理窗口负责（第 11 章）。画布核心操作在浏览器网页中完全一致。</p></div>
+<div class="callout note"><p><strong>界面范围说明：</strong>截图展示的是浏览器内的画布与画布工具栏，截于较早版本，没有包含新的顶部「属性与参数」区与悬停卡片；操作以正文为准。安装版窗口左上角另有「文件」菜单（第 2 章），默认内置窗口不起服务，关窗始终确认；显式 <code>serve</code> 模式才在终端提供回环服务（第 11、13 章）。画布核心操作在内置网页中完全一致。</p></div>
 
 <h3>3.6 作用域、定义与实例：别把同名当成同一个</h3>
 <p><strong>作用域</strong>是一层自己的变量表与模块表。点击顶部面包屑或双击子图进入该层后，画布与右侧表单都按这层自己的声明工作；根层显示 <code>top</code>。</p>
@@ -433,7 +433,7 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 <h3>6.3 保存后关闭与重开</h3>
 <ol class="steps">
 <li>看顶部状态：若有「未保存」或「布局未保存」，先按 <kbd>Ctrl</kbd>+<kbd>S</kbd> 保存，等状态变成保存时间。</li>
-<li>关闭浏览器标签不等于退出服务；可在任务栏「VariAI」管理窗口点「停止服务」，或关闭管理窗口并在确认提示中先保存（见第 11 章）。</li>
+<li>默认内置窗口关窗始终弹出确认，确认后退出并释放锁；显式 <code>serve</code> 模式下关闭浏览器标签不等于停服，在终端 <kbd>Ctrl</kbd>+<kbd>C</kbd> 直接停止、不另弹确认，停止前先保存（见第 11 章）。</li>
 <li>下次双击快捷方式直达画布，或用「文件 → 打开模型…」选择该 <code>.json</code>；节点位置、连线线型与折点会从同名的 <code>.layout.json</code> 读回（见第 9 章）。新建模型与体验示例始终另存为新文件，不会覆盖已有文件。</li>
 </ol>
 <div class="callout warn"><p><strong>刷新与关闭前注意：</strong>单纯刷新网页（不重启服务进程）会从服务端内存重新取图，已正式提交的改动仍在，并不会回到上次保存；但从未提交的草稿节点与尚未保存的布局改动会丢失。只有停止服务、重启进程后，才会确定从磁盘重新加载、回到上次保存的状态。做释放子图、AI 交接、停止服务这类关键动作前，先按 <kbd>Ctrl</kbd>+<kbd>S</kbd> 保存并确认顶部状态清空。</p></div>
@@ -500,6 +500,13 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 <p>在左侧「组合模块库」分组里把已发布模块拖入画布或点击添加，经过插入预览、令牌与端口绑定确认后，得到真正的库实例。每个实例钉住它插入时的发布版本，实例眉题显示「模块名 · vN」；图库以后发布新版不会改动已有实例，只在节点右上角给出安静的 <code>↑ vN</code> 提示，不自动弹窗、更不会自动升级。模型旁的 <code>.subgraphs.json</code> 索引记录这些绑定关系（见第 9 章）。</p>
 <p>若所选版本带定义说明或参数定义（<code>paramDefs</code>），插入对话框会显示「实例说明（可选，留空沿用定义说明）」和参数字段。按类型填字面值，或在当前子图里选择「引用上级参数」；没有默认值的参数必填。留空沿用定义说明的实例不写入自己的说明；省略的参数沿用定义默认值、不复制进实例 <code>params</code>。这些实例值 / 说明只属于当前实例，之后可在父作用域选中实例，到详情「属性与参数」修改（见 8.3）。</p>
 
+<h4>8.2.1 内嵌变量：发布勾选、实例形状与恢复默认</h4>
+<p>发布组合模块时可把输入逐项选为内嵌：例如 <code>Y=XW+b</code> 的输入 <code>X[8,64]</code>、<code>W[64,128]</code>、<code>b[128]</code>，在发布对话框勾选 <code>W</code>、<code>b</code> 后，该版本对外只暴露 <code>X</code>，<code>W</code>/<code>b</code> 成为每个实例可单独配置的内嵌变量；原图与连线不变，已内嵌项不再进入对外端口。</p>
+<ul>
+<li><strong>插入与实例编辑：</strong>插入对话框、以及在父作用域选中绑定实例后的详情面板，可填内嵌当前值，扩宽投影的正例同时给 W 与 b：<code>{&quot;W&quot;:{&quot;dtype&quot;:&quot;float32&quot;,&quot;shape&quot;:[64,256]},&quot;b&quot;:{&quot;dtype&quot;:&quot;float32&quot;,&quot;shape&quot;:[256]}}</code>，XW[8,256]+b[256] 得 Y[8,256]；值对象整体替换该变量 dtype 与 shape（省略 <code>shape</code> 即不固定）。<code>null</code> 是恢复默认的重置操作，如 <code>{&quot;b&quot;:null}</code> 让 b 回到该版本默认 [128]，缺键不动、不改说明或内嵌标记；W 已为 [64,256] 时单独把 b 重置为 [128] 会与 XW[8,256] 冲突，此时保持 b[256] 或把 W、b 一起重置。</li>
+<li><strong>形状冲突与保存：</strong>原生引擎照常推断与核验，例如把 <code>W</code> 覆盖为 <code>[64,256]</code>、<code>b</code> 为 <code>[256]</code> 后推得 <code>Y[8,256]</code>；只把 <code>W</code> 改成 <code>[64,100]</code> 会在具体读取或声明路径报形状冲突，预览 / 校验不通过且不写盘。保存后内嵌当前值随模型写回，重开仍可独立加载与推导。</li>
+<li><strong>作用域与 Agent：</strong>内嵌变量不进父图端口或绑定索引，不捕获父图同名变量，两个实例可分别配置、互不影响。AI 或脚本走离线 <code>VariAI.exe library</code> 子命令，写操作均为 <code>preview</code> 只读预览、<code>apply</code> 凭预览 token 与 <code>--stopped</code> 写回：<code>publish preview|apply --embedded-inputs W,b</code>、<code>insert preview|apply --embedded-values @values.json</code>、<code>embedded preview|apply --instance-id ID --values @values.json</code>、<code>upgrade preview|apply</code>；不要手改 <code>.subgraphs.json</code> 或绑定；随包 <code>skills/variai-edit/</code>（SKILL.md、references/library.md）有完整命令。</li>
+</ul>
 <h3>8.3 锁定视图：能看什么、能做什么</h3>
 <p>双击绑定实例会进入锁定视图：内部编辑、删除、拖线、框选建组都被阻止；端口右键不弹编辑菜单，只提示只读原因；子图边界上的圆点是由内部连线推导出来的只读标记，右键提供「进入子图 →」而不是编辑菜单。锁定视图里仍然可以只读展开、悬停查看说明 / 参数、查看版本与绑定信息，以及使用版本面板上的三个操作——「编辑副本」「解除关联」「升级」不会因为视图锁定而被禁用，只受全局忙状态控制。在<strong>父作用域</strong>选中绑定实例时，详情的「属性与参数」只允许改本实例的「描述」与「实例参数」；定义说明、参数定义来自图库版本，不能在那里改，锁定视图里则全部只读。</p>
 <ul>
@@ -552,8 +559,8 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 
 <h3>10.1 交接前：先保存、停服务、备份目录</h3>
 <ol class="steps">
-<li><strong>先保存：</strong>在画布按 <kbd>Ctrl</kbd>+<kbd>S</kbd>，等顶部「未保存」「布局未保存」状态清空，确认模型与布局都已写盘。管理窗口在关闭或停止服务前也会提醒先保存。</li>
-<li><strong>停止同文件服务：</strong>在任务栏「VariAI」管理窗口点「停止服务」，或关闭管理窗口并在确认提示中先保存。关闭浏览器标签不等于停止服务。确保没有第二个进程仍打开同一模型——同一时间不要用两个进程打开同一个模型。如果是用命令行 <code>serve</code> 模式启动的，在该终端按 <kbd>Ctrl</kbd>+<kbd>C</kbd> 停止。</li>
+<li><strong>先保存：</strong>在画布按 <kbd>Ctrl</kbd>+<kbd>S</kbd>，等顶部「未保存」「布局未保存」状态清空，确认模型与布局都已写盘。关窗始终有确认对话框提醒先保存；serve 终端的 Ctrl+C 不另弹确认，请自行先保存。</li>
+<li><strong>关闭窗口或停止同文件服务：</strong>默认内置窗口关窗始终弹出确认（提醒先保存、未保存会丢失），确认后关闭；显式 <code>serve</code> 模式在该终端按 <kbd>Ctrl</kbd>+<kbd>C</kbd> 直接停止、不另弹确认，该模式下关闭浏览器标签不等于停止服务。确保没有第二个进程仍打开同一模型——同一时间不要用两个进程打开同一个模型。</li>
 <li><strong>备份整个目录：</strong>复制模型 <code>.json</code> 以及同名的 <code>.layout.json</code>、<code>.ops.json</code>、<code>.subgraphs.json</code> 伴随文件所在的整个文件夹（见第 9 章），保留一份可回退副本。</li>
 <li><strong>再交给 AI：</strong>把原始 <code>.json</code> 的路径或文件交给 AI，并按网页「文件 → AI 编辑说明」打开的 AI 指南操作。不要把 <code>Imports</code> 下的临时独立副本当成原件交给 AI，除非你明确就是要改那份副本。</li>
 </ol>
@@ -561,7 +568,7 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 <h3>10.2 AI 改完后：校验、重启、核对</h3>
 <ol class="steps">
 <li>可先用只读校验命令检查：<code>.\VariAI.exe check "模型路径.json"</code>（见第 13 章），查看 <code>ok</code>、<code>shapes</code>、<code>issues</code>、<code>warnings</code>；校验只读、不修改文件，通过时退出码为 0。</li>
-<li>重新双击快捷方式启动，或在管理窗口重新「打开画布」。如果服务进程一直没停，单纯刷新网页会从服务端内存取图，可能看不到 AI 在磁盘上的外部修改；外部改文件后应停止并重新启动服务，让它从磁盘重载，而不是用旧的内存状态保存、覆盖掉新文件。</li>
+<li>重新双击快捷方式 / EXE 打开模型（显式 <code>serve</code> 模式可在终端重启服务后刷新浏览器）。如果旧服务进程一直没停，单纯刷新网页会从服务端内存取图，可能看不到 AI 在磁盘上的外部修改；外部改文件后应关窗重开或停服重启、从磁盘重新加载，而不是用旧的内存状态保存、覆盖掉新文件。</li>
 <li>在画布核对形状标签、左上错误浮层与关键连线；确认无误后再按 <kbd>Ctrl</kbd>+<kbd>S</kbd> 继续人工编辑。</li>
 </ol>
 
@@ -569,24 +576,24 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 <div class="callout note"><p><strong>范围说明：</strong>本章只讲人工可视化编辑与安全交接；具体让 AI 如何修改属于单独的 AI 编辑指南，可从「文件 → AI 编辑说明」打开，本手册不展开其步骤，也不链接该指南的文件。</p></div>
 </section>
 <section id="service">
-<h2><span class="num">11</span>管理窗口、服务与单进程</h2>
-<p class="lead">双击 EXE 或快捷方式后，除了浏览器里的画布，还有一个最小化的「VariAI」管理窗口负责服务生命周期。关闭浏览器标签不等于退出程序。</p>
+<h2><span class="num">11</span>内置窗口、服务与单进程</h2>
+<p class="lead">默认双击 / 拖放打开的是内置原生窗口，它是唯一主界面：不起本地服务、不开外部浏览器，关窗始终弹出确认、确认后退出。只有显式命令行 <code>serve</code> 才启动回环网页服务，用浏览器访问、终端 <kbd>Ctrl</kbd>+<kbd>C</kbd> 直接停止、不另弹确认。</p>
 
-<h3>11.1 管理窗口与文件菜单</h3>
+<h3>11.1 默认内置窗口、文件菜单与显式 serve</h3>
 <ul>
-<li>双击 <code>VariAI.exe</code> 或桌面 / 开始菜单快捷方式：管理窗口以最小化方式启动，并直接用默认浏览器打开画布，无须先选择文件；不带参数时使用 <code>%LOCALAPPDATA%\VariAI\Projects\Welcome.json</code>，首次从 <code>Starter.json</code> 初始化一次（见第 1 章）。</li>
-<li>任务栏上的「VariAI」管理窗口提供「打开画布」（重新打开或聚焦浏览器画布）、「停止服务」以及关闭按钮。关闭管理窗口时会弹出确认，并在切换或关闭前提醒先按 <kbd>Ctrl</kbd>+<kbd>S</kbd> 保存。</li>
-<li>网页左上角「文件 → 管理窗口」也可调出这个窗口。关闭浏览器标签页不会停止本地服务；要彻底停止，请用「停止服务」，或关闭管理窗口并在确认提示中先保存。</li>
-<li>管理窗口会显示可复制的访问地址与当前实际打开的模型文件路径。服务只绑定 <code>127.0.0.1</code> 回环地址、没有登录鉴权，请勿把它暴露到局域网或公网。</li>
+<li>双击 <code>VariAI.exe</code> 或桌面 / 开始菜单快捷方式，或把模型拖到 EXE / 快捷方式：直接打开内置原生窗口显示画布，不起服务、不开外部浏览器，无须先选择文件；不带参数时使用 <code>%LOCALAPPDATA%\VariAI\Projects\Welcome.json</code>，首次从 <code>Starter.json</code> 初始化一次（见第 1 章）。需要 WebView2 Runtime 与 .NET Framework 4.6.2+（x64），缺宿主 / 运行时明确报错、不回退浏览器。</li>
+<li>默认内置窗口没有「打开画布」「停止服务」的独立服务面板；关窗始终弹出确认并提醒先按 <kbd>Ctrl</kbd>+<kbd>S</kbd> 保存（未保存会丢失），确认后管道关闭、程序读 EOF 释放模型锁；切换模型在有未保存改动时也会确认。显式 <code>serve</code> 模式的服务在终端用 <kbd>Ctrl</kbd>+<kbd>C</kbd> 直接停止、不另弹确认。</li>
+<li>窗口左上角「文件」菜单提供打开 / 新建 / 体验示例 / 当前模型信息 / 人工编辑说明 / AI 编辑说明；「当前模型信息」显示模型路径与保存提醒，不是服务面板。两份手册仅在显式点击时于窗口内打开，不跳外部浏览器。默认模式没有后台服务；显式 <code>serve</code> 模式下关闭浏览器标签页不会停止服务，在终端 <kbd>Ctrl</kbd>+<kbd>C</kbd> 直接停止、不另弹确认。</li>
+<li>显式 <code>serve</code> 模式会在终端首行打印可复制的访问地址与当前模型路径；服务只绑定 <code>127.0.0.1</code> 回环地址、没有登录鉴权，请勿暴露到局域网或公网。默认内置窗口不监听端口，界面经虚拟主机 <code>https://variai.invalid</code> 与私有管道通信，不访问外网。</li>
 </ul>
 
 <h3>11.2 一个模型同一时间只开一个进程</h3>
 <ul>
 <li>同一时间不要用两个进程打开同一个模型，避免两边各自保存、互相覆盖。</li>
-<li>需要让 AI 或命令行处理同一文件时，先在管理窗口「停止服务」（命令行 <code>serve</code> 模式则在该终端按 <kbd>Ctrl</kbd>+<kbd>C</kbd>），保存并备份后再交接（见第 10 章）。</li>
-<li>命令行 <code>.\VariAI.exe serve "模型路径.json" --port 0</code> 是纯终端模式：只绑定回环地址、标准输出第一行打印 URL、不自动打开浏览器、<kbd>Ctrl</kbd>+<kbd>C</kbd> 停止；它与双击 / 管理窗口的图形模式共用同一套服务与内置资源。</li>
+<li>需要让 AI 或命令行处理同一文件时，先关闭内置窗口，或在 <code>serve</code> 终端按 <kbd>Ctrl</kbd>+<kbd>C</kbd> 停服，保存并备份后再交接（见第 10 章）。</li>
+<li>命令行 <code>.\VariAI.exe serve "模型路径.json" --port 0</code> 是显式终端模式：只绑定回环地址、标准输出第一行打印 URL、不自动打开浏览器、<kbd>Ctrl</kbd>+<kbd>C</kbd> 直接停止（不另弹确认）；它与双击打开的内置窗口共用同一套内置资源，但不是默认图形界面。</li>
 </ul>
-<div class="callout tip"><p><strong>浏览器没自动弹出？</strong>从管理窗口复制 <code>http://127.0.0.1:端口/</code> 地址手动粘到浏览器，或点「打开画布」；使用 <code>--port 0</code> 时由系统分配空闲端口，具体地址以管理窗口显示或终端首行输出为准。</p></div>
+<div class="callout tip"><p><strong>显式 serve 模式下浏览器没自动弹出？</strong>从终端首行复制 <code>http://127.0.0.1:端口/</code> 地址手动粘到浏览器；<code>--port 0</code> 由系统分配空闲端口，具体地址以终端输出为准。双击 / 拖放的默认内置窗口不使用浏览器或端口；若提示缺少 WebView2 运行时或宿主，请安装运行时或使用完整打包版本，程序不会自动回退到浏览器。</p></div>
 </section>
 <section id="troubleshoot">
 <h2><span class="num">12</span>常见故障</h2>
@@ -594,8 +601,8 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 <div class="table-wrap"><table>
 <thead><tr><th>现象</th><th>原因与处理</th></tr></thead>
 <tbody>
-<tr><td>双击后没有先让我选文件，直接开了网页</td><td>这是正常的新流程：双击 <code>VariAI.exe</code> 或快捷方式会最小化管理窗口并直达画布；无参数时用 <code>%LOCALAPPDATA%\VariAI\Projects\Welcome.json</code>，首次从 <code>Starter.json</code> 初始化一次、已有不覆盖。初始化失败时用管理窗口的安全选择入口选已有模型或另存新文件。</td></tr>
-<tr><td>浏览器没有自动打开</td><td>在任务栏「VariAI」管理窗口点「打开画布」，或复制窗口里的 <code>http://127.0.0.1:端口/</code> 地址到浏览器；<code>--port 0</code> 使用系统分配的空闲端口，以窗口或终端首行输出的 URL 为准。</td></tr>
+<tr><td>双击后没有先让我选文件，直接开了窗口</td><td>这是正常流程：双击 <code>VariAI.exe</code> 或快捷方式直接打开内置原生窗口并直达画布，不起服务或外部浏览器；无参数时用 <code>%LOCALAPPDATA%\VariAI\Projects\Welcome.json</code>，首次从 <code>Starter.json</code> 初始化一次、已有不覆盖。初始化失败时用程序的安全选择入口选已有模型或另存新文件。若提示缺少 WebView2 运行时或宿主，请安装 WebView2 Runtime / .NET 4.6.2+ 或使用完整打包版本，不会自动回退浏览器。</td></tr>
+<tr><td>双击后是内置窗口，没有开浏览器</td><td>这是默认行为，不是故障：内置窗口就是唯一主界面，无需浏览器或端口。只有显式运行 <code>.\VariAI.exe serve &quot;模型.json&quot; --port 0</code> 才启动回环网页服务；该模式下若浏览器没自动打开，复制终端首行 <code>http://127.0.0.1:端口/</code> 到浏览器即可，<code>--port 0</code> 端口以终端输出为准。</td></tr>
 <tr><td>新建模型或体验示例时被拒绝、不能保存</td><td>新建与体验示例只写一个全新路径，拒绝覆盖已有文件。请在保存对话框里换一个不存在的文件名或目录另存。</td></tr>
 <tr><td>「打开模型」提示文件不存在</td><td>「打开模型…」只能选择已经存在的 <code>.json</code>；请确认路径，或先用「新建模型…」「体验示例…」另存一个新文件。</td></tr>
 <tr><td>把文件拖进网页后，没有布局 / 算子 / 绑定，位置还跑到 Imports</td><td>这是设计行为：浏览器不提供原件磁盘路径，网页拖入只导入一份独立副本（位于 <code>%LOCALAPPDATA%\VariAI\Imports</code>），不含布局、自定义算子与版本绑定。要就地编辑原件，请用「文件 → 打开模型…」或把文件拖到 EXE / 快捷方式。拖入无效模型、伴随文件或缺自定义算子时会提示改用「打开模型」，且不会替换当前正在编辑的内容。</td></tr>
@@ -610,11 +617,11 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 <tbody>
 <tr><td>右键端口或连线不弹编辑菜单，只显示原因</td><td>当前是锁定视图，或点到了子图边界端口。绑定实例请用版本面板的「编辑副本」；要改子图边界连线，请双击进入子图内部。边界圆点由内部连线推导，右键会提供「进入子图 →」。</td></tr>
 <tr><td>拖线时显示红色 / 琥珀色，或连不上</td><td>绿色才可连；蓝色表示会替换或交换；琥珀色表示结构可行但形状待服务端推导；红色是本地明确不可连（方向不对、同模块自读、重复写入、输出仍被可见读者读取等）并附原因。含 <code>?</code> 的未知形状不会显示绿色；松手后以服务端校验为准，失败看左上错误浮层并点击定位。</td></tr>
-<tr><td>提示「当前服务不支持布局保存，请重启服务」</td><td>页面连接的是改动前启动的旧服务。停止服务后重新启动（管理窗口「停止服务」再「打开画布」，或重启 EXE）并刷新页面；旧服务下模型仍可编辑保存，只是不读写独立布局。</td></tr>
+<tr><td>提示「当前服务不支持布局保存，请重启服务」</td><td>页面连接的是改动前启动的旧 serve 服务。在该终端 <kbd>Ctrl</kbd>+<kbd>C</kbd> 停服后重新 <code>serve</code>，或重启 EXE 打开内置窗口，再刷新页面；旧服务下模型仍可编辑保存，只是不读写独立布局。</td></tr>
 <tr><td>出现「布局警告」，位置或线型像丢了</td><td>布局文件损坏、版本不符或与当前模型结构指纹不匹配时会被忽略，模型照常打开和保存。可用「自动整理」或重新拖动、改线型后再保存，生成新的有效布局。</td></tr>
 <tr><td>提示「模型已保存，绑定未保存」</td><td>模型已原子写入，但图库绑定索引写盘失败。重试保存即可幂等补写；同时检查图库目录是否可写、磁盘是否正常。</td></tr>
 <tr><td>组合模块库 / 图库不见了，升级被禁用</td><td>图库目录被移动或暂不可用。模型、钉版与绑定仍可编辑保存，只禁用版本对比与升级；把 <code>%LOCALAPPDATA%\VariAI\subgraphs</code> 恢复到默认位置，或设置环境变量 <code>VARI_AI_LIBRARY_DIR</code> 指向图库目录后升级恢复；成品 <code>VariAI.exe</code> 没有指回图库目录或 <code>--import</code> 的启动参数。图库不携带 Python，受限形状算子由模型旁 <code>.ops.json</code> 随模型提供。</td></tr>
-<tr><td>AI 或外部程序改了文件，网页还是旧的，担心保存覆盖</td><td>交接前先「停止服务」并备份整个目录，不要让网页与 AI 并发改同一文件，也不要用两个进程开同一模型。外部改动后停服重启、从磁盘重新加载，确认看到新版本再编辑保存；不要在旧内存页面直接保存。</td></tr>
+<tr><td>AI 或外部程序改了文件，窗口还是旧的，担心保存覆盖</td><td>交接前先关闭内置窗口，或在 serve 终端停服，并备份整个目录；不要让窗口 / 浏览器与 AI 并发改同一文件，也不要用两个进程开同一模型。外部改动后关窗重开或停服重启、从磁盘重新加载，确认看到新版本再编辑保存；不要在旧页面直接保存。</td></tr>
 <tr><td>模型打不开，或报 JSON / 版本 / 形状 / 参数 / 端口数量错误</td><td>命令行运行 <code>.\VariAI.exe check "模型路径.json"</code> 做只读校验：输出单份 JSON，含 <code>ok</code>、<code>shapes</code>、<code>issues</code>（每项有 <code>path</code>、<code>message</code>）、<code>warnings</code>；通过退出码为 0，失败非 0。<code>version</code> 必须为 2；check 会只读加载模型旁 <code>.ops.json</code> 并校验说明、参数定义、端口定义、实例数量、实例值、引用与全部输出形状，按 issues 的路径与信息定位；warnings 是不阻断的警告。</td></tr>
 <tr><td>悬停卡片一直没出现</td><td>需要把鼠标停在变量 / 算子节点 / 子图上约 0.35 秒；刚点击或拖动后先移开再停留。拖动、滚轮、点击、切出窗口会收起；在输入框或打开的弹窗中不会弹出。卡片只读；可见时第一次 <kbd>Esc</kbd> 只关卡片。</td></tr>
 <tr><td>改了描述，形状或节点位置没变 / 担心影响布局</td><td>这是预期：<code>description</code> 只是注释，不参与形状、连线、参数求值或布局指纹。仍需 <kbd>Ctrl</kbd>+<kbd>S</kbd> 才把说明写盘；刷新或关闭前注意保存状态。</td></tr>
@@ -628,7 +635,7 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 </section>
 <section id="cli">
 <h2><span class="num">13</span>命令行：check / serve / self-test</h2>
-<p class="lead">除双击图形模式外，<code>VariAI.exe</code> 还提供三个面向只读校验、本地服务与自动验收的子命令。图形模式的双击与拖放见第 1、2、11 章；以下命令在终端运行，标准输出为 UTF-8。</p>
+<p class="lead">双击 / 拖放默认打开内置原生窗口（见第 1、2、11 章）；此外 <code>VariAI.exe</code> 在终端提供只读校验、显式本地服务、离线图库通道与自动验收子命令。以下命令在终端运行，标准输出为 UTF-8。</p>
 <div class="callout note"><p>请先在<strong>安装目录或解压目录</strong>打开 PowerShell；PowerShell 默认不运行当前目录里的程序，命令前要加 <code>.\</code>，例如 <code>.\VariAI.exe check "模型路径.json"</code>。第 10、12 章与本章的命令示例均按此书写；双击与拖放是图形操作，不需要此前缀。</p></div>
 <div class="table-wrap"><table>
 <thead><tr><th>命令</th><th>作用与输出</th><th>退出 / 停止</th></tr></thead>
@@ -636,10 +643,11 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 <tr><td><code>.\VariAI.exe check "模型路径.json"</code></td><td>只读校验模型，不修改文件。标准输出打印单份 JSON，至少含 <code>ok</code>（布尔）、<code>shapes</code>（根作用域变量到维度列表）、<code>issues</code>（<code>{"path","message"}</code> 列表）、<code>warnings</code>（字符串列表）。</td><td>通过退出码为 0，失败为非 0。</td></tr>
 <tr><td><code>.\VariAI.exe serve "模型路径.json" --port 0</code></td><td>仅绑定 <code>127.0.0.1</code> 回环地址提供画布服务；标准输出第一行打印访问 URL；不自动打开浏览器。每个进程只服务一个模型。</td><td>在终端按 <kbd>Ctrl</kbd>+<kbd>C</kbd> 停止。</td></tr>
 <tr><td><code>.\VariAI.exe self-test</code></td><td>在隔离临时目录验证内置资源与教学样例，不依赖桌面互动。</td><td>用于自动验收，按结果返回退出码。</td></tr>
+<tr><td><code>.\VariAI.exe library list --library DIR</code><br><code>... library publish|insert|embedded|upgrade preview|apply ...</code></td><td>无服务的组合模块图库与内嵌变量通道（Agent / 脚本）：list/show/inspect 只读，publish/insert/embedded/upgrade 分 preview 与 apply；apply 需预览 token 与 <code>--stopped</code>，<code>--library</code>/<code>--model</code> 显式给出。</td><td>退出码 0 成功 / 1 业务拒绝 / 2 用法或授权 / 3 过期冲突；详见随包 <code>skills/variai-edit/references/library.md</code>。</td></tr>
 </tbody>
 </table></div>
 <ul>
-<li>不带子命令双击 <code>VariAI.exe</code>：直达画布并显示最小化管理窗口（见第 1、11 章）；把已有 <code>.json</code> 拖到 EXE 或快捷方式上，则以原路径打开、就地保存。</li>
+<li>不带子命令双击 <code>VariAI.exe</code>，或把已有 <code>.json</code> 拖到 EXE / 快捷方式上：打开内置原生窗口、以原路径就地编辑保存，不起服务或外部浏览器（见第 1、11 章）；缺宿主 / 运行时明确报错，不回退旧窗口。</li>
 <li><code>serve</code> 与图形模式共用同一套内置资源（教学示例 <code>Starter.json</code>、本人工说明书、AI 编辑指南）。服务无登录鉴权、只监听回环地址，请勿暴露到网络。</li>
 <li><code>check</code> 适合在交给 AI 或接入脚本前后做只读核对：它不写模型，也会只读加载并校验模型旁 <code>.ops.json</code>（含 <code>description</code> / <code>paramDefs</code>）且不写它；<code>warnings</code> 是不阻断的提醒，<code>issues</code> 中每项带 <code>path</code> 与 <code>message</code> 便于定位。</li>
 <li><code>check</code> 也校验说明文字、参数定义 / 实例值 / 引用、<code>axis</code> 引用与受限形状算子；但它不执行张量数据、不检查数值结果，也仍不验证图库绑定。</li>
@@ -670,7 +678,7 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 <li><strong>单进程单模型：</strong>同一模型不要开两个进程；让 AI 或外部程序改文件前，先停止同文件服务、保存并备份整个目录，改完停服重启、从磁盘重载后再核对（第 10、11 章）。</li>
 <li><strong>新建与示例不覆盖：</strong>「新建模型…」「体验示例…」只写全新路径；网页拖入是 <code>Imports</code> 下的独立副本，不含布局、算子与绑定，要改原件请用「文件 → 打开模型…」或拖到快捷方式（第 2 章）。</li>
 <li><strong>锁定与版本：</strong>绑定的组合模块实例不能直接编辑、释放或拖线；可用「编辑副本」「解除关联」「升级」，已有实例不会自动升级（第 8 章）。</li>
-<li><strong>本地服务：</strong>只绑定 <code>127.0.0.1</code>、无鉴权，不要暴露到网络；关闭浏览器不等于退出，停止服务用任务栏管理窗口。</li>
+<li><strong>默认窗口与本地服务：</strong>双击 / 拖放是内置原生窗口，无服务、端口或外部浏览器，关窗始终弹出确认；显式 <code>serve</code> 才只绑定 <code>127.0.0.1</code>、无鉴权，不要暴露到网络，该模式关闭浏览器不等于停服，在终端 <kbd>Ctrl</kbd>+<kbd>C</kbd> 直接停止、不另弹确认。</li>
 <li><strong>模型格式：</strong>JSON 版本必须为 <code>2</code>，只存名称、类型、形状、连线与说明 / 参数元数据；根层不写 <code>description</code> / <code>paramDefs</code> / <code>params</code>。改图改变量、字段与连线；不要手改推导出来的形状结果。</li>
 <li><strong>描述与参数：</strong>变量 / 叶节点 / 子图的说明各不超过 4096 字符，不参与形状与布局；参数定义在子图 <code>paramDefs</code>，实例值在 <code>params</code>，引用只认直接父级且嵌套逐层显式传递；默认值和引用不要物化。参数值可能影响形状，改完看推导 / 用 <code>check</code> 核对（4.6、4.7、4.8）；新端口模式下 <code>param</code> 输出数量也会随解析后的参数值变化（4.9）。</li>
 <li><strong>动态端口与伴随文件：</strong><code>.ops.json</code> 的新端口模式条目可带 <code>ports</code>；模型不存 <code>ports</code> 或源码，各实例的实际输入 / 输出数来自其 <code>inputs</code> / <code>outputs</code> 数组。每侧安全上限 64，超界或数量不配会报错、不静默截断。备份与搬运请整目录一起（第 9 章）。</li>
@@ -680,7 +688,7 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 </section>
 </main>
 </div>
-<footer><p>VariAI 人工可视化编辑说明书 · 离线文档，不依赖外部网络资源。AI 编辑另有单独指南，可从网页左上角「文件 → AI 编辑说明」打开。</p></footer>
+<footer><p>VariAI 人工可视化编辑说明书 · 离线文档，不依赖外部网络资源。AI 编辑另有单独指南，可从窗口左上角「文件 → AI 编辑说明」打开。</p></footer>
 <div id="lightbox" hidden></div>
 <script>
 (function(){
