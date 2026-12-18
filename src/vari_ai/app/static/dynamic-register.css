@@ -1,0 +1,267 @@
+/* Dynamic port configuration inside the Python shape-op registration dialog. */
+
+#op-dialog .op-ports {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--control-bg);
+  font-size: 12px;
+  min-width: 0;
+}
+
+#op-dialog .op-ports-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  padding: 8px 10px;
+  color: var(--text);
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+  border-radius: 8px;
+}
+
+#op-dialog .op-ports-summary::-webkit-details-marker {
+  display: none;
+}
+
+#op-dialog .op-ports-summary::before {
+  content: "▸";
+  flex: none;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1;
+}
+
+#op-dialog .op-ports[open] > .op-ports-summary::before {
+  content: "▾";
+}
+
+#op-dialog .op-ports-summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+#op-dialog .op-ports-title {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+#op-dialog .op-ports-summary-text {
+  margin-left: auto;
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--muted);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+#op-dialog .op-ports-body {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+  padding: 10px;
+  border-top: 1px solid var(--border);
+}
+
+#op-dialog .op-ports-enable {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text);
+  cursor: pointer;
+}
+
+#op-dialog .op-ports-enable input[type="checkbox"] {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+}
+
+#op-dialog .op-port-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+#op-dialog .op-mode-hint {
+  padding-left: 8px;
+  border-left: 2px solid var(--accent-soft-border);
+}
+
+#op-dialog .op-port-group {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  padding: 8px 9px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--panel-bg);
+}
+
+#op-dialog .op-port-group-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text);
+}
+
+#op-dialog .op-port-group-title code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--muted);
+}
+
+#op-dialog .op-port-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+#op-dialog .op-port-row {
+  display: grid;
+  grid-template-columns: minmax(104px, 148px) minmax(0, 190px) minmax(0, 1fr);
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+#op-dialog .op-port-row > label {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+#op-dialog .op-port-row > input,
+#op-dialog .op-port-row > select {
+  width: 100%;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--control-fg);
+  background: var(--input-bg);
+  border: 1px solid var(--input-border);
+  border-radius: 6px;
+}
+
+#op-dialog .op-port-row > input[type="number"] {
+  max-width: 120px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+#op-dialog .op-port-row > input:focus-visible,
+#op-dialog .op-port-row > select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+#op-dialog .op-port-row > input:disabled,
+#op-dialog .op-port-row > select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+#op-dialog .op-port-row > input::placeholder {
+  color: var(--placeholder);
+  font-family: inherit;
+}
+
+#op-dialog .op-port-range {
+  grid-column: 3;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--faint);
+  overflow-wrap: anywhere;
+}
+
+#op-dialog .op-port-error {
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--error-border);
+  border-radius: 6px;
+  background: var(--error-bg);
+  color: var(--error-text);
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+#op-dialog .op-output-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+#op-dialog .op-output-count input[type="number"] {
+  width: 58px;
+  height: 28px;
+  padding: 0 5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  text-align: center;
+  color: var(--control-fg);
+  background: var(--input-bg);
+  border: 1px solid var(--input-border);
+  border-radius: 6px;
+}
+
+#op-dialog .op-output-count input[type="number"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+#op-dialog .op-output-count input[type="number"]:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+#op-dialog .op-preview-result {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0;
+}
+
+#op-dialog .op-preview-outputs-label {
+  font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+#op-dialog .op-preview-output {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 600px) {
+  #op-dialog .op-port-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  #op-dialog .op-port-row > input[type="number"] {
+    max-width: none;
+  }
+
+  #op-dialog .op-port-range {
+    grid-column: auto;
+  }
+}

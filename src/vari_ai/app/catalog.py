@@ -4,6 +4,8 @@ The web editor renders one form per registered op.  The schema comes from the
 same source as serialisation: the dataclass fields besides the ports, their
 type hints, and the defaults the class already declares.  Fields keep their
 declaration order and ops are sorted by name, so the response is stable.
+Shape ops in the new dynamic-port mode also expose their normalized `ports`
+declaration; legacy ops omit the key.
 """
 
 from __future__ import annotations
@@ -63,6 +65,9 @@ def _op_schema(
             entry["paramDefs"] = copy.deepcopy(param_defs)
         if description:
             entry["description"] = description
+        ports = getattr(shape_op, "ports", None)
+        if ports is not None:
+            entry["ports"] = copy.deepcopy(ports)
     return entry
 
 

@@ -23,11 +23,12 @@ if _SCRIPT_DIR not in sys.path:
 
 import variai_edit as core
 import variai_params as vp
+import variai_ports as vport
 
 BUILD_SCHEMA = "variai-build-1"
 TOKEN_PREFIX = "vb1-"
 OPS_FIELDS = frozenset(("version", "ops"))
-OPS_ENTRY_FIELDS = frozenset(("name", "source", "description", "paramDefs"))
+OPS_ENTRY_FIELDS = frozenset(("name", "source", "description", "paramDefs", "ports"))
 OPS_VERSION = 1
 ROLE_LABELS = {"ops": "算子(ops)", "layout": "布局(layout)"}
 
@@ -232,6 +233,16 @@ def _parse_ops_candidate(data, label):
             except ValueError as exc:
                 raise core.Failure("算子定义 ops[" + str(index) + "].paramDefs 无效: " + str(exc),
                                    issues=[core.issue(where, "ops 参数定义无效: " + str(exc))])
+        if "ports" in item:
+            if item["ports"] is None:
+                raise core.Failure("算子定义 ops[" + str(index) + "].ports 无效: ports 必须是对象，不能为 null（旧模式请省略该字段）。",
+                                   issues=[core.issue(where, "ops 端口定义不能为 null")])
+            try:
+                vport.normalize_ports(item["ports"],
+                                      param_defs=item.get("paramDefs") if isinstance(item.get("paramDefs"), dict) else None)
+            except ValueError as exc:
+                raise core.Failure("算子定义 ops[" + str(index) + "].ports 无效: " + str(exc),
+                                   issues=[core.issue(where, "ops 端口定义无效: " + str(exc))])
         if name in seen:
             raise core.Failure("算子定义重名: " + name[:80],
                                issues=[core.issue(where, "ops 名称重复")])
@@ -811,7 +822,7 @@ def build_parser():
         p.add_argument("--checker", required=True, metavar="EXE",
                        help="受信任 VariAI 校验程序的绝对路径；不经 shell 调用 check")
         p.add_argument("--ops", metavar="OPS", default=None,
-                       help='独立新文件中的完整 ops 候选 JSON: {"version":1,"ops":[{"name":"...","source":"def ...","description":"...","paramDefs":{...}}]}')
+                       help='独立新文件中的完整 ops 候选 JSON: {"version":1,"ops":[{"name":"...","source":"def ...","description":"...","paramDefs":{...},"ports":{...}}]}（ports/description/paramDefs 可选；新端口模式带 ports）')
         p.add_argument("--layout", metavar="LAYOUT", default=None,
                        help="完整布局候选 JSON（version:1、positions、edgeStyles，可省略 model）；严格校验后写入副本")
         p.add_argument("--from", dest="from_path", metavar="MODEL", default=None,

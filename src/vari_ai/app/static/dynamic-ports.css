@@ -1,0 +1,103 @@
+/* Dynamic custom ports: local staging banner, inspector summary and pending marks. */
+
+#port-stage-hint[hidden] {
+  display: none;
+}
+
+#port-stage-hint {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 37;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(760px, calc(100% - 28px));
+  padding: 8px 10px 8px 12px;
+  border: 1px solid var(--accent-soft-border);
+  border-radius: 10px;
+  background: var(--panel-bg);
+  color: var(--text);
+  box-shadow: 0 6px 22px rgba(29, 55, 98, 0.14);
+  font-size: 12px;
+  line-height: 1.55;
+  pointer-events: auto;
+}
+
+#port-stage-hint .port-stage-message {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+#port-stage-hint .port-stage-cancel {
+  flex: none;
+  white-space: nowrap;
+}
+
+#port-stage-hint[data-port-stage-submitting="true"] .port-stage-message {
+  color: var(--muted);
+}
+
+/* When a real error list is visible (for example Save was refused or the
+   server rejected a completion), keep only the compact cancel control at
+   the right so the banner never covers the error text. The full guidance
+   stays in [data-port-stage-message] for assistive tech and tests. */
+#error-list:not([hidden]) ~ #port-stage-hint {
+  top: 14px;
+  left: auto;
+  right: 14px;
+  transform: none;
+  max-width: 190px;
+  padding: 4px 8px;
+  gap: 0;
+}
+#error-list:not([hidden]) ~ #port-stage-hint .port-stage-message {
+  display: none;
+}
+
+#port-mode-hint {
+  display: block;
+  margin: 8px 0 0;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+#port-mode-hint[hidden] {
+  display: none;
+}
+
+#port-mode-hint[data-port-state="pending"] {
+  color: var(--accent-deep);
+}
+
+#port-mode-hint[data-port-state="blocked"] {
+  color: var(--danger);
+}
+
+.graph .node.port-pending .node-box {
+  stroke: var(--accent);
+  stroke-dasharray: 5 3;
+}
+
+.graph .node.port-blocked .node-box {
+  stroke: var(--danger);
+  stroke-dasharray: 5 3;
+}
+
+.graph .port-group-add:has(.port-hit[data-port-limited="true"]) .port-add {
+  opacity: 0.35;
+}
+
+@media (max-width: 720px) {
+  #port-stage-hint {
+    top: 8px;
+    max-width: calc(100% - 16px);
+    flex-wrap: wrap;
+  }
+  #error-list:not([hidden]) ~ #port-stage-hint {
+    top: 8px;
+    right: 8px;
+    max-width: 170px;
+  }
+}

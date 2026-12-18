@@ -22,6 +22,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 import variai_edit as core
 import variai_params as vp
+import variai_ports as vport
 
 BUILTIN_OPS = ('add', 'concat', 'div', 'mul', 'split', 'sub')
 PLAN_OPS = ('put', 'delete', 'rename', 'group', 'release', 'solve',
@@ -110,7 +111,7 @@ def collect_ops(files):
                         if not isinstance(entry, dict):
                             errs.append(label + ' 必须是对象')
                             continue
-                        extra = sorted(set(entry) - {'name', 'source', 'description', 'paramDefs'})
+                        extra = sorted(set(entry) - {'name', 'source', 'description', 'paramDefs', 'ports'})
                         if extra:
                             errs.append(label + ' 含未知字段: ' + ', '.join(extra))
                         name = entry.get('name')
@@ -142,6 +143,15 @@ def collect_ops(files):
                                 item_meta['paramDefs'] = _validated_param_defs(entry['paramDefs'], label + '.paramDefs')
                             except ValueError as exc:
                                 errs.append(label + '.paramDefs: ' + str(exc))
+                                ok = False
+                        if 'ports' in entry:
+                            try:
+                                if entry['ports'] is None:
+                                    raise ValueError('ports 必须是对象，不能为 null（旧模式请省略该字段）')
+                                item_meta['ports'] = vport.normalize_ports(
+                                    entry['ports'], param_defs=item_meta.get('paramDefs'))
+                            except ValueError as exc:
+                                errs.append(label + '.ports: ' + str(exc))
                                 ok = False
                         if ok:
                             meta[name] = item_meta
@@ -346,6 +356,7 @@ def analyze(doc, registered, ops_meta=None):
                         leaf_raw = None
                         leaf_raw_ok = False
                 leaf_checked = False
+                leaf_resolved = None
                 if op_name is not None and op_name in registered:
                     if op_name in builtin_set:
                         leaf_checked = True
@@ -365,6 +376,17 @@ def analyze(doc, registered, ops_meta=None):
                                     mrec['resolvedParams'] = copy.deepcopy(leaf_resolved)
                             except ValueError as exc:
                                 issue('param', mlabel + '.params', str(exc))
+                                leaf_resolved = None
+                        op_meta = ops_meta[op_name]
+                        if leaf_raw_ok and leaf_resolved is not None and 'ports' in op_meta:
+                            try:
+                                vport.validate_counts(op_meta['ports'], len(mrec['inputs']),
+                                                      len(mrec['outputs']), leaf_resolved)
+                            except ValueError as exc:
+                                message = str(exc)
+                                side = 'inputs' if 'ports.inputs' in message else 'outputs'
+                                issue('wire', mlabel + '.' + side,
+                                      '端口数量与算子 ' + op_name + ' 的 ports 不符: ' + message)
                 if not leaf_checked and leaf_raw is not None:
                     # 算子未登记/定义元数据缺失时无法校验键与类型，但仍不得放行未定义的引用。
                     for key, value in leaf_raw.items():
@@ -540,7 +562,7 @@ def cmd_map(args):
                            issues=[core.issue(model, '嵌套过深')])
     detail['used'] = report['used_ops']
     detail['unknown'] = report['unknown_ops']
-    detail['note'] = '仅列出内置与 .ops.json 中结构有效的算子名及其 description/paramDefs；不解析/不执行源码，实际注册以原生 check 为准。'
+    detail['note'] = '仅列出内置与 .ops.json 中结构有效的算子名及其 description/paramDefs/ports；不解析/不执行源码，实际注册以原生 check 为准。'
     warnings = []
     if files['subgraphs']['exists']:
         warnings.append('检测到子图绑定索引 ' + str(files['subgraphs']['name'])

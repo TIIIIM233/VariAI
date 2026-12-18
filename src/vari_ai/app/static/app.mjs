@@ -196,6 +196,9 @@ import {
   validateAxisControl,
 } from "./param-schema.mjs";
 import { installNoteTips } from "./note-tips.mjs";
+import { createDynamicRegister } from "./dynamic-register.mjs";
+import { PORT_HARD_LIMIT, collectPortIssues, portPlan } from "./dynamic-ports.mjs";
+import { findDefaultDropPoint, placementSearchDistance } from "./default-placement.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -353,6 +356,14 @@ const state = {
   // The op catalog changed (load or a new registration): refresh metadata
   // forms that read operator paramDefs/description.
   opsRevision: 0,
+  // Dynamic custom ports: an incomplete local transition of committed module
+  // ports (matchInputs pair, param-driven output count) waiting for the other
+  // side. While set, all unrelated document requests/saves are refused by the
+  // single request gate; only completing this transition or cancelling does a
+  // PUT. The stage is never persisted and never becomes a draft key.
+  portStage: null,
+  // True only while commitPortStage is sending its own completion PUT.
+  portStageSubmitting: false,
 };
 
 const els = {
@@ -537,6 +548,381 @@ const graphCache = { signature: null };
 // The last effective layout of the visible scope; placement uses it to pin
 // existing items at their on-screen coordinates before adding a new one.
 let lastScopeLayout = null;
+
+// --- dynamic ports: local staging, limits and hints -------------------------
+
+// Load the small stylesheet for the port summary and staging banner. The page
+// body is not edited for this feature; the module injects its own stylesheet.
+const portStyleLink = document.createElement("link");
+portStyleLink.rel = "stylesheet";
+portStyleLink.href = "/dynamic-ports.css";
+document.head.append(portStyleLink);
+
+let portStageHintEl = null;
+let portStageMessageEl = null;
+let portStageCancelEl = null;
+let portModeHintEl = null;
+
+/** Whether the current staging can still accept local completion actions. */
+function portStageCanContinue() {
+  return Boolean(state.portStage)
+    && state.putInFlight === 0
+    && state.fieldTimer === null
+    && state.editBase === null
+    && !state.varSaving
+    && !state.metaSaving
+    && !state.saving
+    && !state.portStageSubmitting
+    && !isLockedView();
+}
+
+function portScopeLabel(path, name) {
+  return Array.isArray(path) && path.length > 0 ? `${path.join(" / ")} / ${name}` : name;
+}
+
+/** Plan for one leaf module of a document without throwing on stale paths. */
+function portPlanAt(doc, at, name) {
+  if (!doc) {
+    return null;
+  }
+  try {
+    const scope = getScope(doc, Array.isArray(at) ? at : state.path);
+    const node = scope && scope.modules ? scope.modules[name] : null;
+    if (!node || typeof node !== "object" || isSubgraph(node)) {
+      return null;
+    }
+    return portPlan(doc, Array.isArray(at) ? at : state.path, name, catalogEntry(node.op));
+  } catch {
+    return null;
+  }
+}
+
+/** Non-draft modules whose port counts currently need completion or fixing. */
+function portIssuesNow(doc) {
+  if (!doc) {
+    return [];
+  }
+  try {
+    return collectPortIssues(doc, (op) => catalogEntry(op))
+      .filter((item) => !isDraft(item.path, item.name));
+  } catch {
+    return [];
+  }
+}
+
+function portIssuesDetail(issues) {
+  return (Array.isArray(issues) ? issues : [])
+    .map((item) => `${portScopeLabel(item.path, item.name)}：${item.plan.message}`)
+    .join("；");
+}
+
+function portStageDetail() {
+  const issues = portIssuesNow(state.doc);
+  if (issues.length === 0) {
+    return "端口数量已补齐，但服务端校验尚未通过；请查看错误信息，或按「取消暂存」（Esc）恢复原端口与连线。";
+  }
+  const count = issues.length;
+  return `端口待补齐（${count} 个模块）：${portIssuesDetail(issues)}。补齐后自动提交；按 Esc 或「取消暂存」可恢复原端口与连线。`;
+}
+
+function portStageBlockedMessage() {
+  return "端口待补齐：请先完成当前模块的端口修改，或按 Esc 取消暂存。";
+}
+
+/** Keys of modules this local staged transition is allowed to touch. */
+function portStageAllowsKey(key) {
+  if (!state.portStage) {
+    return false;
+  }
+  if (state.portStage.involved.has(key)) {
+    return true;
+  }
+  return portIssuesNow(state.doc).some((item) => item.key === key);
+}
+
+function portStageAllowsModule(path, name) {
+  if (!portStageCanContinue()) {
+    return false;
+  }
+  return portStageAllowsKey(JSON.stringify([...(Array.isArray(path) ? path : state.path), name]));
+}
+
+/** Allow metadata edits that belong to the staged repair only. */
+function portStageAllowsMeta(target) {
+  if (!target || !portStageCanContinue()) {
+    return false;
+  }
+  if (target.kind === "variable") {
+    return false;
+  }
+  const base = [...(Array.isArray(target.path) ? target.path : []), target.name];
+  if (portStageAllowsKey(JSON.stringify(base))) {
+    return true;
+  }
+  if (target.kind !== "subgraph") {
+    return false;
+  }
+  const keys = [...state.portStage.involved, ...portIssuesNow(state.doc).map((item) => item.key)];
+  for (const key of keys) {
+    let segments;
+    try {
+      segments = JSON.parse(key);
+    } catch {
+      continue;
+    }
+    if (Array.isArray(segments) && segments.length > base.length
+        && base.every((part, index) => segments[index] === part)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function portStageAllowsWireDrag() {
+  return Boolean(state.portStage) && portStageCanContinue();
+}
+
+/** Begin or extend one local port transition without touching draft keys. */
+function beginPortStage({ undoBefore, undoPath, undoEpoch, label, target }) {
+  if (!state.portStage) {
+    state.portStage = {
+      undoBefore,
+      undoPath: [...(Array.isArray(undoPath) ? undoPath : state.path)],
+      undoEpoch,
+      label: label || "补齐端口",
+      involved: new Set(),
+    };
+  }
+  if (target && typeof target.name === "string") {
+    const targetPath = Array.isArray(target.path) ? target.path : state.path;
+    state.portStage.involved.add(JSON.stringify([...targetPath, target.name]));
+  }
+  for (const item of portIssuesNow(state.doc)) {
+    state.portStage.involved.add(item.key);
+  }
+  return state.portStage;
+}
+
+/** Escape/undo/button: restore the pre-stage document and edge styles. */
+function cancelPortStage(reason = "cancel") {
+  const stage = state.portStage;
+  if (!stage) {
+    return false;
+  }
+  if (state.portStageSubmitting || state.putInFlight > 0) {
+    renderErrors([issue("", "正在提交端口修改，请稍候…")]);
+    return false;
+  }
+  const restored = restoreSnapshot(stage.undoBefore);
+  state.doc = restored.doc;
+  state.drafts = restored.drafts;
+  state.positions = restored.positions;
+  state.originHints = restored.originHints;
+  state.edgeStyles = restored.edgeStyles instanceof Map ? restored.edgeStyles : new Map();
+  state.portStage = null;
+  state.portStageSubmitting = false;
+  state.docVersion += 1;
+  state.metaRevision += 1;
+  graphCache.signature = null;
+  if (edgeEditor && typeof edgeEditor.clear === "function") edgeEditor.clear();
+  renderErrors([]);
+  render();
+  renderBusy();
+  return true;
+}
+
+/**
+ * Send the one whole-document PUT that completes the staged transition. A
+ * rejected reply keeps the local staged state and its banner so the user can
+ * adjust the ports (or cancel) instead of losing the half-completed edit.
+ */
+async function commitPortStage(kind = "port-stage") {
+  const stage = state.portStage;
+  if (!stage) {
+    return false;
+  }
+  // A parent parameter can drive several leaf operators. Completing one leaf
+  // must not PUT while another non-draft leaf still needs ports: keep the
+  // local stage alive and explain what remains until every module agrees.
+  const remainingBeforeCommit = portIssuesNow(state.doc);
+  if (remainingBeforeCommit.length > 0) {
+    for (const item of remainingBeforeCommit) {
+      stage.involved.add(item.key);
+    }
+    render();
+    renderErrors([]);
+    renderBusy();
+    return false;
+  }
+  const commitVersion = state.docVersion;
+  state.portStageSubmitting = true;
+  try {
+    const payload = await putModel(() => withoutDrafts(state.doc), "port-stage");
+    if (!accepted(payload)) {
+      renderErrors(payloadErrors(payload, "无法补齐端口"));
+      render();
+      renderBusy();
+      return false;
+    }
+    adoptShapes(payload);
+    if (state.docVersion === commitVersion) {
+      state.doc = withDrafts(payload.doc, state.doc);
+      state.docVersion += 1;
+    }
+    state.portStage = null;
+    state.edgeStyles = pruneEdgeStyles(state.edgeStyles, state.doc);
+    renderErrors([]);
+    render();
+    renderBusy();
+    recordUndo(stage.label, stage.undoBefore, stage.undoPath, stage.undoEpoch);
+    return true;
+  } catch (error) {
+    renderErrors([issue("", `无法补齐端口: ${messageOf(error)}`)]);
+    render();
+    renderBusy();
+    return false;
+  } finally {
+    state.portStageSubmitting = false;
+    // Always refresh after the flag drops so a failed commit re-enables the
+    // cancel button / Escape cancellation and the busy hint is truthful.
+    renderBusy();
+    renderPortStageHint();
+  }
+}
+
+function ensurePortStageHint() {
+  if (portStageHintEl && portStageHintEl.isConnected) {
+    return portStageHintEl;
+  }
+  const banner = document.createElement("div");
+  banner.id = "port-stage-hint";
+  banner.className = "port-stage-hint";
+  banner.hidden = true;
+  banner.setAttribute("role", "status");
+  banner.setAttribute("aria-live", "polite");
+  banner.dataset.portStage = "true";
+  const message = document.createElement("span");
+  message.className = "port-stage-message";
+  message.dataset.portStageMessage = "";
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.id = "port-stage-cancel";
+  cancel.className = "port-stage-cancel";
+  cancel.textContent = "取消暂存（Esc）";
+  cancel.title = "取消本次端口暂存并恢复原端口与连线样式（Esc / Ctrl+Z）";
+  cancel.addEventListener("click", () => cancelPortStage("button"));
+  banner.append(message, cancel);
+  els.canvas.parentNode.append(banner);
+  portStageHintEl = banner;
+  portStageMessageEl = message;
+  portStageCancelEl = cancel;
+  return banner;
+}
+
+/** Paint the persistent local staging banner (hidden whenever no stage). */
+function renderPortStageHint() {
+  const banner = ensurePortStageHint();
+  const active = Boolean(state.portStage);
+  banner.hidden = !active;
+  if (!active) {
+    portStageMessageEl.textContent = "";
+    delete banner.dataset.portStageModules;
+    return;
+  }
+  const issues = portIssuesNow(state.doc);
+  const submitting = Boolean(state.portStageSubmitting || state.putInFlight > 0);
+  banner.dataset.portStageModules = JSON.stringify(issues.map((item) => item.key));
+  banner.dataset.portStageBlocked = issues.length === 0 ? "true" : "false";
+  banner.dataset.portStageSubmitting = submitting ? "true" : "false";
+  if (portStageCancelEl) {
+    portStageCancelEl.disabled = submitting;
+    portStageCancelEl.title = submitting
+      ? "正在提交端口修改，请稍候…"
+      : "取消本次端口暂存并恢复原端口与连线样式（Esc / Ctrl+Z）";
+  }
+  portStageMessageEl.textContent = submitting ? "正在提交端口修改…" : portStageDetail();
+}
+
+function ensurePortModeHint() {
+  if (portModeHintEl && portModeHintEl.isConnected) {
+    return portModeHintEl;
+  }
+  const hint = document.createElement("p");
+  hint.id = "port-mode-hint";
+  hint.className = "field-hint port-mode-hint";
+  hint.hidden = true;
+  els.fieldList.insertAdjacentElement("afterend", hint);
+  portModeHintEl = hint;
+  return hint;
+}
+
+function portRuleLabel(side, plan) {
+  const data = plan[side];
+  if (!data || data.mode === "legacy") {
+    return "";
+  }
+  if (data.mode === "fixed") {
+    return `固定 ${data.spec.count} 个`;
+  }
+  if (data.mode === "dynamic") {
+    const min = Number.isInteger(data.spec.min) ? data.spec.min : 1;
+    const max = data.spec.max === null || data.spec.max === undefined
+      ? `${PORT_HARD_LIMIT}（安全上限）` : data.spec.max;
+    return `动态 ${min}..${max} 个`;
+  }
+  if (data.mode === "matchInputs") {
+    return "随输入数量（必须相等）";
+  }
+  if (data.mode === "param") {
+    return data.target === null || data.target === undefined
+      ? `随参数 ${data.param}（待解析）` : `随参数 ${data.param}=${data.target} 个`;
+  }
+  return String(data.mode || "");
+}
+
+/** Inspector summary of the selected leaf's port contract and current counts. */
+function renderPortSummary() {
+  const hint = ensurePortModeHint();
+  const selected = selectedModule();
+  if (!state.doc || !selected) {
+    hint.hidden = true;
+    hint.textContent = "";
+    for (const key of ["portInputMode", "portOutputMode", "portInputs", "portOutputs", "portState"]) {
+      delete hint.dataset[key];
+    }
+    return;
+  }
+  let plan = null;
+  try {
+    plan = portPlan(state.doc, state.path, selected.name, catalogEntry(selected.node.op));
+  } catch {
+    plan = null;
+  }
+  if (!plan || !plan.constrained) {
+    hint.hidden = true;
+    hint.textContent = "";
+    for (const key of ["portInputMode", "portOutputMode", "portInputs", "portOutputs", "portState"]) {
+      delete hint.dataset[key];
+    }
+    return;
+  }
+  hint.hidden = false;
+  hint.dataset.portInputMode = plan.inputs.mode;
+  hint.dataset.portOutputMode = plan.outputs.mode;
+  hint.dataset.portInputs = String(plan.inputs.count);
+  hint.dataset.portOutputs = String(plan.outputs.count);
+  hint.dataset.portState = plan.blocked ? "blocked" : (plan.pending ? "pending" : "ready");
+  const rules = `端口规则：输入 ${portRuleLabel("inputs", plan)}；输出 ${portRuleLabel("outputs", plan)}。`;
+  const counts = `当前输入 ${plan.inputs.count} 个、输出 ${plan.outputs.count} 个。`;
+  const status = plan.blocked
+    ? `参数需先修正：${plan.message}`
+    : plan.pending
+      ? `待补齐：${plan.message}`
+      : "数量符合要求";
+  const text = rules + counts + status;
+  hint.textContent = text;
+  hint.title = text;
+}
 
 // The canvas tools share one read-only context and action dispatcher. The
 // factory bindings stay null until the tail constructs them, so helpers and
@@ -899,6 +1285,16 @@ async function loadInitialLayout() {
 
 /** One JSON request; a non-JSON body (or a bare non-JSON error) is a failure. */
 async function fetchJson(url, options) {
+  const method = options && typeof options.method === "string"
+    ? options.method.toUpperCase()
+    : "GET";
+  // One gate for every mutating request: while a local port stage is waiting
+  // for its missing side, unrelated PUT/POST/save requests are refused. Only
+  // commitPortStage sets portStageSubmitting around its own completion PUT.
+  const stageCompletion = state.portStageSubmitting && method === "PUT" && url === "/api/model";
+  if (method !== "GET" && state.portStage && !stageCompletion) {
+    return { ok: false, errors: [issue("", portStageBlockedMessage())] };
+  }
   const response = await fetch(url, options);
   let payload;
   try {
@@ -911,9 +1307,6 @@ async function fetchJson(url, options) {
   }
   // The model GET advertises whether this server persists layout sidecars.
   // Detection is limited to GET so a later PUT reply can never flip it off.
-  const method = options && typeof options.method === "string"
-    ? options.method.toUpperCase()
-    : "GET";
   if (method === "GET" && url === "/api/model" && response.headers) {
     layoutServerSupported = response.headers.get("X-VariAI-Layout") === "1";
     const store = await loadLayoutStore();
@@ -1063,6 +1456,8 @@ function opCaseCount() {
 /** Renumber case rows and keep the add/remove disabled states in sync. */
 function syncOpCases() {
   const rows = [...els.opCases.querySelectorAll(".op-case")];
+  const allowEmpty = dynamicRegister.isEnabled();
+  const maxRows = dynamicRegister.maxInputRows();
   rows.forEach((row, index) => {
     const label = row.querySelector(".op-case-label");
     const input = row.querySelector(".op-case-input");
@@ -1076,14 +1471,17 @@ function syncOpCases() {
     }
     if (remove) {
       remove.setAttribute("aria-label", `移除输入 ${index + 1}`);
-      remove.disabled = opDialog.busy || rows.length <= 1;
+      remove.disabled = opDialog.busy || (!allowEmpty && rows.length <= 1);
     }
   });
-  els.opAddCase.disabled = opDialog.busy || rows.length >= MAX_OP_CASES;
+  els.opAddCase.disabled = opDialog.busy || rows.length >= maxRows;
 }
 
-function addOpCase(value) {
-  if (opCaseCount() >= MAX_OP_CASES) {
+function addOpCase(value, force = false) {
+  const rowLimit = dynamicRegister.isEnabled()
+    ? dynamicRegister.maxInputRows()
+    : MAX_OP_CASES;
+  if (!force && opCaseCount() >= rowLimit) {
     return;
   }
   const row = document.createElement("div");
@@ -1107,19 +1505,24 @@ function addOpCase(value) {
   syncOpCases();
 }
 
-/** Replace all case rows, always keeping at least one input row. */
+/**
+ * Replace all case rows. The old mode keeps at least one row; with custom
+ * ports enabled, zero rows are allowed when the inputs config permits it.
+ * Nothing is sliced away silently: out-of-range row counts surface as errors.
+ */
 function setOpCases(values) {
-  const list = Array.isArray(values) && values.length > 0 ? values : [""];
+  const list = Array.isArray(values) ? values : [];
+  const effective = list.length === 0 && !dynamicRegister.isEnabled() ? [""] : list;
   els.opCases.replaceChildren();
-  for (const value of list.slice(0, MAX_OP_CASES)) {
-    addOpCase(String(value));
+  for (const value of effective) {
+    addOpCase(String(value), true);
   }
   syncOpCases();
 }
 
 function removeOpCase(button) {
   const row = button.closest(".op-case");
-  if (!row || opCaseCount() <= 1) {
+  if (!row || (opCaseCount() <= 1 && !dynamicRegister.isEnabled())) {
     return;
   }
   row.remove();
@@ -1203,6 +1606,7 @@ function setOpBusy(busy, label) {
   opDialog.busy = busy;
   els.opSource.disabled = busy;
   setContainerControlsBusy(els.opRegistrationSlot, busy);
+  dynamicRegister.setBusy(busy);
   for (const button of [
     els.opPreview,
     els.opSubmit,
@@ -1220,7 +1624,7 @@ function setOpBusy(busy, label) {
 function resetOpDialogTransient() {
   setOpBusy(false, "");
   clearOpErrors();
-  els.opPreviewResult.textContent = "";
+  clearOpPreviewResult();
   if (metaEditor && typeof metaEditor.resetRegistration === "function") {
     try {
       metaEditor.resetRegistration();
@@ -1228,6 +1632,7 @@ function resetOpDialogTransient() {
       // A stale registration form must never prevent the dialog from closing.
     }
   }
+  dynamicRegister.reset();
 }
 
 function showOpStatus(text) {
@@ -1282,6 +1687,26 @@ function opMetadataBody(registration, extra = {}) {
   return body;
 }
 
+// Port configuration / multi-output preview lives in its own module; the dialog
+// passes its metadata editor state in for positive-integer output parameters.
+const dynamicRegister = createDynamicRegister({
+  dialog: els.opDialog,
+  readParamContext: () => {
+    try {
+      return metaEditor && typeof metaEditor.readRegistration === "function"
+        ? metaEditor.readRegistration()
+        : null;
+    } catch {
+      return null;
+    }
+  },
+  onChange: () => {
+    syncOpCases();
+    clearOpPreviewResult();
+  },
+});
+dynamicRegister.reset();
+
 /** Open the modal: focus the editor and clear any previous errors. */
 function openOpDialog() {
   if (anyDialogOpen() || state.releasePending) {
@@ -1297,6 +1722,7 @@ function openOpDialog() {
       renderErrors([issue("", `无法显示算子参数表单: ${messageOf(error)}`)]);
     }
   }
+  dynamicRegister.refresh();
   if (opCaseCount() === 0) {
     addOpCase("");
   }
@@ -1315,7 +1741,7 @@ function closeOpDialog() {
 
 /** Fill the editor and ordered input rows from one built-in example. */
 function applyOpExample(key) {
-  const example = OP_EXAMPLES[key];
+  const example = OP_EXAMPLES[key] || dynamicRegister.example(key);
   if (!example || opDialog.busy) {
     return;
   }
@@ -1326,9 +1752,10 @@ function applyOpExample(key) {
   els.opSource.setSelectionRange(0, 0);
   els.opSource.scrollTop = 0;
   els.opSource.scrollLeft = 0;
+  dynamicRegister.applyExample(example);
   setOpCases(example.inputs);
   clearOpErrors();
-  els.opPreviewResult.textContent = "";
+  clearOpPreviewResult();
 }
 
 function formatOpOutput(output) {
@@ -1336,6 +1763,13 @@ function formatOpOutput(output) {
     return "[]";
   }
   return "[" + output.map((dim) => JSON.stringify(dim)).join(", ") + "]";
+}
+
+/** Clear both old text and the new all-outputs markup/attributes. */
+function clearOpPreviewResult() {
+  els.opPreviewResult.textContent = "";
+  delete els.opPreviewResult.dataset.outputs;
+  delete els.opPreviewResult.dataset.outputCount;
 }
 
 /** Ask the server for the output shape only; nothing is written or registered. */
@@ -1355,16 +1789,27 @@ async function previewShapeOp() {
       : [issue("", "算子参数表单尚未通过校验，请先修正后预览")]);
     return;
   }
+  const portPlan = dynamicRegister.plan(registration, {
+    inputCount: inputs.length,
+    forPreview: true,
+  });
+  if (!portPlan.ok) {
+    showOpErrors(portPlan.errors.map((entry) => issue(entry.path, entry.message)));
+    return;
+  }
   clearOpErrors();
-  els.opPreviewResult.textContent = "";
+  clearOpPreviewResult();
   setOpBusy(true, "正在预览形状…");
   let payload = null;
   let failure = null;
+  const requestBody = portPlan.enabled
+    ? opMetadataBody(registration, { source, inputs, ...portPlan.extra })
+    : opMetadataBody(registration, { source, inputs });
   try {
     payload = await fetchJson("/api/ops/preview", {
       method: "POST",
       headers: opHeaders(),
-      body: JSON.stringify(opMetadataBody(registration, { source, inputs })),
+      body: JSON.stringify(requestBody),
     });
   } catch (error) {
     failure = [issue("", `无法预览形状: ${messageOf(error)}`)];
@@ -1376,6 +1821,12 @@ async function previewShapeOp() {
   }
   if (!payload || payload.ok !== true) {
     showOpErrors(payloadErrors(payload, "无法预览形状"));
+    return;
+  }
+  if (portPlan.enabled) {
+    if (!dynamicRegister.showPreview(payload)) {
+      showOpErrors([issue("", "无法预览形状: 服务未返回 outputs 形状数组")]);
+    }
     return;
   }
   els.opPreviewResult.textContent = `输出形状：${formatOpOutput(payload.output)}`;
@@ -1404,15 +1855,23 @@ async function registerShapeOp(event) {
       : [issue("", "算子参数表单尚未通过校验，请先修正后注册")]);
     return;
   }
+  const portPlan = dynamicRegister.plan(registration, { forPreview: false });
+  if (!portPlan.ok) {
+    showOpErrors(portPlan.errors.map((entry) => issue(entry.path, entry.message)));
+    return;
+  }
   clearOpErrors();
   setOpBusy(true, "正在注册算子…");
   let payload = null;
   let failure = null;
+  const requestBody = portPlan.enabled
+    ? opMetadataBody(registration, { source, ...portPlan.extra })
+    : opMetadataBody(registration, { source });
   try {
     payload = await fetchJson("/api/ops", {
       method: "POST",
       headers: opHeaders(),
-      body: JSON.stringify(opMetadataBody(registration, { source })),
+      body: JSON.stringify(requestBody),
     });
   } catch (error) {
     failure = [issue("", `无法注册算子: ${messageOf(error)}`)];
@@ -1662,6 +2121,10 @@ async function saveModel() {
   }
   if (state.releasePending) {
     renderErrors([issue("", "正在释放子图，请稍候…")]);
+    return;
+  }
+  if (state.portStage) {
+    renderErrors([issue("", "端口尚未补齐：请完成当前模块的端口修改，或按 Esc 取消暂存后再保存。")]);
     return;
   }
   if (state.saving) {
@@ -1956,6 +2419,8 @@ function render() {
   renderLayoutStatus();
   renderZoomControls();
   renderVersionPanel();
+  renderPortSummary();
+  renderPortStageHint();
   renderOuterVariableSelect();
 }
 
@@ -2019,13 +2484,22 @@ function currentGraphSignature(layout) {
   } catch {
     nodes = {};
   }
+  let portState = "";
+  try {
+    portState = state.doc
+      ? collectPortIssues(state.doc, (op) => catalogEntry(op))
+        .map((item) => item.key + ":" + item.plan.issues.length).join(",")
+      : "";
+  } catch {
+    portState = "";
+  }
   return graphSignature({
     path: state.path,
     layout,
     shapes,
     pinned,
     ports: orderedPorts(layout, nodes),
-  }) + "|" + markerSignature();
+  }) + "|" + markerSignature() + "|ports:" + portState;
 }
 
 /** Move the selected outline to the current selection without redrawing. */
@@ -2104,6 +2578,7 @@ function orderGraphLayers() {
 function isDirty() {
   return state.dirty
     || state.drafts.size > 0
+    || state.portStage !== null
     || state.editBase !== null
     || state.putInFlight > 0
     || state.varSaving
@@ -2128,12 +2603,17 @@ function renderHeader() {
   }
   if (isDirty()) {
     const drafts = state.drafts.size;
+    const waitingPorts = Boolean(state.portStage);
     els.dirty.hidden = false;
     els.dirty.dataset.state = "unsaved";
-    els.dirty.textContent = drafts > 0 ? `未保存 · ${drafts} 个草稿` : "未保存";
-    els.dirty.title = drafts > 0
-      ? "草稿节点只存在于本地，连线提升后才能写入文件"
-      : "有修改尚未写入模型文件";
+    els.dirty.textContent = waitingPorts
+      ? "未保存 · 端口待补齐"
+      : drafts > 0 ? `未保存 · ${drafts} 个草稿` : "未保存";
+    els.dirty.title = waitingPorts
+      ? "端口暂存仅在本地，补齐或取消前不会写入模型文件"
+      : drafts > 0
+        ? "草稿节点只存在于本地，连线提升后才能写入文件"
+        : "有修改尚未写入模型文件";
     return;
   }
   if (state.savedAt !== null) {
@@ -2156,7 +2636,8 @@ function documentBusy() {
     || state.editBase !== null
     || state.varSaving
     || state.metaSaving
-    || state.saving;
+    || state.saving
+    || state.portStage !== null;
 }
 
 /**
@@ -2213,6 +2694,12 @@ function busyMessage() {
   }
   if (state.varSaving) {
     return "正在应用变量…";
+  }
+  if (state.putKind === "port-stage") {
+    return "正在提交端口修改…";
+  }
+  if (state.portStage) {
+    return "端口待补齐：请完成端口修改，或按 Esc 取消暂存";
   }
   if (state.putKind === "wire") {
     return "正在连线…";
@@ -2291,6 +2778,7 @@ function renderBusy() {
   }
   renderPalette();
   renderZoomControls();
+  renderPortStageHint();
   if (canvasMenu) canvasMenu.render();
 }
 
@@ -2651,6 +3139,13 @@ function onGlobalKeydown(event) {
       // Escape must not leave the scope or close the panel while the accepted
       // release reply is still on its way back to this same scope.
       event.preventDefault();
+      return;
+    }
+    if (state.portStage) {
+      // Escape first cancels the unfinished local port transition and
+      // restores the previous ports, wires and edge styles.
+      event.preventDefault();
+      cancelPortStage("escape");
       return;
     }
     if (state.marqueeDrag) {
@@ -3568,6 +4063,7 @@ function renderModuleControls() {
   els.nodeName.title = nameReason || "新节点名称；选中节点时显示其名称";
   els.addSubgraph.title = locked ? "锁定视图只读，不能新建子图" : blockedReason || "新建一个空白子图并进入（名称留空自动命名）";
   els.subgraphName.title = locked ? "锁定视图只读，不能输入子图名称" : blockedReason || "输入子图名称；新建空白子图时可留空自动命名";
+  renderPortSummary();
   renderGroupControls();
 }
 
@@ -3894,6 +4390,17 @@ function moduleNode(module, node) {
   const boundBinding = isSubgraph ? bindingAt(state.bindings, state.path, module.name) : null;
   const boundResolve = boundBinding ? resolveBinding(boundBinding, libraryModules()) : null;
   const isOutdated = Boolean(boundResolve && boundResolve.status === "outdated");
+  let portPlanNow = null;
+  if (!isSubgraph && node && state.doc) {
+    try {
+      portPlanNow = portPlan(state.doc, state.path, module.name, catalogEntry(node.op));
+    } catch {
+      portPlanNow = null;
+    }
+  }
+  if (portPlanNow && portPlanNow.issues.length > 0) {
+    classes.push(portPlanNow.blocked ? "port-blocked" : "port-pending");
+  }
   const group = svgEl("g", {
     class: classes.join(" "),
     "data-kind": module.kind,
@@ -3903,6 +4410,8 @@ function moduleNode(module, node) {
     "data-note-path": JSON.stringify(state.path),
     "data-bound": boundBinding ? "true" : null,
     "data-instance": boundBinding ? boundBinding.instanceId : null,
+    "data-port-pending": portPlanNow && portPlanNow.pending ? "true" : null,
+    "data-port-blocked": portPlanNow && portPlanNow.blocked ? "true" : null,
   });
   const title = svgEl("title");
   title.textContent = isSubgraph ? `${module.name}（子图，单击选中，双击进入）` : label;
@@ -4186,8 +4695,18 @@ function portHotspots(module, node) {
   for (const [index, name] of outputs.entries()) {
     hotspots.push(portHotspot(module, module.x + module.w, portY(module, index, outputs.length), "outputs", index, name));
   }
-  hotspots.push(portAppend(module, module.x, appendY(module, inputs.length), "inputs", inputs.length));
-  hotspots.push(portAppend(module, module.x + module.w, appendY(module, outputs.length), "outputs", outputs.length));
+  let plan = null;
+  if (state.doc) {
+    try {
+      plan = portPlan(state.doc, state.path, module.name, catalogEntry(node.op));
+    } catch {
+      plan = null;
+    }
+  }
+  const inputReason = plan && plan.inputs.appendAllowed === false ? plan.inputs.appendReason : "";
+  const outputReason = plan && plan.outputs.appendAllowed === false ? plan.outputs.appendReason : "";
+  hotspots.push(portAppend(module, module.x, appendY(module, inputs.length), "inputs", inputs.length, inputReason));
+  hotspots.push(portAppend(module, module.x + module.w, appendY(module, outputs.length), "outputs", outputs.length, outputReason));
   return hotspots;
 }
 
@@ -4245,9 +4764,11 @@ function portHotspot(module, x, y, kind, index, name) {
   return group;
 }
 
-function portAppend(module, x, y, kind, index) {
+function portAppend(module, x, y, kind, index, reason = "") {
   const title = svgEl("title");
-  title.textContent = `追加${kind === "inputs" ? "输入" : "输出"}端口`;
+  title.textContent = reason
+    ? `追加${kind === "inputs" ? "输入" : "输出"}端口（当前不可：${reason}）`
+    : `追加${kind === "inputs" ? "输入" : "输出"}端口`;
   const hit = svgEl("circle", {
     class: "port-hit",
     cx: round(x),
@@ -4257,6 +4778,7 @@ function portAppend(module, x, y, kind, index) {
     "data-port-kind": kind,
     "data-port-index": index,
     "data-port-append": "true",
+    "data-port-limited": reason ? "true" : null,
   });
   hit.append(title);
   hit.addEventListener("click", (event) => {
@@ -4511,12 +5033,43 @@ function insideCanvasClient(clientX, clientY) {
     && clientY < box.top + els.canvas.clientHeight;
 }
 
-/** The world point at the centre of the currently visible canvas. */
+/**
+ * The nearest clear world point around the currently visible canvas centre.
+ * Existing laid-out nodes/variables, with their ports and wire-handle hit
+ * areas, are the obstacles; the new node is placed there without moving any
+ * existing item. Explicit drag/drop points never come through here.
+ */
 function defaultDropPoint() {
   const box = els.canvas.getBoundingClientRect();
   const clientX = box.left + els.canvas.clientWidth / 2;
   const clientY = box.top + els.canvas.clientHeight / 2;
-  return canvasPointFromClient(clientX, clientY) ?? { x: 0, y: 0 };
+  const center = canvasPointFromClient(clientX, clientY) ?? { x: 0, y: 0 };
+  const layout = positionedLayout();
+  if (!layout) {
+    return center;
+  }
+  const zoom = Number.isFinite(state.view.zoom) && state.view.zoom > 0 ? state.view.zoom : 1;
+  return findDefaultDropPoint({
+    center,
+    layout,
+    target: defaultDropTarget(layout),
+    maxDistance: placementSearchDistance(
+      els.canvas.clientWidth,
+      els.canvas.clientHeight,
+      zoom,
+    ),
+  });
+}
+
+/** submitOperatorDialog has already inserted the draft before it asks for a point. */
+function defaultDropTarget(layout) {
+  if (!operatorDialogOpen() || !els.operatorName) {
+    return null;
+  }
+  const name = els.operatorName.value.trim();
+  return (layout.modules || []).find((entry) => (
+    entry.name === name && entry.kind !== "subgraph"
+  )) || null;
 }
 
 /** Map a pointer event into SVG user units, falling back to raw client values. */
@@ -4679,7 +5232,7 @@ function selectAndLocate(item, source = "action") {
 /** Start dragging a wire from a variable socket toward a port. */
 function startWireDrag(name, origin, event) {
   state.ignoreClick = false;
-  if (state.panDrag || !state.doc || editBlocked()) {
+  if (state.panDrag || !state.doc || (editBlocked() && !portStageAllowsWireDrag())) {
     return;
   }
   cancelWireDrag();
@@ -6193,6 +6746,9 @@ function accepted(payload) {
  * current at send time, never from a body snapshot taken earlier.
  */
 function putModel(makeBody, kind) {
+  if (state.portStage && !(kind === "port-stage" && state.portStageSubmitting)) {
+    return Promise.resolve({ ok: false, errors: [issue("", portStageBlockedMessage())] });
+  }
   const run = state.putChain.then(async () => {
     state.putInFlight += 1;
     state.putKind = kind;
@@ -6225,6 +6781,9 @@ function putModel(makeBody, kind) {
  * cross, and always sends the bounded JSON body plus the request header.
  */
 function postAction(url, body, kind) {
+  if (state.portStage) {
+    return Promise.resolve({ ok: false, errors: [issue("", portStageBlockedMessage())] });
+  }
   const run = state.putChain.then(async () => {
     state.putInFlight += 1;
     state.putKind = kind;
@@ -6342,10 +6901,12 @@ function renderUndo() {
   const busy = documentBusy();
   const locked = Boolean(isLockedView());
   const button = els.undo;
+  const stage = Boolean(state.portStage);
+  const undoBusy = busy && !stage;
   if (button) {
     const top = topUndo(state.history);
-    button.disabled = !state.doc || busy || locked || !top;
-    const label = top && top.label ? top.label : "";
+    button.disabled = !state.doc || undoBusy || locked || !(stage || top);
+    const label = stage ? "取消端口暂存" : (top && top.label ? top.label : "");
     const text = label ? `撤销：${label}（Ctrl+Z）` : "撤销（Ctrl+Z）";
     button.title = text;
     button.setAttribute("aria-label", text);
@@ -6353,9 +6914,11 @@ function renderUndo() {
   }
   const redo = topRedo(state.history);
   if (els.redo) {
-    els.redo.disabled = !state.doc || busy || locked || !redo;
+    els.redo.disabled = !state.doc || undoBusy || locked || stage || !redo;
     const label = redo && redo.label ? redo.label : "";
-    const text = label ? `重做：${label}（Ctrl+Shift+Z）` : "重做（Ctrl+Shift+Z）";
+    const text = stage
+      ? "重做：请先完成或取消端口暂存"
+      : label ? `重做：${label}（Ctrl+Shift+Z）` : "重做（Ctrl+Shift+Z）";
     els.redo.title = text;
     els.redo.setAttribute("aria-label", text);
     els.redo.setAttribute("aria-keyshortcuts", "Control+Shift+Z Control+Y");
@@ -6375,6 +6938,10 @@ async function undoHistory() {
     return;
   }
   clearArrowHold();
+  if (state.portStage) {
+    cancelPortStage("undo");
+    return;
+  }
   // Entry-level guard for active gestures and modals; the key handler guards too.
   if (anyDialogOpen() || state.wireDrag || state.pointerDrag
       || state.marqueeDrag || state.panDrag || state.paletteDrag || edgeActive()) {
@@ -6457,6 +7024,11 @@ async function redoHistory() {
     return;
   }
   clearArrowHold();
+  if (state.portStage) {
+    renderErrors([issue("", "端口待补齐：请先完成补齐，或按 Esc / Ctrl+Z 取消暂存后再重做。")]);
+    renderUndo();
+    return;
+  }
   // Entry-level guard for active gestures and modals; the key handler guards too.
   if (anyDialogOpen() || state.wireDrag || state.pointerDrag
       || state.marqueeDrag || state.panDrag || state.paletteDrag || edgeActive()) {
@@ -7368,7 +7940,10 @@ async function applyMetaPatch(patch) {
   if (state.saving) {
     throw new Error("正在保存模型，请稍候…");
   }
-  if (documentBusy()) {
+  if (state.portStage && !portStageAllowsMeta(requested)) {
+    throw new Error(portStageBlockedMessage());
+  }
+  if (documentBusy() && !portStageAllowsMeta(requested)) {
     throw new Error(busyMessage());
   }
   const target = metaSelectedTarget();
@@ -7404,6 +7979,56 @@ async function applyMetaPatch(patch) {
     renderErrors([]);
     render();
     recordUndo("编辑属性", undoBefore, undoPath, undoEpoch);
+    return undefined;
+  }
+  // Dynamic custom ports: a parameter change may alter the expected output
+  // count of this leaf or of leaves inside a subgraph. Keep such a change
+  // local as one port stage until the missing/extra output ports are supplied,
+  // so no invalid document is PUT or saved. A blocked target (for example an
+  // output-count parameter outside 1..64) is rejected before any state change.
+  const localPortIssues = portIssuesNow(local);
+  const blockedPort = localPortIssues.find((item) => item.plan.blocked);
+  if (blockedPort) {
+    const message = `${portScopeLabel(blockedPort.path, blockedPort.name)}：${blockedPort.plan.message}`;
+    renderErrors([issue("", message)]);
+    throw new Error(message);
+  }
+  if (localPortIssues.length > 0) {
+    const originKey = JSON.stringify([...target.path, target.name]);
+    const issueKeys = localPortIssues.map((item) => item.key);
+    state.doc = local;
+    state.docVersion += 1;
+    state.metaRevision += 1;
+    if (!state.portStage) {
+      beginPortStage({
+        undoBefore,
+        undoPath,
+        undoEpoch,
+        label: "修改实例参数并补齐端口",
+        target: { path: [...target.path], name: target.name },
+      });
+    }
+    for (const key of [originKey, ...issueKeys]) {
+      state.portStage.involved.add(key);
+    }
+    graphCache.signature = null;
+    render();
+    renderErrors([]);
+    renderBusy();
+    return undefined;
+  }
+  if (state.portStage) {
+    // This parameter edit completed the staged transition: one whole-document
+    // PUT commits the parameter and port changes together as one undo step.
+    state.doc = local;
+    state.docVersion += 1;
+    state.metaRevision += 1;
+    graphCache.signature = null;
+    render();
+    const committed = await commitPortStage("meta");
+    if (!committed) {
+      throw new Error("端口修改尚未通过服务端校验，请查看错误信息");
+    }
     return undefined;
   }
   state.metaSaving = true;
@@ -7873,24 +8498,50 @@ async function applyVariableEdit(event) {
  * state, and the PUT body is built at send time.
  */
 async function wireVariable(variableName, target) {
-  if (!state.doc || editBlocked()) {
+  if (!state.doc) {
     renderBusy();
     return;
   }
-  const undoBefore = undoSnapshot();
-  const undoEpoch = state.history.epoch;
-  const undoPath = [...state.path];
+  // A staged port transition may continue only on the modules it owns; every
+  // other mutation stays blocked until it is completed or cancelled.
+  const continuing = state.portStage !== null && portStageAllowsModule(state.path, target.module);
+  if (editBlocked() && !continuing) {
+    if (state.portStage) {
+      renderErrors([issue("", portStageBlockedMessage())]);
+    }
+    renderBusy();
+    return;
+  }
+  const oldScope = getScope(state.doc, state.path);
+  const oldNode = Object.hasOwn(oldScope.modules, target.module)
+    ? oldScope.modules[target.module]
+    : null;
+  const oldPorts = oldNode && Array.isArray(oldNode[target.kind]) ? oldNode[target.kind] : [];
+  const oldPlan = portPlanAt(state.doc, state.path, target.module);
+  if (target.index === oldPorts.length && oldPlan) {
+    const side = target.kind === "outputs" ? oldPlan.outputs : oldPlan.inputs;
+    if (side && side.appendAllowed === false) {
+      // Refuse the append before touching the document or its lines: limits
+      // are reported, never silently truncated.
+      renderErrors([issue("", side.appendReason || "不能继续追加端口")]);
+      return;
+    }
+  }
+  const existingStage = state.portStage;
+  const undoBefore = existingStage ? existingStage.undoBefore : undoSnapshot();
+  const undoEpoch = existingStage ? existingStage.undoEpoch : state.history.epoch;
+  const undoPath = existingStage ? existingStage.undoPath : [...state.path];
   const previous = snapshotLocal();
   const previousStyles = state.edgeStyles;
   let draft;
   let nextStyles;
   try {
     draft = cloneDoc(state.doc);
-    const oldNode = Object.hasOwn(getScope(draft, state.path).modules, target.module)
+    const oldNodeInDraft = Object.hasOwn(getScope(draft, state.path).modules, target.module)
       ? getScope(draft, state.path).modules[target.module]
       : null;
-    const oldPorts = oldNode && Array.isArray(oldNode[target.kind]) ? oldNode[target.kind] : [];
-    const previousVariable = oldPorts[target.index];
+    const oldPortsInDraft = oldNodeInDraft && Array.isArray(oldNodeInDraft[target.kind]) ? oldNodeInDraft[target.kind] : [];
+    const previousVariable = oldPortsInDraft[target.index];
     setPort(draft, state.path, target.module, target.kind, target.index, variableName);
     nextStyles = wireEdgeStyles(previousStyles, state.path, target, previousVariable, variableName);
   } catch (error) {
@@ -7900,14 +8551,65 @@ async function wireVariable(variableName, target) {
   state.doc = draft;
   state.edgeStyles = nextStyles;
   renderErrors([]);
+  const afterPlan = portPlanAt(state.doc, state.path, target.module);
   if (isDraft(state.path, target.module)) {
-    // R7: draft-targeted wiring is local until promotion accepts it.
+    // R7: draft-targeted wiring stays local. A still-incomplete new-mode
+    // draft (for example one side of a matchInputs pair) is kept as a draft
+    // without sending an invalid PUT.
+    if (afterPlan && afterPlan.issues.length > 0) {
+      renderErrors([issue("", `${portScopeLabel(state.path, target.module)}：${afterPlan.message}（草稿仅本地保留，补齐后自动提交）`)]);
+      render();
+      renderBusy();
+      recordUndo("连线", undoBefore, undoPath, undoEpoch);
+      return;
+    }
     render();
     await promoteDraft(target.module);
     recordUndo("连线", undoBefore, undoPath, undoEpoch);
     return;
   }
   state.docVersion += 1;
+  if (afterPlan && afterPlan.blocked) {
+    state.doc = restoreLocal(previous, state.doc);
+    state.edgeStyles = previousStyles;
+    state.docVersion += 1;
+    renderErrors([issue("", afterPlan.message)]);
+    render();
+    return;
+  }
+  const remainingAfterWire = portIssuesNow(state.doc);
+  if (remainingAfterWire.some((item) => item.plan.blocked)) {
+    state.doc = restoreLocal(previous, state.doc);
+    state.edgeStyles = previousStyles;
+    state.docVersion += 1;
+    renderErrors([issue("", portIssuesDetail(remainingAfterWire))]);
+    render();
+    return;
+  }
+  if (remainingAfterWire.length > 0) {
+    // Half of a coupled pair, or one of several leaves driven by a parent
+    // parameter: keep the local document and styles, but do not PUT an
+    // invalid graph. The banner tells which module still needs which side;
+    // only the action that makes every count agree sends the single PUT.
+    beginPortStage({
+      undoBefore,
+      undoPath,
+      undoEpoch,
+      label: existingStage ? existingStage.label : "追加端口",
+      target: { path: [...state.path], name: target.module },
+    });
+    render();
+    renderErrors([]);
+    renderBusy();
+    return;
+  }
+  if (existingStage) {
+    // Every staged module agrees now: one whole-document PUT commits the
+    // transition (and records a single undo step for the whole repair).
+    render();
+    await commitPortStage("wire");
+    return;
+  }
   const wireVersion = state.docVersion;
   render();
   try {
@@ -7967,19 +8669,34 @@ function withPortRewireHint(errors) {
  * rejects the shorter port list (for example an op that requires two inputs).
  */
 async function removePortAt(target) {
-  if (!state.doc || editBlocked()) {
+  const continuing = state.doc !== null && state.portStage !== null
+    && portStageAllowsModule(state.path, target.module);
+  if (!state.doc || (editBlocked() && !continuing)) {
     // A locked bound instance is read-only: say why instead of silently
     // returning. A genuinely busy mutation chain keeps the in-flight status.
     if (state.doc && isLockedView() && !documentBusy()) {
       renderErrors([issue("", "当前为锁定的版本视图，端口只读，不能移除；如需修改请使用「编辑副本」。")]);
+    } else if (state.portStage) {
+      renderErrors([issue("", portStageBlockedMessage())]);
     } else {
       renderBusy();
     }
     return;
   }
-  const undoBefore = undoSnapshot();
-  const undoEpoch = state.history.epoch;
-  const undoPath = [...state.path];
+  const beforePlan = portPlanAt(state.doc, state.path, target.module);
+  if (beforePlan) {
+    const side = target.kind === "outputs" ? beforePlan.outputs : beforePlan.inputs;
+    if (side && side.removeAllowed === false) {
+      // Below a minimum, inside a fixed count or fixed by a parameter: keep
+      // the port, its wire and its styles untouched and explain the reason.
+      renderErrors([issue("", side.removeReason || "不能移除该端口")]);
+      return;
+    }
+  }
+  const existingStage = state.portStage;
+  const undoBefore = existingStage ? existingStage.undoBefore : undoSnapshot();
+  const undoEpoch = existingStage ? existingStage.undoEpoch : state.history.epoch;
+  const undoPath = existingStage ? existingStage.undoPath : [...state.path];
   const previous = snapshotLocal();
   const previousStyles = state.edgeStyles;
   let draft;
@@ -8004,12 +8721,59 @@ async function removePortAt(target) {
   state.edgeStyles = nextStyles;
   state.docVersion += 1;
   renderErrors([]);
+  const afterPlan = portPlanAt(state.doc, state.path, target.module);
   if (isDraft(state.path, target.module)) {
-    // R7: draft-targeted edits stay local until promotion accepts them.
+    // R7: draft-targeted edits stay local. Still-incomplete new-mode counts
+    // stay a draft without a rejected PUT; they promote once complete.
+    if (afterPlan && afterPlan.issues.length > 0) {
+      renderErrors([issue("", `${portScopeLabel(state.path, target.module)}：${afterPlan.message}（草稿仅本地保留，补齐后自动提交）`)]);
+      render();
+      renderBusy();
+      recordUndo("移除端口", undoBefore, undoPath, undoEpoch);
+      return;
+    }
     render();
     await promoteDraft(target.module);
     state.edgeStyles = pruneEdgeStyles(state.edgeStyles, state.doc);
     recordUndo("移除端口", undoBefore, undoPath, undoEpoch);
+    return;
+  }
+  if (afterPlan && afterPlan.blocked) {
+    state.doc = restoreLocal(previous, state.doc);
+    state.edgeStyles = previousStyles;
+    state.docVersion += 1;
+    renderErrors([issue("", afterPlan.message)]);
+    render();
+    return;
+  }
+  const remainingAfterRemove = portIssuesNow(state.doc);
+  if (remainingAfterRemove.some((item) => item.plan.blocked)) {
+    state.doc = restoreLocal(previous, state.doc);
+    state.edgeStyles = previousStyles;
+    state.docVersion += 1;
+    renderErrors([issue("", portIssuesDetail(remainingAfterRemove))]);
+    render();
+    return;
+  }
+  if (remainingAfterRemove.length > 0) {
+    // Removing one side of a coupled pair (or an extra output after lowering
+    // the count parameter): keep the local edit staged until every module
+    // agrees, then commit once through the shared request chain.
+    beginPortStage({
+      undoBefore,
+      undoPath,
+      undoEpoch,
+      label: existingStage ? existingStage.label : "移除端口",
+      target: { path: [...state.path], name: target.module },
+    });
+    render();
+    renderErrors([]);
+    renderBusy();
+    return;
+  }
+  if (existingStage) {
+    render();
+    await commitPortStage("port");
     return;
   }
   const removeVersion = state.docVersion;
@@ -10917,7 +11681,10 @@ function context() {
     releaseReason: (name) => releaseReasonFor(name),
     view: state.view,
     selectedEdge: selectedEdge,
-    busy: documentBusy(),
+    // The canvas port menu stays reachable while a local port stage waits so
+    // the user can right-click a staged module to finish removing a paired
+    // port. Actual mutations still go through the stage allow-list/gates.
+    busy: documentBusy() && !state.portStage,
     locked: Boolean(isLockedView()),
     blocked: Boolean(canvasGestureActive() || paletteBodyPress || anyDialogOpen() || state.releasePending),
     canPaste: Boolean(state.clipboard && state.clipboard.snapshot),

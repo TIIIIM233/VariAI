@@ -52,8 +52,10 @@ _OPS_PATH = "/api/ops"
 _OPS_PREVIEW_PATH = "/api/ops/preview"
 #: Top-level keys the ops endpoints accept.  ``inputs`` is meaningful for
 #: preview and tolerated (ignored) on register, as the pre-beta.3 handler did.
+#: ``ports`` declares optional dynamic ports; ``outputCount`` is preview-only.
 _OPS_REQUEST_FIELDS = frozenset(
-    {"source", "inputs", "paramDefs", "description", "params"}
+    {"source", "inputs", "paramDefs", "description", "params", "ports",
+     "outputCount"}
 )
 
 
@@ -203,6 +205,8 @@ def _metadata_error_path(message: str) -> str:
     for unexpected ValueError escapes, keeping the message intact.
     """
     lowered = message.lower()
+    if "ports" in lowered or "端口" in message:
+        return "ports"
     if "description" in lowered or "描述" in message or "说明" in message:
         return "description"
     if "params." in lowered or ("params" in lowered and "paramdefs" not in lowered):
@@ -391,14 +395,15 @@ class AppState:
         param_defs: "dict[str, object] | None" = None,
         description: str = "",
         params: "dict[str, object] | None" = None,
+        ports: "dict[str, object] | None" = None,
     ) -> ShapeOp:
         """Persist and install one web-registered shape op.
 
         The ops file is written before the op is installed; any failure leaves
         `self.ops`, the file, and the registry untouched.  The model document
-        itself is never modified here.  Optional beta.3 metadata (`paramDefs`,
-        `description`) is part of the stored definition; `params` are preview
-        instance values, validated but never persisted.
+        itself is never modified here.  Optional metadata (`paramDefs`,
+        `description`, and new-mode `ports`) is part of the stored definition;
+        `params` are preview instance values, validated but never persisted.
         """
         op = op_store.register_op(
             self.ops_path,
@@ -407,6 +412,7 @@ class AppState:
             param_defs=param_defs,
             description=description,
             params=params,
+            ports=ports,
         )
         self.ops[op.name] = op
         return op
@@ -763,6 +769,12 @@ class _Handler(BaseHTTPRequestHandler):
                 f"请求包含未知字段: {unknown[0]}",
             )
             return
+        if not previewing and "outputCount" in payload:
+            self._respond_failure(
+                HTTPStatus.BAD_REQUEST, "outputCount", "unknown-field",
+                "注册请求不接受 outputCount 字段",
+            )
+            return
         source = payload.get("source")
         if not isinstance(source, str):
             self._respond_failure(
@@ -800,6 +812,17 @@ class _Handler(BaseHTTPRequestHandler):
                     "params 必须是对象（参数名到预览实例值的映射）",
                 )
                 return
+        # Optional dynamic port metadata.  An explicit null is a bad value,
+        # never "absent": omission is the only legacy spelling.
+        ports = None
+        if "ports" in payload:
+            ports = payload["ports"]
+            if not isinstance(ports, dict):
+                self._respond_failure(
+                    HTTPStatus.BAD_REQUEST, "ports", "param",
+                    "ports 必须是对象（端口规则；旧模式请省略该字段）",
+                )
+                return
         if previewing:
             raw_inputs = payload.get("inputs", [])
             if not isinstance(raw_inputs, list) or any(
@@ -810,6 +833,15 @@ class _Handler(BaseHTTPRequestHandler):
                     "inputs 必须是形状字符串数组",
                 )
                 return
+            output_count = None
+            if "outputCount" in payload:
+                output_count = payload["outputCount"]
+                if output_count is None:
+                    self._respond_failure(
+                        HTTPStatus.BAD_REQUEST, "outputCount", "param",
+                        "outputCount 不能为 null；请省略该字段或给出非负整数",
+                    )
+                    return
             try:
                 preview = op_store.preview_op(
                     source,
@@ -817,6 +849,8 @@ class _Handler(BaseHTTPRequestHandler):
                     param_defs=param_defs,
                     description=description,
                     params=params,
+                    ports=ports,
+                    output_count=output_count,
                 )
             except ShapeOpError as exc:
                 self._respond_json(
@@ -841,15 +875,15 @@ class _Handler(BaseHTTPRequestHandler):
                     "internal", f"无法预览形状: {exc}",
                 )
                 return
-            self._respond_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    "name": preview["name"],
-                    "params": preview["params"],
-                    "output": preview["output"],
-                },
-            )
+            response: dict[str, object] = {
+                "ok": True,
+                "name": preview["name"],
+                "params": preview["params"],
+                "output": preview["output"],
+            }
+            if "outputs" in preview:
+                response["outputs"] = preview["outputs"]
+            self._respond_json(HTTPStatus.OK, response)
             return
         try:
             op = self.server.state.register_op(
@@ -857,6 +891,7 @@ class _Handler(BaseHTTPRequestHandler):
                 param_defs=param_defs,
                 description=description,
                 params=params,
+                ports=ports,
             )
         except ShapeOpError as exc:
             status = (

@@ -235,7 +235,7 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 <li>在工具栏或「节点」组用「选择算子…」下拉挑一个算子，在「新节点名称」里填名字，点「添加节点」；若名称留空，或仍是当前选中模块的名字，会弹出「添加算子」对话框并预填一个不重名的候选名称，字段与参数也在那里配置。已明确填入其他新名称时仍照旧直接添加。</li>
 <li>若这个自定义形状算子声明了参数（<code>paramDefs</code>），添加对话框会按定义生成参数表单：按类型填写字面值，或在子图里选择「引用上级参数」；没有默认值的必填参数要先填好，否则不会创建草稿。算子说明会显示在对话框与悬停卡片里（见 4.8）。</li>
 <li>新节点先作为<strong>本地草稿</strong>出现：端口为空，不发保存请求，也不会写进文件。点了「添加节点」或「添加到画布」后顶部状态可能提示「未保存 · N 个草稿」。</li>
-<li>按下面的方法把端口接好、满足算子要求后，草稿会通过一次提交提升为正式节点。草稿只存在于当前页面：刷新或重启会丢掉，点「保存」也不会写它——所以请先接好线。</li>
+<li>按下面的方法把端口接好、满足算子要求后，草稿会通过一次提交提升为正式节点；若该算子启用了动态输入 / 输出数量，先用 <code>+</code> 把端口补到定义要求的数量（见 4.9）。草稿只存在于当前页面：刷新或重启会丢掉，点「保存」也不会写它——所以请先接好线。</li>
 <li>删除节点：选中算子框或子图后按 <kbd>Delete</kbd> 或点工具栏「删除节点」，可用工具栏「撤销」或 <kbd>Ctrl</kbd>+<kbd>Z</kbd> 恢复。删除整个算子无需先改接下游：它写出的变量仍作为独立变量保留，下游读取这些变量的连线也原样保留；若变量失去写入源后无法推导形状，可能需要为它补上输入形状（在变量表单的「固定形状」里填写），或把新算子接到该变量。只移除某个端口，或把该输出改接到另一个变量，则不同：原输出若仍被任何可见读者读取（含子图内对外层变量的读取，不含同名私有变量），会被拒绝并提示先改接或删除读者。删除子图会一并移除其内部未完成的草稿，撤销可恢复。纯草稿节点只在本地移除。</li>
 </ol>
 
@@ -344,18 +344,39 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 <p>沿着直接父级读一遍：<code>outer</code> 在根层，只能写字面值（<code>width=6</code>、<code>axisParam=1</code>）；<code>project</code> 直接位于 <code>outer</code>，所以 <code>width</code> 引用 outer 的 <code>width → 6</code>；<code>inner</code> 也直接位于 <code>outer</code>，它的 <code>width</code> / <code>axisParam</code> 分别引用 outer 的同名值 → <code>6</code> / <code>1</code>；<code>inner</code> 内部的 <code>project2</code> 与 <code>join.axis</code> 只引用直接父级 <code>inner</code> 的 <code>width</code> / <code>axisParam</code>。若删掉 <code>inner</code> 的 <code>paramDefs</code> 或 <code>params</code>，它就不能再引用 outer，也不会偷读 outer 的值。<code>join</code> 的 <code>axis</code> 保持顶层字段；保存时 <code>{"$param":...}</code> 保持原样。</p>
 <div class="callout warn"><p><strong>不要物化、不要越级：</strong>不要为了“看结果”把默认值复制进每一层 <code>params</code>，也不要把 <code>{"$param":"..."}</code> 改成解析后的数值——保存的是定义与引用本身。嵌套引用不会自动穿透：每一层都要自己声明并显式传递。根层没有参数声明，根层引用与根层 <code>axis</code> 引用都会被拒绝。同名参数在各作用域各自隔离。</p></div>
 
-<h3>4.8 自定义形状算子的说明与参数</h3>
-<p class="lead">在左侧「节点」组点「注册 Python 算子」打开对话框。它仍只接受<strong>受限 Python 形状函数</strong>，不是通用 Python；beta.3 可在同一处填写算子说明、参数定义，并用预览参数试算。</p>
+<h3>4.8 自定义形状算子：说明、参数与动态端口</h3>
+<p class="lead">在左侧「节点」组点「注册 Python 算子」打开对话框。它仍只接受<strong>受限 Python 形状函数</strong>，不是通用 Python；可在同一处填写算子说明、参数定义，并用预览参数试算。源码下方新增可折叠的「端口配置」：不启用时完全保持旧模式（位置形参 1–8、返回一个 shape 元组=1 个输出）；启用后，同一算子在每个节点上可有不同数量的输入 / 输出与多输出。</p>
 <ol class="steps">
 <li><strong>算子说明：</strong>对话框里的「算子说明」多行框（纯文本，最多 4096 字符）。这是<strong>算子定义说明</strong>，会显示在使用该算子的节点悬停卡片与算子目录中；它保存在 <code>.ops.json</code> 的算子条目里，不写进模型 JSON。</li>
 <li><strong>参数定义：</strong>「参数定义」表点「＋ 添加参数」，逐行填参数名、类型、默认值、说明与约束（规则同 4.7.2）。这些参数<strong>不占输入端口</strong>，但可在形状公式里按名字使用；没有默认值的参数，预览与模型实例都必须提供。</li>
-<li><strong>源码：</strong>例如 <code>def Project(x): return (x[0], width)</code>：<code>x</code> 是位置输入，<code>width</code> 来自参数定义，可作输出维度。受限解释器的静态类型环境接收 <code>int</code>、<code>dim</code>、<code>bool</code>、<code>ints</code> 参数参与形状计算；<code>float</code>、<code>string</code>、<code>enum</code> 只做保存校验与回显，不进入表达式，更不会执行任意代码。仍不支持 <code>import</code>、<code>while</code>、属性、字符串、任意调用等（对话框「支持的语法与限制」可展开）。</li>
+<li><strong>源码：</strong>例如 <code>def Project(x): return (x[0], width)</code>：<code>x</code> 是位置输入，<code>width</code> 来自参数定义，可作输出维度。受限解释器的静态类型环境接收 <code>int</code>、<code>dim</code>、<code>bool</code>、<code>ints</code> 参数参与形状计算；<code>float</code>、<code>string</code>、<code>enum</code> 只做保存校验与回显，不进入表达式，更不会执行任意代码。仍不支持 <code>import</code>、<code>while</code>、属性、字符串、任意调用等（对话框「支持的语法与限制」可展开）。旧模式没有 <code>ports</code>；上面的 <code>Project</code> 就是旧模式。</li>
+<li><strong>端口配置（可选，默认折叠）：</strong>点「端口配置」展开，勾选「启用自定义输入/输出端口数量（可选；不勾选时保持旧模式）」。不勾选时摘要显示「旧模式 · 不发送 ports」，旧六个示例与行为不变；勾选后出现输入与输出两组模式：
+ <ul>
+ <li><strong>输入端口 <code>inputs</code>：</strong>「固定数量 fixed」填 <code>count</code> 0–8，须与函数位置形参个数一致（0 个输入写成 <code>def 名():</code>）；「动态数量 dynamic」函数只能写 <code>def 名(*inputs):</code>（名字固定），最少 <code>min</code> 填 0–64（默认 1），最多 <code>max</code> 留空=不设业务上限（安全上限 64），且不得小于 min。动态输入可用 <code>len(inputs)</code>、<code>inputs[i]</code>（可负）、<code>range</code> 遍历和 <code>sum(x[1] for x in inputs)</code>。</li>
+ <li><strong>输出端口 <code>outputs</code>：</strong>「固定数量 fixed」填 1–64；「动态数量 dynamic」填最少 1–64（默认 1）与最多（留空=安全上限 64，且不小于 min）；「与输入数量一致 matchInputs」让输出数等于实际输入数且至少 1（输入 fixed 0 或 dynamic max 0 不可用）；「跟随实例参数 param」的下拉只列参数定义中 <code>type=int</code> 且当前有效实例值为 1–64 正整数的已声明参数（先在「参数定义」声明 int 并给正整数默认值 / 实例值）。</li>
+ <li><strong>新端口模式的返回：</strong>可读 <code>input_count</code> / <code>output_count</code>；一个 shape 元组代表 1 个输出（<code>()</code> 是 0 维单输出），多输出用显式列表 <code>[x, y]</code>、<code>[x for _ in range(output_count)]</code>、<code>[x for x in inputs]</code>，或直接返回 <code>inputs</code> / <code>inputs[a:b]</code> 切片；即使 1 项 <code>[x]</code> 仍是 1 个输出。只新增受限的列表字面量、单层列表推导与 <code>sum(...)</code>（空序列为 0；生成器只能直接作 <code>sum</code> 实参、不能单独返回）；推导式循环变量独立作用域，可复用同名输入形参或局部量，但 <code>inputs</code> / <code>input_count</code> / <code>output_count</code> / <code>len</code> / <code>range</code> / <code>min</code> / <code>max</code> / <code>sum</code> 不能作循环变量，也不可为它们或参数赋值（旧 <code>for</code> 语句仍不得复用已有名）。仍不能用 <code>if</code> 过滤、嵌套推导/多 for/异步推导、属性、任意调用等。返回项数必须等于期望输出数，不符报错不截断。</li>
+ <li><strong>边界：</strong>每侧安全硬上限 64，<code>max</code> 留空只表示业务不设上限，校验按 64；输入 fixed 0–8，输出 fixed 1–64，动态输出 min 至少 1，<code>min</code> 不得大于 <code>max</code>。非整数、空值或数量不配会显示中文报错，不夹取、不静默截断。</li>
+ </ul>
+</li>
+<li><strong>用例输入形状：</strong>启用端口后，输入行可为 0 行：只剩 1 行时也可点 <code>×</code> 移除，也可「添加输入」；行数必须符合 inputs 配置（fixed 等于 count，dynamic 在 min..max 内），不配会报错，不自动截断或补行。</li>
+<li><strong>一键示例与预览：</strong>旧六个示例不变，新增「FanOut · 动态输出」「Mirror · 随输入数量」「ZeroIn · 零输入」「SplitPair · 固定多输出」。仍点「预览形状」；输出为动态数量时会多出「动态输出预览数量」（必填 1–64，须在输出 min..max 内），点一次列出全部输出形状（共 N 个）；旧模式仍只显示一个「输出形状」。fixed、matchInputs、param 不需要该输入，也不发送 <code>outputCount</code>。</li>
 <li><strong>预览参数：</strong>「预览参数」表按当前参数定义生成，只用于「预览形状」与注册时的校验，<strong>不写进</strong> <code>.ops.json</code>。留空用默认；必填且无默认必须填；它不会替代模型节点自己的实例参数。点「预览形状」看结果与报错，源码错误可点行号定位。</li>
-<li><strong>注册：</strong>先预览确认，再点「注册」。整份会重新校验并原子写入同目录的 <code>模型.json.ops.json</code>（仍是 <code>version: 1</code>，条目 <code>{name, source, description?, paramDefs?}</code>），不改模型 JSON；新算子随即出现在算子下拉与组件库。</li>
-<li><strong>在模型里使用：</strong>从组件库添加该算子时，对话框会按参数定义生成参数字段：根层只能填字面值，子图里可选「引用上级参数」。放到画布后节点先是草稿，接好输入 / 输出才提升；之后可在详情「属性与参数 → 参数」改实例参数，节点「描述」写本实例说明。</li>
+<li><strong>注册：</strong>先预览确认，再点「注册」。整份会重新校验并原子写入同目录的 <code>模型.json.ops.json</code>（仍是 <code>version: 1</code>，条目 <code>{name, source, description?, paramDefs?}</code>；启用端口后带 <code>ports</code>，只在新端口模式出现），不改模型 JSON；新算子随即出现在算子下拉与组件库。</li>
+<li><strong>在模型里使用：</strong>从组件库添加该算子时，对话框会按参数定义生成参数字段：根层只能填字面值，子图里可选「引用上级参数」。放到画布后节点先是草稿，接好输入 / 输出才提升；之后可在详情「属性与参数 → 参数」改实例参数，节点「描述」写本实例说明。同一算子不同节点可有不同端口数，见 4.9。</li>
 </ol>
-<div class="callout warn"><p><strong>常见误解：</strong>参数定义不是输入端口，也不是普通 <code>fields</code> 字段。不要把 <code>width</code> 加进 <code>inputs</code>；叶模块的 <code>params</code> 只绑定算子定义的参数；<code>.ops.json</code> 条目不放 <code>params</code>；算子说明（定义）与节点「描述」（本实例）分开保存。参数名也不能与输入形参或 <code>len</code> / <code>min</code> / <code>max</code> / <code>range</code> 等内建名、Python 关键字冲突，这些冲突由受限形状求值器单独拒绝。</p></div>
-<p>排查算子问题时：命令行 <code>check</code> 已会自动只读加载并校验模型旁 <code>.ops.json</code>（含说明与参数定义），但不会写文件；缺失或定义无效时会给出定位。更完整的校验与字段约定见《AI编辑说明书》第 3.6 节。</p>
+<div class="callout warn"><p><strong>常见误解：</strong>参数定义不是输入端口，也不是普通 <code>fields</code> 字段。不要把 <code>width</code> 加进 <code>inputs</code>；叶模块的 <code>params</code> 只绑定算子定义的参数；<code>.ops.json</code> 条目不放 <code>params</code>；算子说明（定义）与节点「描述」（本实例）分开保存。参数名也不能与输入形参或 <code>len</code> / <code>min</code> / <code>max</code> / <code>range</code> 等内建名、Python 关键字冲突，这些冲突由受限形状求值器单独拒绝。<code>ports</code> 只属于 <code>.ops.json</code> 算子条目和目录；模型里不存 <code>ports</code> 或源码，每个实例的实际数量由节点的 <code>inputs</code> / <code>outputs</code> 数组（<code>param</code> 输出看解析后的实例参数值）决定。</p></div>
+<p>排查算子问题时：命令行 <code>check</code> 已会自动只读加载并校验模型旁 <code>.ops.json</code>（含说明、参数定义与新端口定义），但不会写文件；缺失或定义无效时会给出定位。更完整的校验与字段约定见《AI编辑说明书》第 3.6 节。</p>
+
+<h3>4.9 动态端口与多输出：同一算子在每个节点上不同数量</h3>
+<p class="lead">注册时启用「端口配置」的算子，可以按节点分别决定输入 / 输出数量（例如一个节点接 2 组端口、另一个接 3 组）。模型里仍只存每个节点自己的 <code>inputs</code> / <code>outputs</code> 数组与 <code>params</code>，不存 <code>ports</code> 或源码；未启用端口的旧算子保持原有行为。</p>
+<ul>
+<li><strong>看当前限制与增删端口：</strong>符合算子端口定义的增删才会生效。追加端口仍点或拖到模块边上的虚线 <code>+</code>；移除端口仍右键端口，在菜单点「移除连接」；改接仍用「改接为…」。固定数量 fixed 只能保持该数量（不足要补、多余要减，不能多也不能少）；动态数量 dynamic 只能在 <code>min</code>..上限内增删（输入动态 <code>min</code> 默认 1，可显式设为 0；输出动态 <code>min</code> 至少 1；<code>max</code> 留空时按安全上限 64；固定输入 0–8，固定输出 1–64）。不满足要求的操作会被拒绝，在顶部错误区说明原因，并保留已有端口与连线，不静默截断；旧算子仍按原有方式自由增删。</li>
+<li><strong>与输入数量一致 matchInputs：</strong>输入与输出数量必须相等且至少 1。例如已提交 2 对端口后再追加一对：先加输入或先加输出会进入「端口待补齐」的本地暂存，不会提交一份坏模型；顶部出现「端口待补齐」横幅，写明当前输入 / 输出数与还差哪一侧几个，并可点「取消暂存（Esc）」。把缺的一侧补到数量相等时会自动整笔提交。暂存期间会阻止保存与其他不相关提交，但仍可继续点 / 拖 <code>+</code> 补齐、修改该处实例参数，或撤销取消；<kbd>Esc</kbd> 或 <kbd>Ctrl</kbd>+<kbd>Z</kbd> 取消暂存并恢复原来的端口 / 连线样式。补齐提交后再按 <kbd>Ctrl</kbd>+<kbd>Z</kbd> 可整体撤销，<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd> 重做，选线样式一并恢复。</li>
+<li><strong>跟随实例参数 param：</strong>输出数量严格由声明的 <code>int</code> 参数（1–64）决定，参数值可为字面量、默认值或直接上级子图的引用。把参数从 2 改成 3 后，顶部「端口待补齐」横幅会提示「参数 n=3，需要 3 个输出…还需追加 1 个输出端口」，再点 <code>+</code> 加第三个输出即自动提交；若输出多于参数值（如 3→2），横幅会提示右键移除多出的输出。参数值不在 1–64 或引用无法解析时会拒绝并说明，不会保存错误图。</li>
+<li><strong>草稿节点：</strong>新添加的节点仍先是本地草稿，用 <code>+</code> 逐个补端口；未补齐时只留在本地、不提交也不写入文件，补齐后自动提升为正式节点。</li>
+<li><strong>上限与提示：</strong>每侧安全硬上限 64、固定输入最多 8、动态 <code>max</code> 或 <code>param</code> 值越界等，都会在顶部错误区以中文提示；按差额增删即可，不会自动夹取或截断，也不会丢掉已有端口上的连线。</li>
+</ul>
+<div class="callout warn"><p><strong>别把 <code>ports</code> 写进模型：</strong><code>ports</code> 只属于 <code>.ops.json</code> 的算子条目（启用「端口配置」注册后才出现）；模型里同一算子各节点的差异只由各自的 <code>inputs</code> / <code>outputs</code> 数组及 <code>params</code> 表达。要改定义请重新注册（或由 AI 走受控构建），不要手改已有 <code>.ops.json</code>，也不要给节点加 <code>ports</code>、<code>source</code> 或 <code>input_count</code> / <code>output_count</code>。</p></div>
 </section>
 <section id="navigate">
 <h2><span class="num">5</span>拖动、缩放与视图操作</h2>
@@ -494,7 +515,7 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 
 <h3>9.1 模型本体</h3>
 <ul>
-<li>模型 <code>.json</code> 是唯一的模型内容：顶层 <code>"version": 2</code>、变量表 <code>variables</code> 与模块表 <code>modules</code>；只存名称、类型、形状、连线与说明 / 参数元数据（变量、叶节点、各级子图的 <code>description</code>；子图对象的 <code>paramDefs</code> / <code>params</code>；自定义形状算子叶节点的 <code>params</code>），不存任何张量数据、推导结果或 Python 源码。根层只允许 <code>version</code> / <code>solve</code> / <code>variables</code> / <code>modules</code>，不写 <code>description</code> / <code>paramDefs</code> / <code>params</code>。保存是显式的（「保存」或 <kbd>Ctrl</kbd>+<kbd>S</kbd>），采用临时文件加替换的原子写入，避免写坏文件。</li>
+<li>模型 <code>.json</code> 是唯一的模型内容：顶层 <code>"version": 2</code>、变量表 <code>variables</code> 与模块表 <code>modules</code>；只存名称、类型、形状、连线与说明 / 参数元数据（变量、叶节点、各级子图的 <code>description</code>；子图对象的 <code>paramDefs</code> / <code>params</code>；自定义形状算子叶节点的 <code>params</code>），不存任何张量数据、推导结果、Python 源码或端口定义 <code>ports</code>。根层只允许 <code>version</code> / <code>solve</code> / <code>variables</code> / <code>modules</code>，不写 <code>description</code> / <code>paramDefs</code> / <code>params</code>。保存是显式的（「保存」或 <kbd>Ctrl</kbd>+<kbd>S</kbd>），采用临时文件加替换的原子写入，避免写坏文件。</li>
 <li>拖到 EXE / 快捷方式打开的原件就地保存；网页拖入生成的独立副本位于 <code>%LOCALAPPDATA%\VariAI\Imports</code>，是另一份新文件，默认不带布局、算子与绑定等伴随文件（见 2.2）。</li>
 </ul>
 
@@ -505,11 +526,11 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 <tbody>
 <tr><td><code>network.json</code></td><td>模型本体：变量、节点、连线，子图 / 组合模块实例在当前模型里的节点连线快照，以及各级 <code>description</code>、<code>paramDefs</code>、<code>params</code> 元数据。</td><td>主文件，没有它就没有模型。</td></tr>
 <tr><td><code>network.layout.json</code></td><td>独立布局：节点与变量位置、连线线型与折点，含版本、模型结构指纹、<code>positions</code> 与 <code>edgeStyles</code>；不写进模型 JSON。<code>description</code>、<code>paramDefs</code>、<code>params</code> 与参数引用都不进入布局与结构指纹，只改说明或参数不会让布局失配。</td><td>提示「布局警告」并忽略已存布局，模型照常打开和保存；重新排布后保存可再生成。</td></tr>
-<tr><td><code>network.json.ops.json</code></td><td>在网页里注册的受限 Python 形状算子，结构为 <code>{"version":1,"ops":[{"name","source","description"?,"paramDefs"?}]}</code>：<code>name</code> / <code>source</code> 必填，<code>description</code>（算子定义说明）与 <code>paramDefs</code>（参数定义）可选；模型 JSON 里只保存算子名与叶节点 <code>params</code>。<code>version</code> 仍是 <code>1</code>。</td><td>损坏、版本不符、未知字段、坏参数定义或重名冲突会在加载 / 启动时报 <code>DocumentError</code> 并定位；缺自定义算子时用「打开模型」或重新注册；<code>check</code> 也会只读加载并校验整份 <code>.ops.json</code>。</td></tr>
+<tr><td><code>network.json.ops.json</code></td><td>在网页里注册的受限 Python 形状算子，结构为 <code>{"version":1,"ops":[{"name","source","description"?,"paramDefs"?,"ports"?}]}</code>：<code>name</code> / <code>source</code> 必填，<code>description</code>（算子定义说明）、<code>paramDefs</code>（参数定义）与 <code>ports</code>（仅在注册时启用了新端口模式才出现）可选；模型 JSON 里只保存算子名、叶节点的 <code>inputs</code> / <code>outputs</code> 数组、<code>params</code> 与连线，同一算子各节点的端口数量由这些数组（及 <code>param</code> 的解析后参数值）决定。<code>version</code> 仍是 <code>1</code>。</td><td>损坏、版本不符、未知字段、坏参数定义、坏 <code>ports</code>、重名冲突或实例数量与 <code>ports</code> 不符会在加载 / 启动时报 <code>DocumentError</code> 并定位；缺自定义算子时用「打开模型」或重新注册；<code>check</code> 也会只读加载并校验整份 <code>.ops.json</code>。</td></tr>
 <tr><td><code>network.json.subgraphs.json</code></td><td>图库绑定索引：每个组合模块实例来自哪个库组件、版本、定义指纹、作用域路径、有序端口缓存 <code>portOrder</code> 以及端口变量绑定。</td><td>索引损坏、版本不符或摘要不匹配会整份忽略并提示，模型仍加载；只复制模型本身则按普通子图打开。</td></tr>
 </tbody>
 </table></div>
-<p>命名上，布局文件是去掉 <code>.json</code> 后加 <code>.layout.json</code>（<code>network.json</code> 对应 <code>network.layout.json</code>）；算子与绑定索引则是在模型全名后追加后缀：<code>network.json.ops.json</code>、<code>network.json.subgraphs.json</code>。模型与匹配的索引一起搬目录仍保持版本钉住，不依赖原来的绝对路径。<code>.ops.json</code> 的 <code>paramDefs</code> / <code>description</code> 与子图参数共用同一套规则，详见 4.7、4.8 与《AI编辑说明书》3.6；<code>paramDefs</code> 是参数定义，不是普通 <code>fields</code>。</p>
+<p>命名上，布局文件是去掉 <code>.json</code> 后加 <code>.layout.json</code>（<code>network.json</code> 对应 <code>network.layout.json</code>）；算子与绑定索引则是在模型全名后追加后缀：<code>network.json.ops.json</code>、<code>network.json.subgraphs.json</code>。模型与匹配的索引一起搬目录仍保持版本钉住，不依赖原来的绝对路径。<code>.ops.json</code> 的 <code>paramDefs</code> / <code>description</code> 与子图参数共用同一套规则，<code>ports</code> 的输入/输出模式见 4.8 与《AI编辑说明书》3.6；<code>paramDefs</code> 是参数定义，不是普通 <code>fields</code>。</p>
 <h3>9.3 缺了组合模块库，为什么模型还能打开？</h3>
 <div class="callout note"><p><strong>先厘清「组件」：</strong>这里的组件指保存为组合模块的可复用子图；普通子图无须组合模块库，它只是当前模型里的一层分组。左侧「组件库」面板除了组合模块，还列出内置与注册算子、普通子图等条目，「组合模块库」只是其中存放已发布组合模块的分组。因此「缺组件库 / 组合模块库不见了」只影响已绑定实例的版本对比与升级，不影响普通子图和节点连线的打开、编辑与保存。</p></div>
 <p>因为<strong>模型文件是自包含的</strong>：共享图库只提供「发布过的版本与升级来源」，并不是显示或运行当前图的必需部分。三个文件分工不同：</p>
@@ -523,7 +544,7 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 <p>假设你从图库插入过「特征提取器」<strong>v1</strong> 实例，后来发布了 <strong>v2</strong>。已有实例<strong>不会自动升级</strong>，仍钉在 v1，节点右上角最多安静提示有新版本；版本对比与升级都在本地进行，不依赖联网。即使图库目录暂时不在，<code>network.json</code> 里的节点连线快照加上 <code>network.json.subgraphs.json</code> 里的来源与端口记录，仍让这个实例正常显示，但实例内部锁定、不能直接编辑节点与连线，图库缺少 v2 版本数据时也无法对比差异或升级到 v2。要改其内容只能用副本：「编辑副本」在父作用域生成一份全新变量、可独立编辑的副本；或「解除关联」只去掉版本绑定，<strong>原位保留完整结构与连线</strong>，得到解除关联后的独立快照（普通子图），不会因为缺库而删掉结构。要升级到 v2，需要本地图库中存在匹配版本，并逐实例预览差异、手工绑定新增或改向端口后确认。</p>
 
 <h3>9.4 备份与随目录搬运</h3>
-<p>备份或交接时，把模型 <code>.json</code> 与同名伴随文件（<code>.layout.json</code>、<code>.ops.json</code>、<code>.subgraphs.json</code>）作为<strong>整个目录</strong>一起复制；模型与匹配的索引一起搬目录仍保持版本钉住。网页拖入生成的 <code>Imports</code> 独立副本默认不带这些伴随文件，需要时请从原目录另行备份。升级或卸载不会删除 <code>%LOCALAPPDATA%\VariAI</code> 下的数据，也不会删除你自选位置保存的模型，但重要项目仍建议定期整目录备份。说明与参数定义都在这些文件里：搬模型或交接 AI 时不要只挑一个 <code>.json</code>，否则自定义形状算子、参数定义或绑定可能缺失。</p>
+<p>备份或交接时，把模型 <code>.json</code> 与同名伴随文件（<code>.layout.json</code>、<code>.ops.json</code>、<code>.subgraphs.json</code>）作为<strong>整个目录</strong>一起复制；模型与匹配的索引一起搬目录仍保持版本钉住。网页拖入生成的 <code>Imports</code> 独立副本默认不带这些伴随文件，需要时请从原目录另行备份。升级或卸载不会删除 <code>%LOCALAPPDATA%\VariAI</code> 下的数据，也不会删除你自选位置保存的模型，但重要项目仍建议定期整目录备份。说明、参数定义与端口定义都在这些文件里：搬模型或交接 AI 时不要只挑一个 <code>.json</code>，否则自定义形状算子、参数定义、端口定义或绑定可能缺失。</p>
 </section>
 <section id="aihandoff">
 <h2><span class="num">10</span>与 AI 交接：防覆盖安全流程</h2>
@@ -594,13 +615,13 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 <tr><td>提示「模型已保存，绑定未保存」</td><td>模型已原子写入，但图库绑定索引写盘失败。重试保存即可幂等补写；同时检查图库目录是否可写、磁盘是否正常。</td></tr>
 <tr><td>组合模块库 / 图库不见了，升级被禁用</td><td>图库目录被移动或暂不可用。模型、钉版与绑定仍可编辑保存，只禁用版本对比与升级；把 <code>%LOCALAPPDATA%\VariAI\subgraphs</code> 恢复到默认位置，或设置环境变量 <code>VARI_AI_LIBRARY_DIR</code> 指向图库目录后升级恢复；成品 <code>VariAI.exe</code> 没有指回图库目录或 <code>--import</code> 的启动参数。图库不携带 Python，受限形状算子由模型旁 <code>.ops.json</code> 随模型提供。</td></tr>
 <tr><td>AI 或外部程序改了文件，网页还是旧的，担心保存覆盖</td><td>交接前先「停止服务」并备份整个目录，不要让网页与 AI 并发改同一文件，也不要用两个进程开同一模型。外部改动后停服重启、从磁盘重新加载，确认看到新版本再编辑保存；不要在旧内存页面直接保存。</td></tr>
-<tr><td>模型打不开，或报 JSON / 版本 / 形状 / 参数错误</td><td>命令行运行 <code>.\VariAI.exe check "模型路径.json"</code> 做只读校验：输出单份 JSON，含 <code>ok</code>、<code>shapes</code>、<code>issues</code>（每项有 <code>path</code>、<code>message</code>）、<code>warnings</code>；通过退出码为 0，失败非 0。<code>version</code> 必须为 2；check 会只读加载模型旁 <code>.ops.json</code> 并校验说明、参数定义、实例值、引用与形状，按 issues 的路径与信息定位；warnings 是不阻断的警告。</td></tr>
+<tr><td>模型打不开，或报 JSON / 版本 / 形状 / 参数 / 端口数量错误</td><td>命令行运行 <code>.\VariAI.exe check "模型路径.json"</code> 做只读校验：输出单份 JSON，含 <code>ok</code>、<code>shapes</code>、<code>issues</code>（每项有 <code>path</code>、<code>message</code>）、<code>warnings</code>；通过退出码为 0，失败非 0。<code>version</code> 必须为 2；check 会只读加载模型旁 <code>.ops.json</code> 并校验说明、参数定义、端口定义、实例数量、实例值、引用与全部输出形状，按 issues 的路径与信息定位；warnings 是不阻断的警告。</td></tr>
 <tr><td>悬停卡片一直没出现</td><td>需要把鼠标停在变量 / 算子节点 / 子图上约 0.35 秒；刚点击或拖动后先移开再停留。拖动、滚轮、点击、切出窗口会收起；在输入框或打开的弹窗中不会弹出。卡片只读；可见时第一次 <kbd>Esc</kbd> 只关卡片。</td></tr>
 <tr><td>改了描述，形状或节点位置没变 / 担心影响布局</td><td>这是预期：<code>description</code> 只是注释，不参与形状、连线、参数求值或布局指纹。仍需 <kbd>Ctrl</kbd>+<kbd>S</kbd> 才把说明写盘；刷新或关闭前注意保存状态。</td></tr>
 <tr><td>提示缺少必填参数，或「参数 X 引用未在直接上级声明」</td><td>无 <code>default</code> 的参数必须在实例里给值（父作用域选中实例后在「实例参数」填，叶节点在「参数」填；注册 / 添加对话框里的预览参数只供试算）。引用只能取直接父级子图声明并已解析的参数：嵌套要每层声明 + 显式传参，根层不能写引用，根层 <code>axis</code> 只能整数；同名参数不会自动串层。按错误里的参数名与本层表单修正。</td></tr>
 <tr><td>提示未知参数、参数值非法或 <code>$param</code> 格式错</td><td>只能填该对象自己的 <code>paramDefs</code> 声明的参数名；类型、范围、<code>choices</code>、<code>ints</code> 项数、<code>dim</code> 符号须符合 4.7.2；值不能是 <code>null</code>；引用必须恰好只有 <code>$param</code> 一个键。内置 <code>add</code>/<code>sub</code>/<code>mul</code>/<code>div</code> 不接收 <code>params</code>；<code>concat</code>/<code>split</code> 的轴写顶层 <code>axis</code>。按面板标红的位置改完再点「应用更改」。</td></tr>
-<tr><td>注册算子时报参数名非法 / 形状算出不来</td><td>参数名须符合 <code>[A-Za-z][A-Za-z0-9_]{0,31}</code>，不能是 Python 关键字或 <code>__proto__</code> / <code>constructor</code> / <code>prototype</code>，也不能与输入形参或 <code>len</code> / <code>min</code> / <code>max</code> / <code>range</code> 等内建名冲突。只有 <code>int</code> / <code>dim</code> / <code>bool</code> / <code>ints</code> 可进入形状计算；<code>float</code> / <code>string</code> / <code>enum</code> 只保存校验与回显。按对话框定位的错误修改源码或参数定义后重新预览。</td></tr>
-<tr><td>注册了算子，换一个模型或 Import 副本后不见了</td><td>自定义形状算子及其说明 / 参数定义保存在模型旁的 <code>模型.json.ops.json</code>（仍是 <code>version: 1</code>），不写进模型 JSON。整目录复制或通过「打开模型」打开原件；网页拖入 / <code>Imports</code> 副本默认不带伴随算子与绑定，因此可能报 <code>unknown-op</code>，需要重新注册或改用原件。</td></tr>
+<tr><td>注册算子时报参数名非法 / 形状算不出来 / 端口数量不配</td><td>参数名须符合 <code>[A-Za-z][A-Za-z0-9_]{0,31}</code>，不能是 Python 关键字或 <code>__proto__</code> / <code>constructor</code> / <code>prototype</code>，也不能与输入形参或 <code>len</code> / <code>min</code> / <code>max</code> / <code>range</code> 等内建名冲突。只有 <code>int</code> / <code>dim</code> / <code>bool</code> / <code>ints</code> 可进入形状计算；<code>float</code> / <code>string</code> / <code>enum</code> 只保存校验与回显。端口配置在「端口配置」折叠区：输入 fixed 0–8 须与位置形参一致、dynamic 只能 <code>*inputs</code>；输出 fixed 1–64、dynamic min≥1、matchInputs 实际至少 1 输入、param 须声明为 <code>int</code>；每侧安全上限 64；动态输出预览必须填「动态输出预览数量」。按对话框或 <code>check</code> 定位的错误修改源码、参数定义、端口配置或用例行数后重新预览；不会自动截断。</td></tr>
+<tr><td>注册了算子，换一个模型或 Import 副本后不见了</td><td>自定义形状算子及其说明 / 参数定义 / 端口定义保存在模型旁的 <code>模型.json.ops.json</code>（仍是 <code>version: 1</code>），不写进模型 JSON。整目录复制或通过「打开模型」打开原件；网页拖入 / <code>Imports</code> 副本默认不带伴随算子与绑定，因此可能报 <code>unknown-op</code>，需要重新注册或改用原件。</td></tr>
 <tr><td>想自动验收安装包是否完整</td><td>运行 <code>.\VariAI.exe self-test</code>：在隔离临时目录验证内置资源与教学样例，无需桌面互动，可用于自动验收。</td></tr>
 </tbody>
 </table></div>
@@ -651,8 +672,9 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 <li><strong>锁定与版本：</strong>绑定的组合模块实例不能直接编辑、释放或拖线；可用「编辑副本」「解除关联」「升级」，已有实例不会自动升级（第 8 章）。</li>
 <li><strong>本地服务：</strong>只绑定 <code>127.0.0.1</code>、无鉴权，不要暴露到网络；关闭浏览器不等于退出，停止服务用任务栏管理窗口。</li>
 <li><strong>模型格式：</strong>JSON 版本必须为 <code>2</code>，只存名称、类型、形状、连线与说明 / 参数元数据；根层不写 <code>description</code> / <code>paramDefs</code> / <code>params</code>。改图改变量、字段与连线；不要手改推导出来的形状结果。</li>
-<li><strong>描述与参数：</strong>变量 / 叶节点 / 子图的说明各不超过 4096 字符，不参与形状与布局；参数定义在子图 <code>paramDefs</code>，实例值在 <code>params</code>，引用只认直接父级且嵌套逐层显式传递；默认值和引用不要物化。参数值可能影响形状，改完看推导 / 用 <code>check</code> 核对（4.6、4.7、4.8）。</li>
-<li><strong>伴随文件：</strong><code>.layout.json</code> 存布局、<code>.ops.json</code> 存注册算子（可带 <code>description</code> / <code>paramDefs</code>，仍 <code>version:1</code>）、<code>.subgraphs.json</code> 存图库绑定；备份与搬运请整目录一起（第 9 章）。</li>
+<li><strong>描述与参数：</strong>变量 / 叶节点 / 子图的说明各不超过 4096 字符，不参与形状与布局；参数定义在子图 <code>paramDefs</code>，实例值在 <code>params</code>，引用只认直接父级且嵌套逐层显式传递；默认值和引用不要物化。参数值可能影响形状，改完看推导 / 用 <code>check</code> 核对（4.6、4.7、4.8）；新端口模式下 <code>param</code> 输出数量也会随解析后的参数值变化（4.9）。</li>
+<li><strong>动态端口与伴随文件：</strong><code>.ops.json</code> 的新端口模式条目可带 <code>ports</code>；模型不存 <code>ports</code> 或源码，各实例的实际输入 / 输出数来自其 <code>inputs</code> / <code>outputs</code> 数组。每侧安全上限 64，超界或数量不配会报错、不静默截断。备份与搬运请整目录一起（第 9 章）。</li>
+<li><strong>伴随文件：</strong><code>.layout.json</code> 存布局、<code>.ops.json</code> 存注册算子（可带 <code>description</code> / <code>paramDefs</code> / <code>ports</code>，仍 <code>version:1</code>）、<code>.subgraphs.json</code> 存图库绑定；备份与搬运请整目录一起（第 9 章）。</li>
 </ul>
 <div class="callout tip"><p><strong>跟着教学示例做一遍：</strong>「文件 → 体验示例…」另存为新文件 → 对照图 1 认识总览 → 选中 <strong>Block</strong> 点「展开子图」看图 2 的内部结构 → 先在详情「属性与参数 → 描述」清空 Block 自身的说明并「应用更改」（壳自身非空说明会阻止释放；内部节点的说明不要删，它们随节点保留）→ 点「释放到上一级」在图 3 确认框里看自动改名 → 确认后对照图 4 找到 <code>scale_2</code>、<code>b_3</code> 与保留的 <strong>Inner</strong> → <kbd>Ctrl</kbd>+<kbd>Z</kbd> 撤销 → <kbd>Ctrl</kbd>+<kbd>S</kbd> 保存。遇到提示查第 12 章。</p></div>
 </section>

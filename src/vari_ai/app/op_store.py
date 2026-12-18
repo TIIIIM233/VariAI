@@ -31,6 +31,7 @@ from ..shape_ops import (
     ShapeOpError,
     definition_position,
     evaluate_shape_op,
+    evaluate_shape_outputs,
     install_shape_op,
     installed_shape_ops,
     parse_shape_input,
@@ -40,7 +41,7 @@ from ..shape_ops import (
 OPS_VERSION = 1
 
 _OPS_FIELDS = frozenset({"version", "ops"})
-_ENTRY_FIELDS = frozenset({"name", "source", "description", "paramDefs"})
+_ENTRY_FIELDS = frozenset({"name", "source", "description", "paramDefs", "ports"})
 _MISSING = object()
 
 
@@ -85,6 +86,7 @@ def _same_definition(left: ShapeOp, right: ShapeOp) -> bool:
         left.source == right.source
         and getattr(left, "param_defs", {}) == getattr(right, "param_defs", {})
         and getattr(left, "description", "") == getattr(right, "description", "")
+        and getattr(left, "ports", None) == getattr(right, "ports", None)
     )
 
 
@@ -101,7 +103,7 @@ def load_ops(model_path: Path) -> dict[str, ShapeOp]:
     """Load, validate, and install the ops sidecar for a model.
 
     A missing file is an empty table.  Every entry (source plus optional
-    description/paramDefs) is parsed and checked, and conflicts with builtins,
+    description/paramDefs/ports) is parsed and checked, and conflicts with builtins,
     --import modules, or a previously installed op with another definition are
     collected, before any op is installed.  Re-loading the same definition
     already installed in this process is idempotent.
@@ -221,6 +223,15 @@ def load_ops(model_path: Path) -> dict[str, ShapeOp]:
                 )
             )
             metadata_ok = False
+        if "ports" in raw and raw["ports"] is None:
+            entry_issues.append(
+                _metadata_issue(
+                    entry_path,
+                    "ports",
+                    f"ops[{index}].ports 不能为 null；请省略该字段（旧模式）或给出端口对象",
+                )
+            )
+            metadata_ok = False
         if not metadata_ok:
             continue
         raw_param_defs = raw.get("paramDefs")
@@ -231,6 +242,7 @@ def load_ops(model_path: Path) -> dict[str, ShapeOp]:
                 check_registry=False,
                 param_defs=raw_param_defs,
                 description=raw_description,
+                ports=raw.get("ports"),
             )
         except ShapeOpError as exc:
             if exc.path is not None:
@@ -261,7 +273,7 @@ def load_ops(model_path: Path) -> dict[str, ShapeOp]:
                 {
                     "path": entry_path,
                     "code": "param",
-                    "message": f"算子 {name} 的参数定义或说明无效: {exc}",
+                    "message": f"算子 {name} 的参数定义、说明或端口规则无效: {exc}",
                 }
             )
             continue
@@ -301,7 +313,12 @@ def load_ops(model_path: Path) -> dict[str, ShapeOp]:
             continue
         if current is not None or existing_class is not None:
             if current is not None and current.source == op.source:
-                message = f"算子 {name} 的参数定义或说明与已登记版本不一致"
+                if getattr(current, "ports", None) != getattr(op, "ports", None):
+                    message = (
+                        f"算子 {name} 的端口规则（含参数定义或说明）与已登记版本不一致"
+                    )
+                else:
+                    message = f"算子 {name} 的参数定义或说明与已登记版本不一致"
             else:
                 message = f"算子名与已登记模块冲突: {name}"
             issues.append(
@@ -352,7 +369,7 @@ def _validate_instance_params(op: ShapeOp, params: object) -> None:
     defs = getattr(op, "param_defs", None) or {}
     values = dict(params)
     try:
-        parameters.resolve_params(defs, values, outer=None)
+        resolved = parameters.resolve_params(defs, values, outer=None)
     except ValueError as exc:
         message = str(exc)
         # ParameterError carries the offending parameter name directly; fall
@@ -364,6 +381,29 @@ def _validate_instance_params(op: ShapeOp, params: object) -> None:
             else _params_error_path(defs, values, message)
         )
         raise ShapeOpError("param", message, path=path) from None
+    # A param-driven output count is a port contract even before an instance
+    # exists: an explicitly supplied (or defaulted) resolved value must be an
+    # integer in 1..64.  Ordinary dimension parameters may still allow 0/65;
+    # only the parameter named as the output count is constrained here.
+    ports = getattr(op, "ports", None)
+    outputs = ports.get("outputs") if isinstance(ports, Mapping) else None
+    if isinstance(outputs, Mapping) and outputs.get("mode") == "param":
+        name = outputs.get("name")
+        if isinstance(name, str):
+            if name not in resolved:
+                raise ShapeOpError(
+                    "param",
+                    f"输出数量参数 {name} 未解析出实例值",
+                    path=f"params.{name}",
+                )
+            from ..port_schema import validate_output_param
+
+            try:
+                validate_output_param(resolved[name], name=name)
+            except ValueError as exc:
+                raise ShapeOpError(
+                    "param", str(exc), path=f"params.{name}"
+                ) from None
 
 
 def preview_op(
@@ -372,6 +412,8 @@ def preview_op(
     param_defs: Mapping[str, object] | None = None,
     description: str = "",
     params: Mapping[str, object] | None = None,
+    ports: Mapping[str, object] | None = None,
+    output_count: int | None = None,
 ) -> dict[str, object]:
     """Validate source, parameter definitions and input shapes; return output shape.
 
@@ -381,11 +423,30 @@ def preview_op(
     the evaluator, and bad, missing, unknown or reference values are rejected.
     The response keeps the pre-beta.3 keys: ``params`` always names the
     positional input shapes, never the parameter values.
+
+    A request with ports returns the new-mode shape: ``outputs`` holds every
+    output shape in order while ``output`` stays the first one.
+    ``output_count`` is the actual output count for dynamic outputs and must
+    match the declaration when supplied for the other modes.  Without ports
+    the legacy single-output result is returned exactly as before.
     """
+    if output_count is not None and (
+        type(output_count) is not int or output_count < 0
+    ):
+        raise ShapeOpError(
+            "param",
+            "outputCount 必须是非负整数（严格整数，不含布尔值）",
+            path="outputCount",
+        )
     op = parse_shape_op(
-        source, check_registry=True, param_defs=param_defs, description=description
+        source,
+        check_registry=True,
+        param_defs=param_defs,
+        description=description,
+        ports=ports,
     )
-    if len(inputs) != len(op.params):
+    new_mode = getattr(op, "ports", None) is not None
+    if not new_mode and len(inputs) != len(op.params):
         raise ShapeOpError(
             "arity",
             f"{op.name} 需要 {len(op.params)} 个输入形状"
@@ -410,6 +471,23 @@ def preview_op(
     if params is not None and not isinstance(params, Mapping):
         raise ShapeOpError("param", "params 必须是对象（参数名到值的映射）", path="params")
     values = None if params is None else dict(params)
+    if new_mode:
+        outputs = evaluate_shape_outputs(
+            op, tuple(shapes), params=values, output_count=output_count
+        )
+        rendered = [list(shape) for shape in outputs]
+        return {
+            "name": op.name,
+            "params": list(op.params),
+            "output": rendered[0],
+            "outputs": rendered,
+        }
+    if output_count is not None and output_count != 1:
+        raise ShapeOpError(
+            "arity",
+            f"旧模式形状算子固定 1 个输出，实际 outputCount 为 {output_count}",
+            path="输出",
+        )
     output = evaluate_shape_op(op, tuple(shapes), params=values)
     return {
         "name": op.name,
@@ -429,6 +507,9 @@ def _dump_ops(ops: Mapping[str, ShapeOp]) -> str:
         param_defs = getattr(op, "param_defs", None) or {}
         if param_defs:
             entry["paramDefs"] = copy.deepcopy(dict(param_defs))
+        ports = getattr(op, "ports", None)
+        if ports is not None:
+            entry["ports"] = copy.deepcopy(dict(ports))
         entries.append(entry)
     payload = {"version": OPS_VERSION, "ops": entries}
     return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
@@ -456,12 +537,14 @@ def register_op(
     param_defs: Mapping[str, object] | None = None,
     description: str = "",
     params: Mapping[str, object] | None = None,
+    ports: Mapping[str, object] | None = None,
 ) -> ShapeOp:
     """Validate, persist, and install one new shape op.
 
     ``param_defs``/``description`` become part of the persistent definition and
-    are written only when non-empty, so old definitions keep their canonical
-    shape.  ``params``, when given, are preview instance values: they are
+    are written only when non-empty; ``ports``, when given, is written
+    normalized only for new-mode definitions, so old definitions keep their
+    canonical shape.  ``params``, when given, are preview instance values: they are
     validated (including defaults and reference resolution) but never written
     into the sidecar.  The caller owns the existing table; it is never mutated
     here.  The file is written atomically before installation, and if
@@ -469,7 +552,11 @@ def register_op(
     """
     path = Path(path)
     op = parse_shape_op(
-        source, check_registry=True, param_defs=param_defs, description=description
+        source,
+        check_registry=True,
+        param_defs=param_defs,
+        description=description,
+        ports=ports,
     )
     if op.name in existing:
         line, column = definition_position(op.source)

@@ -39,6 +39,7 @@ from .parameters import (
     validate_defs,
     validate_description,
 )
+from .port_schema import normalize_ports, validate_counts
 from .shape import Shape, resolve_dim
 
 MAX_SOURCE_CHARS = 4096
@@ -142,6 +143,9 @@ class ShapeOp:
     params keeps only the positional input names (declared parameters do
     not occupy input ports).  param_defs is the validated paramDefs
     object and description is the validated definition description.
+    ports is the normalized dynamic-port declaration for a new-style
+    operator, or None for the original single-output contract.  A dynamic
+    input operator has no positional names, so its params tuple is empty.
     """
 
     name: str
@@ -149,6 +153,7 @@ class ShapeOp:
     source: str
     param_defs: dict[str, dict[str, object]] = field(default_factory=dict)
     description: str = ""
+    ports: dict[str, dict[str, object]] | None = None
 
 
 _INSTALLED: dict[str, ShapeOp] = {}
@@ -357,12 +362,23 @@ def _parse_source(
     check_registry: bool,
     param_defs: object = None,
     description: object = "",
+    ports: object = None,
 ) -> tuple[ShapeOp, ast.Module]:
     if not isinstance(source, str):
         raise ShapeOpError("syntax", "源码必须是字符串", line=1, column=1)
     _check_limits(source)
     normalised_defs = _normalise_param_defs(param_defs)
     normalised_description = _normalise_description(description)
+    normalised_ports: dict[str, dict[str, object]] | None = None
+    if ports is not None:
+        try:
+            normalised_ports = normalize_ports(ports, param_defs=normalised_defs)
+        except ValueError as exc:
+            field = getattr(exc, "path", None)
+            path = field if isinstance(field, str) and field else "ports"
+            raise ShapeOpError(
+                "param", f"ports 无效: {exc}", path=path
+            ) from None
     try:
         tree = ast.parse(source, mode="exec")
     except SyntaxError as exc:
@@ -380,7 +396,7 @@ def _parse_source(
         ) from None
     _check_node_count(tree)
     op, def_node = _parse_module(
-        tree, source, normalised_defs, normalised_description
+        tree, source, normalised_defs, normalised_description, normalised_ports
     )
     if check_registry and op.name in registered():
         raise _node_error("op-exists", f"算子名已存在: {op.name}", def_node)
@@ -392,6 +408,7 @@ def _parse_module(
     source: str,
     param_defs: Mapping[str, Mapping[str, object]] | None = None,
     description: str = "",
+    ports: Mapping[str, object] | None = None,
 ) -> tuple[ShapeOp, ast.AST]:
     body = tree.body
     if not body:
@@ -409,7 +426,7 @@ def _parse_module(
         raise _node_error(
             "unsupported", "顶层只允许一个 def 函数", body[1]
         )
-    return _parse_function(first, source, param_defs, description), first
+    return _parse_function(first, source, param_defs, description, ports), first
 
 
 def _parse_function(
@@ -417,6 +434,7 @@ def _parse_function(
     source: str,
     param_defs: Mapping[str, Mapping[str, object]] | None = None,
     description: str = "",
+    ports: Mapping[str, object] | None = None,
 ) -> ShapeOp:
     if node.decorator_list:
         raise _node_error("unsupported", "不支持装饰器", node.decorator_list[0])
@@ -443,6 +461,27 @@ def _parse_function(
             "name",
             f"函数名不合法（需匹配 [A-Za-z][A-Za-z0-9_]{{0,31}}）: {name}",
             node,
+        )
+
+    defs = dict(param_defs or {})
+    if ports is not None:
+        # New dynamic-port declarations use their own restricted signature
+        # and static checker; the legacy branch below is byte-for-byte the
+        # original contract and never sees `ports`.
+        from .dynamic_shapes import PortStaticChecker, check_port_signature
+
+        params = check_port_signature(node, defs, ports)
+        checker = PortStaticChecker(
+            params, _declared_types(defs), ports=ports
+        )
+        checker.check_function(node.body)
+        return ShapeOp(
+            name=name,
+            params=tuple(params),
+            source=source,
+            param_defs=defs,
+            description=description,
+            ports=ports,  # normalized by the caller
         )
 
     args = node.args
@@ -476,7 +515,6 @@ def _parse_function(
             "limit", f"形参过多（上限 {MAX_PARAMS} 个）", node
         )
 
-    defs = dict(param_defs or {})
     _check_param_conflicts(params, defs)
     body = node.body
     checker = _StaticChecker(params, _declared_types(defs))
@@ -699,6 +737,10 @@ class _StaticChecker:
             iter_type = self._check_expr(node.iter, env)
             if iter_type == "shape":
                 loop_type = "dim"
+            elif iter_type == "shapes":
+                # Only the dynamic-port grammar can produce this type; old
+                # operators keep the exact same rejection surface.
+                loop_type = "shape"
             elif iter_type == "ints":
                 loop_type = "int"
             else:
@@ -931,9 +973,9 @@ class _StaticChecker:
             if len(node.args) != 1:
                 raise _node_error("arity", "len 需要 1 个形状参数", node)
             arg = self._check_expr(node.args[0], env)
-            if arg not in ("shape", "ints"):
+            if arg not in ("shape", "ints", "shapes"):
                 raise _node_error(
-                    "shape", "len 只接受形状元组或整数数组", node.args[0]
+                    "shape", "len 只接受形状元组、输入形状序列或整数数组", node.args[0]
                 )
             return "int"
         if name in ("min", "max"):
@@ -954,6 +996,21 @@ class _StaticChecker:
         self, node: ast.Subscript, env: Mapping[str, str]
     ) -> str:
         base = self._check_expr(node.value, env)
+        if base == "shapes":
+            # New port-mode input sequence: indexing returns a shape tuple,
+            # slicing returns another shape sequence.  Old mode never reaches
+            # this branch because it cannot produce the shapes type.
+            part = node.slice
+            if isinstance(part, ast.Slice):
+                if part.step is not None:
+                    raise _node_error("unsupported", "切片不支持步长", part.step)
+                if part.lower is not None:
+                    self._check_index_expr(part.lower, env, "切片边界")
+                if part.upper is not None:
+                    self._check_index_expr(part.upper, env, "切片边界")
+                return "shapes"
+            self._check_index_expr(part, env, "下标")
+            return "shape"
         if base == "shape":
             part = node.slice
             if isinstance(part, ast.Slice):
@@ -1342,7 +1399,7 @@ class _Evaluator:
             values: tuple = tuple(span)
         else:
             sequence = self._interpret(node.iter)
-            if not isinstance(sequence, tuple):
+            if not isinstance(sequence, (tuple, list)):
                 raise _node_error(
                     "shape",
                     "for 只能迭代形状元组、整数数组或 range(...)",
@@ -1486,7 +1543,7 @@ class _Evaluator:
         name = node.func.id
         if name == "len":
             value = self._interpret(node.args[0])
-            if not isinstance(value, tuple):
+            if not isinstance(value, (tuple, list)):
                 raise _node_error(
                     "index", "len 只接受形状元组或整数数组", node.args[0]
                 )
@@ -1509,7 +1566,7 @@ class _Evaluator:
 
     def _interpret_subscript(self, node: ast.Subscript) -> object:
         base = self._interpret(node.value)
-        if not isinstance(base, tuple):
+        if not isinstance(base, (tuple, list)):
             raise _node_error(
                 "index", "只有形状元组或整数数组可以下标", node.value
             )
@@ -1523,6 +1580,12 @@ class _Evaluator:
         if index < 0:
             index += len(base)
         if index < 0 or index >= len(base):
+            if isinstance(base, list):
+                raise _node_error(
+                    "index",
+                    f"下标 {original} 越界：输入形状序列有 {len(base)} 项",
+                    node,
+                )
             raise _node_error(
                 "index", f"下标 {original} 越界：形状有 {len(base)} 维", node
             )
@@ -1750,6 +1813,7 @@ def _same_shape_op(left: ShapeOp, right: ShapeOp) -> bool:
         and left.source == right.source
         and left.description == right.description
         and _same_param_defs(left.param_defs, right.param_defs)
+        and left.ports == right.ports
     )
 
 
@@ -1897,14 +1961,46 @@ def evaluate_shape_op(
     point at 输入 / 输入 N.  params is the instance value mapping; it is
     validated against op.param_defs (unknown keys, missing required values,
     bad values and references without a direct parent all raise code param).
+
+    Legacy operators (op.ports is None) keep exactly this single-shape
+    behaviour.  For a new port-mode operator this is a convenience only: it
+    delegates to evaluate_shape_outputs and requires that the call produces
+    exactly one output.  When outputs.mode is dynamic this convenience asks
+    evaluate_shape_outputs for output_count=1, so a declared min above 1
+    fails with the normal range error.  fixed, matchInputs and param keep
+    their ordinary expected counts, and any multi-output call raises arity
+    on 输出.
     """
     if not isinstance(op, ShapeOp):
         raise ShapeOpError("shape", "op 必须是 ShapeOp")
+    if op.ports is not None:
+        declared_outputs = (
+            op.ports.get("outputs") if isinstance(op.ports, Mapping) else None
+        )
+        dynamic_outputs = (
+            isinstance(declared_outputs, Mapping)
+            and declared_outputs.get("mode") == "dynamic"
+        )
+        outputs = evaluate_shape_outputs(
+            op,
+            inputs,
+            params,
+            output_count=1 if dynamic_outputs else None,
+        )
+        if len(outputs) != 1:
+            raise ShapeOpError(
+                "arity",
+                f"算子 {op.name} 返回 {len(outputs)} 个输出形状，evaluate_shape_op 只表示单个输出；"
+                "请使用 evaluate_shape_outputs",
+                path="输出",
+            )
+        return outputs[0]
     checked, tree = _parse_source(
         op.source,
         check_registry=False,
         param_defs=op.param_defs,
         description=op.description,
+        ports=op.ports,
     )
     if not _same_shape_op(checked, op):
         raise ShapeOpError(
@@ -1921,6 +2017,77 @@ def evaluate_shape_op(
     shapes = tuple(_coerce_input(index, shape) for index, shape in enumerate(raw))
     resolved = _resolve_instance_params(checked, params)
     return _Evaluator(tree, checked, shapes, resolved).run()
+
+
+def _counts_error(exc: ValueError) -> ShapeOpError:
+    """Convert a port_schema.validate_counts ValueError with its own path."""
+    raw_path = getattr(exc, "path", None)
+    path = raw_path if isinstance(raw_path, str) and raw_path else "输出"
+    if path == "输入" or path == "输出":
+        code = "arity"
+    else:
+        # A bad param-mode output count is an instance parameter problem.
+        code = "param"
+    return ShapeOpError(code, str(exc), path=path)
+
+
+def evaluate_shape_outputs(
+    op: ShapeOp,
+    inputs: Sequence[Shape],
+    params: Mapping[str, object] | None = None,
+    *,
+    output_count: int | None = None,
+) -> tuple[Shape, ...]:
+    """Interpret one shape operator and return all of its output shapes.
+
+    The shape source is re-validated against the whitelist (including its
+    normalized ports) before any interpretation, so a hand-built ShapeOp
+    cannot smuggle unchecked syntax past the registry.  Legacy operators
+    (ports is None) keep their original validation and return a 1-tuple;
+    output_count may only be omitted or 1 for them.  New port-mode operators
+    validate their actual input/output counts with port_schema.validate_counts
+    and return a tuple whose length equals the expected output count.  A
+    returned count that differs from that expectation is an arity error on
+    输出 pointing at the return expression, never a silent truncation.
+    """
+    if not isinstance(op, ShapeOp):
+        raise ShapeOpError("shape", "op 必须是 ShapeOp")
+    if op.ports is None:
+        if output_count is not None and (
+            type(output_count) is not int or output_count != 1
+        ):
+            raise ShapeOpError(
+                "arity",
+                f"旧模式形状算子固定 1 个输出，实际为 {output_count} 个",
+                path="输出",
+            )
+        return (evaluate_shape_op(op, inputs, params),)
+    checked, tree = _parse_source(
+        op.source,
+        check_registry=False,
+        param_defs=op.param_defs,
+        description=op.description,
+        ports=op.ports,
+    )
+    if not _same_shape_op(checked, op):
+        raise ShapeOpError(
+            "shape", "ShapeOp 与它的源码不一致", line=1, column=1
+        )
+    raw = tuple(inputs)
+    resolved = _resolve_instance_params(checked, params)
+    try:
+        expected = validate_counts(
+            checked.ports, len(raw), output_count, resolved
+        )
+    except ValueError as exc:
+        raise _counts_error(exc) from None
+    shapes = tuple(_coerce_input(index, shape) for index, shape in enumerate(raw))
+    from .dynamic_shapes import PortEvaluator
+
+    evaluator = PortEvaluator(
+        tree, checked, shapes, resolved, output_count=expected
+    )
+    return evaluator.run_outputs(expected=expected)
 
 
 # --- installing as a Module -------------------------------------------------
@@ -1948,15 +2115,36 @@ def _build_module_class(op: ShapeOp) -> type[Module]:
 
     def __post_init__(self) -> None:
         Module.__post_init__(self)
-        if len(self.outputs) != 1:
-            raise WireError(
-                f"形状算子 {op.name} 必须是 1 个输出，收到 {len(self.outputs)} 个"
-            )
-        if len(self.inputs) != len(op.params):
-            raise WireError(
-                f"形状算子 {op.name} 需要 {len(op.params)} 个输入，"
-                f"收到 {len(self.inputs)} 个"
-            )
+        if op.ports is None:
+            if len(self.outputs) != 1:
+                raise WireError(
+                    f"形状算子 {op.name} 必须是 1 个输出，收到 {len(self.outputs)} 个"
+                )
+            if len(self.inputs) != len(op.params):
+                raise WireError(
+                    f"形状算子 {op.name} 需要 {len(op.params)} 个输入，"
+                    f"收到 {len(self.inputs)} 个"
+                )
+            if has_params:
+                if not isinstance(self.params, Mapping):
+                    raise WireError(
+                        f"形状算子 {op.name} 的 params 必须是对象，收到 "
+                        f"{type(self.params).__name__}"
+                    )
+                try:
+                    _resolve_instance_params(op, self.params)
+                except ShapeOpError as exc:
+                    if exc.code == "param" and (
+                        "未知参数" in exc.message or "缺少" in exc.message
+                    ):
+                        raise UnknownField(
+                            f"形状算子 {op.name} 的 params 无效: {exc.message}"
+                        ) from None
+                    raise WireError(
+                        f"形状算子 {op.name} 的参数无效: {exc.message}"
+                    ) from None
+            return
+        resolved: dict[str, object] | None = None
         if has_params:
             if not isinstance(self.params, Mapping):
                 raise WireError(
@@ -1964,7 +2152,7 @@ def _build_module_class(op: ShapeOp) -> type[Module]:
                     f"{type(self.params).__name__}"
                 )
             try:
-                _resolve_instance_params(op, self.params)
+                resolved = _resolve_instance_params(op, self.params)
             except ShapeOpError as exc:
                 if exc.code == "param" and (
                     "未知参数" in exc.message or "缺少" in exc.message
@@ -1975,16 +2163,42 @@ def _build_module_class(op: ShapeOp) -> type[Module]:
                 raise WireError(
                     f"形状算子 {op.name} 的参数无效: {exc.message}"
                 ) from None
+        try:
+            validate_counts(
+                op.ports,
+                len(self.inputs),
+                len(self.outputs),
+                resolved if resolved is not None else {},
+            )
+        except ValueError as exc:
+            raise WireError(
+                f"形状算子 {op.name} 的端口数量无效: {exc}"
+            ) from None
 
     def infer(self) -> None:
         shapes = tuple(port.resolve_shape() for port in self.inputs)
+        if op.ports is None:
+            try:
+                shape = evaluate_shape_op(
+                    op, shapes, self.params if has_params else None
+                )
+            except ShapeOpError as exc:
+                raise ShapeError(_format_infer_error(op, exc)) from None
+            self.set_output(0, shape)
+            return
         try:
-            shape = evaluate_shape_op(
-                op, shapes, self.params if has_params else None
+            outputs = evaluate_shape_outputs(
+                op,
+                shapes,
+                self.params if has_params else None,
+                output_count=len(self.outputs),
             )
         except ShapeOpError as exc:
             raise ShapeError(_format_infer_error(op, exc)) from None
-        self.set_output(0, shape)
+        if len(outputs) != len(self.outputs):
+            raise ShapeError(f"算子 {op.name} 推导输出数量与端口不一致")
+        for index, shape in enumerate(outputs):
+            self.set_output(index, shape)
 
     def to_dict(self) -> dict[str, object]:
         data = Module.to_dict(self)
@@ -2011,7 +2225,7 @@ def install_shape_op(op: ShapeOp) -> type[Module]:
     """Register op as a config-less Module and return its class.
 
     Installing the same definition again is idempotent (the existing class is
-    returned).  Source, paramDefs, and description all form the definition,
+    returned).  Source, paramDefs, description, and ports all form the definition,
     so changing only the schema is a conflict.  Any other name conflict raises
     op-exists and leaves the registry untouched.
     """
@@ -2022,6 +2236,7 @@ def install_shape_op(op: ShapeOp) -> type[Module]:
         check_registry=False,
         param_defs=op.param_defs,
         description=op.description,
+        ports=op.ports,
     )
     if not _same_shape_op(checked, op):
         raise ShapeOpError(
@@ -2064,6 +2279,7 @@ def parse_shape_op(
     check_registry: bool = True,
     param_defs: object = None,
     description: object = "",
+    ports: object = None,
 ) -> ShapeOp:
     """Parse and statically validate one shape function.
 
@@ -2073,12 +2289,16 @@ def parse_shape_op(
     that resolve conflicts themselves pass check_registry=False.  param_defs
     declares optional parameters visible to the restricted interpreter;
     description is validated plain text and has no effect on shapes.
+    ports declares optional dynamic input/output counts (None keeps the
+    legacy single-output contract); it is normalized through port_schema and
+    stored as a plain dict on the ShapeOp.
     """
     op, _ = _parse_source(
         source,
         check_registry=check_registry,
         param_defs=param_defs,
         description=description,
+        ports=ports,
     )
     return op
 
@@ -2099,6 +2319,7 @@ __all__ = [
     "ShapeOpError",
     "definition_position",
     "evaluate_shape_op",
+    "evaluate_shape_outputs",
     "install_shape_op",
     "installed_shape_ops",
     "parse_shape_input",

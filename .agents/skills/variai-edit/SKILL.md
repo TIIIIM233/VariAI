@@ -18,7 +18,7 @@ VariAI v2 离线检查、新建与受控修改；中文讲解。`python -B "<技
 - `references/model-v2.md`：字段/`shape`/pin/`solve`/作用域/轴/广播/`split`/错误；**beta.3** `description`、`paramDefs`、实例 `params`、`{"$param":...}` 引用与 `axis` 引用、各类型/限制/报错。
 - `references/modeling.md`：从零建模、配方、遮蔽重命名、`group`/`release`、复制嵌套、联动增删、注释/参数化/自定义算子的编辑配方与 `describe`/`param_defs`/`params`/`axis` 计划操作。
 - `examples/branches.json`：完整双分支示例（`x[B,N]`→`Left`/`Right`→`join`→`y[B,2*N]`，无新算子）；`examples/parameterized.json` 及其 `parameterized.json.ops.json`：带注释、子图 `paramDefs`/`params`、嵌套显式传参、`axis` 引用与自定义 `Project(x, width)` 形状算子的完整示例。
-- `references/assets.md`：自定义形状算子（`.ops.json` 新字段 `description`/`paramDefs`，`ShapeOp.params`/`.param_defs`/`.description`）、布局、绑定，以及 `/api/ops`、`/api/ops/preview` 的元数据字段。
+- `references/assets.md`：自定义形状算子（`.ops.json` 的 `description`/`paramDefs`/`ports`，`ShapeOp.params`/`.param_defs`/`.description`/`.ports`）、布局、绑定，以及 `/api/ops`、`/api/ops/preview` 的元数据字段与新端口模式。
 
 ## 建模准则
 
@@ -28,6 +28,7 @@ VariAI v2 离线检查、新建与受控修改；中文讲解。`python -B "<技
 - 按功能用子图；边界（输入/输出/参数）声明在外层，临时量放私有 `variables`；线性小图保持扁平，嵌套 1–2 层。输入与用户约束才写 `shape`（pin），中间/输出看 `shapes`；既有扁平图仅按需改。
 - 复用：`map` 的 `scopes`/`ops`/`ops_meta`；组合模块走网页（离线不能改绑定模型）；改名前看 `shadows`/`captures`（`rename` 只改解析到原声明的引用，遮蔽不动）。
 - 阶梯：内置六算子→子图→已有形状算子→仍不足且**用户明确同意**才最少注册；内置可做的缩放/加法/拼接/切分不注册，不为每层/左右/调用点重复；形状通过≠数值计算。
+- **动态端口（新，仅新算子）**：旧受限形状算子完全不变（无 `ports`，`ShapeOp.ports` 为 `None`）。新算子可在 `.ops.json` 条目加可选 `ports`：`{"inputs":{"mode":"fixed","count":0..8}` 或 `{"mode":"dynamic","min":0..64,"max":null|0..64}`；`"outputs"` 为 `fixed`（count 1..64）、`dynamic`（min 1..64）、`{"mode":"matchInputs"}` 或 `{"mode":"param","name":"已声明 type=int 的参数名"}`。`null` 只是业务不设上限，安全硬上限每侧 64，越界或数量不配显式报错不截断；`matchInputs` 至少 1 输出。模型仍用 `inputs`/`outputs` 数组和 `params` 表达实际数量（不存 `ports` 或源码）；新端口模式源码可读 `inputs`/`input_count`/`output_count`，返回 shape 元组=1 输出，多输出用显式列表或直接返回 `inputs`/切片（`[x]` 仍是 1 个输出；列表推导循环变量独立作用域可复用同名形参/局部量，旧 `for` 仍严格）；离线 `build --ops`/`map` 校验 `ports` 元数据并按它核对叶模块数量，`edit` 可按数组增删端口；受限源码与最终形状/输出数量仍以原生 `check`/preview 为准。详见 `references/assets.md` §3。
 - `group`/`release`：`group` 会把成员 `params`/`axis` 对当前作用域参数的引用，自动在新子图复制同名 `paramDefs` 并用 `{"$param":...}` 转发，引用语义不丢（成员收益/引用不合法时明确拒绝）；`release` 若子图含非空 `description`/`paramDefs`/`params` 或成员直接引用参数，会明确拒绝而不是丢失注释或改义——先 `describe` 清理说明、解除相关参数绑定，或保留子图结构。
 
 ## 授权安全

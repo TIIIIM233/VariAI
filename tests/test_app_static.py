@@ -31,6 +31,20 @@ class StaticTestCase(unittest.TestCase):
     def setUp(self):
         self.root = Path(__file__).parent.parent / "src" / "vari_ai" / "app" / "static"
 
+    def assert_port_ids_are_registration_controls(self, html: str):
+        """Only the registration dialog's own op-ports controls may carry port ids."""
+        port_ids = re.findall(r'id="([^"]*port[^"]*)"', html)
+        self.assertTrue(port_ids, "expected the op-ports registration controls")
+        dialog_start = html.index('id="op-dialog"')
+        dialog_end = html.index("</dialog>", dialog_start)
+        dialog_html = html[dialog_start:dialog_end]
+        for element_id in port_ids:
+            self.assertTrue(
+                element_id == "op-ports" or element_id.startswith("op-ports-"),
+                f"port-bearing id outside the registration op-ports controls: {element_id}",
+            )
+            self.assertIn('id="' + element_id + '"', dialog_html, element_id)
+
 
 class StaticContractTests(StaticTestCase):
     def test_shell_has_required_ids_and_api_calls(self):
@@ -419,7 +433,7 @@ class GraphFlowContractTests(StaticTestCase):
         self.assertIn("pointer-events: none", css_rule(css, r"\.graph \.subgraph-port"))
         # No new subgraph-port editor form was added to the page.
         self.assertNotIn("subgraph-port", html)
-        self.assertNotRegex(html, r'id="[^"]*port[^"]*"')
+        self.assert_port_ids_are_registration_controls(html)
 
     def test_subgraph_boundary_right_click_is_delegated_and_readonly(self):
         app = (self.root / "app.mjs").read_text(encoding="utf-8")
@@ -742,7 +756,7 @@ class PythonOpRegistrationContractTests(StaticTestCase):
         self.assertGreater(html.index('id="op-dialog"'), html.index('id="inspector"'))
         self.assertLess(html.index('id="op-dialog"'), html.index('src="/app.mjs"'))
 
-    def test_tutorial_and_six_one_click_examples_cover_the_subset(self):
+    def test_tutorial_and_ten_one_click_examples_cover_the_subset(self):
         html = self._html()
         app = self._app()
         tutorial = html[html.index('id="op-dialog-lead"'):html.index('id="op-source"')]
@@ -813,10 +827,13 @@ class PythonOpRegistrationContractTests(StaticTestCase):
             self.assertIn(fragment, app)
         self.assertIn('data-example="rowsum"', html)
         self.assertIn('data-example="flatten"', html)
-        self.assertEqual(html.count('data-example="'), 6)
+        self.assertEqual(html.count('data-example="'), 10)
         self.assertEqual(
             re.findall(r'data-example="([^"]+)"', html),
-            ["rowsum", "transpose", "keep", "adddim", "joindims", "flatten"],
+            [
+                "rowsum", "transpose", "keep", "adddim", "joindims", "flatten",
+                "dynamicout", "matchinputs", "zeroin", "splitpair",
+            ],
         )
         for label in (
             "RowSum · 行求和",
@@ -825,10 +842,27 @@ class PythonOpRegistrationContractTests(StaticTestCase):
             "AddDim · 扩维",
             "JoinDims · 拼接多输入",
             "Flatten · 展平尾维",
+            "FanOut · 动态输出",
+            "Mirror · 随输入数量",
+            "ZeroIn · 零输入",
+            "SplitPair · 固定多输出",
         ):
             self.assertIn(label, html)
         self.assertIn("OP_EXAMPLES", app)
         self.assertIn('inputs: ["B, N, M"]', app)
+        dynamic_examples = (self.root / "dynamic-register.mjs").read_text(encoding="utf-8")
+        self.assertIn("DYNAMIC_EXAMPLES", dynamic_examples)
+        for fragment in (
+            "def FanOut(*inputs):",
+            "return [inputs[0] for _ in range(output_count)]",
+            "def Mirror(*inputs):",
+            "return [x for x in inputs]",
+            "def ZeroIn(*inputs):",
+            "return (input_count + 1, 3)",
+            "def SplitPair(*inputs):",
+            "return [inputs[0], inputs[0] + (1,)]",
+        ):
+            self.assertIn(fragment, dynamic_examples)
         apply_example = function_body(app, "applyOpExample")
         self.assertIn("els.opSource.value", apply_example)
         self.assertIn("setOpCases", apply_example)
@@ -930,10 +964,17 @@ class PythonOpRegistrationContractTests(StaticTestCase):
         self.assertIn('els.opErrors.addEventListener("click"', app)
         self.assertIn("opDialog.busy", function_body(app, "setOpBusy"))
 
-        # 1..8 case rows: removal stops at one, addition at eight.
+        # Old mode keeps 1..8 case rows; the dynamic ports branch uses its own
+        # 64-row safety cap and allows zero rows when inputs.min is 0.
         self.assertIn("MAX_OP_CASES = 8", app)
-        self.assertIn("rows.length <= 1", function_body(app, "syncOpCases"))
-        self.assertIn("MAX_OP_CASES", function_body(app, "addOpCase"))
+        sync_cases = function_body(app, "syncOpCases")
+        self.assertIn("rows.length <= 1", sync_cases)
+        self.assertIn("dynamicRegister.isEnabled()", sync_cases)
+        self.assertIn("dynamicRegister.maxInputRows()", sync_cases)
+        add_case = function_body(app, "addOpCase")
+        self.assertIn("MAX_OP_CASES", add_case)
+        self.assertIn("dynamicRegister.isEnabled()", add_case)
+        self.assertIn("dynamicRegister.maxInputRows()", add_case)
 
     def test_entry_and_dialog_styles_use_tokens_in_light_and_dark(self):
         css = self._css()
@@ -1051,7 +1092,7 @@ class VersionedSubgraphLibraryContractTests(StaticTestCase):
         html = self._html()
         for element_id in self.NEW_IDS:
             self.assertIn('id="' + element_id + '"', html, element_id)
-        self.assertNotRegex(html, r'id="[^"]*port[^"]*"')
+        self.assert_port_ids_are_registration_controls(html)
         button = re.search(r'<button[^>]*id="publish-subgraph"[^>]*>', html)
         self.assertIsNotNone(button)
         self.assertIn("disabled", button.group(0))
@@ -1160,8 +1201,8 @@ class VersionedSubgraphTask6ContractTests(StaticTestCase):
         html = self._html()
         for element_id in self.VERSION_IDS + self.UPGRADE_IDS + ("outer-variable",):
             self.assertIn('id="' + element_id + '"', html, element_id)
-        # The global no-port-id rule still holds for every new control.
-        self.assertNotRegex(html, r'id="[^"]*port[^"]*"')
+        # Every port-bearing id is one of the registration dialog's own controls.
+        self.assert_port_ids_are_registration_controls(html)
         panel = re.search(r'<section[^>]*id="version-panel"[^>]*>', html)
         self.assertIsNotNone(panel, "version-panel must be a section")
         self.assertIn("hidden", panel.group(0))
@@ -1820,7 +1861,7 @@ class DirectCanvasTask3ContractTests(StaticTestCase):
             "library-version", "library-insert", "library-help",
         ):
             self.assertNotIn('id="' + old_id + '"', html, old_id)
-        self.assertNotRegex(html, r'id="[^"]*port[^"]*"')
+        self.assert_port_ids_are_registration_controls(html)
         shell = html.index('id="shell"')
         self.assertLess(shell, html.index('id="palette"'))
         self.assertLess(html.index('id="palette"'), html.index('id="canvas"'))

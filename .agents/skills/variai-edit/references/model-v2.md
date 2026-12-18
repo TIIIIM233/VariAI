@@ -1,6 +1,6 @@
 # VariAI 模型格式 v2 与校验语义
 
-配合 `SKILL.md`；配方在 `references/modeling.md`，自定义算子/布局/绑定在 `references/assets.md`。本文件是字段与校验速查（含 beta.3 的注释、参数定义/实例值与引用）。
+配合 `SKILL.md`；配方在 `references/modeling.md`，自定义算子/端口/布局/绑定在 `references/assets.md`。本文件是字段与校验速查（含 beta.3 的注释、参数定义/实例值与引用，以及新算子的动态端口元数据）。
 
 `VariAI.exe check` 与 preview 只做**结构校验、参数校验与符号形状推导**：不执行张量数值、不读布局。通过只说明结构、连线、参数与符号形状自洽。
 
@@ -59,6 +59,24 @@
 `op` 须已登记：六个内置，或 `--ops`/网页注册的自定义形状算子（见 `references/assets.md`）；否则 `unknown-op`「未登记的模块」。端口数不对报 `wire`（如「Add 必须是 2 进 1 出，收到 1 进 1 出」）。同一变量可重复作输入（如 `add(x, x)`），但节点不能同时读写同一变量（`wire`「输出不能是输入」）。
 
 `op`/`inputs`/`outputs` 是保留字段；未知字段报 `unknown-field`（如「模块配置包含未知字段: bogus」）。内置算子仅 `axis` 是配置字段，且不接收 `params`；自定义形状算子的可配置参数只写在 `params`（见下节与 `assets.md`）。
+
+### 自定义形状算子的端口数量（可选 `ports`，新；旧模式不变）
+
+- 旧受限形状算子**完全不变**：`.ops.json` 条目省略 `ports`，`ShapeOp.ports` 为 `None`，函数用 1–8 个位置形参，返回一个 shape 元组（单输出）。只有新端口模式条目才带 `ports`，`ShapeOp.ports` 为规范化普通 dict；`ports` 不在模型 JSON 中，也不存源码。
+- `ports` 必须同时含 `inputs`、`outputs`，按侧四模式：
+
+| 侧/模式 | 声明 | 实际数量规则 |
+| --- | --- | --- |
+| 输入 `fixed` | `{"mode":"fixed","count":N}` | `count` 严格整数 0..8，等于函数位置形参个数；模型 `inputs` 长度必须 = N。 |
+| 输入 `dynamic` | `{"mode":"dynamic","min":m,"max":M|null}` | `min` 默认 1（0..64），`max` 缺省/null 或 0..64 且 ≥min；模型实际输入数在 [min, max 或 64]；函数只写 ***inputs**（名字固定），可 min=0。 |
+| 输出 `fixed` | `{"mode":"fixed","count":N}` | `N` 严格整数 1..64；模型 `outputs` 长度必须 = N。 |
+| 输出 `dynamic` | `{"mode":"dynamic","min":m,"max":M|null}` | `min` 默认 1（1..64），`max` 同上；实际输出数在范围内；验收/预览必须给实际数量。 |
+| 输出 `matchInputs` | `{"mode":"matchInputs"}` | 输出数 = 实际输入数且至少 1；`inputs.fixed.count=0` 或 `inputs.dynamic.max=0` 的定义直接拒绝；min=0 但实际 0 输入也不匹配。 |
+| 输出 `param` | `{"mode":"param","name":"k"}` | `k` 必须在 `paramDefs` 声明为 `type:"int"`；按直接父级解析后的实例值（可为引用）须是严格整数 1..64，模型 `outputs` 长度必须等于它。 |
+
+- **硬上限与不截断**：每侧安全硬上限 64；`max:null` 只表示业务不设上限，校验按 64。未知键、非严格整数（bool/float 不收）、越界、min>max 一律报错，不夹取、不截断。旧模式仍按旧规则（单输出、位置参数量=端口数并 1–8）。
+- **模型只写实际数组**：同一算子不同实例用 `inputs`/`outputs` 数组表达不同数量，数量从数组/解析后的 `params` 推断；不要加 `ports`/`source`/`input_count`/`output_count` 字段。`map` 的 `ops_meta.<名>.ports` 只读展示新条目定义并据此核对数量（不符报 `wire` issue，`structure_ok:false`）；完整源码/形参/推导与返回项数仍由原生 `check` 判定。
+- **新端口模式源码**（仅 `.ops.json` 的 `source`，不在模型）：可读 `inputs`（形状序列：`len(inputs)`、`inputs[i]`、`inputs[a:b]` 切片、`for`）、`input_count`、`output_count`；返回 shape 元组 = 1 个输出（`()` 是 0 维单输出），多输出用显式 list `[x,y]`、`[x for _ in range(output_count)]`、`[x for x in inputs]`，或直接返回 `inputs` / 切片（`[x]` 仍是 1 个输出）；仅新增列表字面量、单层列表推导与 `sum(...)` 等受限白名单（生成器只能直接作 `sum` 实参、不能单独返回，空序列为 0；列表推导循环变量独立作用域，可遮蔽同名输入形参/局部量，但保留名/内建名不可作循环变量；旧 `for` 仍不得复用已有名），仍禁 `eval`/任意 Python，详见 `assets.md` §3。返回项数须等于期望输出数，不符报错。
 
 ## 参数定义、实例值与引用（beta.3）
 
@@ -223,5 +241,6 @@
 | `unknown-op` | `modules.<节点>` | 算子未登记（缺内置之外的注册/缺 `.ops.json`）；不要手写伴随算子，交 `assets.md` / 网页处理。 |
 | `solver-missing` / `unsolved` / `ambiguous` | 首个冲突变量 | `solve:true` 的求解问题，不代表结构通过；修方程（补足或放宽 pin）或按首个冲突定位。 |
 | 自定义形状算子的 `syntax`/`unsupported`/`name`/`arity`/`index`/`condition`/`limit`/`op-exists` 等 | `.ops.json` 的 `文件:行:列` 或模块 | 受限形状算子定义问题；见 `references/assets.md`。 |
+| `param`/`arity`（新端口模式） | `.ops.json` 条目 `ports` 或叶模块 `inputs`/`outputs`/`params` | `ports` 缺/多键、模式错、非严格整数、越界或 `param` 未声明为 `int`（`param`，map 侧件报 `sidecar_error`）；实际数量不配/min/max/整数字段不符（原生 `arity`，离线 `map` 为 `wire`）。按消息修正定义或实例数组/`params`，不截断、不夹取。 |
 
 校验通过不代表数值正确或布局无误；写回后在 VariAI 打开确认。

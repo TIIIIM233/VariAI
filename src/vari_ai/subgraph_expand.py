@@ -205,11 +205,14 @@ def op_fingerprint(name: Any) -> str | None:
     """Fingerprint a registered operator, or None when it is not registered.
 
     Shape operators carry a source plus an optional parameter schema
-    (``param_defs`` and ``description``).  A schema-less operator keeps the
-    historical ``sha256(source)`` fingerprint, so unchanged beta.2 snapshots
-    behave exactly as before.  Once an operator has a schema, the fingerprint
-    hashes the canonical ``{source, paramDefs, description}`` triple, so
-    changing only help text or a parameter definition is a real mismatch.
+    (``param_defs``, ``description`` and, for dynamic-port definitions,
+    ``ports``).  A schema-less, port-less operator keeps the historical
+    ``sha256(source)`` fingerprint, so unchanged beta.2 snapshots behave
+    exactly as before.  Once an operator has a schema, the fingerprint hashes
+    the canonical ``{source, paramDefs, description}`` triple; a new ports
+    mode adds ``ports`` to that payload without ever adding ``ports: null``
+    to the legacy triple.  Changing only help text, a parameter definition or
+    the port declaration is a real mismatch.
     """
     if not isinstance(name, str) or not name:
         return None
@@ -218,13 +221,16 @@ def op_fingerprint(name: Any) -> str | None:
         source = shape_op.source
         param_defs = getattr(shape_op, "param_defs", None) or {}
         description = getattr(shape_op, "description", "") or ""
-        if not param_defs and not description:
+        ports = getattr(shape_op, "ports", None)
+        if not param_defs and not description and ports is None:
             return _hash_source(source)
         payload = {
             "source": source.replace("\r\n", "\n"),
             "paramDefs": param_defs,
             "description": description,
         }
+        if ports is not None:
+            payload["ports"] = ports
         canonical = sp.canonical_json(payload)
         return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     cls = registered().get(name)
