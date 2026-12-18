@@ -17,6 +17,7 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from . import embedded
 from . import subgraph_ports as sp
 from .document import Document
 from .errors import VariError
@@ -551,18 +552,48 @@ def _normalize_binding(spec, direction, port, path, issues, label, version):
 # --- planning ---------------------------------------------------------------
 
 
+def _embedded_issue_prefix(exc, prefix):
+    """Re-locate embedded issues under the candidate instance path."""
+    located = []
+    for item in exc.issues:
+        path = item.get("path", "")
+        located.append(sp.issue(
+            f"{prefix}{path}" if path else prefix.rstrip("."),
+            item.get("code", "embedded-invalid"),
+            item.get("message", ""),
+        ))
+    return located
+
+
+def _embedded_actual_names(node):
+    """Stable key -> actual local variable name for one instance layer."""
+    names: dict[str, str] = {}
+    variables = node.get("variables", {}) if isinstance(node, Mapping) else None
+    if not isinstance(variables, Mapping):
+        return names
+    for variable_name, body in variables.items():
+        if isinstance(body, Mapping) and isinstance(body.get("embedded"), str):
+            names.setdefault(body["embedded"], variable_name)
+    return names
+
+
 def plan_insert(doc, scope_path, name, version_record, bindings, *, module_name=None,
-                params: Any = _MISSING, description: Any = _MISSING):
+                params: Any = _MISSING, description: Any = _MISSING,
+                embedded_values: Any = None):
     """Plan inserting a fresh instance of a version; never mutates anything.
 
     ``params`` holds explicit instance values only (literals or references to
     the direct parent subgraph's declared params); omitted means no overrides,
     so declared defaults apply without ever being written into the node.
     ``description`` optionally overrides the definition's description.
+    ``embedded_values`` maps embedded stable keys to ``{dtype, shape?}``
+    replacements or ``None`` (restore that version's default); omitted keys
+    and an omitted/``None`` mapping keep the published defaults.
     """
     return _plan(doc, scope_path, name, version_record, bindings, upgrade=False,
                  current_binding=None, current_version_record=None, module_name=module_name,
-                 insert_params=params, insert_description=description)
+                 insert_params=params, insert_description=description,
+                 insert_embedded_values=embedded_values)
 
 
 def plan_upgrade(doc, scope_path, name, current_binding, current_version_record,
@@ -582,7 +613,7 @@ def plan_upgrade(doc, scope_path, name, current_binding, current_version_record,
 
 def _plan(doc, scope_path, name, version_record, bindings, *, upgrade, current_binding,
           current_version_record, module_name, insert_params: Any = _MISSING,
-          insert_description: Any = _MISSING):
+          insert_description: Any = _MISSING, insert_embedded_values: Any = None):
     issues: list[dict[str, str]] = []
     changes: dict[str, Any] = {"added": [], "removed": [], "renamed": [], "reordered": False, "outputImpacts": []}
     ports: list[dict[str, Any]] = []
@@ -591,6 +622,7 @@ def _plan(doc, scope_path, name, version_record, bindings, *, upgrade, current_b
     meta_params: dict[str, Any] | None = None
     meta_description: str = ""
     meta_defs: dict[str, Any] = {}
+    meta_embedded: dict[str, dict[str, Any]] = {}
 
     def result(document=None):
         return {"ok": not issues and document is not None, "issues": issues, "doc": document,
@@ -598,7 +630,8 @@ def _plan(doc, scope_path, name, version_record, bindings, *, upgrade, current_b
                 "changes": changes,
                 "params": copy.deepcopy(meta_params) if meta_params else {},
                 "description": meta_description,
-                "paramDefs": copy.deepcopy(meta_defs)}
+                "paramDefs": copy.deepcopy(meta_defs),
+                "embeddedVariables": copy.deepcopy(meta_embedded)}
 
     try:
         raw = _as_doc(doc)
@@ -636,6 +669,14 @@ def _plan(doc, scope_path, name, version_record, bindings, *, upgrade, current_b
         except (ValueError, TypeError) as exc:
             issues.append(sp.issue(f"modules.{name}.paramDefs", "param-defs", f"paramDefs 无效: {exc}"))
             meta_defs = {}
+
+    target_embedded: dict[str, dict[str, Any]] | None = None
+    try:
+        target_embedded = embedded.embedded_variables(target_body)
+    except sp.SubgraphError as exc:
+        issues.extend(_embedded_issue_prefix(exc, f"modules.{name}."))
+    if target_embedded is not None:
+        meta_embedded = copy.deepcopy(target_embedded)
 
     current_interface: Mapping[str, Any] = {"inputs": [], "outputs": []}
     if upgrade:
@@ -693,6 +734,18 @@ def _plan(doc, scope_path, name, version_record, bindings, *, upgrade, current_b
             issues.extend(param_issues)
         else:
             meta_params = copy.deepcopy(dict(raw_instance_params)) if raw_instance_params else None
+        if target_embedded is not None:
+            draft = copy.deepcopy(target_body)
+            try:
+                embedded.apply_embedded_values(
+                    draft,
+                    {} if insert_embedded_values is None else insert_embedded_values,
+                    target_embedded,
+                )
+            except sp.SubgraphError as exc:
+                issues.extend(exc.issues)
+            else:
+                meta_embedded = embedded.embedded_variables(draft)
     else:
         old_node = modules.get(name)
         if isinstance(old_node, Mapping) and "op" not in old_node:
@@ -730,6 +783,78 @@ def _plan(doc, scope_path, name, version_record, bindings, *, upgrade, current_b
             meta_description = new_def_desc or ""
         else:
             meta_description = old_desc or ""
+
+        if target_embedded is not None:
+            old_defaults: dict[str, dict[str, Any]] = {}
+            old_body = None
+            cur_snap = current_version_record.get("snapshot")
+            cur_mods = cur_snap.get("modules") if isinstance(cur_snap, Mapping) else None
+            if isinstance(cur_mods, Mapping):
+                candidate_body = cur_mods.get(SNAPSHOT_BODY)
+                if isinstance(candidate_body, Mapping):
+                    old_body = candidate_body
+            if old_body is not None:
+                try:
+                    old_defaults = embedded.embedded_variables(old_body)
+                except sp.SubgraphError as exc:
+                    issues.extend(_embedded_issue_prefix(exc, f"modules.{name}."))
+            current_values: dict[str, dict[str, Any]] = {}
+            if isinstance(old_node, Mapping):
+                try:
+                    current_values = embedded.embedded_variables(old_node)
+                except sp.SubgraphError as exc:
+                    issues.extend(_embedded_issue_prefix(exc, f"modules.{name}."))
+            actual_names = _embedded_actual_names(old_node)
+            overrides: dict[str, dict[str, Any]] = {}
+            embedded_diff: list[dict[str, Any]] = []
+            for key in sorted(set(old_defaults) | set(current_values) | set(target_embedded)):
+                old_value = old_defaults.get(key)
+                cur_value = current_values.get(key)
+                new_default = target_embedded.get(key)
+                if key in target_embedded:
+                    if cur_value is not None and old_value != cur_value:
+                        status, overridden = "override-kept", True
+                        overrides[key] = copy.deepcopy(cur_value)
+                        effective = cur_value
+                    else:
+                        overridden = False
+                        effective = copy.deepcopy(new_default)
+                        if key not in old_defaults and cur_value is None:
+                            status = "added"
+                        elif old_value != new_default:
+                            status = "default-changed"
+                        else:
+                            status = "unchanged"
+                    embedded_diff.append({
+                        "key": key, "status": status, "overridden": overridden,
+                        "from": copy.deepcopy(old_value) if old_value is not None else None,
+                        "to": copy.deepcopy(effective),
+                        "default": copy.deepcopy(new_default),
+                    })
+                    continue
+                overridden = cur_value is not None and old_value != cur_value
+                if overridden:
+                    actual = actual_names.get(key, key)
+                    issues.append(sp.issue(
+                        f"modules.{name}.variables.{actual}.embedded", "embedded-incompatible",
+                        f"模块 {label} v{version} 不再内嵌变量 {key}，实例 {name} 对它的覆盖"
+                        "与旧默认不同，无法保留；请先恢复默认或调整实例后再升级",
+                    ))
+                embedded_diff.append({
+                    "key": key, "status": "removed", "overridden": overridden,
+                    "from": copy.deepcopy(old_value) if old_value is not None else None,
+                    "to": copy.deepcopy(cur_value) if overridden else None,
+                    "default": None,
+                })
+            if embedded_diff:
+                changes["embedded"] = embedded_diff
+            draft = copy.deepcopy(target_body)
+            try:
+                embedded.apply_embedded_values(draft, overrides, target_embedded)
+            except sp.SubgraphError as exc:
+                issues.extend(exc.issues)
+            else:
+                meta_embedded = embedded.embedded_variables(draft)
 
     if bindings is None:
         bindings = {}
@@ -896,6 +1021,8 @@ def _plan(doc, scope_path, name, version_record, bindings, *, upgrade, current_b
         reserved.update(binding_ports.values())
         body = target_body
         new_node = _rewrite_scope(body, name, placeholder_to_var, reserved)
+        if target_embedded is not None:
+            embedded.apply_embedded_values(new_node, meta_embedded, target_embedded)
         if meta_params is not None:
             new_node["params"] = copy.deepcopy(meta_params)
         else:

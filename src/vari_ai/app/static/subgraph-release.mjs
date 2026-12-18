@@ -56,6 +56,59 @@ export function releaseBlockReason(doc, path, name, options = {}) {
   } catch (error) {
     return error && typeof error.message === "string" ? error.message : String(error);
   }
+  return embeddedReleaseBlockReason(target);
+}
+
+const EMBEDDED_VARIABLE_FIELDS = ["dtype", "shape", "description", "embedded"];
+
+/**
+ * Lossless gates for dissolving a released shell's direct embedded input
+ * declarations into its parent. Embedded markers are published library
+ * identity, not ordinary wiring: moving one into a nested (non-root) parent
+ * would expose it as a new external input port of that parent module, and a
+ * malformed marker, a duplicated stable key or an unknown declaration field
+ * cannot be migrated without dropping or guessing data. Returns a Chinese
+ * reason string, or "" when the direct embedded declarations may become
+ * ordinary parent variables (the root/top-level ungroup case). Read-only.
+ */
+function embeddedReleaseBlockReason(target) {
+  const shell = target && target.node;
+  const parentPath = target && Array.isArray(target.path) ? target.path : [];
+  const shellName = target && typeof target.name === "string" ? target.name : "";
+  const directVariables = isPlainObject(shell) && isPlainObject(shell.variables) ? shell.variables : {};
+  const embeddedActualNames = [];
+  const seenKeys = new Map();
+  for (const actualName of Object.keys(directVariables)) {
+    const body = directVariables[actualName];
+    if (!isPlainObject(body) || !Object.hasOwn(body, "embedded")) {
+      continue;
+    }
+    embeddedActualNames.push(actualName);
+    const marker = body.embedded;
+    if (typeof marker !== "string" || marker.trim() === "") {
+      return "子图「" + shellName + "」的内嵌声明不合法：变量「" + actualName
+        + "」的 embedded 必须是非空字符串稳定标识，无法无损迁移，不能释放到上一级";
+    }
+    const unknownFields = Object.keys(body)
+      .filter((key) => !EMBEDDED_VARIABLE_FIELDS.includes(key));
+    if (unknownFields.length > 0) {
+      return "子图「" + shellName + "」的内嵌变量「" + actualName
+        + "」含有无法无损迁移的字段「" + unknownFields.join("、")
+        + "」：释放为普通变量只保留 dtype、shape、description 并移除直属 embedded 标识，"
+        + "未知字段不能自动处理，不能释放到上一级";
+    }
+    if (seenKeys.has(marker)) {
+      return "子图「" + shellName + "」的内嵌稳定标识「" + marker + "」被变量「"
+        + seenKeys.get(marker) + "」和「" + actualName
+        + "」重复标记，同一作用域内标识必须唯一，无法无损迁移，不能释放到上一级";
+    }
+    seenKeys.set(marker, actualName);
+  }
+  if (parentPath.length > 0 && embeddedActualNames.length > 0) {
+    return "子图「" + shellName + "」含有直属内嵌变量（" + embeddedActualNames.join("、")
+      + "），释放到非根父作用域会把内嵌输入暴露为该父层的对外输入端口、改变上层模块接口，"
+      + "无法无损迁移，不能释放到上一级；请在最外层解除该组合，或先移除内嵌标记";
+  }
   return "";
 }
 
@@ -182,7 +235,15 @@ export function planReleaseSubgraph(doc, path, name, options = {}) {
   }
 
   for (const oldName of variableOldNames) {
-    defineOwn(nextParent.variables, variableNames.get(oldName), nextScope.variables[oldName]);
+    const movedBody = nextScope.variables[oldName];
+    // Dissolving this shell turns its direct embedded input declarations into
+    // ordinary parent variables: drop the stable library marker at this layer
+    // only. Nested subgraph declarations move with their own nodes and keep
+    // their markers; releaseBlockReason already refused anything non-lossless.
+    if (isPlainObject(movedBody) && Object.hasOwn(movedBody, "embedded")) {
+      delete movedBody.embedded;
+    }
+    defineOwn(nextParent.variables, variableNames.get(oldName), movedBody);
   }
   const nextModules = {};
   for (const key of Object.keys(nextParent.modules)) {
@@ -698,6 +759,20 @@ function exposedBoundaryNames(scope) {
   for (const variableName of writes) {
     if (!reads.has(variableName)) {
       outputs.add(variableName);
+    }
+  }
+  // Embedded input declarations are internal library parameters, not external
+  // ports: exclude this scope's own embedded actual names from the boundary it
+  // exposes to its parent, mirroring layout.subgraphBoundary. A renamed embedded
+  // variable is keyed here by its actual local name (ports use that name); the
+  // stable embedded value is library identity only. Nested embedded names were
+  // already removed when each child boundary was recursively projected.
+  if (isPlainObject(scope.variables)) {
+    for (const actualName of Object.keys(scope.variables)) {
+      const body = scope.variables[actualName];
+      if (isPlainObject(body) && typeof body.embedded === "string" && body.embedded !== "") {
+        inputs.delete(actualName);
+      }
     }
   }
   return { inputs, outputs };

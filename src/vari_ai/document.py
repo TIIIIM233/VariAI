@@ -11,6 +11,11 @@ Loading validates parameter definitions before anything is instantiated,
 resolves each scope's own params against the direct parent's already
 resolved values, then resolves leaf ``params`` and concat/split ``axis``
 references against the containing scope before a runtime module is built.
+Nested scopes may mark a local, unwritten, consumed input variable with
+``embedded``: the marker stores its stable key, the declaration holds its
+current dtype/shape, and only the declaring layer hides it from its exposed
+inputs.  Internal readers, inference and descendant boundaries still share
+the same variable object.
 Runtime modules therefore only ever see resolved JSON values; the raw
 references, defaults and descriptions are kept in a side table beside the
 graph so dumping preserves them without materialising defaults.
@@ -28,6 +33,7 @@ import copy
 import json
 from collections import ChainMap
 from collections.abc import Iterator, Mapping
+from types import MappingProxyType
 from typing import Any
 
 from .errors import CycleError, DocumentError, VariError, WireError
@@ -49,7 +55,7 @@ _TOP_FIELDS = frozenset({"version", "variables", "modules", "solve"})
 _SCOPE_FIELDS = frozenset(
     {"variables", "modules", "description", "paramDefs", "params"}
 )
-_VARIABLE_FIELDS = frozenset({"dtype", "shape", "description"})
+_VARIABLE_FIELDS = frozenset({"dtype", "shape", "description", "embedded"})
 _UNSAFE_NAMES = frozenset({"__proto__", "constructor", "prototype"})
 
 _Issue = dict[str, str]
@@ -98,6 +104,18 @@ def _read_description(raw: object, path: str) -> str:
         raise _issue(path, "description", exc.message) from exc
     except ValueError as exc:
         raise _issue(path, "description", str(exc)) from exc
+
+
+def _check_embedded_key(raw: object, path: str) -> None:
+    """Validate one embedded stable key: a safe variable identifier."""
+    if not isinstance(raw, str) or not raw.isidentifier():
+        raise _issue(path, "embedded", f"embedded 必须是合法标识符字符串: {raw!r}")
+    if raw in _UNSAFE_NAMES or (raw.startswith("__") and raw.endswith("__")):
+        raise _issue(
+            path,
+            "embedded",
+            f"embedded 不能使用保留或可能污染原型的名称: {raw!r}",
+        )
 
 
 def _param_issue(prefix: str, exc: ParameterError) -> DocumentError:
@@ -345,7 +363,9 @@ class _ScopeLoader:
             raise _param_issue(prefix, exc) from exc
         except ValueError as exc:
             raise _issue(f"{prefix}params", "params", str(exc)) from exc
-        local = self._variables(scope.get("variables", {}), prefix)
+        local, embedded_ids = self._variables(
+            scope.get("variables", {}), prefix, root=not prefix
+        )
         merged = ChainMap(local, inherited)
         nodes = self._modules(
             scope.get("modules", {}), prefix, merged, resolved_params
@@ -353,10 +373,11 @@ class _ScopeLoader:
         # Only wiring failures are caught here; a TypeError from this point
         # on would be an internal bug, not a document problem.
         try:
-            graph = _ScopeGraph(nodes, local)
+            graph = _ScopeGraph(nodes, local, embedded_ids)
         except (WireError, CycleError) as exc:
             raise _issue(_scope_path(prefix), exc.code, exc.message) from exc
         _check_declaration_collision(local, graph, prefix)
+        _check_embedded_declarations(local, graph, prefix, embedded_ids)
         scope_meta: dict[str, object] = {}
         if description is not _MISSING:
             scope_meta["description"] = description
@@ -367,18 +388,26 @@ class _ScopeLoader:
         self._meta.scopes[id(graph)] = scope_meta
         return graph
 
-    def _variables(self, raw: Any, prefix: str) -> dict[str, Variable]:
-        """Create every variable declared in this scope; names live in keys."""
+    def _variables(
+        self, raw: Any, prefix: str, *, root: bool
+    ) -> tuple[dict[str, Variable], set[int]]:
+        """Create this scope's variables; also collect embedded object ids."""
         if not isinstance(raw, Mapping):
             raise _issue(f"{prefix}variables", "type", "variables 必须是对象")
         local: dict[str, Variable] = {}
+        embedded_ids: set[int] = set()
         for name, body in raw.items():
             path = f"{prefix}variables.{name}"
             _check_model_name(name, path, "变量")
-            local[name] = self._variable(name, body, path)
-        return local
+            variable = self._variable(name, body, path, root=root)
+            local[name] = variable
+            if variable.embedded is not None:
+                embedded_ids.add(id(variable))
+        return local, embedded_ids
 
-    def _variable(self, name: str, body: Any, path: str) -> Variable:
+    def _variable(
+        self, name: str, body: Any, path: str, *, root: bool
+    ) -> Variable:
         if not isinstance(body, Mapping):
             raise _issue(path, "type", "变量定义必须是对象")
         unknown = set(body) - _VARIABLE_FIELDS
@@ -389,6 +418,14 @@ class _ScopeLoader:
         description: object = _MISSING
         if "description" in body:
             description = _read_description(body["description"], f"{path}.description")
+        if "embedded" in body:
+            if root:
+                raise _issue(
+                    f"{path}.embedded",
+                    "embedded",
+                    "根作用域变量不能标记 embedded：内嵌变量只能声明在子图局部",
+                )
+            _check_embedded_key(body["embedded"], f"{path}.embedded")
         self._check_shape(body.get("shape"), path)
         payload = {key: value for key, value in body.items() if key != "description"}
         try:
@@ -589,8 +626,27 @@ class _ScopeGraph(Graph):
         self,
         nodes: Mapping[str, Module | BaseGraph],
         declared: Mapping[str, Variable],
+        embedded_ids: set[int] | None = None,
     ) -> None:
         super().__init__(nodes, defer_inference=True)
+        # An embedded input is a local declaration of *this* scope only.  It is
+        # hidden from this scope's external inputs, while descendant scopes that
+        # inherit it still see it as one of their own boundary inputs.  Outputs
+        # are untouched: an embedded variable may not be written at all.
+        if embedded_ids is None:
+            embedded_ids = {
+                id(variable)
+                for variable in declared.values()
+                if variable.embedded is not None
+            }
+        if embedded_ids:
+            self.inputs = MappingProxyType(
+                {
+                    name: variable
+                    for name, variable in self.inputs.items()
+                    if id(variable) not in embedded_ids
+                }
+            )
         self.detached = {
             name: variable
             for name, variable in declared.items()
@@ -817,6 +873,63 @@ def _check_declaration_collision(
             f"变量 {name!r} 在同一作用域内既有声明又被接线到另一个变量对象: "
             "声明会被静默丢弃，v2 无法同时表示两者",
         )
+
+
+def _check_embedded_declarations(
+    declared: Mapping[str, Variable],
+    graph: Graph,
+    prefix: str,
+    embedded_ids: set[int],
+) -> None:
+    """Validate the local embedded-input declarations of one scope.
+
+    An embedded variable is a *local* input declaration: it must be unique by
+    its stable key inside this layer, must never be written by any leaf in the
+    scope subtree, and must be read by at least one such leaf (directly or
+    through nested boundaries).  Readers and writers are matched by object
+    identity, so a shadowing declaration in a child never counts as a use of
+    the outer embedded variable.
+    """
+    if not embedded_ids:
+        return
+    embedded = sorted(
+        (
+            (name, variable)
+            for name, variable in declared.items()
+            if variable.embedded is not None
+        ),
+        key=lambda item: item[0],
+    )
+    seen: dict[str, str] = {}
+    for name, variable in embedded:
+        key = variable.embedded
+        assert key is not None
+        previous = seen.get(key)
+        if previous is not None:
+            raise _issue(
+                f"{prefix}variables.{name}.embedded",
+                "embedded",
+                f"embedded 标识 {key!r} 在同一作用域重复: 已被变量 {previous!r} 使用",
+            )
+        seen[key] = name
+    read: set[int] = set()
+    written: set[int] = set()
+    for module in graph.steps:
+        read.update(id(variable) for variable in module.inputs)
+        written.update(id(variable) for variable in module.outputs)
+    for name, variable in embedded:
+        if id(variable) in written:
+            raise _issue(
+                f"{prefix}variables.{name}.embedded",
+                "embedded",
+                f"内嵌变量 {name!r} 不能被写入: 本层或子图内有算子写入它",
+            )
+        if id(variable) not in read:
+            raise _issue(
+                f"{prefix}variables.{name}.embedded",
+                "embedded",
+                f"内嵌变量 {name!r} 没有被任何算子读取",
+            )
 
 
 def _infer(graph: BaseGraph, paths: Mapping[int, str]) -> None:

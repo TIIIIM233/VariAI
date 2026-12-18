@@ -9,7 +9,9 @@ its private variables stay inside it.
 Identity is enforced per scope.  Only a graph's boundary variables are visible
 to its parent, so a child graph may privately reuse an outer variable's name
 for a different object (lexical shadowing); the outer object is untouched and
-the two scopes stay separate in ``to_dict``.
+the two scopes stay separate in ``to_dict``.  An embedded variable is a local
+input whose marker is hidden from the declaring scope's exposed inputs by
+``_ScopeGraph``; descendants that inherit it still see it as a boundary input.
 """
 
 from __future__ import annotations
@@ -116,6 +118,8 @@ class BaseGraph(ABC):
             data["shape"] = list(
                 declared if declared is not None else variable.shape
             )
+        if variable.embedded is not None:
+            data["embedded"] = variable.embedded
         return data
 
 

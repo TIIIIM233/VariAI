@@ -8,10 +8,13 @@ VariAI.exe check <model.json>   read-only validation, one JSON object on stdout
 VariAI.exe serve <model.json> [--port 0]
                                 loopback-only local server, URL on first line
 VariAI.exe self-test            isolated resource/server smoke test, no GUI
+VariAI.exe library <command>    service-free library channel (see library --help)
 
 The GUI is imported lazily (desktop.gui, owned by the desktop window group) so
-that check/serve/self-test work before that module exists. This launcher adds
-no application state beyond parsing argv and dispatching to the real backend.
+that check/serve/self-test/library work before that module exists. This
+launcher adds no application state beyond parsing argv and dispatching to the
+real backend; the library channel lives in desktop.library_cli and shares
+AppState/subgraph_service with the server.
 """
 
 from __future__ import annotations
@@ -347,6 +350,17 @@ def run_gui_action(model):
     return int(result) if result is not None else 0
 
 
+def run_library(args):
+    """Dispatch the service-free library subcommands to desktop.library_cli."""
+    try:
+        from desktop.library_cli import run_library as _run_library
+    except ImportError:
+        # Direct "python desktop/launcher.py" from a checkout: the script
+        # directory (desktop/) is on sys.path but the repository root is not.
+        from library_cli import run_library as _run_library
+    return int(_run_library(list(args)))
+
+
 def _dispatch(argv):
     if not argv:
         return run_gui_action(None)
@@ -357,6 +371,8 @@ def _dispatch(argv):
         return run_serve(argv[1:])
     if first == "self-test":
         return run_self_test(argv[1:])
+    if first == "library":
+        return run_library(argv[1:])
     # Drag-and-drop: a single path that is not a subcommand opens the GUI.
     return run_gui_action(Path(first))
 

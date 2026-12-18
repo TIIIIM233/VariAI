@@ -71,7 +71,7 @@ _MISSING = object()
 _SCOPE_META_FIELDS = ("description", "paramDefs", "params")
 _SCOPE_FIELDS = frozenset({"variables", "modules", "description", "paramDefs", "params"})
 _LEAF_FIELDS = frozenset({"op", "inputs", "outputs", "params", "description"})
-_VARIABLE_FIELDS = frozenset({"dtype", "shape", "description"})
+_VARIABLE_FIELDS = frozenset({"dtype", "shape", "description", "embedded"})
 
 
 # --- errors -----------------------------------------------------------------
@@ -316,8 +316,23 @@ def _resolve_dims(raw: list[Any], path: str, issues: list[dict[str, str]]) -> li
     return resolved
 
 
+_UNSAFE_EMBEDDED_NAMES = frozenset({"__proto__", "constructor", "prototype"})
+
+
+def _valid_embedded_marker(value: Any) -> bool:
+    """Whether a value is a safe stable key for an embedded declaration."""
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and value.isidentifier()
+        and value not in _UNSAFE_EMBEDDED_NAMES
+        and not (value.startswith("__") and value.endswith("__"))
+    )
+
+
 def _validate_variables(
-    raw: Any, base_path: str, issues: list[dict[str, str]]
+    raw: Any, base_path: str, issues: list[dict[str, str]], *,
+    allow_embedded: bool = True,
 ) -> dict[str, tuple[str, list[Any] | None, bool]]:
     """Validate one scope's variable table; return name -> (dtype, shape, has_shape)."""
     result: dict[str, tuple[str, list[Any] | None, bool]] = {}
@@ -351,6 +366,20 @@ def _validate_variables(
             )
         if "description" in body:
             _validate_description(body["description"], f"{path}.description", issues)
+        if "embedded" in body:
+            marker = body["embedded"]
+            if not allow_embedded:
+                issues.append(issue(
+                    f"{path}.embedded", "embedded",
+                    "根层变量不允许声明 embedded",
+                ))
+                ok = False
+            elif not _valid_embedded_marker(marker):
+                issues.append(issue(
+                    f"{path}.embedded", "embedded",
+                    "embedded 必须是非空安全标识符字符串，不能使用保留名",
+                ))
+                ok = False
         dtype = body.get("dtype", _MISSING)
         if dtype is _MISSING:
             issues.append(issue(f"{path}.dtype", "missing", "变量定义缺少 dtype"))
@@ -383,6 +412,9 @@ def _decl_body(variable: Any) -> dict[str, Any]:
     declared = getattr(variable, "declared", None)
     if declared is not None:
         body["shape"] = list(declared)
+    embedded = getattr(variable, "embedded", None)
+    if isinstance(embedded, str) and embedded:
+        body["embedded"] = embedded
     return body
 
 
@@ -444,8 +476,12 @@ def _overlay_document_meta(base: dict[str, Any], raw: Mapping[str, Any]) -> dict
     if isinstance(base.get("variables"), dict) and isinstance(raw_vars, Mapping):
         for name, body in base["variables"].items():
             source = raw_vars.get(name)
-            if isinstance(body, dict) and isinstance(source, Mapping) and "description" in source:
+            if not isinstance(body, dict) or not isinstance(source, Mapping):
+                continue
+            if "description" in source:
                 body["description"] = copy.deepcopy(source["description"])
+            if "embedded" in source:
+                body["embedded"] = copy.deepcopy(source["embedded"])
     base_mods = base.get("modules")
     raw_mods = raw.get("modules")
     if isinstance(base_mods, dict) and isinstance(raw_mods, Mapping):
@@ -796,6 +832,106 @@ def _inspect_body(
     return info
 
 
+def _check_embedded(body: Any, prefix: str, issues: list[dict[str, str]]) -> None:
+    """Validate optional local embedded declarations in one scope tree.
+
+    An embedded marker is only valid on a non-root local declaration that has
+    no writer in its layer and is consumed by at least one reader.  Stable keys
+    must be unique inside a layer; nested layers are independent and lexical
+    shadowing decides which declaration a use resolves to.
+    """
+    if not isinstance(body, Mapping):
+        return
+    records: list[dict[str, Any]] = []
+
+    def resolve_embedded(
+        chain: list[tuple[set[str], dict[str, dict[str, Any]]]], name: str
+    ) -> dict[str, Any] | None:
+        for names, marked in reversed(chain):
+            if name in names:
+                return marked.get(name)
+        return None
+
+    def walk(
+        scope: Mapping[str, Any],
+        scope_path: str,
+        chain: list[tuple[set[str], dict[str, dict[str, Any]]]],
+    ) -> None:
+        raw_vars = scope.get("variables")
+        names: set[str] = set(raw_vars) if isinstance(raw_vars, Mapping) else set()
+        marked: dict[str, dict[str, Any]] = {}
+        var_base = _join(scope_path, "variables")
+        seen_keys: dict[str, str] = {}
+        if isinstance(raw_vars, Mapping):
+            for name in sorted(raw_vars, key=str):
+                var_body = raw_vars[name]
+                if not isinstance(var_body, Mapping) or "embedded" not in var_body:
+                    continue
+                marker = var_body.get("embedded")
+                if not _valid_embedded_marker(marker):
+                    continue  # reported by _validate_variables
+                var_path = f"{var_base}.{name}"
+                if marker in seen_keys:
+                    issues.append(issue(
+                        f"{var_path}.embedded", "embedded",
+                        f'同层 embedded 标识重复: "{marker}" 已用于 '
+                        f"{seen_keys[marker]} 与 {name}",
+                    ))
+                    continue
+                seen_keys[marker] = name
+                record = {
+                    "path": f"{var_path}.embedded",
+                    "name": name,
+                    "key": marker,
+                    "reads": 0,
+                    "writers": [],
+                }
+                marked[name] = record
+                records.append(record)
+        next_chain = chain + [(names, marked)]
+        raw_modules = scope.get("modules")
+        if not isinstance(raw_modules, Mapping):
+            return
+        for module_name in sorted(raw_modules, key=str):
+            node = raw_modules[module_name]
+            module_path = _join(scope_path, f"modules.{module_name}")
+            if not isinstance(node, Mapping):
+                continue
+            if "op" in node:
+                for field, is_write in (("inputs", False), ("outputs", True)):
+                    ports = node.get(field, [])
+                    if not isinstance(ports, list):
+                        continue
+                    for index, port_name in enumerate(ports):
+                        if not isinstance(port_name, str):
+                            continue
+                        record = resolve_embedded(next_chain, port_name)
+                        if record is None:
+                            continue
+                        if is_write:
+                            record["writers"].append(
+                                f"{module_path}.{field}[{index}]"
+                            )
+                        else:
+                            record["reads"] += 1
+            else:
+                walk(node, module_path, next_chain)
+
+    walk(body, prefix, [])
+    for record in records:
+        if record["writers"]:
+            issues.append(issue(
+                record["path"], "embedded",
+                f'内嵌变量 {record["name"]} 不能在本层有写者: '
+                f"{record['writers'][0]}",
+            ))
+        if record["reads"] == 0:
+            issues.append(issue(
+                record["path"], "embedded",
+                f'内嵌变量 {record["name"]} 没有被任何模块消费',
+            ))
+
+
 # --- snapshot building ------------------------------------------------------
 
 
@@ -917,12 +1053,51 @@ def _resolve_boundary(
     return inputs, outputs, grouped, declarations
 
 
-def build_snapshot(doc: Any, path: Sequence[str], name: str) -> dict[str, Any]:
+def _parse_embedded_inputs(
+    embedded_inputs: Any, inputs: Sequence[str]
+) -> list[str]:
+    """Validate the original candidate keys selected for embedding."""
+    if embedded_inputs is None:
+        return []
+    if isinstance(embedded_inputs, (str, bytes)) or not isinstance(
+        embedded_inputs, (list, tuple)
+    ):
+        fail(issue(
+            "embeddedInputs", "embedded-input",
+            "embeddedInputs 必须是候选 key 的字符串数组",
+        ))
+    selected: list[str] = []
+    seen: set[str] = set()
+    allowed = set(inputs)
+    for index, key in enumerate(embedded_inputs):
+        path = f"embeddedInputs[{index}]"
+        if not isinstance(key, str) or not key:
+            fail(issue(path, "embedded-input", "embeddedInputs 的元素必须是非空字符串"))
+        if key in seen:
+            fail(issue(path, "embedded-input", f"embeddedInputs 重复选择了: {key}"))
+        if key not in allowed:
+            fail(issue(
+                path, "embedded-input",
+                f"embeddedInputs 只能选择输入候选: {key!r}",
+            ))
+        seen.add(key)
+        selected.append(key)
+    return selected
+
+
+def build_snapshot(
+    doc: Any, path: Sequence[str], name: str, *,
+    embedded_inputs: Sequence[str] = (),
+) -> dict[str, Any]:
     """Build the fully expanded v2 snapshot and boundary candidates.
 
-    The target is the subgraph node ``name`` under the scope at ``path``
-    (root is ``[]``).  ``doc`` may be a loaded Document/Graph or a raw
-    canonical document mapping; it is never modified.
+    The target is the subgraph node name under the scope at path (root is
+    []).  doc may be a loaded Document/Graph or a raw canonical document
+    mapping; it is never modified.
+
+    embedded_inputs selects original input candidate keys that become local
+    declarations carrying the stable key instead of external input ports.
+    Existing body-layer embedded declarations are kept and reported too.
     """
     raw = _as_document(doc)
     target, ancestors = _locate(raw, path, name)
@@ -934,6 +1109,7 @@ def build_snapshot(doc: Any, path: Sequence[str], name: str) -> dict[str, Any]:
         frozenset(parent_defs) if isinstance(parent_defs, Mapping) else frozenset()
     )
     info = _inspect_body(target, "", issues, parent_param_names=parent_param_names)
+    _check_embedded(target, "", issues)
     if issues:
         fail(issues)
 
@@ -946,6 +1122,8 @@ def build_snapshot(doc: Any, path: Sequence[str], name: str) -> dict[str, Any]:
                 f"边界端口数量超过上限 {MAX_PORTS}/方向",
             )
         )
+    selected = _parse_embedded_inputs(embedded_inputs, inputs)
+    selected_set = set(selected)
 
     declared_fields: dict[str, tuple[str, list[Any] | None, bool]] = {}
     var_issues: list[dict[str, str]] = []
@@ -957,6 +1135,31 @@ def build_snapshot(doc: Any, path: Sequence[str], name: str) -> dict[str, Any]:
             declared_fields[variable_name] = validated[variable_name]
     if var_issues:
         fail(var_issues)
+
+    # Existing direct body-layer embedded declarations keep their defaults and
+    # are reported on every publish, not only when newly selected.
+    target_vars = target.get("variables", {})
+    validated_target = _validate_variables(target_vars, "", [])
+    existing_embedded: dict[str, dict[str, Any]] = {}
+    existing_by_name: dict[str, tuple[str, dict[str, Any]]] = {}
+    if isinstance(target_vars, Mapping):
+        for var_name in sorted(target_vars, key=str):
+            var_body = target_vars[var_name]
+            marker = var_body.get("embedded") if isinstance(var_body, Mapping) else None
+            if not isinstance(marker, str) or var_name not in validated_target:
+                continue
+            dtype, shape, _has_shape = validated_target[var_name]
+            default: dict[str, Any] = {"dtype": dtype}
+            if shape is not None:
+                default["shape"] = list(shape)
+            existing_embedded[marker] = default
+            existing_by_name[var_name] = (marker, default)
+    for index, key in enumerate(selected):
+        if key in existing_embedded:
+            fail(issue(
+                f"embeddedInputs[{index}]", "embedded-input",
+                f'原输入 {key} 与 body 层已有 embedded 标识重名，不能重复内嵌',
+            ))
 
     used_names = set(info["declared"]) | set(inputs) | set(outputs)
     taken: set[str] = set()
@@ -994,6 +1197,31 @@ def build_snapshot(doc: Any, path: Sequence[str], name: str) -> dict[str, Any]:
     add_candidates(inputs, INPUT, "in")
     add_candidates(outputs, OUTPUT, "out")
 
+    # Pick a local name for each embedded input.  The original candidate key is
+    # used unless it collides with a name declared anywhere in the target tree
+    # (which could capture or be shadowed), another boundary name or a
+    # generated placeholder; then the usual _2, _3 suffix is tried.
+    boundary_names = set(inputs) | set(outputs)
+    placeholder_values = set(placeholder_by_name.values())
+    actual_by_key: dict[str, str] = {}
+    actual_taken: set[str] = set()
+    for key in selected:
+        actual = key
+        counter = 2
+        while (
+            actual in info["declared"]
+            or actual in placeholder_values
+            or actual in actual_taken
+            or (actual != key and actual in boundary_names)
+        ):
+            actual = f"{key}_{counter}"
+            counter += 1
+        actual_by_key[key] = actual
+        actual_taken.add(actual)
+        placeholder_by_name[key] = actual
+
+    candidates = [c for c in candidates if c["key"] not in selected_set]
+
     root_variables: dict[str, Any] = {}
     for candidate in candidates:
         body: dict[str, Any] = {"dtype": candidate["dtype"]}
@@ -1004,6 +1232,27 @@ def build_snapshot(doc: Any, path: Sequence[str], name: str) -> dict[str, Any]:
     body_copy = _copy_scope(
         target, [frozenset(target.get("variables", {}))], placeholder_by_name, root=True
     )
+    new_by_name: dict[str, tuple[str, dict[str, Any]]] = {}
+    for key in selected:
+        actual = actual_by_key[key]
+        dtype, shape, _has_shape = declared_fields[key]
+        default: dict[str, Any] = {"dtype": dtype}
+        if shape is not None:
+            default["shape"] = list(shape)
+        declaration = copy.deepcopy(default)
+        declaration["embedded"] = key
+        body_copy["variables"][actual] = declaration
+        new_by_name[actual] = (key, default)
+    body_copy["variables"] = {
+        var_name: body_copy["variables"][var_name]
+        for var_name in sorted(body_copy["variables"])
+    }
+    by_actual = {**existing_by_name, **new_by_name}
+    embedded_variables = {
+        marker: copy.deepcopy(default)
+        for _name, (marker, default) in sorted(by_actual.items())
+    }
+
     snapshot = {
         "version": 2,
         "variables": ordered_root,
@@ -1017,7 +1266,11 @@ def build_snapshot(doc: Any, path: Sequence[str], name: str) -> dict[str, Any]:
                 f"快照超过大小上限 {MAX_SNAPSHOT_BYTES} 字节",
             )
         )
-    return {"snapshot": snapshot, "candidates": candidates}
+    return {
+        "snapshot": snapshot,
+        "candidates": candidates,
+        "embeddedVariables": embedded_variables,
+    }
 
 
 # --- interface building, inheritance and diffs ------------------------------
@@ -1540,7 +1793,7 @@ def _validate_snapshot(
     if "variables" in snapshot and not isinstance(root_vars_raw, Mapping):
         issues.append(issue("variables", "type", "variables 必须是对象"))
     root_vars = (
-        _validate_variables(root_vars_raw, "variables", issues)
+        _validate_variables(root_vars_raw, "variables", issues, allow_embedded=False)
         if isinstance(root_vars_raw, Mapping)
         else {}
     )
@@ -1573,6 +1826,7 @@ def _validate_snapshot(
             body, f"modules.{SNAPSHOT_BODY}", issues,
             parent_param_names=frozenset(), definition_root=True,
         )
+        _check_embedded(body, f"modules.{SNAPSHOT_BODY}", issues)
     if issues:
         fail(issues)
     assert info is not None

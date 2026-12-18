@@ -102,12 +102,24 @@ import {
   originKey,
   originHintFrom,
   pruneOriginHints,
-  defaultPortRows,
-  portsRequest,
   publishTargetOptions,
   switchPublishTarget,
   publishMetadataWarning,
 } from "./subgraph.mjs";
+import {
+  embeddedBindingKey,
+  embeddedDefaults,
+  embeddedFromNode,
+  embeddedPublishNote,
+  embeddedRequestValues,
+  embeddedRowsForInsert,
+  embeddedRowsForInstance,
+  embeddedShapeHints,
+  embeddedShapeText,
+  embeddedUpgradeNotes,
+  mergePublishRows,
+  publishPortsRequest,
+} from "./embedded-variables.mjs";
 import { captureClipboard, copyName, pasteClipboard } from "./clipboard.mjs";
 import {
   emptySelection,
@@ -546,6 +558,15 @@ const els = {
   metaEditorSlot: document.getElementById("meta-editor-slot"),
   opRegistrationSlot: document.getElementById("op-registration-slot"),
   insertParamsSlot: document.getElementById("insert-params-slot"),
+  insertEmbedded: document.getElementById("insert-embedded"),
+  insertEmbeddedRows: document.getElementById("insert-embedded-rows"),
+  embeddedPanel: document.getElementById("embedded-panel"),
+  embeddedCount: document.getElementById("embedded-count"),
+  embeddedRows: document.getElementById("embedded-rows"),
+  embeddedHint: document.getElementById("embedded-hint"),
+  embeddedErrors: document.getElementById("embedded-errors"),
+  embeddedPreview: document.getElementById("embedded-preview"),
+  embeddedApply: document.getElementById("embedded-apply"),
 };
 
 // The inspector's stable metadata editor. `onApply` is a hoisted declaration
@@ -9220,8 +9241,11 @@ function round(value) {
 // --- versioned subgraph library, publish and insert (Task 5) -------------
 
 const publishUI = { busy: false, ctx: null };
+let publishPreviewTimer = null;
 const insertUI = { busy: false, ctx: null, paramForm: null };
 let insertPreviewTimer = null;
+const embeddedUI = { busy: false, ctx: null };
+let embeddedPreviewTimer = null;
 
 function publishDialogOpen() {
   return Boolean(els.publishDialog && els.publishDialog.open);
@@ -10487,6 +10511,29 @@ async function submitSubgraphCopy(event) {
 }
 
 
+function cancelPublishPreview() {
+  if (publishPreviewTimer !== null) {
+    clearTimeout(publishPreviewTimer);
+    publishPreviewTimer = null;
+  }
+}
+
+/** Debounced preview after an embed toggle, so the port table tracks it. */
+function schedulePublishPreview() {
+  cancelPublishPreview();
+  publishPreviewTimer = setTimeout(() => {
+    publishPreviewTimer = null;
+    if (!publishDialogOpen() || !publishUI.ctx) {
+      return;
+    }
+    if (publishUI.busy) {
+      schedulePublishPreview();
+      return;
+    }
+    requestPublishPreview();
+  }, 280);
+}
+
 function markPublishDirty() {
   const ctx = publishUI.ctx;
   if (!ctx) {
@@ -10509,6 +10556,7 @@ function onPublishTargetChange() {
   if (!ctx || publishUI.busy) {
     return;
   }
+  cancelPublishPreview();
   const nextTarget = els.publishTarget.value || "";
   if ((ctx.targetId || "") === nextTarget) {
     return;
@@ -10542,6 +10590,24 @@ function syncPublishSubmit() {
   els.publishSubmit.disabled = !can;
 }
 
+function syncPublishEmbeddedControls() {
+  const ctx = publishUI.ctx;
+  if (!ctx || !els.publishRows) {
+    return;
+  }
+  for (const rowEl of els.publishRows.querySelectorAll(".subgraph-port-row")) {
+    const key = rowEl.getAttribute("data-key");
+    const row = ctx.rows.find((candidate) => candidate && candidate.key === key);
+    if (!row) {
+      continue;
+    }
+    const inherit = rowEl.querySelector("select.row-control");
+    if (inherit) {
+      inherit.disabled = publishUI.busy || (row.direction !== "output" && row.embedded === true);
+    }
+  }
+}
+
 function setPublishBusy(busy) {
   publishUI.busy = busy;
   for (const el of [els.publishName, els.publishCategory, els.publishTarget, els.publishPreview, els.publishCancel, els.publishClose]) {
@@ -10557,6 +10623,7 @@ function setPublishBusy(busy) {
   } else {
     syncPublishSubmit();
   }
+  syncPublishEmbeddedControls();
 }
 
 function movePublishRow(index, delta) {
@@ -10600,6 +10667,9 @@ function renderPublishRows(rows) {
     const isFirst = index === sameDir[0];
     const isLast = index === sameDir[sameDir.length - 1];
     const dirLabel = row.direction === "output" ? "输出" : "输入";
+    const isInput = row.direction !== "output";
+    const embedded = isInput && row.embedded === true;
+    el.classList.toggle("is-embedded", embedded);
 
     const head = document.createElement("div");
     head.className = "row-head";
@@ -10627,6 +10697,35 @@ function renderPublishRows(rows) {
     title.className = "row-title";
     title.textContent = row.key;
     head.append(upBtn, downBtn, dir, title);
+
+    let inheritSelect = null;
+    if (isInput) {
+      const toggle = document.createElement("label");
+      toggle.className = "row-embedded-toggle";
+      toggle.title = "内嵌为组合模块内部变量：不作为对外输入端口，插入实例时可分别设置 dtype 和 shape";
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.className = "row-embedded-check";
+      check.checked = embedded;
+      check.setAttribute("aria-label", "内嵌输入 " + row.key);
+      const labelText = document.createElement("span");
+      labelText.textContent = "内嵌";
+      toggle.append(check, labelText);
+      check.addEventListener("change", () => {
+        const ctx = publishUI.ctx;
+        if (!ctx) {
+          return;
+        }
+        row.embedded = check.checked;
+        el.classList.toggle("is-embedded", row.embedded);
+        if (inheritSelect) {
+          inheritSelect.disabled = row.embedded || publishUI.busy;
+        }
+        markPublishDirty();
+        schedulePublishPreview();
+      });
+      head.append(toggle);
+    }
     el.append(head);
 
     const nameInput = document.createElement("input");
@@ -10641,7 +10740,9 @@ function renderPublishRows(rows) {
 
     if (Array.isArray(row.options) && row.options.length) {
       const inherit = document.createElement("select");
+      inheritSelect = inherit;
       inherit.className = "row-control";
+      inherit.disabled = embedded || publishUI.busy;
       inherit.add(new Option("新建端口（不继承）", ""));
       for (const opt of row.options) {
         inherit.add(new Option("继承 " + opt.name, opt.portId));
@@ -10668,6 +10769,10 @@ function renderPublishDiff(preview, request) {
       const tail = preview.existingVersion ? "（当前最新 v" + preview.existingVersion + "）" : "（首个版本）";
       parts.push("将发布为 v" + preview.nextVersion + tail + "。");
     }
+    const embeddedNote = embeddedPublishNote(preview, request);
+    if (embeddedNote) {
+      parts.push(embeddedNote);
+    }
     const warning = publishMetadataWarning(preview, request);
     if (warning) {
       parts.push(warning);
@@ -10688,9 +10793,12 @@ function publishRequestBody() {
     target: { moduleId: targetId || null },
   };
   if (ctx.rows.length > 0) {
-    const request = portsRequest(ctx.rows);
+    const request = publishPortsRequest(ctx.rows);
     body.ports = request.ports;
     body.portMap = request.portMap;
+    if (request.embeddedInputs.length > 0) {
+      body.embeddedInputs = request.embeddedInputs;
+    }
   }
   return body;
 }
@@ -10700,6 +10808,7 @@ async function requestPublishPreview() {
   if (!ctx || !publishDialogOpen() || publishUI.busy) {
     return;
   }
+  cancelPublishPreview();
   const seq = ++ctx.seq;
   setPublishBusy(true);
   clearPublishErrors();
@@ -10730,29 +10839,10 @@ async function requestPublishPreview() {
     return;
   }
   const preview = payload.preview || {};
-  const previousRows = ctx.rows;
-  const rows = defaultPortRows(preview.candidates || [], preview.previousPorts || null);
-  for (const row of rows) {
-    const old = previousRows.find((r) => r.key === row.key);
-    if (old) {
-      row.name = old.name;
-      // Keep an explicit inheritance only when it still exists for this
-      // target and direction; an old id must never be sent as unknown-port.
-      row.inherit = old.inherit && row.options.some((opt) => opt.portId === old.inherit)
-        ? old.inherit
-        : "";
-    }
-  }
-  // Keep the user's chosen display order (and inherited ports) after preview:
-  // server candidate order must not snap the rows back to the initial order.
-  if (Array.isArray(previousRows) && previousRows.length) {
-    const order = new Map(previousRows.map((r, i) => [r.key, i]));
-    rows.sort((left, right) => {
-      const il = order.has(left.key) ? order.get(left.key) : Number.MAX_SAFE_INTEGER;
-      const ir = order.has(right.key) ? order.get(right.key) : Number.MAX_SAFE_INTEGER;
-      return il - ir;
-    });
-  }
+  // The preview omits candidates selected as embedded inputs; merging keeps
+  // the full input list (so boxes can be unchecked), the chosen order/names
+  // and any inheritance that still exists on the target.
+  const rows = mergePublishRows(ctx.rows, preview.candidates || [], preview.previousPorts || null);
   ctx.rows = rows;
   ctx.body = body;
   ctx.preview = preview;
@@ -10785,6 +10875,7 @@ function openPublishDialog() {
     return;
   }
   const { path, name } = selected;
+  cancelPublishPreview();
   publishUI.ctx = {
     path: [...path], name, token: null, body: null, canApply: false,
     dirty: false, rows: [], seq: 0,
@@ -10812,6 +10903,7 @@ function closePublishDialog(force) {
   if (!force && publishUI.busy) {
     return;
   }
+  cancelPublishPreview();
   els.publishDialog.close();
 }
 
@@ -10864,6 +10956,10 @@ function markInsertDirty() {
   }
   ctx.dirty = true;
   ctx.token = null;
+  ctx.canApply = false;
+  // Any in-flight preview was for the previous text: make its reply stale so
+  // typing in the embedded fields never lets an old token win.
+  ctx.seq += 1;
   syncInsertSubmit();
 }
 
@@ -10943,6 +11039,100 @@ function renderInsertRows(rows, visible) {
   }
 }
 
+/** Read the insert dialog's embedded rows relative to the version defaults. */
+function readInsertEmbedded() {
+  const ctx = insertUI.ctx;
+  if (!ctx || !Array.isArray(ctx.embeddedRows) || ctx.embeddedRows.length === 0) {
+    return { ok: true, values: {}, errors: [], hasChanges: false };
+  }
+  return embeddedRequestValues(ctx.embeddedRows, {
+    baseline: ctx.embeddedDefaults || {},
+    defaults: ctx.embeddedDefaults || {},
+  });
+}
+
+/** Show the insert dialog's embedded-variable editor (hidden when none). */
+function renderInsertEmbedded(rows) {
+  if (!els.insertEmbedded || !els.insertEmbeddedRows) {
+    return;
+  }
+  const ctx = insertUI.ctx;
+  if (ctx) {
+    ctx.embeddedElements = new Map();
+  }
+  els.insertEmbeddedRows.replaceChildren();
+  const list = Array.isArray(rows) ? rows : [];
+  els.insertEmbedded.hidden = list.length === 0;
+  if (!ctx || list.length === 0) {
+    return;
+  }
+  for (const row of list) {
+    const refs = buildEmbeddedRow(row, {
+      onInput: () => {
+        if (insertUI.ctx !== ctx || insertUI.busy) {
+          return;
+        }
+        markInsertDirty();
+        applyEmbeddedRowHints(ctx.embeddedElements, list, null, true);
+        scheduleInsertPreview();
+      },
+      onEnter: () => {
+        if (insertUI.ctx !== ctx || insertUI.busy) {
+          return;
+        }
+        if (insertPreviewTimer !== null) {
+          clearTimeout(insertPreviewTimer);
+          insertPreviewTimer = null;
+        }
+        requestInsertPreview();
+      },
+    });
+    els.insertEmbeddedRows.append(refs.root);
+    ctx.embeddedElements.set(row.key, refs);
+  }
+  applyEmbeddedRowHints(ctx.embeddedElements, list, null, false);
+}
+
+/** Clear the insert dialog's embedded editor when the dialog closes. */
+function clearInsertEmbedded() {
+  if (els.insertEmbedded) {
+    els.insertEmbedded.hidden = true;
+  }
+  if (els.insertEmbeddedRows) {
+    els.insertEmbeddedRows.replaceChildren();
+  }
+}
+
+/** Disable the embedded editor only while the insert apply itself is in flight. */
+function setInsertEmbeddedDisabled(disabled) {
+  if (!els.insertEmbeddedRows) {
+    return;
+  }
+  for (const control of els.insertEmbeddedRows.querySelectorAll("input,button")) {
+    control.disabled = Boolean(disabled);
+  }
+  if (!disabled) {
+    const ctx = insertUI.ctx;
+    for (const row of ctx && Array.isArray(ctx.embeddedRows) ? ctx.embeddedRows : []) {
+      const refs = ctx.embeddedElements && ctx.embeddedElements.get(row.key);
+      if (refs) {
+        refs.reset.disabled = !row.hasDefault;
+      }
+    }
+  }
+}
+
+/** Update inferred-shape hints after an insert preview; never rebuild inputs. */
+function refreshInsertEmbeddedHints(ctx, preview, instanceName) {
+  if (!ctx || !ctx.embeddedElements || !Array.isArray(ctx.embeddedRows) || ctx.embeddedRows.length === 0) {
+    return;
+  }
+  const hints = embeddedShapeHints(preview, ctx.embeddedRows, {
+    path: ctx.path, name: instanceName,
+  });
+  applyEmbeddedRowHints(ctx.embeddedElements, ctx.embeddedRows, hints, false);
+}
+
 /** Destroy the insert dialog's shared parameter form and clear its slot. */
 function resetInsertParamForm() {
   if (insertUI.paramForm && typeof insertUI.paramForm.destroy === "function") {
@@ -10984,7 +11174,7 @@ function readInsertParams() {
   };
 }
 
-function insertRequestBody(parameters) {
+function insertRequestBody(parameters, embeddedValues = null) {
   const ctx = insertUI.ctx;
   const bindings = {};
   for (const row of ctx.rows) {
@@ -11008,6 +11198,9 @@ function insertRequestBody(parameters) {
   if (parameters && parameters.description !== "") {
     body.description = parameters.description;
   }
+  if (embeddedValues && Object.keys(embeddedValues).length > 0) {
+    body.embeddedValues = embeddedValues;
+  }
   return body;
 }
 
@@ -11017,6 +11210,15 @@ function scheduleInsertPreview() {
   }
   insertPreviewTimer = setTimeout(() => {
     insertPreviewTimer = null;
+    if (!insertUI.ctx || !insertDialogOpen()) {
+      return;
+    }
+    if (insertUI.busy) {
+      // A preview/apply is in flight: keep the request until it settles so
+      // text typed meanwhile is still validated.
+      scheduleInsertPreview();
+      return;
+    }
     requestInsertPreview();
   }, 350);
 }
@@ -11025,6 +11227,10 @@ async function requestInsertPreview() {
   const ctx = insertUI.ctx;
   if (!ctx || !insertDialogOpen() || insertUI.busy) {
     return;
+  }
+  if (insertPreviewTimer !== null) {
+    clearTimeout(insertPreviewTimer);
+    insertPreviewTimer = null;
   }
   const seq = ++ctx.seq;
   const parameters = readInsertParams();
@@ -11037,9 +11243,19 @@ async function requestInsertPreview() {
     syncInsertSubmit();
     return;
   }
+  const embedded = readInsertEmbedded();
+  if (!embedded.ok) {
+    clearInsertErrors();
+    showInsertErrors(embedded.errors);
+    ctx.token = null;
+    ctx.canApply = false;
+    ctx.body = null;
+    syncInsertSubmit();
+    return;
+  }
   setInsertBusy(true);
   clearInsertErrors();
-  const body = insertRequestBody(parameters);
+  const body = insertRequestBody(parameters, embedded.values);
   let payload = null;
   let failure = null;
   try {
@@ -11070,6 +11286,7 @@ async function requestInsertPreview() {
   ctx.token = preview.token || null;
   ctx.canApply = preview.canApply === true;
   ctx.dirty = false;
+  refreshInsertEmbeddedHints(ctx, preview, els.insertName.value.trim());
   const previewErrors = Array.isArray(preview.errors) ? preview.errors : [];
   if (preview.canApply === false || previewErrors.length) {
     showInsertErrors(previewErrors.length ? previewErrors : [issue("", "当前绑定无法插入")]);
@@ -11154,6 +11371,7 @@ function openInsertDialog(moduleId, version, drop = null) {
   insertUI.ctx = {
     path, moduleId: moduleIdValue, version: resolvedVersion, token: null, body: null,
     canApply: false, dirty: false, seq: 0, rows, drop: null,
+    embeddedDefaults: {}, embeddedRows: [], embeddedElements: new Map(),
   };
   insertUI.ctx.drop = drop;
   els.insertModule.textContent = mod.name;
@@ -11166,6 +11384,11 @@ function openInsertDialog(moduleId, version, drop = null) {
   const versionMeta = Array.isArray(mod.versionMeta)
     ? mod.versionMeta.find((entry) => entry && String(entry.version) === String(resolvedVersion)) || null
     : null;
+  const embeddedDefaultsMap = embeddedDefaults(versionRecord, versionMeta);
+  const embeddedRows = embeddedRowsForInsert(versionRecord, versionMeta);
+  insertUI.ctx.embeddedDefaults = embeddedDefaultsMap;
+  insertUI.ctx.embeddedRows = embeddedRows;
+  renderInsertEmbedded(embeddedRows);
   const paramDefs = isPlainObject(versionMeta && versionMeta.paramDefs)
     ? versionMeta.paramDefs
     : (isPlainObject(versionRecord.paramDefs) ? versionRecord.paramDefs : {});
@@ -11230,6 +11453,7 @@ async function submitInsert(event) {
   }
   insertUI.busy = true;
   setInsertBusy(true);
+  setInsertEmbeddedDisabled(true);
   clearInsertErrors();
   const body = { ...ctx.body, expected: ctx.token };
   let payload = null;
@@ -11241,6 +11465,7 @@ async function submitInsert(event) {
   }
   insertUI.busy = false;
   setInsertBusy(false);
+  setInsertEmbeddedDisabled(false);
   if (failure) {
     showInsertErrors(failure);
     return;
@@ -11281,6 +11506,7 @@ function currentVersionBinding() {
 }
 
 function renderVersionPanel() {
+  renderEmbeddedPanel();
   if (!els.versionPanel) return;
   const binding = currentVersionBinding();
   if (!binding) {
@@ -11541,6 +11767,9 @@ function renderUpgradeDiff(preview, binding) {
     if (struct.removed.length) parts.push("内部删除节点：" + struct.removed.join("；"));
     if (struct.changed.length) parts.push("内部结构修改：" + struct.changed.join("；"));
   }
+  for (const note of embeddedUpgradeNotes(preview)) {
+    parts.push(note);
+  }
   if (!parts.length) parts.push("接口与内部结构无实质变化（可能仅显示名、次序或版本元数据）。");
   els.upgradeDiff.hidden = false;
   els.upgradeDiff.textContent = parts.join("\n");
@@ -11720,6 +11949,549 @@ async function submitUpgrade() {
   closeUpgradeDialog(true);
   renderErrors([]);
   render();
+}
+
+// --- embedded input variables: shared editor, hints and instance panel ---
+
+function embeddedDefaultText(row) {
+  if (!row.hasDefault) {
+    return "来源缺失，没有可恢复的库默认";
+  }
+  const shape = row.defaultShapeText
+    ? "，shape=" + row.defaultShapeText
+    : "，shape 未写（按原生规则）";
+  return "默认 dtype=" + row.defaultDtype + shape;
+}
+
+function embeddedHintText(row, shapeHint, stale = false) {
+  const base = embeddedDefaultText(row);
+  if (stale) {
+    return base + "；已修改，待重新校验";
+  }
+  if (shapeHint === undefined) {
+    return base;
+  }
+  if (Array.isArray(shapeHint)) {
+    return base + "；推断形状 " + embeddedShapeText(shapeHint);
+  }
+  return base + "；推断形状未知";
+}
+
+/** Update only the hint paragraphs, never the inputs the user is typing in. */
+function applyEmbeddedRowHints(elements, rows, hints, stale = false) {
+  if (!elements) {
+    return;
+  }
+  for (const row of rows || []) {
+    const refs = elements.get(row.key);
+    if (!refs) {
+      continue;
+    }
+    if (stale) {
+      refs.hint.textContent = embeddedHintText(row, undefined, true);
+      continue;
+    }
+    if (hints === null) {
+      refs.hint.textContent = embeddedHintText(row, undefined, false);
+      continue;
+    }
+    const shapeHint = hints && Object.hasOwn(hints, row.key) ? hints[row.key] : null;
+    refs.hint.textContent = embeddedHintText(row, shapeHint, false);
+  }
+}
+
+/** One embeddable variable row shared by the insert dialog and the panel. */
+function buildEmbeddedRow(row, handlers = {}) {
+  const root = document.createElement("div");
+  root.className = "subgraph-row embedded-row";
+  root.setAttribute("data-key", row.key);
+
+  const head = document.createElement("div");
+  head.className = "row-head";
+  const badge = document.createElement("span");
+  badge.className = "row-dir";
+  badge.textContent = "内嵌";
+  const title = document.createElement("span");
+  title.className = "row-title";
+  title.textContent = row.key;
+  title.title = row.key;
+  const reset = document.createElement("button");
+  reset.type = "button";
+  reset.className = "row-reset";
+  reset.textContent = "恢复默认";
+  reset.setAttribute("aria-label", "恢复 " + row.key + " 的库默认");
+  reset.disabled = !row.hasDefault;
+  reset.title = row.hasDefault ? "恢复该变量在图库版本中的默认 dtype 与 shape" : "来源缺失，没有可用的库默认";
+  head.append(badge, title, reset);
+  root.append(head);
+
+  const fields = document.createElement("div");
+  fields.className = "embedded-fields";
+  const dtypeWrap = document.createElement("label");
+  dtypeWrap.className = "embedded-field";
+  const dtypeLabel = document.createElement("span");
+  dtypeLabel.textContent = "dtype";
+  const dtypeInput = document.createElement("input");
+  dtypeInput.type = "text";
+  dtypeInput.className = "row-control embedded-dtype";
+  dtypeInput.autocomplete = "off";
+  dtypeInput.spellcheck = false;
+  dtypeInput.value = row.dtype;
+  dtypeInput.placeholder = "例如 float32";
+  dtypeInput.setAttribute("aria-label", "内嵌变量 " + row.key + " 的 dtype");
+  dtypeWrap.append(dtypeLabel, dtypeInput);
+
+  const shapeWrap = document.createElement("label");
+  shapeWrap.className = "embedded-field";
+  const shapeLabel = document.createElement("span");
+  shapeLabel.textContent = "shape";
+  const shapeInput = document.createElement("input");
+  shapeInput.type = "text";
+  shapeInput.className = "row-control embedded-shape";
+  shapeInput.autocomplete = "off";
+  shapeInput.spellcheck = false;
+  shapeInput.value = row.shapeText;
+  shapeInput.placeholder = "留空按原生规则";
+  shapeInput.setAttribute("aria-label", "内嵌变量 " + row.key + " 的 shape");
+  shapeWrap.append(shapeLabel, shapeInput);
+  fields.append(dtypeWrap, shapeWrap);
+  root.append(fields);
+
+  const hint = document.createElement("p");
+  hint.className = "field-hint embedded-row-hint";
+  root.append(hint);
+
+  const readInput = () => {
+    row.dtype = dtypeInput.value;
+    row.shapeText = shapeInput.value;
+    if (typeof handlers.onInput === "function") {
+      handlers.onInput(row);
+    }
+  };
+  dtypeInput.addEventListener("input", readInput);
+  shapeInput.addEventListener("input", readInput);
+  const onEnter = (event) => {
+    if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229
+        && typeof handlers.onEnter === "function") {
+      event.preventDefault();
+      handlers.onEnter(row);
+    }
+  };
+  dtypeInput.addEventListener("keydown", onEnter);
+  shapeInput.addEventListener("keydown", onEnter);
+  reset.addEventListener("click", () => {
+    if (!row.hasDefault) {
+      return;
+    }
+    row.dtype = row.defaultDtype;
+    row.shapeText = row.defaultShapeText;
+    dtypeInput.value = row.dtype;
+    shapeInput.value = row.shapeText;
+    if (typeof handlers.onInput === "function") {
+      handlers.onInput(row);
+    }
+  });
+  return { root, hint, dtypeInput, shapeInput, reset };
+}
+
+function clearEmbeddedPanel() {
+  if (embeddedPreviewTimer !== null) {
+    clearTimeout(embeddedPreviewTimer);
+    embeddedPreviewTimer = null;
+  }
+  embeddedUI.busy = false;
+  embeddedUI.ctx = null;
+  if (els.embeddedPanel) {
+    els.embeddedPanel.hidden = true;
+  }
+  if (els.embeddedRows) {
+    els.embeddedRows.replaceChildren();
+  }
+  if (els.embeddedErrors) {
+    els.embeddedErrors.replaceChildren();
+  }
+  if (els.embeddedCount) {
+    els.embeddedCount.textContent = "";
+  }
+  if (els.embeddedHint) {
+    els.embeddedHint.hidden = true;
+    els.embeddedHint.textContent = "";
+    els.embeddedHint.classList.remove("is-error");
+  }
+  if (els.embeddedPreview) {
+    els.embeddedPreview.disabled = true;
+  }
+  if (els.embeddedApply) {
+    els.embeddedApply.disabled = true;
+  }
+}
+
+function showEmbeddedErrors(errors) {
+  if (els.embeddedErrors) {
+    showDialogErrors(els.embeddedErrors, errors);
+  }
+}
+
+function setEmbeddedHint(text, isError = false) {
+  if (!els.embeddedHint) {
+    return;
+  }
+  const value = typeof text === "string" ? text : "";
+  if (value === "") {
+    els.embeddedHint.hidden = true;
+    els.embeddedHint.textContent = "";
+    els.embeddedHint.classList.remove("is-error");
+    return;
+  }
+  els.embeddedHint.hidden = false;
+  els.embeddedHint.textContent = value;
+  els.embeddedHint.classList.toggle("is-error", Boolean(isError));
+}
+
+function cancelEmbeddedPreview() {
+  if (embeddedPreviewTimer !== null) {
+    clearTimeout(embeddedPreviewTimer);
+    embeddedPreviewTimer = null;
+  }
+}
+
+function scheduleEmbeddedPreview() {
+  cancelEmbeddedPreview();
+  embeddedPreviewTimer = setTimeout(() => {
+    embeddedPreviewTimer = null;
+    if (!embeddedUI.ctx || embeddedUI.busy) {
+      return;
+    }
+    requestEmbeddedPreview();
+  }, 450);
+}
+
+function embeddedPendingValues(ctx) {
+  return embeddedRequestValues(ctx.rows, {
+    baseline: ctx.current, defaults: ctx.defaults, restoreWithNull: true,
+  });
+}
+
+function embeddedHasPending(ctx) {
+  if (!ctx) {
+    return false;
+  }
+  const prepared = embeddedPendingValues(ctx);
+  // Invalid text still needs a clickable action so local/server errors can be shown.
+  return prepared.ok ? prepared.hasChanges : true;
+}
+
+function syncEmbeddedActions() {
+  if (!els.embeddedPreview || !els.embeddedApply) {
+    return;
+  }
+  const ctx = embeddedUI.ctx;
+  if (!ctx) {
+    els.embeddedPreview.disabled = true;
+    els.embeddedApply.disabled = true;
+    return;
+  }
+  const busy = embeddedUI.busy || ctx.inFlight !== 0;
+  const pending = embeddedHasPending(ctx);
+  els.embeddedPreview.disabled = busy || !pending;
+  els.embeddedApply.disabled = busy || !pending;
+}
+
+function markEmbeddedDirty() {
+  const ctx = embeddedUI.ctx;
+  if (!ctx) {
+    return;
+  }
+  ctx.dirty = true;
+  ctx.token = null;
+  ctx.canApply = false;
+  ctx.seq += 1;
+  syncEmbeddedActions();
+}
+
+function setEmbeddedBusy(busy) {
+  embeddedUI.busy = busy;
+  const ctx = embeddedUI.ctx;
+  if (ctx) {
+    for (const row of ctx.rows) {
+      const refs = ctx.elements.get(row.key);
+      if (!refs) {
+        continue;
+      }
+      refs.dtypeInput.disabled = busy;
+      refs.shapeInput.disabled = busy;
+      refs.reset.disabled = busy || !row.hasDefault;
+    }
+  }
+  if (busy) {
+    if (els.embeddedPreview) {
+      els.embeddedPreview.disabled = true;
+    }
+    if (els.embeddedApply) {
+      els.embeddedApply.disabled = true;
+    }
+  } else {
+    syncEmbeddedActions();
+  }
+}
+
+/**
+ * Rebuild the instance embedded editor only when the selected binding or the
+ * accepted document version changes. A cached context keeps the user's
+ * in-progress text, caret and DOM intact across ordinary repaints.
+ */
+function renderEmbeddedPanel() {
+  if (!els.embeddedPanel) {
+    return;
+  }
+  const selected = selectedSubgraph();
+  const binding = selected ? bindingAt(state.bindings, selected.path, selected.name) : null;
+  if (!binding || isLockedView() || !selected || !selected.node || !state.doc) {
+    clearEmbeddedPanel();
+    return;
+  }
+  const modules = libraryModules();
+  const resolved = resolveBinding(binding, modules);
+  const moduleRecord = modules.find((m) => m && m.moduleId === binding.moduleId) || null;
+  const versionMeta = moduleRecord && Array.isArray(moduleRecord.versionMeta)
+    ? moduleRecord.versionMeta.find((entry) => entry && String(entry.version) === String(binding.version)) || null
+    : null;
+  const defaults = embeddedDefaults(resolved.pinned || {}, versionMeta);
+  const rows = embeddedRowsForInstance(resolved.pinned || {}, selected.node, versionMeta);
+  if (rows.length === 0) {
+    clearEmbeddedPanel();
+    return;
+  }
+  const identity = embeddedBindingKey(binding);
+  const existing = embeddedUI.ctx;
+  if (existing && existing.identity === identity && existing.docVersion === state.docVersion) {
+    els.embeddedPanel.hidden = false;
+    return;
+  }
+  cancelEmbeddedPreview();
+  embeddedUI.busy = false;
+  const ctx = {
+    identity,
+    docVersion: state.docVersion,
+    path: [...(binding.path || [])],
+    name: binding.name,
+    instanceId: binding.instanceId,
+    rows,
+    defaults,
+    current: embeddedFromNode(selected.node),
+    elements: new Map(),
+    token: null,
+    body: null,
+    canApply: false,
+    dirty: false,
+    seq: 0,
+    inFlight: 0,
+    preview: null,
+  };
+  embeddedUI.ctx = ctx;
+  els.embeddedPanel.hidden = false;
+  els.embeddedCount.textContent = String(rows.length);
+  els.embeddedRows.replaceChildren();
+  for (const row of rows) {
+    const refs = buildEmbeddedRow(row, {
+      onInput: () => {
+        if (embeddedUI.busy || embeddedUI.ctx !== ctx) {
+          return;
+        }
+        markEmbeddedDirty();
+        applyEmbeddedRowHints(ctx.elements, ctx.rows, null, true);
+        scheduleEmbeddedPreview();
+      },
+      onEnter: () => {
+        if (embeddedUI.busy || embeddedUI.ctx !== ctx) {
+          return;
+        }
+        cancelEmbeddedPreview();
+        onEmbeddedApply();
+      },
+    });
+    els.embeddedRows.append(refs.root);
+    ctx.elements.set(row.key, refs);
+  }
+  showEmbeddedErrors([]);
+  setEmbeddedHint("", false);
+  const hints = embeddedShapeHints({ scope_shapes: state.scopeShapes }, rows, {
+    scopePath: [...ctx.path, ctx.name],
+  });
+  applyEmbeddedRowHints(ctx.elements, rows, hints, false);
+  syncEmbeddedActions();
+}
+
+/** Validate and apply; returns true only after an accepted model adoption. */
+async function requestEmbeddedPreview() {
+  const ctx = embeddedUI.ctx;
+  if (!ctx || embeddedUI.busy) {
+    return false;
+  }
+  const prepared = embeddedPendingValues(ctx);
+  if (!prepared.ok) {
+    ctx.token = null;
+    ctx.canApply = false;
+    ctx.dirty = false;
+    showEmbeddedErrors(prepared.errors);
+    setEmbeddedHint("请先修正下列问题，再校验或应用。", true);
+    syncEmbeddedActions();
+    return false;
+  }
+  if (!prepared.hasChanges) {
+    ctx.token = null;
+    ctx.canApply = false;
+    ctx.dirty = false;
+    showEmbeddedErrors([]);
+    setEmbeddedHint("没有需要应用的修改。", false);
+    syncEmbeddedActions();
+    return false;
+  }
+  const seq = ++ctx.seq;
+  ctx.inFlight = seq;
+  showEmbeddedErrors([]);
+  setEmbeddedHint("正在校验…", false);
+  syncEmbeddedActions();
+  const body = {
+    path: [...ctx.path], name: ctx.name, instanceId: ctx.instanceId,
+    embeddedValues: prepared.values,
+  };
+  let payload = null;
+  let failure = null;
+  try {
+    payload = await postAction("/api/subgraphs/embedded/preview", body, "embedded");
+  } catch (error) {
+    failure = [issue("", "无法校验内嵌变量: " + messageOf(error))];
+  }
+  if (ctx.inFlight === seq) {
+    ctx.inFlight = 0;
+  }
+  if (seq !== ctx.seq || embeddedUI.ctx !== ctx) {
+    syncEmbeddedActions();
+    return false;
+  }
+  if (failure) {
+    ctx.token = null;
+    ctx.canApply = false;
+    ctx.dirty = true;
+    showEmbeddedErrors(failure);
+    setEmbeddedHint("校验失败，请查看错误信息后重试。", true);
+    syncEmbeddedActions();
+    return false;
+  }
+  if (!payload || payload.ok !== true) {
+    ctx.token = null;
+    ctx.canApply = false;
+    ctx.dirty = true;
+    showEmbeddedErrors(payloadErrors(payload, "无法校验内嵌变量"));
+    setEmbeddedHint("校验未通过，请修正后重试。", true);
+    syncEmbeddedActions();
+    return false;
+  }
+  const preview = payload.preview || {};
+  const previewErrors = Array.isArray(preview.errors) ? preview.errors : [];
+  ctx.body = body;
+  ctx.preview = preview;
+  ctx.token = preview.token || null;
+  ctx.canApply = preview.canApply === true && previewErrors.length === 0 && Boolean(preview.token);
+  ctx.dirty = false;
+  const hints = embeddedShapeHints(preview, ctx.rows, { path: ctx.path, name: ctx.name });
+  applyEmbeddedRowHints(ctx.elements, ctx.rows, hints, false);
+  if (previewErrors.length || preview.canApply === false) {
+    showEmbeddedErrors(previewErrors.length ? previewErrors : [issue("", "当前内嵌变量无法应用")]);
+    setEmbeddedHint("校验未通过，请修正后重试。", true);
+  } else {
+    showEmbeddedErrors([]);
+    setEmbeddedHint("校验通过，可以应用修改。", false);
+  }
+  syncEmbeddedActions();
+  return ctx.canApply === true;
+}
+
+async function submitEmbedded() {
+  const ctx = embeddedUI.ctx;
+  if (!ctx || embeddedUI.busy || !ctx.token || ctx.dirty || ctx.canApply !== true) {
+    return false;
+  }
+  embeddedUI.busy = true;
+  cancelEmbeddedPreview();
+  setEmbeddedBusy(true);
+  showEmbeddedErrors([]);
+  setEmbeddedHint("正在应用修改…", false);
+  const body = { ...(ctx.body || {}), expected: ctx.token };
+  let payload = null;
+  let failure = null;
+  try {
+    payload = await postAction("/api/subgraphs/embedded", body, "embedded");
+  } catch (error) {
+    failure = [issue("", "应用内嵌变量失败: " + messageOf(error))];
+  }
+  embeddedUI.busy = false;
+  setEmbeddedBusy(false);
+  if (failure) {
+    if (embeddedUI.ctx === ctx) {
+      ctx.token = null;
+      ctx.canApply = false;
+      ctx.dirty = true;
+      showEmbeddedErrors(failure);
+      setEmbeddedHint("未能确认结果，请先核对当前实例，再重新校验或刷新模型。", true);
+      syncEmbeddedActions();
+    } else {
+      renderErrors(failure);
+    }
+    return false;
+  }
+  if (!payload || payload.ok !== true) {
+    const errors = payloadErrors(payload, "应用内嵌变量失败");
+    if (embeddedUI.ctx === ctx) {
+      ctx.token = null;
+      ctx.canApply = false;
+      ctx.dirty = true;
+      showEmbeddedErrors(errors);
+      setEmbeddedHint("应用失败，模型未被修改；请重新校验后重试。", true);
+      syncEmbeddedActions();
+    } else {
+      renderErrors(errors);
+    }
+    return false;
+  }
+  // The apply is committed on the server: adopt even if the user has changed
+  // selection while it was in flight, or the refreshed model would be missed.
+  const current = embeddedUI.ctx;
+  if (current === ctx || (current && current.identity === ctx.identity)) {
+    embeddedUI.ctx = null;
+  }
+  embeddedUI.busy = false;
+  adoptApplied(payload);
+  resetUndo();
+  renderErrors([]);
+  return true;
+}
+
+function onEmbeddedPreviewClick() {
+  if (embeddedUI.busy || !embeddedUI.ctx) {
+    return;
+  }
+  cancelEmbeddedPreview();
+  requestEmbeddedPreview();
+}
+
+async function onEmbeddedApply() {
+  if (embeddedUI.busy) {
+    return;
+  }
+  const ctx = embeddedUI.ctx;
+  if (!ctx) {
+    return;
+  }
+  cancelEmbeddedPreview();
+  if (!ctx.token || ctx.dirty || ctx.canApply !== true) {
+    const valid = await requestEmbeddedPreview();
+    if (!valid || embeddedUI.ctx !== ctx || !ctx.token || ctx.canApply !== true) {
+      return;
+    }
+  }
+  await submitEmbedded();
 }
 
 function renderOuterVariableSelect() {
@@ -12805,8 +13577,14 @@ els.publishForm.addEventListener("change", markPublishDirty);
 els.publishCancel.addEventListener("click", () => closePublishDialog());
 els.publishClose.addEventListener("click", () => closePublishDialog());
 els.publishDialog.addEventListener("cancel", (event) => { if (publishUI.busy) event.preventDefault(); });
-els.publishDialog.addEventListener("close", () => { publishUI.ctx = null; setPublishBusy(false); els.publishSubgraph.focus(); });
+els.publishDialog.addEventListener("close", () => { cancelPublishPreview(); publishUI.ctx = null; setPublishBusy(false); els.publishSubgraph.focus(); });
 els.insertPreview.addEventListener("click", requestInsertPreview);
+if (els.embeddedPreview) {
+  els.embeddedPreview.addEventListener("click", onEmbeddedPreviewClick);
+}
+if (els.embeddedApply) {
+  els.embeddedApply.addEventListener("click", onEmbeddedApply);
+}
 els.insertForm.addEventListener("submit", submitInsert);
 els.insertName.addEventListener("input", () => { markInsertDirty(); scheduleInsertPreview(); });
 els.insertCancel.addEventListener("click", () => closeInsertDialog());
@@ -12823,6 +13601,7 @@ els.insertDialog.addEventListener("close", () => {
   insertUI.busy = false;
   setInsertBusy(false);
   resetInsertParamForm();
+  clearInsertEmbedded();
   clearInsertErrors();
   clearPendingDrop();
   restorePaletteReturnFocus();

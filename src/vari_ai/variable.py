@@ -29,10 +29,13 @@ class Variable:
     shape: Shape = ()
     pinned: bool = False
     declared: Shape | None = field(default=None, init=False)
+    embedded: str | None = None
 
     def __post_init__(self) -> None:
         _check_identifier(self.name, "变量名")
         _check_identifier(self.dtype, "dtype")
+        if self.embedded is not None:
+            _check_identifier(self.embedded, "embedded 标识")
         self.shape = resolve_shape(self.shape)
         if self.pinned:
             self.declared = self.shape
@@ -70,6 +73,8 @@ class Variable:
         data: dict[str, object] = {"dtype": self.dtype}
         if self.declared is not None:
             data["shape"] = list(self.declared)
+        if self.embedded is not None:
+            data["embedded"] = self.embedded
         return data
 
     @classmethod
@@ -77,7 +82,7 @@ class Variable:
         """Rebuild from a v2 body plus the injected name mapping key."""
         if not isinstance(data, Mapping):
             raise TypeError(f"变量数据必须是映射，收到 {type(data).__name__}")
-        unknown = set(data) - {"name", "dtype", "shape"}
+        unknown = set(data) - {"name", "dtype", "shape", "embedded"}
         if unknown:
             names = ", ".join(sorted(unknown))
             raise UnknownField(f"变量数据包含未知字段: {names}")
@@ -85,12 +90,26 @@ class Variable:
         if missing:
             names = ", ".join(sorted(missing))
             raise ShapeError(f"变量数据缺少字段: {names}")
+        embedded: str | None = None
+        if "embedded" in data:
+            raw_embedded = data["embedded"]
+            if (
+                not isinstance(raw_embedded, str)
+                or not raw_embedded.isidentifier()
+            ):
+                raise ShapeError(
+                    f"embedded 必须是合法标识符字符串: {raw_embedded!r}"
+                )
+            embedded = raw_embedded
         if "shape" not in data:
-            return cls(data["name"], data["dtype"])
+            return cls(data["name"], data["dtype"], embedded=embedded)
         raw = data["shape"]
         if not isinstance(raw, (list, tuple)):
             raise TypeError(f"shape 必须是数组，收到 {type(raw).__name__}")
-        return cls(data["name"], data["dtype"], tuple(raw), pinned=True)
+        return cls(
+            data["name"], data["dtype"], tuple(raw), pinned=True,
+            embedded=embedded,
+        )
 
 
 __all__ = ["Variable"]

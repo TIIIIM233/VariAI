@@ -13,11 +13,13 @@ import json
 import secrets
 from typing import Any
 
+from .. import embedded as embedded_values
 from .. import subgraph_expand as sx
 from .. import subgraph_index as sidx
 from .. import subgraph_ports as sp
 from .. import subgraph_store as store
 from ..document import Document
+from . import embedded_service
 
 INPUT, OUTPUT = sp.INPUT, sp.OUTPUT
 
@@ -146,6 +148,25 @@ def _version_meta(version_record) -> tuple[dict[str, Any], str]:
     return defs, desc
 
 
+def _version_embedded(version_record) -> dict[str, Any]:
+    """Embedded defaults derived from one version snapshot body.
+
+    Never stored in the library record: the stored version is immutable, so
+    this read-only view is recomputed whenever the browser payload is built.
+    """
+    if not isinstance(version_record, dict):
+        return {}
+    snapshot = version_record.get("snapshot")
+    modules = snapshot.get("modules") if isinstance(snapshot, dict) else None
+    body = modules.get(sp.SNAPSHOT_BODY) if isinstance(modules, dict) else None
+    if not isinstance(body, dict):
+        return {}
+    try:
+        return embedded_values.embedded_variables(body)
+    except Exception:
+        return {}
+
+
 def _enrich_ports(plan_ports, version_record):
     table = _port_table(version_record)
     enriched = []
@@ -184,15 +205,25 @@ def _library_response(library: dict[str, Any]) -> dict[str, Any]:
         for record in entry.get("versions", []):
             if isinstance(record, dict):
                 defs, desc = _version_meta(record)
-                version_meta.append({
+                meta = {
                     "version": record.get("version"),
                     "paramDefs": defs,
                     "description": desc,
-                })
+                }
+                embedded_defaults = _version_embedded(record)
+                if embedded_defaults:
+                    # Derived fields live only on the response copy, never in
+                    # the stored version record.  Old versions without embedded
+                    # variables keep the exact pre-embedded payload shape.
+                    record["embeddedVariables"] = copy.deepcopy(embedded_defaults)
+                    meta["embeddedVariables"] = embedded_defaults
+                version_meta.append(meta)
         latest = version_meta[-1] if version_meta else {"paramDefs": {}, "description": ""}
         entry["versionMeta"] = version_meta
         entry["paramDefs"] = copy.deepcopy(latest["paramDefs"])
         entry["description"] = latest["description"]
+        if latest.get("embeddedVariables"):
+            entry["embeddedVariables"] = copy.deepcopy(latest["embeddedVariables"])
         enriched.append(entry)
     return {"ok": True, "available": True, "warning": None,
             "modules": enriched}
@@ -246,8 +277,18 @@ def _evaluate_publish(state, body, library, module_id):
         expected_latest = 0
         next_version = 1
 
-    built = sp.build_snapshot(state.document, path, name)
+    # Only pass the optional keyword when the request actually carries the
+    # field, so older collaborators/mocks with the pre-embedded signature keep
+    # working for requests that never mention embedded inputs.
+    if "embeddedInputs" in body:
+        built = sp.build_snapshot(state.document, path, name,
+                                  embedded_inputs=body["embeddedInputs"])
+    else:
+        built = sp.build_snapshot(state.document, path, name)
     candidates = built["candidates"]
+    embedded_variables = built.get("embeddedVariables")
+    if not isinstance(embedded_variables, dict):
+        embedded_variables = {}
     snapshot = built["snapshot"]
     body = snapshot.get("modules", {}).get(sp.SNAPSHOT_BODY, {})
     publish_defs = copy.deepcopy(body.get("paramDefs", {})) if isinstance(body, dict) else {}
@@ -281,6 +322,7 @@ def _evaluate_publish(state, body, library, module_id):
         "existingVersion": latest_record["version"] if latest_record else None,
         "description": publish_desc if isinstance(publish_desc, str) else "",
         "paramDefs": publish_defs if isinstance(publish_defs, dict) else {},
+        "embeddedVariables": embedded_variables,
     }
 
 
@@ -360,6 +402,7 @@ def publish_preview(state, body):
         "duplicate": ev["duplicate"],
         "existingVersion": ev["existingVersion"],
         "description": ev["description"], "paramDefs": ev["paramDefs"],
+        "embeddedVariables": ev["embeddedVariables"],
         "errors": [], "canApply": True, "token": token,
     }
     return _preview_envelope(preview)
@@ -407,6 +450,36 @@ def _insert_version(state, body, library):
     return module, version_record
 
 
+def _plan_insert(state, body, path, name, version_record, module):
+    """Call sx.plan_insert, forwarding embedded_values only when requested."""
+    kwargs: dict[str, Any] = {
+        "module_name": module.get("name"),
+        "params": body["params"] if "params" in body else _MISSING,
+        "description": body["description"] if "description" in body else _MISSING,
+    }
+    if "embeddedValues" in body:
+        kwargs["embedded_values"] = body["embeddedValues"]
+    return sx.plan_insert(
+        state.document, path, name, version_record,
+        body.get("bindings") or {}, **kwargs)
+
+
+def _candidate_embedded(doc, path, name, supplied=None):
+    """(embeddedVariables, embeddedNames) for a planned candidate document."""
+    node = embedded_service.find_instance_node(doc, path, name)
+    names = embedded_service.embedded_names(node)
+    values = supplied if isinstance(supplied, dict) else None
+    if values is None:
+        if node is not None:
+            try:
+                values = embedded_values.embedded_variables(node)
+            except Exception:
+                values = {}
+        else:
+            values = {}
+    return values, names
+
+
 def insert_preview(state, body):
     path = list(body.get("path", []))
     _check_not_locked(state, path)
@@ -414,12 +487,11 @@ def insert_preview(state, body):
     module, version_record = _insert_version(state, body, library)
     name = body.get("name") or sx.default_instance_name(
         state.document, path, module.get("name"))
-    plan = sx.plan_insert(
-        state.document, path, name, version_record, body.get("bindings") or {},
-        module_name=module.get("name"),
-        params=body["params"] if "params" in body else _MISSING,
-        description=body["description"] if "description" in body else _MISSING)
+    plan = _plan_insert(state, body, path, name, version_record, module)
     ports = _enrich_ports(plan["ports"], version_record)
+    embedded_variables, embedded_names = _candidate_embedded(
+        plan.get("doc"), path, name, plan.get("embeddedVariables"))
+    shapes, scope_shapes = embedded_service.candidate_shapes(plan.get("doc"))
     token = {
         "kind": "insert", **_baselines(state),
         "moduleId": module["moduleId"], "version": version_record["version"],
@@ -434,6 +506,10 @@ def insert_preview(state, body):
         "description": plan.get("description", ""),
         "paramDefs": plan.get("paramDefs", {}),
         "params": plan.get("params", {}),
+        "embeddedVariables": embedded_variables,
+        "embeddedNames": embedded_names,
+        "shapes": shapes,
+        "scope_shapes": scope_shapes,
     }
     return _preview_envelope(preview)
 
@@ -447,11 +523,7 @@ def insert(state, body):
     if version_record["definitionDigest"] != token.get("definitionDigest"):
         sp.fail(_issue("definition-mismatch", "库中目标版本摘要与预览不一致，请重新预览", "version"))
     name = body.get("name")
-    plan = sx.plan_insert(
-        state.document, path, name, version_record, body.get("bindings") or {},
-        module_name=module.get("name"),
-        params=body["params"] if "params" in body else _MISSING,
-        description=body["description"] if "description" in body else _MISSING)
+    plan = _plan_insert(state, body, path, name, version_record, module)
     if not plan["ok"]:
         sp.fail(plan["issues"])
     candidate = plan["doc"]
@@ -463,12 +535,15 @@ def insert(state, body):
     new_bindings = list(state.bindings) + [binding]
     state._adopt_document(document, new_bindings)
     payload = state.payload()
+    embedded_variables, embedded_names = _candidate_embedded(
+        candidate, path, name, plan.get("embeddedVariables"))
     payload["applied"] = {
         "kind": "insert", "path": path, "name": name,
         "instanceId": binding["instanceId"], "moduleId": module["moduleId"],
         "toVersion": version_record["version"],
         "definitionDigest": version_record["definitionDigest"], "modelChanged": True,
-        "description": plan.get("description", ""), "params": plan.get("params", {})}
+        "description": plan.get("description", ""), "params": plan.get("params", {}),
+        "embeddedVariables": embedded_variables, "embeddedNames": embedded_names}
     return payload
 
 
@@ -509,6 +584,9 @@ def upgrade_preview(state, body):
         body.get("bindings") or {}, module_name=binding.get("moduleName"))
     ports = _enrich_ports(plan["ports"], target)
     changes = plan.get("changes", {})
+    embedded_variables, embedded_names = _candidate_embedded(
+        plan.get("doc"), path, name, plan.get("embeddedVariables"))
+    shapes, scope_shapes = embedded_service.candidate_shapes(plan.get("doc"))
     token = {
         "kind": "upgrade", **_baselines(state),
         "instanceId": binding.get("instanceId"),
@@ -530,6 +608,11 @@ def upgrade_preview(state, body):
         "description": plan.get("description", ""),
         "paramDefs": plan.get("paramDefs", {}),
         "params": plan.get("params", {}),
+        "embeddedVariables": embedded_variables,
+        "embeddedChanges": changes.get("embedded", []),
+        "embeddedNames": embedded_names,
+        "shapes": shapes,
+        "scope_shapes": scope_shapes,
     }
     return _preview_envelope(preview)
 
@@ -572,12 +655,15 @@ def upgrade(state, body):
         new_bindings.append(updated)
     state._adopt_document(document, new_bindings)
     payload = state.payload()
+    embedded_variables, embedded_names = _candidate_embedded(
+        candidate, path, name, plan.get("embeddedVariables"))
     payload["applied"] = {
         "kind": "upgrade", "path": path, "name": name,
         "instanceId": binding.get("instanceId"), "moduleId": binding.get("moduleId"),
         "fromVersion": current["version"], "toVersion": target["version"],
         "definitionDigest": target["definitionDigest"], "modelChanged": model_changed,
-        "description": plan.get("description", ""), "params": plan.get("params", {})}
+        "description": plan.get("description", ""), "params": plan.get("params", {}),
+        "embeddedVariables": embedded_variables, "embeddedNames": embedded_names}
     return payload
 
 
@@ -752,6 +838,19 @@ def save_state(state) -> dict[str, Any]:
     return {"model": model_written, "bindings": True, "errors": []}
 
 
+# --- embedded instance editing ----------------------------------------------
+
+
+def embedded_preview(state, body):
+    """Preview embedded-value edits on a bound instance without adopting them."""
+    return embedded_service.embedded_preview(state, body)
+
+
+def embedded(state, body):
+    """Apply embedded-value edits after the preview token still matches."""
+    return embedded_service.embedded(state, body)
+
+
 __all__ = ["library_payload", "publish_preview", "publish", "insert_preview", "insert",
            "upgrade_preview", "upgrade", "detach", "edit_copy", "reconcile_after_put",
-           "save_state"]
+           "save_state", "embedded_preview", "embedded"]

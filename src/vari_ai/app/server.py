@@ -85,6 +85,8 @@ _SUBGRAPH_ROUTES = {
     "upgrade": subgraph_service.upgrade,
     "detach": subgraph_service.detach,
     "edit-copy": subgraph_service.edit_copy,
+    "embedded/preview": subgraph_service.embedded_preview,
+    "embedded": subgraph_service.embedded,
 }
 _SUBGRAPH_STATUS = {
     "module-not-found": HTTPStatus.NOT_FOUND,
@@ -100,6 +102,10 @@ _SUBGRAPH_STATUS = {
     "locked-ancestor": HTTPStatus.CONFLICT,
     "bound-instance": HTTPStatus.CONFLICT,
     "binding-locked": HTTPStatus.CONFLICT,
+    "embedded-incompatible": HTTPStatus.CONFLICT,
+    "embedded-input": HTTPStatus.BAD_REQUEST,
+    "embedded-invalid": HTTPStatus.BAD_REQUEST,
+    "embedded-unknown": HTTPStatus.BAD_REQUEST,
     "library-unavailable": HTTPStatus.SERVICE_UNAVAILABLE,
     "io": HTTPStatus.INTERNAL_SERVER_ERROR,
     "index-io": HTTPStatus.INTERNAL_SERVER_ERROR,

@@ -1,6 +1,6 @@
 # VariAI 模型格式 v2 与校验语义
 
-配合 `SKILL.md`；配方在 `references/modeling.md`，自定义算子/端口/布局/绑定在 `references/assets.md`。本文件是字段与校验速查（含 beta.3 的注释、参数定义/实例值与引用，以及新算子的动态端口元数据）。
+配合 `SKILL.md`；配方在 `references/modeling.md`，自定义算子/端口/布局/绑定在 `references/assets.md`，组合模块图库与内嵌变量操作在 `references/library.md`。本文件是字段与校验速查（含 beta.3 的注释、参数定义/实例值与引用，以及新算子的动态端口元数据）。
 
 `VariAI.exe check` 与 preview 只做**结构校验、参数校验与符号形状推导**：不执行张量数值、不读布局。通过只说明结构、连线、参数与符号形状自洽。
 
@@ -22,9 +22,16 @@
 **根文档只允许以上四个键**：根层出现 `description`、`paramDefs`、`params` 也报 `unknown-field`。注释属于变量、叶模块、各级子图实例；参数声明 `paramDefs`/`params` 只写在**子图对象**上（编译者/UI 可把根当作用域视图，但 JSON 根不存这些字段）。`solve`/`version` 只能顶层，子图里出现报 `unknown-field`。
 
 - 变量名、`dtype`、节点名须为合法标识符（Python `str.isidentifier()`，支持 Unicode），如 `a-b` 被拒。
-- 变量声明体字段只有 `dtype`（必填，合法标识符）、`shape`（可选数组）、`description`（可选纯文本）。**体内不写 `name`**（多写报 `unknown-field`）；名字是 `variables` 的键。
+- 变量声明体字段只有 `dtype`（必填，合法标识符）、`shape`（可选数组）、`description`（可选纯文本）、`embedded`（可选内嵌稳定 key，仅非根局部声明；见下）。**体内不写 `name`**（多写报 `unknown-field`）；名字是 `variables` 的键。
 - `dtype` 是任意合法标识符；内置只有四个逐元素算子要求全部端口一致；`concat`/`split` 不校验 dtype。
 - 形状里的名字（如 `B`、`N`）只是符号维度，不需要在 `variables` 中声明；`variables` 的键才是变量。
+
+### `embedded`（内嵌变量声明，可选；仅非根层局部变量）
+
+- 仅非根层子图的 `variables.<实际名>` 可带 `embedded: "<稳定 key>"`。key 是发布时原输入候选的 key（如 `W`），必须是非空安全标识符（`str.isidentifier()`，不能是 `__proto__`/`constructor`/`prototype` 或 `__x__` 保留名）；**同层唯一**，跨层独立；未标记时整个字段省略。根层出现报 `embedded`。
+- 合法声明还须：**本层没有写者**、**至少被一个读者消费**（含嵌套子图读取）；否则报 `embedded`。稳定 key 只是标识，不参与变量名解析、**不捕获**外层同名变量（同层局部声明照常遮蔽外层）；同层重复 key 报 `embedded`。
+- `dtype`（必填）与可选 `shape` 是**当前实例值/版本默认**（`shape` 省略按原生推断）；不保存任何张量数值。`embeddedVariables` 以 `{稳定 key: {dtype, shape?}}` 汇总版本默认（preview/库版本）或实例当前值（`library inspect` 的 bindings）；`embeddedNames` 是稳定 key -> 实际局部变量名。只从子图对外 `inputs` 排除该变量；内部读者与形状推断不变；它不会成为父图变量/端口，也不进绑定 `ports`/`portOrder`。
+- 修改选择/默认须发布新版本（`publish --embedded-inputs`）；实例当前值用 `library insert --embedded-values` / `library embedded`（`null` 恢复版本默认，缺键不动）。普通 `put` 整体替换可能丢 `embedded`（有 warning）；`release` 拒绝拆含内嵌声明的子图，`group` 拒绝搬移内嵌变量或被移动成员消费它。详见 `references/library.md`（另有 `embedded-input`/`embedded-unknown`/`embedded-invalid`/`embedded-incompatible`）。
 
 ### `description`（注释；元数据，不可信纯文本）
 
@@ -185,7 +192,7 @@
 
 - **名字解析**：端口变量名先在当前 `variables` 找，再到外层逐层找（词法作用域）；未声明报 `wire`「未知变量」。参数名不走变量词法查找：引用只认**直接父级作用域**的声明/已解析值（见上文「参数定义、实例值与引用」）；同名不影响变量遮蔽，`map` 的 `shadows` 仍只描述变量。
 - **遮蔽**：子图可在自己 `variables` 声明与外层同名但不同的私有变量；子图内解析到局部，父图/外层不受影响；父图不能引用子图私有变量。兄弟子图可各自私有同名变量（如示例 `Left.t`、`Right.t`）。
-- **边界**：被读取但本层无写者的变量是输入；有写者但本层不读的变量是输出（边界=输入与输出）。边界变量归**外层**：在外层 `variables` 声明，子图 `variables` 只写私有变量。不要在外层和子图同时声明同名边界；父子不同对象同名报 `wire`「变量 'y' 在同一作用域内既有声明又被接线到另一个变量对象…」。
+- **边界**：被读取但本层无写者的变量是输入；有写者但本层不读的变量是输出（边界=输入与输出）。边界变量归**外层**：在外层 `variables` 声明，子图 `variables` 只写私有变量。不要在外层和子图同时声明同名边界；父子不同对象同名报 `wire`「变量 'y' 在同一作用域内既有声明又被接线到另一个变量对象…」。带 `embedded` 的局部变量是本层内嵌输入：不算边界/父图输入、不进 `captures`，只标识一个本层局部声明。
 - 同一个输入变量可以被多个分支共享（如示例的 `x`）；一个子图写出的输出变量可被父图的其他节点读取（如 `left_out` 进 `join`）。
 - **图规则**：每变量最多一写者（`wire`「变量最多只能有一个写者」）；节点不能同时读写同一变量；同作用域同名变量须为同一对象；有环报 `cycle`「图中存在环」；节点名/变量名须合法标识符。
 - **先声明、后接线**：已声明但未被端口引用的变量原样保留，不参与边界与推导（带 `shape` 除外）。
@@ -223,7 +230,7 @@
 
 伴随文件由网页/服务管理，**不要手写或伪造**：`<主件名>.ops.json`（自定义形状算子，check 自动读）、`<主件名>.subgraphs.json`（绑定索引与指纹）、`<主文件名去 .json>.layout.json`（画布布局，check 不读）。
 
-`preview`/`apply` 遇 `.subgraphs.json` 会拒绝编辑（离线无法保证绑定摘要），不要删改索引或绕过，交网页处理。新建/替换/删除自定义算子、布局或处理组合模块按 `references/assets.md` 走受控构建，不手改伴随。
+`preview`/`apply` 遇 `.subgraphs.json` 会拒绝编辑（旧离线流程无法保证绑定摘要），不要删改索引或绕过；绑定模型与内嵌变量改用专用 `VariAI.exe library`（`references/library.md`），普通 PUT 不放宽保护。新建/替换/删除自定义算子、布局按 `references/assets.md` 走受控构建，不手改伴随。
 
 ## 错误定位与错误码
 
@@ -233,6 +240,7 @@
 | --- | --- | --- |
 | `json` / `version` | 空 / `solve` / `version` | 非法 JSON、顶层非对象、`solve` 非布尔；`version` 非整数 2（不要改版本号迁移）。 |
 | `unknown-field` / `type` | 字段路径 | 未知字段或缺少必需配置；类型不对（`shape` 非数组、端口非字符串数组、`axis` 为布尔、节点非对象、`description` 非字符串/`null`/超长、根层出现 `description`/`paramDefs`/`params`、`paramDefs` 定义含未知字段或类型错等）。 |
+| `embedded` | `modules.<子图>.variables.<名>.embedded` | 根层声明、非法/保留名、同层稳定 key 重复、本层有写者或无人消费；改声明/接线，或发布时用 `--embedded-inputs` 选择。 |
 | `param`（校验底层也常归为 type/参数类消息） | `modules.<子图>.paramDefs` / `.`params` / `modules.<节点>.params` / `modules.<节点>.axis` | 参数名非法/超过 64 项、类型/范围/min-max/choices/default/required 坏值、未知参数、缺必填、值 null、`{"$param":...}` 格式错/引用未在直接上级声明（含根级）、`resolvedAxis` 非整数等；消息带参数名。`map` 用 code=`param` 报告并置 `structure_ok:false`。 |
 | `shape` | `variables.<名>.shape[i]` 或 `modules.<节点>` | 维度表达式非法/为负；轴越界或对 rank-0 求轴；`concat` 非轴维度不兼容；`split` 具体整数不能整除；广播冲突。 |
 | `shape-conflict` | `variables.<名>` 或 `modules.<子图>.variables.<名>` | 固定声明与推导不一致；改声明/连线，或按需开启 `solve`。 |

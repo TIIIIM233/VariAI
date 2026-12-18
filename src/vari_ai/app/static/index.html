@@ -151,6 +151,23 @@
           </div>
         </div>
       </section>
+      <section id="embedded-panel" class="inspector-group embedded-panel" aria-labelledby="embedded-title" hidden>
+        <h2 class="group-title">
+          <svg class="group-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="3" width="11" height="4" rx="1.4"></rect><rect x="2.5" y="9" width="11" height="4" rx="1.4"></rect><path d="M5 5h.01M5 11h.01"></path></svg>
+          <span id="embedded-title">内嵌变量</span>
+          <span id="embedded-count" class="group-count"></span>
+        </h2>
+        <div class="panel embedded-body">
+          <p class="field-hint embedded-lead">只作用于当前实例；修改 dtype / shape 后先校验，再批量应用。留空 shape 按原生规则推断。</p>
+          <div id="embedded-rows" class="embedded-rows"></div>
+          <p id="embedded-hint" class="field-hint embedded-hint" role="status" aria-live="polite" hidden></p>
+          <ul id="embedded-errors" class="errors op-errors" role="alert"></ul>
+          <div class="form-actions embedded-actions">
+            <button id="embedded-preview" type="button">校验</button>
+            <button id="embedded-apply" type="button" disabled>校验并应用</button>
+          </div>
+        </div>
+      </section>
       <div id="outer-variable-wrap" class="outer-variable" hidden>
         <label class="field">
           <span class="field-label">选择外层变量</span>
@@ -457,6 +474,14 @@
             <input id="insert-name" type="text" autocomplete="off" spellcheck="false" maxlength="64">
           </label>
           <div id="insert-params-slot" class="insert-params-slot" hidden></div>
+          <div id="insert-embedded" class="subgraph-map embedded-map" hidden>
+            <div class="subgraph-map-head">
+              <span class="field-label">内嵌变量</span>
+              <span class="field-hint">已内嵌输入不再出现在端口绑定中</span>
+            </div>
+            <div id="insert-embedded-rows" class="embedded-rows"></div>
+            <p class="field-hint embedded-lead">可分别设置各内嵌变量的 dtype 与 shape；留空 shape 按原生规则推断，恢复默认后按图库版本默认值插入。</p>
+          </div>
           <div id="insert-map" class="subgraph-map">
             <div class="subgraph-map-head">
               <span class="field-label">端口绑定</span>

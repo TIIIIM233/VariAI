@@ -472,10 +472,24 @@ test("add-operator and insert dialogs reuse the shared parameter form for requir
   assert.ok(insertBody.includes("body.params = parameters.params"));
   assert.ok(insertBody.includes("if (parameters && parameters.description !== \"\")"));
   assert.ok(insertBody.includes("body.description = parameters.description"));
+  // The same insert request carries the shared parameter form values AND the
+  // embedded-row replacements, so both features submit together rather than
+  // one silently winning.
+  assert.ok(appSource.includes("function insertRequestBody(parameters, embeddedValues = null) {"));
+  assert.ok(insertBody.includes("if (embeddedValues && Object.keys(embeddedValues).length > 0)"));
+  assert.ok(insertBody.includes("body.embeddedValues = embeddedValues"));
   const insertPreview = functionBody(appSource, "requestInsertPreview");
   assert.ok(insertPreview.includes("readInsertParams()"));
   assert.ok(insertPreview.includes("showInsertErrors(parameters.errors)"));
-  assert.ok(insertPreview.includes("insertRequestBody(parameters)"));
+  assert.ok(insertPreview.includes("const embedded = readInsertEmbedded();"));
+  assert.ok(insertPreview.includes("showInsertErrors(embedded.errors)"));
+  assert.ok(insertPreview.includes("insertRequestBody(parameters, embedded.values)"));
+  const insertBodyCall = insertPreview.indexOf("insertRequestBody(parameters, embedded.values)");
+  assert.ok(insertPreview.indexOf("readInsertParams()") < insertBodyCall);
+  assert.ok(insertPreview.indexOf("readInsertEmbedded()") < insertBodyCall);
+  const readInsertEmbedded = functionBody(appSource, "readInsertEmbedded");
+  assert.ok(readInsertEmbedded.includes("ctx.embeddedRows"));
+  assert.ok(readInsertEmbedded.includes("embeddedRequestValues(ctx.embeddedRows"));
   const insertOpen = functionBody(appSource, "openInsertDialog");
   assert.ok(insertOpen.includes("mod.versionMeta"));
   assert.ok(insertOpen.includes("versionMeta.paramDefs"));
