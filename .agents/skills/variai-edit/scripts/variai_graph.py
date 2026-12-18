@@ -1252,11 +1252,11 @@ def apply_plan(doc, plan, ops_meta=None):
                     warnings.append('put: 整体替换 variable ' + repr(name) + ' 会移除 embedded 标记（稳定 key '
                                     + repr(old_body.get('embedded')) + '）；内嵌值请走 VariAI.exe library embedded，'
                                     '勿手改或误删该字段；如确实要保留请把旧 embedded 一并写回')
-                mapping[name] = copy.deepcopy(value)
-                if kind == 'module':
-                    structure_changed = True
-                applied.append({'op': 'put', 'kind': kind, 'scope': list(scope_path), 'name': name,
-                                'created': not existed, 'replaced': existed})
+            mapping[name] = copy.deepcopy(value)
+            if kind == 'module':
+                structure_changed = True
+            applied.append({'op': 'put', 'kind': kind, 'scope': list(scope_path), 'name': name,
+                            'created': not existed, 'replaced': existed})
         elif op == 'delete':
             kind = _kind_of(step, index)
             name = step.get('name')
