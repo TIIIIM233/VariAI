@@ -47,24 +47,40 @@ class WindowHostSourceTest(unittest.TestCase):
         self.assertIn("--profile", self.cs)
         self.assertTrue("string[] args" in self.cs or "GetCommandLineArgs" in self.cs)
 
-    def test_04_virtual_host_mapping(self):
-        self.assertIn("SetVirtualHostNameToFolderMapping", self.cs)
+    def test_04_unified_same_origin_interception_no_folder_mapping(self):
+        # P0: virtual-host folder mapping raised ERR_ACCESS_DENIED and was fully removed; all
+        # same-origin requests are intercepted by one broad filter and served explicitly.
+        self.assertNotIn("SetVirtualHostNameToFolderMapping", self.cs)
+        self.assertNotIn("CoreWebView2HostResourceAccessKind", self.cs)
+        self.assertNotIn("DenyCors", self.cs)
+        self.assertIn("AllFilter", self.cs)
+        self.assertIn("https://variai.invalid/*", self.cs)
+        self.assertIn("AddWebResourceRequestedFilter", self.cs)
+        self.assertIn("CoreWebView2WebResourceContext.All", self.cs)
         self.assertIn(VIRTUAL_HOST, self.cs)
         self.assertIn(HOME_URL, self.cs)
-        self.assertIn("CoreWebView2HostResourceAccessKind", self.cs)
-        self.assertIn("DenyCors", self.cs)
         self.assertIn("Navigate(", self.cs)
 
-    def test_05_interception_filters_mjs_and_async_deferral(self):
-        self.assertIn("AddWebResourceRequestedFilter", self.cs)
+    def test_05_unified_static_mime_fallbacks_and_deferral(self):
         self.assertIn("WebResourceRequested", self.cs)
         self.assertIn("/api/", self.cs)
         self.assertIn("/index.html", self.cs)
         self.assertIn(HOME_URL, self.cs)
-        self.assertIn("CoreWebView2WebResourceContext.Document", self.cs)
+        # Local module scripts and stylesheets are whitelisted static reads with correct MIME.
         self.assertIn(".mjs", self.cs)
+        self.assertIn(".css", self.cs)
         self.assertIn("application/javascript", self.cs)
+        self.assertIn("text/css", self.cs)
+        self.assertIn("isStaticAsset", self.cs)
+        self.assertIn("File.ReadAllBytes", self.cs)
+        # Path traversal is refused; missing/unknown resources are explicit 404/403, no fallthrough.
+        self.assertIn("Path.GetFullPath", self.cs)
+        self.assertIn("DirectorySeparatorChar", self.cs)
+        self.assertIn("RespondEmpty(e, 403", self.cs)
+        self.assertIn("RespondEmpty(e, 404", self.cs)
+        # Every intercepted request takes and completes a deferral.
         self.assertIn("GetDeferral", self.cs)
+        self.assertIn("TryComplete", self.cs)
         self.assertIn("Complete()", self.cs)
 
     def test_06_homepage_forwarded_to_python_injection_no_csharp_copy(self):
@@ -176,8 +192,7 @@ class WindowHostSourceTest(unittest.TestCase):
         self.assertIn("foreach (KeyValuePair<string, string> hv in req.Headers)", self.cs)
         self.assertIn('headers[hv.Key] = hv.Value ?? ""', self.cs)
         self.assertNotIn("headers.Remove", self.cs)
-        # Existing cross-origin / navigation / download / popup defenses remain in place.
-        self.assertIn("DenyCors", self.cs)
+        # Navigation / download / popup defenses remain in place (folder mapping/CORS kind removed).
         self.assertIn("NavigationStarting", self.cs)
         self.assertIn("NewWindowRequested", self.cs)
         self.assertIn("DownloadStarting", self.cs)
@@ -195,6 +210,22 @@ class WindowHostSourceTest(unittest.TestCase):
         # Host-controlled navigation/reload path is retained (Python reload event -> Navigate).
         self.assertIn('ev == "reload"', self.cs)
         self.assertIn(".Navigate(", self.cs)
+
+    def test_14_stale_cancel_and_error_paths_return_empty_response(self):
+        # Generation-stale aborts (pre-send and post-response) terminate locally with empty 409,
+        # never forwarding an old document body to the new page or falling through to the network.
+        self.assertIn("requestGeneration != _generation", self.cs)
+        self.assertIn("if (stale)", self.cs)
+        self.assertIn("RespondEmpty(e, 409", self.cs)
+        # Outer cancellation / generic exception catches assign an explicit response before close.
+        self.assertIn("catch (OperationCanceledException)", self.cs)
+        self.assertIn("catch (Exception)", self.cs)
+        self.assertIn("RespondEmpty(e, 500", self.cs)
+        # Failed/null WebResourceResponse creation is retried as an explicit empty error response.
+        self.assertIn("if (response != null) e.Response = response;", self.cs)
+        self.assertIn("RespondEmpty(e, 502", self.cs)
+        # Deferral is always completed on these terminal paths.
+        self.assertIn("TryComplete(deferral)", self.cs)
 
 
 if __name__ == "__main__":

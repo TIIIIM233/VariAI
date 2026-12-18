@@ -22,10 +22,8 @@ namespace VariAI.Desktop.WebView
     {
         public const string VirtualHost = "variai.invalid";
         public const string HomeUrl = "https://variai.invalid/";
-        public const string ApiFilter = "https://variai.invalid/api/*";
-        public const string MjsFilter = "https://variai.invalid/*.mjs";
-        public const string DocumentRootFilter = "https://variai.invalid/";
-        public const string DocumentIndexFilter = "https://variai.invalid/index.html";
+        public const string AllFilter = "https://variai.invalid/*";
+        public const string CssMimeType = "text/css; charset=utf-8";
         public const string JsMimeType = "application/javascript; charset=utf-8";
         public const string HtmlMimeType = "text/html; charset=utf-8";
         public const string JsonMimeType = "application/json; charset=utf-8";
@@ -319,15 +317,11 @@ namespace VariAI.Desktop.WebView
                 settings.AreDefaultContextMenusEnabled = false;
                 settings.AreBrowserAcceleratorKeysEnabled = false;
 
-                // Same-origin virtual folder mapping for the static assets directory only.
-                _core.SetVirtualHostNameToFolderMapping(
-                    HostConfig.VirtualHost, _assets, CoreWebView2HostResourceAccessKind.DenyCors);
-
-                // Intercept homepage (Python injects the bridge file menu), the API pipe, and the .mjs MIME shim.
-                _core.AddWebResourceRequestedFilter(HostConfig.ApiFilter, CoreWebView2WebResourceContext.All);
-                _core.AddWebResourceRequestedFilter(HostConfig.DocumentRootFilter, CoreWebView2WebResourceContext.Document);
-                _core.AddWebResourceRequestedFilter(HostConfig.DocumentIndexFilter, CoreWebView2WebResourceContext.Document);
-                _core.AddWebResourceRequestedFilter(HostConfig.MjsFilter, CoreWebView2WebResourceContext.All);
+                // No virtual-host folder mapping: in the real WebView2 runtime it raised
+                // ERR_ACCESS_DENIED. All same-origin requests are intercepted by one broad filter and
+                // served explicitly in OnWebResourceRequested (doc/api over the Python pipe; local
+                // .mjs/.css read from the assets folder; anything else refused 404/403).
+                _core.AddWebResourceRequestedFilter(HostConfig.AllFilter, CoreWebView2WebResourceContext.All);
                 _core.WebResourceRequested += OnWebResourceRequested;
 
                 _core.NavigationStarting += OnNavigationStarting;
@@ -572,7 +566,12 @@ namespace VariAI.Desktop.WebView
                 string path = parsed.AbsolutePath;
                 bool isApi = path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase);
                 bool isDoc = path == "/" || path.Equals("/index.html", StringComparison.OrdinalIgnoreCase);
-                bool isMjs = !isApi && !isDoc && path.EndsWith(".mjs", StringComparison.OrdinalIgnoreCase);
+                string ext = Path.GetExtension(path);
+                bool isMjs = ext.Equals(".mjs", StringComparison.OrdinalIgnoreCase);
+                bool isCss = ext.Equals(".css", StringComparison.OrdinalIgnoreCase);
+                // The only on-disk static assets are module scripts and stylesheets; index.html is the
+                // document and goes to Python for bridge injection, never read from disk here.
+                bool isStaticAsset = !isApi && !isDoc && (isMjs || isCss);
                 bool forwardToParent = isApi || isDoc;
 
                 if (forwardToParent)
@@ -595,9 +594,11 @@ namespace VariAI.Desktop.WebView
                         }
                     }
 
-                    // Model switched while the request body was being read: drop the stale request.
+                    // Model switched while the request body was being read: terminate the stale
+                    // request locally with an empty 409; no old body to the new page, no network.
                     if (requestGeneration != _generation)
                     {
+                        RespondEmpty(e, 409, "Conflict");
                         TryComplete(deferral);
                         return;
                     }
@@ -647,6 +648,8 @@ namespace VariAI.Desktop.WebView
                     if (stale)
                     {
                         // Late response from a pre-reload document: never backfill the new page.
+                        // Empty 409 terminates the old request locally; no old body, no network fallback.
+                        RespondEmpty(e, 409, "Conflict");
                         TryComplete(deferral);
                         return;
                     }
@@ -666,43 +669,70 @@ namespace VariAI.Desktop.WebView
                     try { response = _core.Environment.CreateWebResourceResponse(stream, status, ReasonPhrase(status), headerString); }
                     catch { response = null; }
                     if (response != null) e.Response = response;
+                    else RespondEmpty(e, 502, "Bad Gateway");
                     TryComplete(deferral);
                 }
-                else if (isMjs)
+                else if (isStaticAsset)
                 {
-                    // Force a JavaScript MIME for same-origin module scripts/workers served by the mapping.
+                    // Same-origin static file (.mjs module/worker or .css stylesheet) from the assets
+                    // folder. Extension is whitelisted (.mjs/.css); the resolved path must stay inside
+                    // the assets root (traversal -> 403), missing file -> 404. Every path sets a response
+                    // and completes the deferral, including exceptions.
                     deferral = e.GetDeferral();
-                    string relPath = Uri.UnescapeDataString(parsed.AbsolutePath.TrimStart('/'));
-                    string assetsFull = Path.GetFullPath(_assets);
-                    string full = Path.GetFullPath(Path.Combine(assetsFull, relPath));
-                    bool safe = full.StartsWith(assetsFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
-                        && full.EndsWith(".mjs", StringComparison.OrdinalIgnoreCase);
-                    if (!safe || !File.Exists(full))
+                    try
+                    {
+                        string relPath = Uri.UnescapeDataString(parsed.AbsolutePath.TrimStart('/'));
+                        string assetsFull = Path.GetFullPath(_assets);
+                        string full = Path.GetFullPath(Path.Combine(assetsFull, relPath));
+                        bool insideRoot = full.StartsWith(assetsFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+                        if (!insideRoot)
+                        {
+                            RespondEmpty(e, 403, "Forbidden");
+                            TryComplete(deferral);
+                            return;
+                        }
+                        if (!File.Exists(full))
+                        {
+                            RespondEmpty(e, 404, "Not Found");
+                            TryComplete(deferral);
+                            return;
+                        }
+                        string contentType = isCss ? HostConfig.CssMimeType : HostConfig.JsMimeType;
+                        byte[] bytes = await Task.Run(delegate () { return File.ReadAllBytes(full); });
+                        MemoryStream stream = new MemoryStream(bytes);
+                        CoreWebView2WebResourceResponse response = _core.Environment.CreateWebResourceResponse(
+                            stream, 200, "OK", "Content-Type: " + contentType + "\r\nCache-Control: no-cache");
+                        if (response != null) e.Response = response;
+                        else RespondEmpty(e, 500, "Internal Server Error");
+                        TryComplete(deferral);
+                    }
+                    catch
                     {
                         RespondEmpty(e, 404, "Not Found");
                         TryComplete(deferral);
-                        return;
                     }
-                    byte[] bytes = await Task.Run(delegate () { return File.ReadAllBytes(full); });
-                    MemoryStream stream = new MemoryStream(bytes);
-                    CoreWebView2WebResourceResponse response = _core.Environment.CreateWebResourceResponse(
-                        stream, 200, "OK", "Content-Type: " + HostConfig.JsMimeType + "\r\nCache-Control: no-cache");
-                    e.Response = response;
-                    TryComplete(deferral);
                 }
                 else
                 {
-                    // Other static resources/workers are served directly by the virtual folder mapping; no deferral.
+                    // No virtual mapping: anything not piped (doc/api) or whitelisted (.mjs/.css) is
+                    // explicitly refused rather than falling through to the network or leaking a deferral.
+                    deferral = e.GetDeferral();
+                    RespondEmpty(e, 404, "Not Found");
+                    TryComplete(deferral);
                 }
             }
             catch (OperationCanceledException)
             {
                 if (pending != null) { lock (_pendingLock) { _pending.Remove(pending.Id); } }
+                // Reload/navigation aborted this request: explicit empty 409, never fall through to network.
+                RespondEmpty(e, 409, "Conflict");
                 TryComplete(deferral);
             }
             catch (Exception)
             {
                 if (pending != null) { lock (_pendingLock) { _pending.Remove(pending.Id); } }
+                // Terminal local error response; RespondEmpty is best-effort and never throws, deferral always closed.
+                RespondEmpty(e, 500, "Internal Server Error");
                 TryComplete(deferral);
             }
         }

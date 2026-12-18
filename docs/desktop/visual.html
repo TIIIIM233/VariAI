@@ -584,7 +584,7 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 <li>双击 <code>VariAI.exe</code> 或桌面 / 开始菜单快捷方式，或把模型拖到 EXE / 快捷方式：直接打开内置原生窗口显示画布，不起服务、不开外部浏览器，无须先选择文件；不带参数时使用 <code>%LOCALAPPDATA%\VariAI\Projects\Welcome.json</code>，首次从 <code>Starter.json</code> 初始化一次（见第 1 章）。需要 WebView2 Runtime 与 .NET Framework 4.6.2+（x64），缺宿主 / 运行时明确报错、不回退浏览器。</li>
 <li>默认内置窗口没有「打开画布」「停止服务」的独立服务面板；关窗始终弹出确认并提醒先按 <kbd>Ctrl</kbd>+<kbd>S</kbd> 保存（未保存会丢失），确认后管道关闭、程序读 EOF 释放模型锁；切换模型在有未保存改动时也会确认。显式 <code>serve</code> 模式的服务在终端用 <kbd>Ctrl</kbd>+<kbd>C</kbd> 直接停止、不另弹确认。</li>
 <li>窗口左上角「文件」菜单提供打开 / 新建 / 体验示例 / 当前模型信息 / 人工编辑说明 / AI 编辑说明；「当前模型信息」显示模型路径与保存提醒，不是服务面板。两份手册仅在显式点击时于窗口内打开，不跳外部浏览器。默认模式没有后台服务；显式 <code>serve</code> 模式下关闭浏览器标签页不会停止服务，在终端 <kbd>Ctrl</kbd>+<kbd>C</kbd> 直接停止、不另弹确认。</li>
-<li>显式 <code>serve</code> 模式会在终端首行打印可复制的访问地址与当前模型路径；服务只绑定 <code>127.0.0.1</code> 回环地址、没有登录鉴权，请勿暴露到局域网或公网。默认内置窗口不监听端口，界面经虚拟主机 <code>https://variai.invalid</code> 与私有管道通信，不访问外网。</li>
+<li>显式 <code>serve</code> 模式会在终端首行打印可复制的访问地址与当前模型路径；服务只绑定 <code>127.0.0.1</code> 回环地址、没有登录鉴权，请勿暴露到局域网或公网。默认内置窗口不监听端口；界面同源使用 <code>https://variai.invalid</code>，文档与 <code>/api</code> 经统一请求拦截走私有管道、静态资源由宿主本地读取，不访问外网。</li>
 </ul>
 
 <h3>11.2 一个模型同一时间只开一个进程</h3>

@@ -25,7 +25,7 @@
 2. **原子/陈旧**：混入坏 dtype/shape 或未知 key 整批不写；旧 token、换 `instanceId`/改 body 重放 → 409/exit 3，live/索引/库逐字节不变（`test_embedded_expand`、`test_embedded_service`、`test_embedded_library_flow`）。
 3. **升级覆盖**：当前值=旧库默认→未覆盖、跟新默认；≠旧默认→保留；有覆盖项被删或不兼容→带路径显式失败，不静默重置（`test_embedded_expand`）。
 4. **桌面会话/锁**：未保存切换取消/失败保留原图/原锁/注册表基线；关窗→宿主关管道→Python 读 EOF 释锁；菜单动作在回复之后；缺宿主/运行时明报错，不静默回退浏览器（`test_native_window`、`test_window_launch`）。
-5. **宿主隔离/打包**：只认 `https://variai.invalid`，Worker 同源；仅拦 `/`、`/index.html`（注入现有 bridge 文件菜单）、`/api/*`，其余走虚拟映射；拒外域导航/下载/弹窗/跨域；无监听；`Window.exe`＋签名 SDK DLL＋license 进包，源码树无编译物（`test_window_host`、`test_local_transport`、`test_build_window`）。
+5. **宿主隔离/打包**：只认 `https://variai.invalid`，Worker 与静态资源同源；不使用文件夹映射，统一 `WebResourceRequested` 全同源拦截——`/`、`/index.html`（注入现有 bridge 文件菜单）与 `/api/*` 走内存管道，`.mjs`/`.css` 等由宿主安全读文件并给正确 MIME、未知路径 404；拒外域导航/下载/弹窗/跨域；无监听；`Window.exe`＋签名 SDK DLL＋license 进包，源码树无编译物（`test_window_host`、`test_local_transport`、`test_build_window`）。
 
 ## 阶段一：内嵌变量 + 离线 Agent（交付：Spec 全流程与离线 CLI）
 
@@ -50,7 +50,7 @@ CLI 速查（以 `--help` 为准；结构化项 JSON 或 `@FILE`）：`list --li
 | --- | --- | --- |
 | 1 | 传输 `task-214` | `desktop/local_transport.py`：`LocalTransport(state, dispatch)`、`.request(message:dict)->dict`；收 `{id>0,method:"GET\|PUT\|POST",path:"/api/model"或含 query 相对路径,headers:{…},body:UTF8 文本}`，回 `{id,status,headers:{…},body:UTF8 文本}`；内存流复用原 `_Handler`/`bridge.attach_desktop` 语义（状态码、中文、导入上限、布局保存标记）；仅白名单 method/path、拒绝任意本地路径；只认 Host=`variai.invalid`、Origin 缺省或 `https://variai.invalid`，写/动作仍验 `X-VariAI-Request: 1`，不为伪请求发明凭证；无 socket/监听/线程服务 → `tests/test_local_transport.py` |
 | 2 | 会话 `task-213` | `desktop/native_window.py`：`run_native(initial_model, resource_root)`；复用 gui 的 `acquire_path_lock`、Welcome/导入、`restore_baseline_registries`、文件对话框；无 Tk 主窗（必要时隐藏 root 只做对话框）、无 server 线程；绝对路径无 shell Popen `[exe,"--assets",static_abs,"--profile",cache_abs]`；UTF-8 无 BOM JSON lines；单线程：读请求→`LocalTransport.request`→回写→排空菜单队列；发 `{event:"reload",title}`/`{event:"title",title}`/`{event:"close"}`；EOF 释锁退出；`doc/new/open/import/manage/visual/ai` 走原回调；切换前未保存确认，取消/失败保原图/锁/注册；帮助仅显式点击、不开外部浏览器；不用 PID → `tests/test_native_window.py` |
-| 3 | 宿主 `task-212` | `desktop/webview/Window.cs`＋`Window.manifest`；C# .NET Framework 4.6.2+ x64 WinForms WebView2；`--assets`/`--profile`；`SetVirtualHostNameToFolderMapping("https://variai.invalid", assets, …)`；`WebResourceRequested` 仅拦 `/`、`/index.html`（注入与 `bridge.py` 一致的现有文件菜单）、`/api/*`，其余静态资源与 Worker 由虚拟映射同源直读；拒外域导航/下载/弹窗/跨域；启动自动 GET `https://variai.invalid/`；stdin/stdout UTF-8 无 BOM JSON lines；用户关窗自行确认后关管道，EOF 正常自退；Python 请求不阻塞 UI 线程 → `tests/test_window_host.py` |
+| 3 | 宿主 `task-212` | `desktop/webview/Window.cs`＋`Window.manifest`；C# .NET Framework 4.6.2+ x64 WinForms WebView2；`--assets`/`--profile`；不使用 `SetVirtualHostNameToFolderMapping`（离屏实测该文件夹映射会抢走 `WebResourceRequested` 并返回 `ERR_ACCESS_DENIED`）；统一用一个 `WebResourceRequested` 对 `https://variai.invalid` 做全同源拦截：`/`、`/index.html`（注入与 `bridge.py` 一致的现有文件菜单）与 `/api/*` 走父子内存 JSON-lines 管道，`.mjs`、`.css` 等静态资源由宿主从安全 assets 目录读取并返回正确 MIME、未知路径 404，Worker 与静态资源均同源经此返回；拒外域导航/下载/弹窗/跨域；启动自动 GET `https://variai.invalid/`；stdin/stdout UTF-8 无 BOM JSON lines；用户关窗自行确认后关管道，EOF 正常自退；Python 请求不阻塞 UI 线程 → `tests/test_window_host.py` |
 | 4 | 入口 `task-210` | `desktop/launcher.py run_gui_action` 懒导入 `desktop.native_window.run_native(initial_model, resource_root)`；无服务线程/端口/Tk 主窗/外部浏览器；缺宿主/运行时报中文错误、不静默回退浏览器；`check`/`library`/`serve` 保留，旧 `serve` 只显式；`desktop/gui.py` 旧启动链默认禁用，仅复用文件/锁辅助 → `tests/test_window_launch.py`（冲突旧断言经 lead 同意只改冲突处） |
 | 5 | 构建 `task-211` | `desktop/build_window.py`：显式 `VARIAI_WEBVIEW2_SDK`→本机 csc，隔离临时目录编 `Window.cs`（winexe、x64、4.6.2+ manifest），不下载；只在隔离 stage 的 `resource_root/desktop/webview/` 放 `VariAI.Window.exe`、签名 SDK DLL（Core/WinForms/Loader）、license；`build_portable_dir.py`/`build_release.py` 纳入该目录与 hidden imports `desktop.library_cli`/`desktop.native_window`/`desktop.local_transport`；源码树只留 `.cs`/`.manifest`；不实际打包 → `tests/test_build_window.py`、`tests/test_portable_dir.py`、`tests/test_portable_build.py` |
 
@@ -71,7 +71,7 @@ CLI 速查（以 `--help` 为准；结构化项 JSON 或 `@FILE`）：`list --li
 
 **C 桌面（无真实 EXE）**
 - [ ] `$py -m unittest tests.test_local_transport tests.test_native_window tests.test_window_host tests.test_window_launch tests.test_build_window tests.test_portable_launcher tests.test_portable_dir tests.test_portable_build -v` → 全绿。
-- [ ] 静态：`run_gui_action` 懒导入 `run_native`；native 路径无 `serve_forever`/监听 socket/线程服务/PID 查找；仅 `https://variai.invalid`；`Window.cs` 有虚拟映射、三处拦截、外域/下载/弹窗/跨域阻断、EOF 退出、`--assets/--profile`、UTF-8 无 BOM。
+- [ ] 静态：`run_gui_action` 懒导入 `run_native`；native 路径无 `serve_forever`/监听 socket/线程服务/PID 查找；仅 `https://variai.invalid`；`Window.cs` 无文件夹映射、统一 `WebResourceRequested` 全同源拦截（文档与 `/api` 走管道、`.mjs`/`.css` 宿主安全读文件给 MIME、未知 404）、外域/下载/弹窗/跨域阻断、EOF 退出、`--assets/--profile`、UTF-8 无 BOM。
 - [ ] 假流演练：回复先于菜单队列；未保存切换取消/失败后原 doc、锁、baseline 注册表恢复；EOF 释锁；缺 exe/运行时明确报错不回退浏览器。lead 临时目录 csc 真实编译（不运行）通过；**未实际开窗列残余风险，不宣称已验证**。
 
 **D 性能**
