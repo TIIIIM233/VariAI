@@ -7,9 +7,9 @@
  *
  * Modules are assigned to columns by data depth, left to right. Variables are
  * horizontal chips in their own columns, never sharing an x-range with a
- * module: sources sit in a right-aligned column before the first module,
- * intermediate values sit in the gap before their first reader, and terminal
- * values sit in the rightmost column. Rows follow declared port order: a
+ * module: sources and intermediate values sit before their first reader,
+ * terminal values just after their writer, unused variables at the left.
+ * Rows follow declared port order: a
  * module's inputs run top to bottom, same-column chips are at least 70px
  * apart, multi-reader variables anchor their rightmost reader, single-reader
  * variables anchor their reader's port, and terminal values anchor their
@@ -242,6 +242,7 @@ export function layoutScope(doc, path, shapes = {}, portHints = {}) {
   const ports = new Map();
   for (const module of modules) {
     ports.set(module.name, {
+      declared: module,
       inputs: dedupe(module.inputs),
       outputs: dedupe(module.outputs),
     });
@@ -311,23 +312,17 @@ export function layoutScope(doc, path, shapes = {}, portHints = {}) {
 
   // --- variable columns ----------------------------------------------------
   // A slot is a half-integer chip column: -0.5 before module column 0,
-  // k + 0.5 in the gap after module column k, and maxDepth + 0.5 at the far
-  // right for terminal chips (and same-level/back readers).
+  // k + 0.5 in the gap after module column k. Keep backward edges on the
+  // far right when a malformed cycle leaves no forward reader.
   const slotOf = new Map();
   for (const name of variableNames) {
     const writers = writersOf.get(name) ?? [];
     const readers = readersOf.get(name) ?? [];
-    let slot;
-    if (writers.length === 0) {
-      slot = -0.5;
-    } else {
-      const maxWriterDepth = Math.max(...writers.map((writer) => depths.get(writer)));
-      const forward = readers.filter((reader) => depths.get(reader.module) > maxWriterDepth);
-      if (forward.length > 0) {
-        slot = Math.min(...forward.map((reader) => depths.get(reader.module))) - 0.5;
-      } else {
-        slot = maxDepth + 0.5;
-      }
+    const lastWriter = Math.max(-1, ...writers.map((writer) => depths.get(writer)));
+    let slot = readers.length ? maxDepth + 0.5 : lastWriter + 0.5;
+    for (const reader of readers) {
+      const depth = depths.get(reader.module);
+      if (depth > lastWriter) slot = Math.min(slot, depth - 0.5);
     }
     slotOf.set(name, slot);
   }
@@ -369,6 +364,30 @@ export function layoutScope(doc, path, shapes = {}, portHints = {}) {
   }
 
   // --- chip orders inside their columns ------------------------------------
+  const chipOrder = new Map();
+  for (const name of variableNames) {
+    if (slotOf.get(name) !== -0.5) {
+      chipOrder.set(name, chipOrderKey(name, readersOf, writerPorts, depths, moduleRows));
+    }
+  }
+  // A chip shared between the two sides of a gap already follows its
+  // reader. Insert terminal siblings around it in writer order, even if
+  // extra sources shifted its input index on the other side.
+  for (const { name } of modules) {
+    let previous = null;
+    const pending = [];
+    for (const output of ports.get(name).outputs) {
+      if (slotOf.get(output) !== depths.get(name) + 0.5) continue;
+      if (readersOf.has(output)) {
+        previous = chipOrder.get(output).slice(0, 3);
+        pending.forEach((item, i) => chipOrder.set(item, [...previous, -1, i]));
+        pending.length = 0;
+      } else {
+        pending.push(output);
+      }
+    }
+    if (previous) pending.forEach((item, i) => chipOrder.set(item, [...previous, 1, i]));
+  }
   const chipColumns = new Map();
   for (const [key, column] of columns) {
     if (column.slot === -0.5) {
@@ -376,9 +395,7 @@ export function layoutScope(doc, path, shapes = {}, portHints = {}) {
       continue;
     }
     const names = [...column.names].sort((left, right) => {
-      const keyLeft = chipOrderKey(left, readersOf, writerPorts, depths, moduleRows);
-      const keyRight = chipOrderKey(right, readersOf, writerPorts, depths, moduleRows);
-      return compareTuples(keyLeft, keyRight) || compareNames(left, right);
+      return compareTuples(chipOrder.get(left), chipOrder.get(right)) || compareNames(left, right);
     });
     column.names = names;
     chipColumns.set(key, names);
@@ -416,12 +433,13 @@ export function layoutScope(doc, path, shapes = {}, portHints = {}) {
       const midKey = String(depth - 0.5);
       const midNames = chipColumns.get(midKey) ?? [];
       const midX = previousModuleX + columnWidth(depth - 1) + CHIP_GAP_AFTER_MODULE;
-      for (const name of midNames) {
-        variableEntries.get(name).x = midX;
-      }
       const midMax = midNames.reduce((max, name) => Math.max(max, variableEntries.get(name).w), 0);
       const afterChip = midNames.length > 0 ? midX + midMax + CHIP_GAP_BEFORE_MODULE : -Infinity;
       x = Math.max(previousModuleX + MODULE_PITCH, afterChip);
+      for (const name of midNames) {
+        const chip = variableEntries.get(name);
+        chip.x = writersOf.has(name) ? midX : x - CHIP_GAP_BEFORE_MODULE - chip.w;
+      }
     }
     moduleX.set(depth, x);
     for (const name of moduleColumns.get(depth) ?? []) {
@@ -456,10 +474,10 @@ export function layoutScope(doc, path, shapes = {}, portHints = {}) {
   };
   // Try every anchor first. If the requested orderings contradict each other
   // (possible after hand edits), relax the least important tier first: terminal
-  // chips, then source-column chips, then every non-terminal chip. Anchors on
+  // chips, then source chips, then every non-terminal chip. Anchors on
   // the remaining tiers still keep the main rows steady.
-  const terminalNames = new Set(chipColumns.get(String(maxDepth + 0.5)) ?? []);
-  const sourceNames = new Set(chipColumns.get("-0.5") ?? []);
+  const terminalNames = new Set(variableNames.filter((name) => !readersOf.has(name)));
+  const sourceNames = new Set(variableNames.filter((name) => !writersOf.has(name)));
   const withoutTerminal = new Map([...anchors].map(([name, anchor]) => [name, terminalNames.has(name) ? null : anchor]));
   const withoutSource = new Map([...anchors].map(([name, anchor]) => [name, sourceNames.has(name) ? null : anchor]));
   const terminalOnly = new Map([...anchors].map(([name, anchor]) => [name, terminalNames.has(name) ? anchor : null]));
@@ -815,23 +833,17 @@ function moduleArrivalHint(name, ports, readersOf, writersOf, depths, moduleRows
 
 function chipOrderKey(name, readersOf, writerPorts, depths, moduleRows) {
   const readers = readersOf.get(name) ?? [];
-  if (readers.length > 0) {
-    const keys = readers.map((reader) => [
-      depths.get(reader.module),
-      moduleRows.get(reader.module) ?? 0,
-      reader.index,
-    ]);
-    keys.sort(compareTuples);
-    return [0, ...keys[0]];
-  }
-  const writers = writerPorts.get(name) ?? [];
-  const keys = writers.map((writer) => [
-    depths.get(writer.module),
-    moduleRows.get(writer.module) ?? 0,
-    writer.index,
+  const ports = readers.length ? readers : writerPorts.get(name) ?? [];
+  const keys = ports.map((port) => [
+    depths.get(port.module),
+    moduleRows.get(port.module) ?? 0,
+    port.index,
   ]);
   keys.sort(compareTuples);
-  return [1, ...(keys[0] ?? [0, 0, 0])];
+  // A gap can serve both sides. Interleave by local row and port rather
+  // than sinking every terminal below the entire next module column.
+  const [depth, row, index] = keys[0];
+  return [row, index, depth, 0];
 }
 
 /**
@@ -906,8 +918,12 @@ function buildGroups(moduleEntries, variableEntries, anchors, ports) {
     }
     const variable = variableEntries.get(name);
     const moduleEntry = moduleEntries.get(anchor.module);
-    const total = ports.get(anchor.module)[anchor.side].length;
-    const offset = portY(moduleEntry, anchor.index, total) - moduleEntry.y;
+    // Ordering is logical, but a preceding duplicate still occupies a
+    // visible port. Keep a single repeated value centred across its fan.
+    const logical = ports.get(anchor.module);
+    const side = logical.declared[anchor.side];
+    const total = logical[anchor.side].length === 1 ? 1 : side.length;
+    const offset = portY(moduleEntry, side.indexOf(name), total) - moduleEntry.y;
     groupOf.set(`variable:${name}`, `group:${anchor.module}`);
     relTop.set(`variable:${name}`, offset - variable.h / 2);
   }
