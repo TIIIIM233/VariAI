@@ -5,6 +5,8 @@ Win32 manifest and asserts the wire/security contract from the embedded plan.
 """
 from __future__ import annotations
 
+import ast
+import json
 import unittest
 import re
 import xml.etree.ElementTree as ET
@@ -15,6 +17,7 @@ WEBVIEW_DIR = ROOT / "desktop" / "webview"
 CS_PATH = WEBVIEW_DIR / "Window.cs"
 MANIFEST_PATH = WEBVIEW_DIR / "Window.manifest"
 BRIDGE_PATH = ROOT / "desktop" / "bridge.py"
+NATIVE_PATH = ROOT / "desktop" / "native_window.py"
 
 VIRTUAL_HOST = "variai.invalid"
 HOME_URL = "https://variai.invalid/"
@@ -37,6 +40,27 @@ def brace_block(source: str, needle: str) -> str:
             if depth == 0:
                 return source[start:index + 1]
     raise AssertionError("unbalanced braces after " + needle)
+
+
+def native_switch_message():
+    """Return the literal message the Tk confirm_switch passes, when readable."""
+    if not NATIVE_PATH.is_file():
+        return None
+    try:
+        tree = ast.parse(NATIVE_PATH.read_text(encoding="utf-8"))
+    except SyntaxError:
+        return None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "confirm_switch":
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call):
+                    for kw in sub.keywords:
+                        if kw.arg == "message":
+                            try:
+                                return ast.literal_eval(kw.value)
+                            except Exception:
+                                return None
+    return None
 
 
 class WindowHostSourceTest(unittest.TestCase):
@@ -329,6 +353,99 @@ class WindowHostSourceTest(unittest.TestCase):
         web = brace_block(self.cs, "private async void OnWebResourceRequested(")
         for token in ('"pickOpen"', '"pickedOpen"', '"file"'):
             self.assertNotIn(token, web, "web request path must not mention " + token)
+
+    def test_20_build_request_announces_owned_switch_capability(self):
+        # The same top-level, host-constant capability tells Python this visible
+        # HostForm can own the switch-model confirmation too. It is never derived
+        # from a web header/body and never adds a path or payload field.
+        body = brace_block(self.cs, "private static string BuildRequestJson(")
+        self.assertEqual(self.cs.count('"ownedSwitch"'), 1,
+                         "ownedSwitch belongs only to the host request builder")
+        match = re.search(r'o\["ownedSwitch"\]\s*=\s*([^;]+);', body)
+        self.assertIsNotNone(match, "BuildRequestJson must set the top-level ownedSwitch field")
+        self.assertEqual(match.group(1).strip(), "true")
+        self.assertNotIn('h["ownedSwitch"]', body, "capability must not be a web header")
+        web = brace_block(self.cs, "private async void OnWebResourceRequested(")
+        self.assertNotIn("ownedSwitch", web)
+
+    def test_21_confirm_switch_event_is_marshalled_to_ui_and_owned_by_hostform(self):
+        handle = brace_block(self.cs, "private void HandleEvent(")
+        self.assertIn('ev == "confirmSwitch"', handle)
+        branch = handle[handle.index('ev == "confirmSwitch"'):].split("else if", 1)[0]
+        self.assertIn('ToInt(msg, "generation")', branch)
+        self.assertIn('ToInt(msg, "dialogId")', branch)
+        self.assertIn("dialogId > 0", branch)
+        self.assertRegex(branch, r"Ui\s*\(\s*\(\)\s*=>\s*ShowOwnedSwitchConfirm\s*\(")
+        show = brace_block(self.cs, "private void ShowOwnedSwitchConfirm(")
+        self.assertIn("MessageBox.Show(this,", show, "the HostForm must own the confirmation box")
+        self.assertIn("MessageBoxButtons.YesNo", show)
+        self.assertIn("MessageBoxIcon.Question", show)
+        self.assertIn("MessageBoxDefaultButton.Button2", show, "the default answer stays No")
+
+    def test_22_switch_confirmation_text_is_exactly_the_original_tk_message(self):
+        expected = (
+            "切换前请先在当前编辑窗口按 Ctrl+S 保存。\n"
+            "若有尚未保存的修改，切换后将会丢失。\n\n"
+            "确定要切换模型吗？"
+        )
+        native = native_switch_message()
+        if native is not None:
+            self.assertEqual(native, expected, "the Tk switch confirmation text changed")
+        show = brace_block(self.cs, "private void ShowOwnedSwitchConfirm(")
+        self.assertIn('"切换模型"', show)
+        call = show[show.index("MessageBox.Show(this,"):show.index('"切换模型"')]
+        pieces = re.findall(r'"((?:[^"\\]|\\.)*)"', call)
+        self.assertTrue(pieces, "MessageBox.Show must pass literal message text")
+        decoded = "".join(json.loads('"' + piece + '"') for piece in pieces)
+        self.assertEqual(decoded, expected, "C# confirmation text must match the Tk original exactly")
+        self.assertNotIn('"VariAI", MessageBoxButtons.YesNo, MessageBoxIcon.Question', show)
+
+    def test_23_switch_confirmation_busy_stale_exception_close_all_answer_no(self):
+        show = brace_block(self.cs, "private void ShowOwnedSwitchConfirm(")
+        before, after = show.split("MessageBox.Show(this,", 1)
+        # Another native modal (picker / close confirmation) answers false at once
+        # so the parent never waits forever; a duplicate confirmation is ignored.
+        for token in ("_pickOpenActive", "_closeConfirmActive"):
+            self.assertIn(token, before)
+        self.assertRegex(before, r"SendSwitchConfirm\(generation,\s*dialogId,\s*false\)")
+        self.assertIn("if (_switchConfirmActive) return;", before)
+        # Never show from a destroyed/foreign thread (Ui() falls back inline) or
+        # when stale/closing; and re-check after the modal loop before saying yes.
+        self.assertIn("!_shuttingDown", before)
+        self.assertIn("!_allowClose", before)
+        self.assertIn("generation == _generation", before)
+        self.assertIn("!InvokeRequired", before)
+        self.assertIn("IsHandleCreated", before)
+        self.assertIn("!IsDisposed", before)
+        for token in ("!InvokeRequired", "IsHandleCreated", "!IsDisposed", "!_shuttingDown",
+                      "!_allowClose", "generation == _generation"):
+            self.assertIn(token, after)
+        self.assertRegex(show, r"confirmed\s*=\s*choice\s*==\s*DialogResult\.Yes\s*&&")
+        self.assertIn("bool confirmed = false;", show)
+        self.assertRegex(show, r"catch\s*\{\s*confirmed\s*=\s*false\s*;")
+        self.assertIn("_switchConfirmActive = true", show)
+        self.assertIn("_switchConfirmActive = false", show)
+        self.assertIn("finally", show)
+        # The close confirmation also marks itself busy for the same check.
+        closing = brace_block(self.cs, "protected override void OnFormClosing(")
+        self.assertIn("_closeConfirmActive = true", closing)
+        self.assertIn("_closeConfirmActive = false", closing)
+
+    def test_24_confirmed_switch_reply_is_one_boolean_event_without_paths(self):
+        show = brace_block(self.cs, "private void ShowOwnedSwitchConfirm(")
+        reply = brace_block(self.cs, "private void SendSwitchConfirm(")
+        self.assertIn('reply["event"] = "confirmedSwitch"', reply)
+        self.assertIn('reply["generation"] = generation;', reply)
+        self.assertIn('reply["dialogId"] = dialogId;', reply)
+        self.assertIn('reply["confirmed"] = confirmed;', reply)
+        self.assertIn("SendLine(Json.Serialize(reply))", reply)
+        self.assertEqual(reply.count("SendLine("), 1)
+        self.assertEqual(reply.count('reply["'), 4, "only the four protocol fields are sent")
+        self.assertNotIn('"file"', reply + show)
+        self.assertNotIn('"path"', reply + show)
+        self.assertNotIn("GetFullPath", show)
+        self.assertEqual(show.count("SendSwitchConfirm("), 2,
+                         "busy-false and the single final result are the only reply paths")
 
 
 if __name__ == "__main__":

@@ -274,6 +274,8 @@ namespace VariAI.Desktop.WebView
         private int _nextId = 0;
         private int _generation = 0;
         private bool _pickOpenActive = false;
+        private bool _switchConfirmActive = false;
+        private bool _closeConfirmActive = false;
         private string _title = "";
 
         private volatile bool _allowClose = false;
@@ -497,6 +499,15 @@ namespace VariAI.Desktop.WebView
                 int dialogId = ToInt(msg, "dialogId");
                 if (dialogId > 0) Ui(() => ShowOwnedOpenDialog(gen, dialogId));
             }
+            else if (ev == "confirmSwitch")
+            {
+                // Parent asks the visible HostForm to own the switch-model confirmation.
+                // Invalid ids are ignored; a busy modal answers false from the UI thread
+                // so the waiting parent is never left without a reply.
+                int gen = ToInt(msg, "generation");
+                int dialogId = ToInt(msg, "dialogId");
+                if (dialogId > 0) Ui(() => ShowOwnedSwitchConfirm(gen, dialogId));
+            }
         }
 
         /// <summary>
@@ -549,6 +560,67 @@ namespace VariAI.Desktop.WebView
             reply["generation"] = generation;
             reply["dialogId"] = dialogId;
             reply["file"] = file;
+            SendLine(Json.Serialize(reply));
+        }
+
+        /// <summary>
+        /// Show the native "switch model" confirmation owned by this HostForm on
+        /// the UI thread and report exactly one confirmedSwitch result over the
+        /// private pipe. Only a live, current-generation host on its UI thread may
+        /// show it; stale, closing, disposed or busy (another native modal) calls
+        /// answer false at once instead of leaving the parent waiting. The reply
+        /// carries no path and no always-on-top or global focus call is used.
+        /// </summary>
+        private void ShowOwnedSwitchConfirm(int generation, int dialogId)
+        {
+            if (_switchConfirmActive) return; // one confirmation at a time; duplicates are ignored
+            if (_pickOpenActive || _closeConfirmActive)
+            {
+                // Another native modal owns the window: answer false immediately so
+                // the waiting parent never blocks forever.
+                SendSwitchConfirm(generation, dialogId, false);
+                return;
+            }
+            _switchConfirmActive = true;
+            bool confirmed = false;
+            try
+            {
+                // Ui() calls back inline when the handle is gone: never show from a
+                // destroyed/foreign thread. Stale generation or a closing host is No.
+                if (!InvokeRequired && IsHandleCreated && !IsDisposed
+                    && !_shuttingDown && !_allowClose && generation == _generation)
+                {
+                    DialogResult choice = MessageBox.Show(this,
+                        "切换前请先在当前编辑窗口按 Ctrl+S 保存。\n"
+                        + "若有尚未保存的修改，切换后将会丢失。\n\n"
+                        + "确定要切换模型吗？",
+                        "切换模型", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+                        MessageBoxDefaultButton.Button2);
+                    // Re-check after the modal loop: a reload/close may have changed
+                    // host state or generation while the user chose.
+                    confirmed = choice == DialogResult.Yes
+                        && !InvokeRequired && IsHandleCreated && !IsDisposed
+                        && !_shuttingDown && !_allowClose && generation == _generation;
+                }
+            }
+            catch
+            {
+                confirmed = false;
+            }
+            finally
+            {
+                _switchConfirmActive = false;
+            }
+            SendSwitchConfirm(generation, dialogId, confirmed);
+        }
+
+        private void SendSwitchConfirm(int generation, int dialogId, bool confirmed)
+        {
+            Dictionary<string, object> reply = new Dictionary<string, object>();
+            reply["event"] = "confirmedSwitch";
+            reply["generation"] = generation;
+            reply["dialogId"] = dialogId;
+            reply["confirmed"] = confirmed;
             SendLine(Json.Serialize(reply));
         }
 
@@ -809,9 +881,20 @@ namespace VariAI.Desktop.WebView
             // Local native confirmation only: no Python round-trip (the parent has no close RPC).
             // Default button is No so Enter/Escape cannot discard unsaved work. Yes closes and the
             // pipe then reaches EOF, where Python releases the model lock.
-            DialogResult r = MessageBox.Show(this,
-                "关闭前请确认已在 VariAI 中保存当前模型。\n未保存的修改将丢失，是否仍要关闭窗口？",
-                "VariAI", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+            // Mark the close confirmation as the active native modal so a switch
+            // confirmation arriving meanwhile answers false instead of stacking.
+            _closeConfirmActive = true;
+            DialogResult r = DialogResult.No;
+            try
+            {
+                r = MessageBox.Show(this,
+                    "关闭前请确认已在 VariAI 中保存当前模型。\n未保存的修改将丢失，是否仍要关闭窗口？",
+                    "VariAI", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+            }
+            finally
+            {
+                _closeConfirmActive = false;
+            }
             if (r == DialogResult.Yes)
             {
                 _allowClose = true;
@@ -851,6 +934,9 @@ namespace VariAI.Desktop.WebView
             // Host capability for the parent's open-model picker: a constant top-level
             // protocol fact, never derived from a web header/body or page-supplied path.
             o["ownedOpen"] = true;
+            // Same host capability for the parent's switch-model confirmation: a
+            // top-level constant, never taken from a web header/body.
+            o["ownedSwitch"] = true;
             o["method"] = method;
             o["path"] = path;
             Dictionary<string, object> h = new Dictionary<string, object>();

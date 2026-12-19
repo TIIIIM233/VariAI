@@ -26,6 +26,7 @@ import json
 import os
 import queue
 import sys
+from collections import deque
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -348,6 +349,8 @@ class NativeSession:
         self._next_dialog_id = 0
         self._pending_open = None
         self._owned_open_request = False
+        self._owned_switch_request = False
+        self._deferred_lines = deque()
 
     def run_loop(self, proc):
         self.proc = proc
@@ -356,12 +359,15 @@ class NativeSession:
         if self.model_path is not None:
             self._write(stdin, {"event": "title", "title": self.model_path.name})
         while True:
-            try:
-                line = stdout.readline()
-            except (OSError, ValueError):
-                break
-            if not line:
-                break  # host closed stdout after the user confirmed close
+            if self._deferred_lines:
+                line = self._deferred_lines.popleft()
+            else:
+                try:
+                    line = stdout.readline()
+                except (OSError, ValueError):
+                    break
+                if not line:
+                    break  # host closed stdout after the user confirmed close
             msg = _parse_message(line)
             if msg is None:
                 continue
@@ -376,10 +382,11 @@ class NativeSession:
                     mid, 409, "stale-generation",
                     "模型已切换，旧页面滞后的保存或布局请求已忽略；请使用新窗口。"))
                 continue
-            # Capability comes only from the host-built top-level field of this
+            # Capabilities come only from the host-built top-level fields of this
             # request (never headers/body and never the web page), and only the
-            # transport-authorised ACTION_OPEN dispatched below can use it.
+            # transport-authorised actions dispatched below can use them.
             self._owned_open_request = msg.get("ownedOpen") is True
+            self._owned_switch_request = msg.get("ownedSwitch") is True
             try:
                 try:
                     self._sync_live_generation()
@@ -399,6 +406,7 @@ class NativeSession:
                     self._write_event(stdin, ev)
             finally:
                 self._owned_open_request = False
+                self._owned_switch_request = False
         return 0
 
     def cleanup(self, proc=None):
@@ -417,17 +425,70 @@ class NativeSession:
             self.gui.restore_baseline_registries()
 
     def _write(self, stdin, obj):
+        """Write one UTF-8 JSON line and report whether the whole line was flushed."""
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n"
         try:
-            stdin.write(data)
+            written = stdin.write(data)
+            if isinstance(written, int) and written != len(data):
+                return False  # short write: the host did not get the whole event
             stdin.flush()
+            return True
         except (OSError, ValueError):
-            pass  # host gone; the next readline reaches EOF and exits
+            return False  # host gone; the next readline reaches EOF and exits
 
     def _write_event(self, stdin, ev):
         if isinstance(ev, dict) and ev.get("event") == "reload":
             ev["generation"] = self.generation
         self._write(stdin, ev)
+
+    def _ask_owned_switch(self):
+        """Owned confirmation at the _switch_model point: send and wait for one matching reply.
+
+        Called after the target lock and preflight succeeded.  While waiting no
+        other action runs: non-confirmation lines are stored FIFO in
+        _deferred_lines for the main loop.  Only a strict bool True with the same
+        generation and dialogId confirms; False cancels silently.  EOF, send/flush
+        failure, read errors or a non-bool matching reply return False so the
+        caller releases the target lock and never switches.  Confirmation
+        protocol events are consumed here and never cached for a later wait.
+        """
+        stdin = getattr(self.proc, "stdin", None)
+        stdout = getattr(self.proc, "stdout", None)
+        if stdin is None or stdout is None:
+            return False
+        generation = self.generation
+        self._next_dialog_id += 1
+        dialog_id = self._next_dialog_id
+        if not self._write(stdin, {"event": "confirmSwitch",
+                                   "generation": generation, "dialogId": dialog_id}):
+            return False  # send/flush failed: cancel instead of waiting for a reply
+        while True:
+            try:
+                line = stdout.readline()
+            except (OSError, ValueError):
+                return False
+            if not line:
+                return False  # EOF: the host can no longer confirm; never switch
+            msg = _parse_message(line)
+            if msg is None:
+                continue  # invalid message: drop it, never queue it
+            if msg.get("event") != "confirmedSwitch":
+                # Ordinary request / other event: keep FIFO for the main loop
+                # (never processed during the modal confirmation).
+                self._deferred_lines.append(line)
+                continue
+            got_generation = msg.get("generation")
+            got_id = msg.get("dialogId")
+            if (type(got_generation) is not int or type(got_id) is not int
+                    or got_generation != generation
+                    or got_generation != self.generation
+                    or got_id != dialog_id):
+                continue  # stale / wrong generation / wrong id / forged: ignore
+            if msg.get("confirmed") is True:
+                return True
+            # false cancels; any non-bool "confirmation" is invalid and also
+            # cancels (never switch on a malformed reply).
+            return False
 
     def _handle_picked_open(self, msg, stdin):
         """Accept exactly one matching host dialog result; ignore forged/stale/replay.
@@ -449,11 +510,12 @@ class NativeSession:
                 or dialog_id != pending["dialogId"]):
             return
         self._pending_open = None  # one-shot: the same result can never be replayed
+        owned_switch = bool(pending.get("ownedSwitch"))
         chosen = msg.get("file")
         if not isinstance(chosen, str) or not chosen:
             return  # cancelled (or malformed empty result): no side effects
         try:
-            ev = self._open_chosen(chosen)
+            ev = self._open_chosen(chosen, owned_switch=owned_switch)
         except Exception as exc:
             with contextlib.suppress(Exception):
                 self.services.show_error("操作失败", _readable(self.gui, exc))
@@ -576,13 +638,16 @@ class NativeSession:
                 return None  # one dialog at a time; extra open requests are ignored
             self._next_dialog_id += 1
             dialog_id = self._next_dialog_id
-            self._pending_open = {"generation": self.generation, "dialogId": dialog_id}
+            # Keep the switch-confirm capability with the pending pick: the later
+            # pickedOpen event itself carries no top-level ownedSwitch field.
+            self._pending_open = {"generation": self.generation, "dialogId": dialog_id,
+                                  "ownedSwitch": self._owned_switch_request}
             return {"event": "pickOpen", "generation": self.generation,
                     "dialogId": dialog_id}
         chosen = self.services.ask_open_model()
         return self._open_chosen(chosen)
 
-    def _open_chosen(self, chosen):
+    def _open_chosen(self, chosen, owned_switch=None):
         """Existence check + switch/reload shared by the Tk and owned-dialog paths."""
         if not chosen:
             return None
@@ -591,7 +656,7 @@ class NativeSession:
             with contextlib.suppress(Exception):
                 self.services.show_error("模型不存在", "请选择已有的 .json 模型文件：" + str(path))
             return None
-        if self._switch_model(path) == "switched":
+        if self._switch_model(path, owned_switch=owned_switch) == "switched":
             return {"event": "reload", "title": self.model_path.name}
         return None
 
@@ -687,8 +752,12 @@ class NativeSession:
                 return True
         return False
 
-    def _switch_model(self, new_path, *, is_import=False):
+    def _switch_model(self, new_path, *, is_import=False, owned_switch=None):
         new_path = Path(new_path)
+        # Explicit per-action capability (open carries it in pending_open; other
+        # actions inherit the top-level field of the request being dispatched).
+        use_owned_switch = (self._owned_switch_request if owned_switch is None
+                            else bool(owned_switch))
         if self.model_path is not None and _same_path(new_path, self.model_path):
             with contextlib.suppress(Exception):
                 self.services.show_info("已在当前模型", "当前已打开该模型：" + str(self.model_path))
@@ -715,16 +784,26 @@ class NativeSession:
             return "error"
         # Explicit unsaved-changes confirmation before the old model is swapped.
         if self.transport is not None and self.model_path is not None:
-            try:
-                confirmed = self.services.confirm_switch(self.model_path, new_path)
-            except Exception:
-                confirmed = False
-            if not confirmed:
-                with contextlib.suppress(Exception):
-                    new_lock.release()
-                with contextlib.suppress(Exception):
-                    self.services.show_info("已取消切换", "当前模型与未保存内容保持不变。")
-                return "cancelled"
+            if use_owned_switch:
+                # Host-owned confirm: wait on the private pipe (non-confirm
+                # messages are deferred FIFO).  No Tk dialog and, on No/EOF,
+                # no hidden-Tk "已取消切换" info; the target lock is released.
+                confirmed = self._ask_owned_switch()
+                if not confirmed:
+                    with contextlib.suppress(Exception):
+                        new_lock.release()
+                    return "cancelled"
+            else:
+                try:
+                    confirmed = self.services.confirm_switch(self.model_path, new_path)
+                except Exception:
+                    confirmed = False
+                if not confirmed:
+                    with contextlib.suppress(Exception):
+                        new_lock.release()
+                    with contextlib.suppress(Exception):
+                        self.services.show_info("已取消切换", "当前模型与未保存内容保持不变。")
+                    return "cancelled"
         old_lock = self.lock
         old_path = self.model_path
         old_transport = self.transport

@@ -1028,6 +1028,526 @@ class OwnedOpenTests(NativeWindowTestBase):
         self.assertIn(str(self.model_b), gui.release_log)
 
 
+class _ConfirmFailStdin(FakeStdin):
+    """Fake stdin that fails the confirmSwitch write or its flush."""
+
+    def __init__(self, order, mode):
+        super().__init__(order)
+        self.mode = mode
+        self.confirm_attempts = 0
+        self._fail_flush = False
+
+    def write(self, data):
+        try:
+            text = data if isinstance(data, str) else bytes(data).decode("utf-8")
+            obj = json.loads(text.strip())
+        except Exception:
+            obj = None
+        if isinstance(obj, dict) and obj.get("event") == "confirmSwitch":
+            self.confirm_attempts += 1
+            if self.mode == "write":
+                raise OSError("confirmSwitch write failed")
+            if self.mode == "short":
+                return max(0, len(data) // 2)  # short write: nothing usable reached the host
+            self._fail_flush = True
+        return super().write(data)
+
+    def flush(self):
+        if self._fail_flush:
+            raise OSError("confirmSwitch flush failed")
+        return super().flush()
+
+
+class _CountingStdout:
+    def __init__(self, inner):
+        self._inner = inner
+        self.calls = 0
+
+    def readline(self):
+        self.calls += 1
+        return self._inner.readline()
+
+    def close(self):
+        self._inner.close()
+
+
+class _RaisingStdout:
+    """Fake stdout whose read raises OSError from a chosen call onwards."""
+
+    def __init__(self, inner, fail_from):
+        self._inner = inner
+        self._fail_from = fail_from
+        self.calls = 0
+
+    def readline(self):
+        self.calls += 1
+        if self.calls >= self._fail_from:
+            raise OSError("host pipe read failed")
+        return self._inner.readline()
+
+    def close(self):
+        self._inner.close()
+
+
+class OwnedSwitchTests(NativeWindowTestBase):
+    """Fake-pipe tests for the host-owned switch confirmation protocol (ownedSwitch).
+
+    A capable host adds top-level ownedSwitch:true to every request.  At the
+    original _switch_model confirmation point Python sends confirmSwitch and
+    reads the pipe until one matching confirmedSwitch (same generation and
+    dialogId) arrives; non-confirmation messages that arrive meanwhile are kept
+    FIFO for the main loop.  Old hosts/without the top-level bool keep the Tk path.
+    """
+
+    def _action(self, action, mid=1, *, owned_open=None, owned_switch=True,
+                body_extra=None, headers=None):
+        body = {"action": action}
+        if body_extra:
+            body.update(body_extra)
+        msg = {"id": mid, "method": "POST", "path": "/api/desktop/action",
+               "headers": dict(headers if headers is not None else {"X-VariAI-Request": "1"}),
+               "body": json.dumps(body, ensure_ascii=False)}
+        if owned_open is not None:
+            msg["ownedOpen"] = owned_open
+        if owned_switch is not None:
+            msg["ownedSwitch"] = owned_switch
+        return msg
+
+    def _import(self, mid=1, *, owned_switch=True, body=None, headers=None):
+        msg = {"id": mid, "method": "POST", "path": "/api/desktop/import",
+               "headers": dict(headers if headers is not None else {"X-VariAI-Request": "1"}),
+               "body": json.dumps(VALID, ensure_ascii=False) if body is None else body}
+        if owned_switch is not None:
+            msg["ownedSwitch"] = owned_switch
+        return msg
+
+    def _picked(self, generation, dialog_id, file):
+        return {"event": "pickedOpen", "generation": generation,
+                "dialogId": dialog_id, "file": file}
+
+    def _confirmed(self, generation, dialog_id, confirmed=True):
+        return {"event": "confirmedSwitch", "generation": generation,
+                "dialogId": dialog_id, "confirmed": confirmed}
+
+    def _events(self, proc, name):
+        return [o for o in self.written(proc) if o.get("event") == name]
+
+    def _run(self, lines, *, gui=None, services_kw=None, factory_kw=None, **run_kw):
+        order = []
+        gui = gui if gui is not None else self.make_gui()
+        services = self.make_services(order, **(services_kw or {}))
+        factory = FakeTransportFactory(gui, **(factory_kw or {}))
+        proc, popen = self.popen_for(lines, order, [])
+        rc = self.run_native(gui=gui, services=services, popen=popen,
+                             transport_factory=factory, lines=lines, **run_kw)
+        self.assertEqual(rc, 0)
+        return order, gui, services, factory, proc
+
+    def test_owned_switch_full_pick_confirm_reload(self):
+        lines = [self._action("open", 1, owned_open=True, owned_switch=True),
+                 self._picked(0, 1, str(self.model_b)),
+                 self._confirmed(0, 2, True)]
+        order, gui, services, factory, proc = self._run(
+            lines, services_kw={"open_path": None, "confirm_switch": False})
+        objs = self.written(proc)
+        self.assertEqual([o["event"] for o in objs if "event" in o],
+                         ["title", "pickOpen", "confirmSwitch", "reload"])
+        self.assertEqual(self._events(proc, "pickOpen"),
+                         [{"event": "pickOpen", "generation": 0, "dialogId": 1}])
+        confirms = self._events(proc, "confirmSwitch")
+        self.assertEqual(confirms, [{"event": "confirmSwitch", "generation": 0,
+                                     "dialogId": 2}])
+        blob = json.dumps(confirms, ensure_ascii=False)
+        self.assertNotIn("file", blob)
+        self.assertNotIn("path", blob)
+        reloads = self._events(proc, "reload")
+        self.assertEqual(len(reloads), 1)
+        self.assertEqual(reloads[0]["generation"], 1)
+        self.assertEqual(reloads[0]["title"], self.model_b.name)
+        self.assertEqual(services.switch_confirms, [], "owned confirmation must not call Tk")
+        self.assertEqual(services.infos, [])
+        self.assertEqual(services.errors, [])
+        self.assertNotIn("ask_open_model", services.calls)
+        self.assertNotIn("confirm_switch", services.calls)
+        self.assertEqual([m["id"] for m in factory.for_path(self.model_a).requests], [1])
+        self.assertIsNotNone(factory.for_path(self.model_b))
+        self.assertIn(str(self.model_a), gui.release_log)
+        self.assertIn(str(self.model_b), gui.release_log)
+
+    def test_owned_switch_cancel_is_silent_releases_target_lock_and_keeps_counter(self):
+        lines = [
+            self._action("open", 1, owned_open=True, owned_switch=True),
+            self._picked(0, 1, str(self.model_b)),
+            self._confirmed(0, 2, False),
+            {"id": 2, "method": "GET", "path": "/api/model"},
+            self._action("open", 3, owned_open=True, owned_switch=True),
+            self._picked(0, 3, str(self.model_b)),
+            self._confirmed(0, 4, True),
+        ]
+        order, gui, services, factory, proc = self._run(
+            lines, services_kw={"open_path": None, "confirm_switch": True})
+        picks = self._events(proc, "pickOpen")
+        self.assertEqual([(p["generation"], p["dialogId"]) for p in picks],
+                         [(0, 1), (0, 3)])
+        confirms = self._events(proc, "confirmSwitch")
+        self.assertEqual([(c["generation"], c["dialogId"]) for c in confirms],
+                         [(0, 2), (0, 4)], "dialog ids share one monotonic counter")
+        reloads = self._events(proc, "reload")
+        self.assertEqual([(r["generation"], r["title"]) for r in reloads],
+                         [(1, self.model_b.name)])
+        self.assertEqual(services.switch_confirms, [])
+        self.assertEqual(services.infos, [],
+                         "owned No must not pop the hidden-Tk 已取消切换 info")
+        self.assertEqual(services.errors, [])
+        old_t = factory.for_path(self.model_a)
+        self.assertEqual([m["id"] for m in old_t.requests], [1, 2, 3])
+        self.assertGreaterEqual(gui.release_log.count(str(self.model_b)), 2,
+                                "the cancelled target lock was released")
+
+    def test_owned_switch_ignores_forged_stale_and_duplicate_confirms(self):
+        new_path = self.root / "OwnedNew.json"
+        lines = [
+            self._confirmed(0, 1, True),           # no pending confirm yet: stale/forged
+            self._action("new", 1, owned_switch=True),
+            self._confirmed(1, 1, True),           # wrong generation
+            self._confirmed(0, 99, True),          # wrong dialogId
+            {"event": "confirmedSwitch", "generation": True, "dialogId": 1,
+             "confirmed": True},                  # bool generation
+            {"event": "confirmedSwitch", "generation": 0, "dialogId": True,
+             "confirmed": True},                  # bool dialogId (== 1 in Python)
+            {"event": "confirmedSwitch", "generation": 0, "dialogId": "1",
+             "confirmed": True},                  # string dialogId
+            self._confirmed(0, 1, True),           # valid
+            self._confirmed(0, 1, True),           # duplicate after the switch
+        ]
+        order, gui, services, factory, proc = self._run(
+            lines, services_kw={"open_path": None, "save_path": new_path,
+                                "confirm_switch": False})
+        self.assertEqual(self._events(proc, "confirmSwitch"),
+                         [{"event": "confirmSwitch", "generation": 0, "dialogId": 1}])
+        reloads = self._events(proc, "reload")
+        self.assertEqual([(r["generation"], r["title"]) for r in reloads],
+                         [(1, new_path.name)])
+        self.assertEqual(services.switch_confirms, [])
+        self.assertEqual(services.errors, [])
+        self.assertEqual(services.infos, [])
+        self.assertTrue(new_path.is_file())
+        old_t = factory.for_path(self.model_a)
+        self.assertEqual([m["id"] for m in old_t.requests], [1])
+
+    def test_owned_switch_malformed_or_eof_confirmation_never_switches(self):
+        cases = [
+            ("matching non-bool string confirmed", lambda: self._confirmed(0, 1, "yes")),
+            ("matching non-bool int confirmed", lambda: self._confirmed(0, 1, 1)),
+            ("matching missing confirmed", lambda: {
+                "event": "confirmedSwitch", "generation": 0, "dialogId": 1}),
+            ("wrong generation then EOF", lambda: self._confirmed(1, 1, True)),
+            ("wrong dialogId then EOF", lambda: self._confirmed(0, 7, True)),
+            ("EOF immediately", lambda: None),
+        ]
+        for index, (label, reply) in enumerate(cases):
+            with self.subTest(case=label):
+                new_path = self.root / ("NoSwitch-%d.json" % index)
+                lines = [self._action("new", 1, owned_switch=True)]
+                proposed = reply()
+                if proposed is not None:
+                    lines.append(proposed)
+                order, gui, services, factory, proc = self._run(
+                    lines, services_kw={"open_path": None, "save_path": new_path,
+                                        "confirm_switch": True})
+                self.assertEqual(self._events(proc, "confirmSwitch"),
+                                 [{"event": "confirmSwitch", "generation": 0, "dialogId": 1}])
+                self.assertEqual(self._events(proc, "reload"), [], label)
+                self.assertEqual(services.switch_confirms, [], label)
+                self.assertEqual(services.infos, [],
+                                 "owned cancel/EOF must not pop hidden-Tk info: " + label)
+                self.assertEqual(services.errors, [])
+                self.assertEqual([m["id"] for m in factory.for_path(self.model_a).requests], [1])
+                self.assertIn(str(new_path), gui.release_log,
+                              "target lock must be released when confirmation fails: " + label)
+                self.assertIsNotNone(factory.for_path(new_path))
+                self.assertEqual(factory.for_path(new_path).requests, [])
+
+    def test_owned_switch_defers_mid_dialog_requests_fifo_and_rejects_stale_writes(self):
+        lines = [
+            self._action("open", 1, owned_open=True, owned_switch=True),
+            self._picked(0, 1, str(self.model_b)),
+            {"id": 2, "method": "GET", "path": "/api/model"},
+            {"id": 3, "method": "PUT", "path": "/api/model", "generation": 0, "body": "{}"},
+            {"id": 4, "method": "GET", "path": "/api/layout"},
+            self._confirmed(0, 2, True),
+        ]
+        order, gui, services, factory, proc = self._run(
+            lines, services_kw={"open_path": None, "confirm_switch": False})
+        objs = self.written(proc)
+        by_id = {o["id"]: o for o in objs if "id" in o}
+        self.assertEqual(sorted(by_id), [1, 2, 3, 4])
+        self.assertEqual(by_id[2]["status"], 200)
+        self.assertEqual(by_id[3]["status"], 409, "old-generation write is rejected after switch")
+        self.assertEqual(by_id[4]["status"], 200)
+        self.assertEqual([o["id"] for o in objs if "id" in o], [1, 2, 3, 4],
+                         "deferred requests keep FIFO order")
+        idx_reload = next(i for i, o in enumerate(objs) if o.get("event") == "reload")
+        for mid in (2, 3, 4):
+            self.assertGreater(next(i for i, o in enumerate(objs) if o.get("id") == mid),
+                               idx_reload,
+                               "deferred request %d was executed before the confirmation" % mid)
+        self.assertEqual([m["id"] for m in factory.for_path(self.model_a).requests], [1])
+        new_t = factory.for_path(self.model_b)
+        self.assertIsNotNone(new_t)
+        self.assertEqual([m["id"] for m in new_t.requests], [2, 4])
+        self.assertEqual(self._events(proc, "confirmSwitch"),
+                         [{"event": "confirmSwitch", "generation": 0, "dialogId": 2}])
+        self.assertEqual(services.errors, [])
+        self.assertEqual(services.infos, [])
+
+    def test_owned_switch_cancel_still_processes_deferred_requests_on_old_model(self):
+        lines = [
+            self._action("open", 1, owned_open=True, owned_switch=True),
+            self._picked(0, 1, str(self.model_b)),
+            {"id": 2, "method": "GET", "path": "/api/model"},
+            {"id": 3, "method": "GET", "path": "/api/layout"},
+            self._confirmed(0, 2, False),
+            {"id": 4, "method": "GET", "path": "/api/model"},
+        ]
+        order, gui, services, factory, proc = self._run(
+            lines, services_kw={"open_path": None, "confirm_switch": True})
+        objs = self.written(proc)
+        self.assertEqual([o["id"] for o in objs if "id" in o], [1, 2, 3, 4])
+        self.assertEqual(self._events(proc, "reload"), [])
+        self.assertEqual([m["id"] for m in factory.for_path(self.model_a).requests],
+                         [1, 2, 3, 4])
+        self.assertEqual(services.infos, [])
+        self.assertEqual(services.errors, [])
+        self.assertEqual(len(self._events(proc, "confirmSwitch")), 1)
+
+    def test_confirm_send_failure_cancels_without_waiting_or_switching(self):
+        for mode in ("write", "flush", "short"):
+            with self.subTest(pipe=mode):
+                new_path = self.root / ("Fail-" + mode + ".json")
+                lines = [self._action("new", 1, owned_switch=True)]
+                order = []
+                gui = self.make_gui()
+                services = self.make_services(
+                    order, open_path=None, save_path=new_path, confirm_switch=True)
+                factory = FakeTransportFactory(gui)
+                proc = FakeProcess(lines, order)
+                failing = _ConfirmFailStdin(order, mode)
+                counting = _CountingStdout(proc.stdout)
+                proc.stdin = failing
+                proc.stdout = counting
+                calls = []
+                rc = self.run_native(
+                    gui=gui, services=services,
+                    popen=lambda argv, **kw: calls.append(list(argv)) or proc,
+                    transport_factory=factory, lines=lines)
+                self.assertEqual(rc, 0)
+                self.assertEqual(failing.confirm_attempts, 1)
+                self.assertEqual(counting.calls, 2,
+                                 "must cancel without blocking for a reply after send/flush failure")
+                self.assertEqual(self._events(proc, "reload"), [])
+                self.assertEqual(services.switch_confirms, [])
+                self.assertEqual(services.infos, [])
+                self.assertEqual(services.errors, [])
+                self.assertEqual([m["id"] for m in factory.for_path(self.model_a).requests], [1])
+                self.assertIn(str(new_path), gui.release_log,
+                              "target lock released after confirmSwitch send failure")
+                self.assertIsNotNone(factory.for_path(new_path))
+                self.assertEqual(factory.for_path(new_path).requests, [])
+
+    def test_future_confirmation_event_is_not_cached_for_a_later_wait(self):
+        first_path = self.root / "FutureCache-1.json"
+        lines = [
+            self._action("new", 1, owned_switch=True),
+            self._confirmed(0, 2, True),    # forged future dialogId during wait 1
+            self._confirmed(0, 1, False),   # matching No cancels wait 1
+            self._import(2, owned_switch=True),  # this request will want confirmSwitch dialogId 2
+            # No reply for confirmSwitch dialogId 2 -> EOF; the old forged event
+            # must not be sitting in a queue and satisfy this later wait.
+        ]
+        order, gui, services, factory, proc = self._run(
+            lines, services_kw={"open_path": None, "save_path": first_path,
+                                "confirm_switch": True})
+        self.assertEqual([c["dialogId"] for c in self._events(proc, "confirmSwitch")],
+                         [1, 2])
+        self.assertEqual(self._events(proc, "reload"), [])
+        self.assertEqual(services.switch_confirms, [])
+        self.assertFalse(any("已取消切换" in title for title, _ in services.infos),
+                         services.infos)
+        self.assertEqual(services.errors, [])
+        self.assertTrue(first_path.is_file())
+        self.assertEqual(len(gui.import_copies), 1)
+        imported = Path(gui.import_copies[0])
+        self.assertIn(str(first_path), gui.release_log)
+        self.assertIn(str(imported), gui.release_log)
+
+    def test_owned_switch_no_is_final_and_a_later_true_replay_is_ignored(self):
+        new_path = self.root / "OwnedNoReplay.json"
+        lines = [
+            self._action("new", 1, owned_switch=True),
+            self._confirmed(0, 1, False),
+            self._confirmed(0, 1, True),    # replay after the No result
+        ]
+        order, gui, services, factory, proc = self._run(
+            lines, services_kw={"open_path": None, "save_path": new_path,
+                                "confirm_switch": False})
+        self.assertEqual(len(self._events(proc, "confirmSwitch")), 1)
+        self.assertEqual(self._events(proc, "reload"), [])
+        self.assertEqual(services.switch_confirms, [])
+        self.assertEqual(services.infos, [])
+        self.assertEqual(services.errors, [])
+        self.assertEqual([m["id"] for m in factory.for_path(self.model_a).requests], [1])
+        self.assertIn(str(new_path), gui.release_log)
+
+    def test_confirm_read_error_cancels_without_switching_and_releases_lock(self):
+        new_path = self.root / "ReadError.json"
+        lines = [self._action("new", 1, owned_switch=True)]
+        order = []
+        gui = self.make_gui()
+        services = self.make_services(
+            order, open_path=None, save_path=new_path, confirm_switch=True)
+        factory = FakeTransportFactory(gui)
+        proc = FakeProcess(lines, order)
+        raising = _RaisingStdout(proc.stdout, 2)  # 1 = action read; 2 = during confirm wait
+        proc.stdout = raising
+        rc = self.run_native(gui=gui, services=services,
+                             popen=lambda argv, **kw: proc,
+                             transport_factory=factory, lines=lines)
+        self.assertEqual(rc, 0)
+        self.assertGreaterEqual(raising.calls, 2)
+        self.assertEqual(self._events(proc, "confirmSwitch"),
+                         [{"event": "confirmSwitch", "generation": 0, "dialogId": 1}])
+        self.assertEqual(self._events(proc, "reload"), [])
+        self.assertEqual(services.switch_confirms, [])
+        self.assertEqual(services.infos, [])
+        self.assertEqual(services.errors, [])
+        self.assertEqual([m["id"] for m in factory.for_path(self.model_a).requests], [1])
+        self.assertIn(str(new_path), gui.release_log)
+        self.assertIsNotNone(factory.for_path(new_path))
+        self.assertEqual(factory.for_path(new_path).requests, [])
+
+    def test_new_demo_import_share_owned_switch_confirmation(self):
+        with self.subTest(action="new"):
+            new_path = self.root / "OwnedSharedNew.json"
+            lines = [self._action("new", 1, owned_switch=True),
+                     self._confirmed(0, 1, True)]
+            order, gui, services, factory, proc = self._run(
+                lines, services_kw={"open_path": None, "save_path": new_path,
+                                    "confirm_switch": False})
+            self.assertTrue(new_path.is_file())
+            self.assertEqual(self._events(proc, "confirmSwitch"),
+                             [{"event": "confirmSwitch", "generation": 0, "dialogId": 1}])
+            self.assertEqual([(r["generation"], r["title"])
+                              for r in self._events(proc, "reload")],
+                             [(1, new_path.name)])
+            self.assertEqual(services.switch_confirms, [])
+            self.assertIn("ask_save_new", services.calls)
+            self.assertNotIn("confirm_switch", services.calls)
+            self.assertIsNotNone(factory.for_path(new_path))
+            self.assertEqual(services.errors, [])
+
+        with self.subTest(action="demo"):
+            starter = self.root / "starter.json"
+            starter.write_text(json.dumps(VALID), encoding="utf-8")
+            demo_path = self.root / "OwnedSharedDemo.json"
+            gui = self.make_gui()
+            gui.starter_path = lambda resource_root: starter
+            lines = [self._action("demo", 1, owned_switch=True),
+                     self._confirmed(0, 1, True)]
+            order, _gui, services, factory, proc = self._run(
+                lines, gui=gui,
+                services_kw={"open_path": None, "save_path": demo_path,
+                             "confirm_switch": False})
+            self.assertTrue(demo_path.is_file())
+            self.assertEqual(demo_path.read_bytes(), starter.read_bytes())
+            self.assertIn("ask_save_demo", services.calls)
+            self.assertEqual(services.switch_confirms, [])
+            self.assertEqual(self._events(proc, "confirmSwitch"),
+                             [{"event": "confirmSwitch", "generation": 0, "dialogId": 1}])
+            self.assertEqual([r["generation"] for r in self._events(proc, "reload")], [1])
+
+        with self.subTest(action="import"):
+            lines = [self._import(1, owned_switch=True),
+                     self._confirmed(0, 1, True)]
+            order, gui, services, factory, proc = self._run(
+                lines, services_kw={"open_path": None, "confirm_switch": False})
+            self.assertEqual(len(gui.import_copies), 1)
+            self.assertEqual(self._events(proc, "confirmSwitch"),
+                             [{"event": "confirmSwitch", "generation": 0, "dialogId": 1}])
+            imported = Path(gui.import_copies[0])
+            self.assertEqual([(r["generation"], r["title"])
+                              for r in self._events(proc, "reload")],
+                             [(1, imported.name)])
+            self.assertEqual(services.switch_confirms, [])
+            self.assertNotIn("confirm_switch", services.calls)
+            self.assertIsNotNone(factory.for_path(imported))
+
+        with self.subTest(action="new-cancel"):
+            cancel_path = self.root / "OwnedSharedCancel.json"
+            lines = [self._action("new", 1, owned_switch=True),
+                     self._confirmed(0, 1, False)]
+            order, gui, services, factory, proc = self._run(
+                lines, services_kw={"open_path": None, "save_path": cancel_path,
+                                    "confirm_switch": True})
+            self.assertTrue(cancel_path.is_file())
+            self.assertEqual(self._events(proc, "reload"), [])
+            self.assertEqual(services.switch_confirms, [])
+            self.assertEqual(services.infos, [])
+            self.assertEqual(services.errors, [])
+            self.assertIn(str(cancel_path), gui.release_log)
+
+    def test_switch_capability_alone_uses_tk_picker_then_owned_confirm(self):
+        lines = [self._action("open", 1, owned_open=None, owned_switch=True),
+                 self._confirmed(0, 1, True)]
+        order, gui, services, factory, proc = self._run(
+            lines, services_kw={"open_path": self.model_b, "confirm_switch": False})
+        self.assertIn("ask_open_model", services.calls)
+        self.assertEqual(self._events(proc, "pickOpen"), [])
+        self.assertEqual(self._events(proc, "confirmSwitch"),
+                         [{"event": "confirmSwitch", "generation": 0, "dialogId": 1}])
+        self.assertEqual([r["generation"] for r in self._events(proc, "reload")], [1])
+        self.assertEqual(services.switch_confirms, [])
+        self.assertIsNotNone(factory.for_path(self.model_b))
+
+    def test_no_capability_or_spoofed_switch_uses_tk_and_old_cancel_info(self):
+        for label, switch_value in (("absent", None), ("false", False),
+                                    ("string", "true"), ("int", 1), ("zero", 0)):
+            with self.subTest(capability=label):
+                new_path = self.root / ("Tk-" + label + ".json")
+                msg = self._action(
+                    "new", 1, owned_switch=switch_value,
+                    body_extra={"ownedSwitch": True},
+                    headers={"X-VariAI-Request": "1", "X-Owned-Switch": "true"})
+                order, gui, services, factory, proc = self._run(
+                    [msg], services_kw={"open_path": None, "save_path": new_path,
+                                        "confirm_switch": False})
+                self.assertEqual(self._events(proc, "confirmSwitch"), [],
+                                 "top-level ownedSwitch must be a strict bool true")
+                self.assertEqual(self._events(proc, "reload"), [])
+                self.assertEqual(len(services.switch_confirms), 1)
+                self.assertIn("confirm_switch", services.calls)
+                self.assertTrue(any("已取消切换" in title for title, _ in services.infos),
+                                services.infos)
+                self.assertTrue(new_path.is_file())
+                self.assertEqual([m["id"] for m in factory.for_path(self.model_a).requests], [1])
+
+        # Top-level true wins even when header/body try to deny it (only top-level counts).
+        new_path = self.root / "OwnedTrue.json"
+        msg = self._action(
+            "new", 1, owned_switch=True,
+            body_extra={"ownedSwitch": False},
+            headers={"X-VariAI-Request": "1", "X-Owned-Switch": "false"})
+        lines = [msg, self._confirmed(0, 1, True)]
+        order, gui, services, factory, proc = self._run(
+            lines, services_kw={"open_path": None, "save_path": new_path,
+                                "confirm_switch": False})
+        self.assertEqual(self._events(proc, "confirmSwitch"),
+                         [{"event": "confirmSwitch", "generation": 0, "dialogId": 1}])
+        self.assertEqual(services.switch_confirms, [])
+        self.assertEqual([r["generation"] for r in self._events(proc, "reload")], [1])
+        self.assertTrue(new_path.is_file())
+
+
 class MenuAndHelpTests(NativeWindowTestBase):
     def test_11_help_visual_ai_uses_native_viewer_not_browser(self):
         order = []
