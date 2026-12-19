@@ -17,7 +17,6 @@ export const ALIGN_MODES = [
 ];
 
 const ALIGNABLE_KINDS = new Set(['module', 'subgraph', 'variable']);
-const DELETE_MULTI_REASON = '多选时暂不支持批量删除，请先取消多选或成组';
 const BUSY_REASON = '文档正在处理，请稍候';
 const BLOCKED_REASON = '当前有手势或弹窗进行中，请稍候';
 const LOCKED_REASON = '当前为只读/锁定视图：可查看、定位与进入子图，不能修改';
@@ -188,11 +187,11 @@ export function buildCanvasMenu(input) {
 
   const copyItem = item('copy', '复制', 'copy', { disabled: noSelection || mut, reason: noSelection ? '没有可复制的选中项' : mutReason });
   const pasteItem = item('paste', '粘贴', 'paste', { disabled: mut || !canPaste, reason: mut ? mutReason : (!canPaste ? '剪贴板没有可粘贴内容' : '') });
+  const deleteLabel = multi ? `删除选中（${members.length} 项）` : '删除';
   let deleteReason = '';
   if (noSelection) deleteReason = '没有可删除的选中项';
   else if (mut) deleteReason = mutReason;
-  else if (multi) deleteReason = DELETE_MULTI_REASON;
-  const deleteItem = item('delete', '删除', 'delete', { danger: true, disabled: noSelection || mut || multi, reason: deleteReason });
+  const deleteItem = item('delete', deleteLabel, 'delete', { danger: true, disabled: noSelection || mut, reason: deleteReason });
   const detailsItem = item('details', '详情', 'details', { disabled: noSelection || busy || blocked, reason: noSelection ? '没有可查看的选中项' : ((busy || blocked) ? mutReason : '') });
   const locateItem = target ? item('locate', '定位', 'locate', { data: target }) : null;
   const enterItem = (menu === 'subgraph' && target) ? item('enter', '进入子图', 'enter', { data: target.name }) : null;

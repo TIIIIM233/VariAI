@@ -193,13 +193,18 @@ export function setVariable(doc, path, name, patch) {
  */
 export function removeVariable(doc, path, name) {
   const scope = getScope(doc, path);
+  removeLocalVariable(scope, path, name);
+  return doc;
+}
+
+/** Delete one locally declared variable after the shared reference guard. */
+function removeLocalVariable(scope, path, name) {
   localVariable(scope, path, name);
   const reference = findVariableReference(scope, name);
   if (reference !== null) {
     fail(path, `变量 "${name}" 仍被${reference}引用`);
   }
   delete scope.variables[name];
-  return doc;
 }
 
 /**
@@ -553,6 +558,92 @@ export function removeModule(doc, path, name) {
     fail(path, `模块 "${name}" 不存在`);
   }
   delete scope.modules[name];
+  return doc;
+}
+
+/**
+ * Atomically delete selected modules, subgraphs and variables in the scope at
+ * `path`. Items are `{kind, name, path}`; only this scope is touched, so an
+ * inherited outer variable or an item from another layer is refused, and a
+ * variable still referenced by a remaining node (including descendants) is
+ * protected. Modules/subgraphs are removed before variables so selected
+ * producer ports do not block their selected output; the two scope dictionaries
+ * are staged on shallow copies and committed once, so any failure leaves `doc`
+ * unchanged. Reuses removeModule/removeVariable existence and reference rules.
+ */
+export function removeSelection(doc, path, items) {
+  const scope = getScope(doc, path);
+  if (!Array.isArray(items)) {
+    fail(path, "选区必须是数组");
+  }
+  if (items.length === 0) {
+    return doc;
+  }
+
+  const normalized = [];
+  const seen = new Set();
+  for (const item of items) {
+    if (!isPlainObject(item)) {
+      fail(path, "选区项必须是对象");
+    }
+    const { kind, name } = item;
+    if (kind !== "module" && kind !== "subgraph" && kind !== "variable") {
+      fail(path, "选区项类型必须是 module、subgraph 或 variable");
+    }
+    if (typeof name !== "string" || name.trim() === "") {
+      fail(path, "选区项名称必须是非空字符串");
+    }
+    if (!Array.isArray(item.path)) {
+      fail(path, "选区项的作用域路径必须是数组");
+    }
+    for (const segment of item.path) {
+      if (typeof segment !== "string" || segment.length === 0) {
+        fail(path, "选区项作用域路径的每一段必须是非空字符串");
+      }
+    }
+    const sameLayer = item.path.length === path.length
+      && item.path.every((segment, index) => segment === path[index]);
+    if (!sameLayer) {
+      fail(path, "批量删除只处理当前作用域，不能删除其他作用域的选区项");
+    }
+    const key = JSON.stringify([kind, ...item.path, name]);
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    normalized.push({ kind, name });
+  }
+
+  const moduleItems = normalized.filter((item) => item.kind !== "variable");
+  const variableItems = normalized.filter((item) => item.kind === "variable");
+
+  // Stage on copies; the real scope is reassigned only at commit.
+  const modules = { ...scope.modules };
+  const variables = { ...scope.variables };
+  const staged = { ...scope, modules, variables };
+
+  // Modules/subgraphs first; verify actual node kind matches the item.
+  for (const item of moduleItems) {
+    if (!Object.hasOwn(modules, item.name)) {
+      fail(path, `模块 "${item.name}" 不存在`);
+    }
+    const node = modules[item.name];
+    const nodeIsSubgraph = isSubgraph(node);
+    if (item.kind === "module" && nodeIsSubgraph) {
+      fail(path, `节点 "${item.name}" 是子图，不是模块`);
+    }
+    if (item.kind === "subgraph" && !nodeIsSubgraph) {
+      fail(path, `节点 "${item.name}" 是模块，不是子图`);
+    }
+    delete modules[item.name];
+  }
+
+  for (const item of variableItems) {
+    removeLocalVariable(staged, path, item.name);
+  }
+
+  scope.modules = modules;
+  scope.variables = variables;
   return doc;
 }
 

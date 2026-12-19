@@ -1640,12 +1640,23 @@ class DirectCanvasTask2ContractTests(StaticTestCase):
         ):
             body = self._body(app, name, asynchronous=(name == "applyCopyPlan"))
             self.assertIn("editBlocked", body, name)
+        # Multi-select is no longer hard-blocked: the existing entry keeps its
+        # guards and both single-selection branches, and delegates a multi
+        # selection to the atomic batch transaction. Detailed batch behavior
+        # (flush re-validation, save/undo, rollback, drafts) lives in tests/js.
         delete = self._body(app, "deleteSelected")
         for fragment in (
-            "editBlocked", "state.selection.length > 1", "多选", "deleteSelectedModule",
-            "deleteSelectedVariable", "selectedNode()", "selectedVariable()",
+            "editBlocked", "state.selection.length > 1", "deleteSelectedBatch()",
+            "deleteSelectedModule", "deleteSelectedVariable", "selectedNode()",
+            "selectedVariable()",
         ):
             self.assertIn(fragment, delete, fragment)
+        self.assertNotIn("多选时暂不支持批量删除", delete)
+        batch = self._body(app, "deleteSelectedBatch", asynchronous=True)
+        self.assertIn("removeSelection", batch)
+        # The top remove button shares the entry and offers a multi tooltip.
+        self.assertIn('els.removeNode.addEventListener("click", deleteSelected)', app)
+        self.assertIn("删除选中项", self._body(app, "renderModuleControls"))
 
     def test_pointer_gesture_symbols_and_drag_ghost(self):
         app = self._app()

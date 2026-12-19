@@ -175,9 +175,11 @@ class CanvasMenuEntryTests(unittest.TestCase):
 
     def test_alignment_helpers_variable_multi_selection_and_factory_contract(self):
         mjs = self.read("canvas-menu.mjs")
-        for fragment in ("export function alignableSelection", "export function alignableCount", "export function buildAlignItems", "export function selectedVariableForPort", "DELETE_MULTI_REASON", "至少选中三个对象", "多选时暂不支持批量删除", "buildAlignItems(members", "alignableSelection(", "svg.addEventListener('contextmenu', onContextMenu, false)"):
+        for fragment in ("export function alignableSelection", "export function alignableCount", "export function buildAlignItems", "export function selectedVariableForPort", "删除选中（", "至少选中三个对象", "buildAlignItems(members", "alignableSelection(", "svg.addEventListener('contextmenu', onContextMenu, false)"):
             self.assertIn(fragment, mjs, fragment)
         self.assertNotIn("from './app.mjs'", mjs)
+        self.assertNotIn("DELETE_MULTI_REASON", mjs)
+        self.assertNotIn("多选时暂不支持批量删除", mjs)
         self.assertNotIn("document.write", mjs)
 
     def test_menu_items_auto_height_and_soft_container_focus(self):

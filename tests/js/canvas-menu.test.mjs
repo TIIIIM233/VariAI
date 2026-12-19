@@ -239,27 +239,50 @@ test('release reason explains the actual block for the target and only gates rel
   }
 });
 
-test('variable menu supports edit/view/paste; multi-selection keeps align actions and blocks batch delete', () => {
+test('variable menu supports edit/view/paste; multi-selection keeps align actions and enables batch delete with a count label', () => {
   const x = it('variable', 'x');
   const single = buildCanvasMenu(base({ menu: 'variable', target: x, selection: [x] }));
   assert.deepEqual(actions(single).sort(), ['copy', 'delete', 'details', 'locate', 'paste'].sort());
   assert.equal(actions(single).includes('enter'), false);
   assert.equal(aligns(single).length, 0);
+  assert.equal(itemById(single, 'delete').label, '删除');
+  assert.equal(itemById(single, 'delete').disabled, false);
   assert.deepEqual(itemById(single, 'locate').data, { path: [], kind: 'variable', name: 'x' });
 
   const a = it('module', 'a');
   const mixed = buildCanvasMenu(base({ menu: 'variable', target: x, selection: [a, x] }));
   assert.equal(aligns(mixed).length, 8);
   assert.equal(alignByMode(mixed, 'left').disabled, false);
-  assert.equal(itemById(mixed, 'delete').disabled, true);
-  assert.match(itemById(mixed, 'delete').reason, /批量删除/);
+  const mixedDelete = itemById(mixed, 'delete');
+  assert.equal(mixedDelete.action, 'delete');
+  assert.equal(mixedDelete.disabled, false);
+  assert.equal(mixedDelete.reason, '');
+  assert.match(mixedDelete.label, /删除选中/);
+  assert.match(mixedDelete.label, /2/);
   assert.equal(alignByMode(mixed, 'distribute-y').disabled, true);
 
   const nodeMixed = buildCanvasMenu(base({ menu: 'node', target: a, selection: [a, x] }));
   assert.equal(aligns(nodeMixed).length, 8);
-  assert.equal(itemById(nodeMixed, 'delete').disabled, true);
-  assert.match(itemById(nodeMixed, 'delete').reason, /多选/);
-  assert.match(itemById(nodeMixed, 'delete').reason, /批量删除/);
+  const nodeDelete = itemById(nodeMixed, 'delete');
+  assert.equal(nodeDelete.disabled, false);
+  assert.equal(nodeDelete.reason, '');
+  assert.match(nodeDelete.label, /删除选中/);
+  assert.match(nodeDelete.label, /2/);
+
+  const lockedMixed = buildCanvasMenu(base({ menu: 'node', target: a, selection: [a, x], locked: true }));
+  assert.equal(itemById(lockedMixed, 'delete').disabled, true);
+  assert.match(itemById(lockedMixed, 'delete').reason, /只读/);
+  const busyMixed = buildCanvasMenu(base({ menu: 'node', target: a, selection: [a, x], busy: true }));
+  assert.equal(itemById(busyMixed, 'delete').disabled, true);
+  assert.match(itemById(busyMixed, 'delete').reason, /正在处理/);
+});
+
+test('delete entry is unavailable with an empty selection and explains why', () => {
+  const d = buildCanvasMenu(base({ menu: 'node', target: null, selection: [] }));
+  const del = itemById(d, 'delete');
+  assert.equal(del.disabled, true);
+  assert.match(del.reason, /没有可删除/);
+  assert.equal(del.label, '删除');
 });
 
 test('input port menu offers remove/reconnect/source with read-only and empty explanations', () => {
@@ -725,7 +748,7 @@ function noteText(env) {
   return note ? note.textContent : '';
 }
 
-test('right-click on a variable in a multi-selection shows align actions and a disabled delete with reason', () => {
+test('right-click on a selected variable in a multi-selection keeps the selection and enables batch delete with a count label', () => {
   const env = makeEnv();
   const xv = addVariableEl(env, 'x');
   addNodeEl(env, 'module', 'b');
@@ -736,20 +759,61 @@ test('right-click on a variable in a multi-selection shows align actions and a d
   const root = menuRoot(env);
   assert.ok(root);
   const del = menuButton(env, 'delete');
-  assert.equal(del.disabled, true);
-  assert.match(del.title, /批量删除/);
-  assert.match(del.title, /多选/);
+  assert.equal(del.disabled, false);
+  assert.equal(del.title, '');
+  assert.match(del.children[0].textContent, /删除选中/);
+  assert.match(del.children[0].textContent, /2/);
   const dist = alignOption(env, 'distribute-x');
   assert.equal(dist.disabled, true);
   assert.match(dist.title, /三个/);
   const left = alignOption(env, 'left');
   assert.equal(left.disabled, false);
-  clickEl(del);
-  assert.equal(env.calls.length, 0);
-  assert.equal(root.hidden, false);
   clickEl(left);
   assert.deepEqual(env.calls, [{ action: 'align', data: 'left' }]);
   assert.equal(root.hidden, true);
+});
+
+test('multi-selection delete cancels on Escape, dispatches the unified delete action, and outside right-click narrows to one target', () => {
+  const env = makeEnv();
+  const an = addNodeEl(env, 'module', 'a');
+  addNodeEl(env, 'module', 'b');
+  const xv = addVariableEl(env, 'x');
+  env.ctx.selection = [{ path: [], kind: 'module', name: 'b' }, { path: [], kind: 'variable', name: 'x' }];
+
+  // Right-click inside the current selection keeps all members and opens the batch menu.
+  fireContext(xv.child, 220, 280);
+  let root = menuRoot(env);
+  assert.equal(root.hidden, false);
+  let del = menuButton(env, 'delete');
+  assert.equal(del.disabled, false);
+  assert.match(del.children[0].textContent, /删除选中/);
+
+  // Escape cancels: the menu closes and no action is dispatched.
+  const esc = fireKey(env.doc, 'Escape');
+  assert.equal(esc.defaultPrevented, true);
+  assert.equal(root.hidden, true);
+  assert.deepEqual(env.calls, []);
+
+  // Reopen and click delete: one unified delete dispatch closes the menu.
+  fireContext(xv.child, 220, 280);
+  root = menuRoot(env);
+  del = menuButton(env, 'delete');
+  clickEl(del);
+  assert.equal(root.hidden, true);
+  assert.deepEqual(env.calls, [{ action: 'delete', data: undefined }]);
+
+  // Right-click outside the multi-selection selects only that node and narrows
+  // the menu to a single-target delete without a count label.
+  fireContext(an.child, 120, 160);
+  assert.deepEqual(env.calls[env.calls.length - 1], { action: 'select', data: { path: [], kind: 'module', name: 'a' } });
+  assert.deepEqual(env.ctx.selection, [{ path: [], kind: 'module', name: 'a' }]);
+  root = menuRoot(env);
+  del = menuButton(env, 'delete');
+  assert.equal(del.disabled, false);
+  assert.equal(del.children[0].textContent, '删除');
+  clickEl(del);
+  assert.equal(root.hidden, true);
+  assert.deepEqual(env.calls[env.calls.length - 1], { action: 'delete', data: undefined });
 });
 
 test('locked node menu explains read-only state and disables mutations while view actions stay usable', () => {

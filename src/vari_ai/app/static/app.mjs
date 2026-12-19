@@ -58,6 +58,7 @@ import {
   renameVariable,
   removeModule,
   removePort,
+  removeSelection,
   removeVariable,
   seedModuleFields,
   setModuleField,
@@ -3050,8 +3051,8 @@ function onSpaceBlur() {
  * only listens to Escape (cancel); form controls keep Ctrl/Cmd+C/V to the
  * browser. Non-form Ctrl/Cmd+C/V operate on the in-page clipboard, Ctrl/Cmd+S
  * saves even while typing, Escape first cancels a marquee, then clears the
- * selection when not busy, then leaves the scope; Delete handles only a single
- * selection (multi-select explains why it does nothing).
+ * selection when not busy, then leaves the scope; Delete routes a single selection
+ * to the legacy delete flows and a multi selection to the atomic batch delete.
  */
 function onGlobalKeydown(event) {
   // Mid-gesture text-undo guard: an active drag owns the pointer. Swallow the
@@ -3227,7 +3228,8 @@ function onGlobalKeydown(event) {
     }
     return;
   }
-  if (event.key !== "Delete" || event.repeat || isFormControl(event.target)) {
+  if (event.key !== "Delete" || event.repeat || event.isComposing || event.keyCode === 229
+      || isFormControl(event.target)) {
     return;
   }
   event.preventDefault();
@@ -3241,7 +3243,8 @@ function onGlobalKeydown(event) {
  * surfaces a located error instead of a bad PUT.
  */
 function deleteSelected() {
-  if (state.wireDrag || state.pointerDrag) {
+  if (state.wireDrag || state.pointerDrag || state.marqueeDrag
+      || state.panDrag || state.paletteDrag) {
     return;
   }
   if (editBlocked()) {
@@ -3249,8 +3252,7 @@ function deleteSelected() {
     return;
   }
   if (state.selection.length > 1) {
-    renderErrors([issue("", "多选时暂不支持批量删除，请先取消多选或成组")]);
-    return;
+    return deleteSelectedBatch();
   }
   if (selectedNode() !== null) {
     deleteSelectedModule();
@@ -3259,6 +3261,135 @@ function deleteSelected() {
   if (selectedVariable() !== null) {
     deleteSelectedVariable();
   }
+}
+
+/**
+ * Atomic multi-select delete: removeSelection on a private clone with one save and
+ * one undo. All-draft selections delete locally; real/mixed selections use a
+ * non-optimistic PUT that commits only after acceptance, leaving doc, drafts and
+ * selection untouched on failure. Single-select routing stays in deleteSelected.
+ */
+async function deleteSelectedBatch() {
+  if (editBlocked() || !state.doc || state.selection.length === 0) {
+    return;
+  }
+  const scopePath = [...state.path];
+  const rawSelection = Array.isArray(state.selection) ? state.selection : [];
+  const items = normalizeSelection(rawSelection);
+  // No layer/kind subset filter: a malformed or duplicate selection changes length
+  // and is rejected, while a valid cross-layer item reaches removeSelection, whose
+  // whole-batch precheck refuses the other layer atomically.
+  if (items.length < 2 || items.length !== rawSelection.length) {
+    return;
+  }
+  const capturedKeys = new Set(items.map(selectionKey));
+  // Flush a pending field edit, then re-validate edit state, scope and the exact
+  // selection set; any change aborts the batch instead of deleting a stale set.
+  const flushed = await flushFieldEdits();
+  if (!flushed || !state.doc || editBlocked()) {
+    return;
+  }
+  const current = normalizeSelection(state.selection);
+  const currentKeys = new Set(current.map(selectionKey));
+  const sameSelection = current.length === items.length
+    && capturedKeys.size === currentKeys.size
+    && [...capturedKeys].every((key) => currentKeys.has(key));
+  if (!sameSelection || !samePath(state.path, scopePath)) {
+    return;
+  }
+  const moduleItems = items.filter((item) => item.kind !== "variable");
+  const variableItems = items.filter((item) => item.kind === "variable");
+  const undoBefore = undoSnapshot();
+  const undoEpoch = state.history.epoch;
+  const undoPath = [...state.path];
+  const deleteVersion = state.docVersion;
+  let candidate;
+  try {
+    candidate = cloneDoc(state.doc);
+    removeSelection(candidate, state.path, items);
+  } catch (error) {
+    renderErrors([issue("", messageOf(error))]);
+    return;
+  }
+  // Variables are never local drafts; an all-module draft batch is local-only.
+  const allDrafts = variableItems.length === 0
+    && moduleItems.length > 0
+    && moduleItems.every((item) => isDraft(item.path, item.name));
+  state.editBase = null;
+  renderErrors([]);
+  // Draft subtree and origin-hint cleanup belongs to module/subgraph items only,
+  // so deleting a same-named variable never prunes a same-named module drafts or
+  // hints; variable positions are kind-scoped by forgetPositionsForDelete.
+  const pruneDeletedItemState = () => {
+    for (const item of moduleItems) {
+      const deletedPath = [...item.path, item.name];
+      state.drafts = withoutDraftSubtree(state.drafts, deletedPath);
+      pruneOriginHints(state.originHints, deletedPath);
+      forgetPositionsForDelete(item.path, item.name, item.kind);
+    }
+    for (const item of variableItems) {
+      forgetPositionsForDelete(item.path, item.name, "variable");
+    }
+  };
+  if (allDrafts) {
+    state.doc = candidate;
+    pruneDeletedItemState();
+    state.edgeStyles = pruneEdgeStyles(state.edgeStyles, state.doc);
+    setSelection(emptySelection(), "delete");
+    recordUndo("删除选中项", undoBefore, undoPath, undoEpoch);
+    return;
+  }
+  // Non-optimistic save: build the PUT body from the clone and commit local state
+  // only after acceptance, so a rejected PUT or thrown error needs no rollback.
+  let payload;
+  try {
+    payload = await putModel(() => withoutDrafts(candidate, state.drafts), "delete");
+  } catch (error) {
+    renderErrors([issue("", `无法删除选中项: ${messageOf(error)}`)]);
+    return;
+  }
+  if (!accepted(payload)) {
+    renderErrors(payloadErrors(payload, "无法删除选中项"));
+    return;
+  }
+  // A newer document or history boundary may have landed during the PUT; never
+  // overwrite it. The serialized put chain makes this rare, but guard before adopt.
+  if (state.docVersion !== deleteVersion || state.history.epoch !== undoEpoch) {
+    return;
+  }
+  adoptShapes(payload);
+  pruneDeletedItemState();
+  // Re-merge surviving local drafts, including any added during the wait, from the
+  // latest local doc; deleted draft keys were already dropped from state.drafts.
+  state.doc = withDrafts(payload.doc, state.doc);
+  state.docVersion += 1;
+  state.edgeStyles = pruneEdgeStyles(state.edgeStyles, state.doc);
+  // The non-optimistic PUT leaves scope navigation open: the current path may
+  // now be inside a subgraph this batch deletes (or deeper, via a jump). Return
+  // to the scope that planned the delete before repainting there; another still
+  // valid scope keeps its path, frame, view and new selection.
+  const deletedSubgraphPaths = moduleItems
+    .filter((item) => item.kind === "subgraph")
+    .map((item) => [...item.path, item.name]);
+  const inDeletedScope = deletedSubgraphPaths.some((deletedPath) => (
+    state.path.length >= deletedPath.length
+    && deletedPath.every((segment, index) => state.path[index] === segment)
+  ));
+  if (inDeletedScope) {
+    state.path = [...scopePath];
+    state.frame = null;
+    state.view = { ...state.view, panX: 0, panY: 0 };
+    els.canvas.scrollLeft = 0;
+    els.canvas.scrollTop = 0;
+  }
+  if (inDeletedScope || samePath(state.path, scopePath)) {
+    setSelection(emptySelection(), "delete");
+  } else {
+    // Still a live scope: adopt the document there without touching the new
+    // path, frame, view or selection.
+    render();
+  }
+  recordUndo("删除选中项", undoBefore, undoPath, undoEpoch);
 }
 
 // --- selection and inspector ---------------------------------------------
@@ -4049,6 +4180,7 @@ function renderModuleForm() {
 function renderModuleControls() {
   const hasDoc = Boolean(state.doc);
   const selected = selectedNode();
+  const multiSelected = state.selection.length > 1;
   const noOps = state.ops.length === 0;
   const busy = editBlocked();
   const locked = isLockedView();
@@ -4101,13 +4233,16 @@ function renderModuleControls() {
   els.nodeName.disabled = !hasDoc || busy;
   els.addNode.disabled = !hasDoc || busy;
   els.nodeCreate.disabled = !hasDoc || busy;
-  els.removeNode.disabled = !selected || busy;
+  els.removeNode.disabled = multiSelected ? busy : (!selected || busy);
   els.nodeDelete.disabled = !selected || busy;
   els.addSubgraph.disabled = !hasDoc || busy;
   els.subgraphName.disabled = !hasDoc || busy;
   els.addNode.title = addReason || "用所选算子添加一个新节点";
   els.nodeCreate.title = addReason || "添加节点（本地草稿，接线后提升）";
-  els.removeNode.title = deleteReason || (selected ? "删除选中的节点或子图" : "先单选一个节点或子图");
+  els.removeNode.title = deleteReason
+    || (multiSelected
+      ? `删除选中项（${state.selection.length}）`
+      : selected ? "删除选中的节点或子图" : "先单选一个节点或子图");
   els.nodeDelete.title = deleteReason || (selected ? "删除选中的节点或子图" : "先单选一个节点或子图");
   els.opPicker.title = pickReason
     || (noOps ? "没有可用算子" : "配合「添加节点」选择要创建的算子");
@@ -13381,7 +13516,7 @@ els.subgraphName.addEventListener("keydown", onSubgraphNameKeydown);
 els.nodeCreate.addEventListener("click", createNode);
 els.addNode.addEventListener("click", createNode);
 els.nodeDelete.addEventListener("click", deleteSelectedModule);
-els.removeNode.addEventListener("click", deleteSelectedModule);
+els.removeNode.addEventListener("click", deleteSelected);
 els.opPicker.addEventListener("change", () => setPendingOp(els.opPicker.value));
 els.nodeOp.addEventListener("change", () => setPendingOp(els.nodeOp.value));
 els.nodeName.addEventListener("input", () => {
