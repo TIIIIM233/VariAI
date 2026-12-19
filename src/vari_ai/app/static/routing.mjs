@@ -1205,10 +1205,15 @@ function ensureClashIndex(profile) {
   profile.envMinCx = minCx;
 }
 
+// Reject outside the square, keeping the exact distance test at its boundary.
+function withinClashRadius(dx, dy, radius) {
+  return Math.abs(dx) <= radius && Math.abs(dy) <= radius && Math.hypot(dx, dy) <= radius;
+}
+
 function nearSharedPoint(x, y, shared) {
   for (let index = 0; index < shared.length; index += 1) {
     const point = shared[index];
-    if (Math.hypot(x - point.x, y - point.y) <= 16) return true;
+    if (withinClashRadius(x - point.x, y - point.y, 16)) return true;
   }
   return false;
 }
@@ -1247,7 +1252,7 @@ function clashWithProfile(self, other, shared) {
         if (bucket === undefined) continue;
         for (let k = 0; k < bucket.length; k += 1) {
           const q = otherPoints[bucket[k]];
-          if (Math.hypot(p.x - q.x, p.y - q.y) <= CLASH_OVERLAP) {
+          if (withinClashRadius(p.x - q.x, p.y - q.y, CLASH_OVERLAP)) {
             found = true;
             break;
           }
@@ -1311,7 +1316,7 @@ function clashWithProfile(self, other, shared) {
   return penalty;
 }
 
-function clashPenalty(segments, planned, routeProfiles = null, candidateProfiles = null) {
+function clashPenalty(segments, planned, routeProfiles = null, candidateProfiles = null, base = 0, limit = Infinity) {
   if (!segments || segments.length === 0) return 0;
   if (!planned || planned.length === 0) return 0;
   let self = candidateProfiles === null ? undefined : candidateProfiles.get(segments);
@@ -1346,6 +1351,9 @@ function clashPenalty(segments, planned, routeProfiles = null, candidateProfiles
     }
     ensureClashIndex(otherProfile);
     penalty += clashWithProfile(self, otherProfile, shared);
+    // Even an expensive clash-free bus beats every clashing route. Only
+    // after a positive penalty is the running score a safe rejection test.
+    if (penalty > 0 && base + penalty >= limit) return Infinity;
   }
   return penalty;
 }
@@ -1354,11 +1362,11 @@ function clashPenalty(segments, planned, routeProfiles = null, candidateProfiles
 function createClashScorer(planned, routeProfiles = new WeakMap()) {
   const candidateProfiles = new WeakMap();
   const scores = new WeakMap();
-  return (segments) => {
+  return (segments, base = 0, limit = Infinity) => {
     const cached = scores.get(segments);
     if (cached !== undefined) return cached;
-    const score = clashPenalty(segments, planned, routeProfiles, candidateProfiles);
-    scores.set(segments, score);
+    const score = clashPenalty(segments, planned, routeProfiles, candidateProfiles, base, limit);
+    if (score !== Infinity) scores.set(segments, score);
     return score;
   };
 }
@@ -1454,8 +1462,10 @@ function routeForEdge(spec, obstacles, channels, planned = [], routeProfiles) {
   let safeBusScore = Infinity;
   for (const candidate of candidates) {
     if (orthoBlocked(candidate, blockers) || routeHitsOwn(candidate, spec)) continue;
-    const clash = clashOf(candidate);
-    const score = candidateBaseScore(candidate) + clash;
+    const base = candidateBaseScore(candidate);
+    if (safeBus !== null && base >= safeBusScore) continue;
+    const clash = clashOf(candidate, base, safeBus === null ? bestScore - 1e-9 : 0);
+    const score = base + clash;
     if (best === null || score < bestScore - 1e-9) {
       best = candidate;
       bestScore = score;
