@@ -1492,6 +1492,19 @@ function routeForEdge(spec, obstacles, channels, planned = [], routeProfiles) {
   if (relaxedGrid !== null && !routeHitsOwn(relaxedGrid, spec)) {
     return relaxedGrid;
   }
+  // A close obstacle can leave a valid orthogonal path while the grid's corner
+  // allowance puts its first/last point just inside a box. Retry only after the
+  // strict and relaxed grids fail, removing that allowance from both endpoints
+  // while retaining their normal 24/8/10px lead lengths.
+  const shortenedLeads = {
+    ...leads,
+    startDistance: startLead,
+    endDistance: endLead,
+  };
+  const shortenedGrid = gridRouteFor(start, end, shortenedLeads, blockers, [spec.module, spec.variable], true);
+  if (shortenedGrid !== null && !routeHitsOwn(shortenedGrid, spec)) {
+    return shortenedGrid;
+  }
   const widened = busCandidates(spec, start, end, fromVariable, channels, 8, leads);
   let fallback = null;
   let fallbackPenalty = Infinity;
