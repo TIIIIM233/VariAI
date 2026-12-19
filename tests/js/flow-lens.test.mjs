@@ -11,6 +11,7 @@ import {
   describeEdge,
   mapErrors,
 } from "../../src/vari_ai/app/static/flow-lens.mjs";
+import { bindingAt } from "../../src/vari_ai/app/static/subgraph.mjs";
 
 // ---- fixtures ---------------------------------------------------------------
 
@@ -88,6 +89,188 @@ const insideBlockEdges = () => [
   { module: "inner", kind: "inputs", index: 0, variable: "x", fromVariable: true },
   { module: "inner", kind: "outputs", index: 0, variable: "y", fromVariable: false },
 ];
+
+// ---- bound composition-library fixtures ------------------------------------
+
+const F = () => ({ dtype: "float32" });
+const L = (inputs, outputs) => ({ op: "m", inputs, outputs });
+const E = (module, kind, index, variable) => ({ module, kind, index, variable, fromVariable: kind === "inputs" });
+const traceAt = (doc, edges, name, bindings, path = []) => traceFlow({
+  doc, path, item: { kind: "variable", path: [...path], name }, edges, enabled: true, bindings,
+});
+
+function libraryBinding(name, inputs, outputs, id = "inst_0123456789ab", basePath = []) {
+  return {
+    instanceId: id, moduleId: "mod_0123456789ab", version: 1,
+    definitionDigest: "a".repeat(64), snapshotDigest: "a".repeat(64),
+    path: [...basePath], name, moduleName: "组合模块", category: "",
+    ports: Object.fromEntries([...inputs, ...outputs]),
+    portOrder: [
+      ...inputs.map(([portId], i) => ({ portId, direction: "input", name: "in" + i })),
+      ...outputs.map(([portId], i) => ({ portId, direction: "output", name: "out" + i })),
+    ],
+  };
+}
+
+function edgeKeyAt(edges, module, kind, index) {
+  const found = edges.find((e) => e.module === module && e.kind === kind && e.index === index);
+  assert.ok(found, "missing fixture edge " + module + "." + kind + "[" + index + "]");
+  return edgeKey(found);
+}
+
+// x -> inst -> a -> afterA -> a2 and y -> inst -> b -> afterB -> b2 in one bound
+// instance, beside a second bound instance k -> other -> m -> afterM -> m2.
+// Root p / root module left are decoys sharing names with inst's private p / leaf.
+function boundBranches() {
+  return {
+    version: 2,
+    variables: Object.fromEntries(
+      ["src", "x", "y", "a", "b", "a2", "b2", "p", "other", "z", "k", "m", "m2"]
+        .map((name) => [name, F()]),
+    ),
+    modules: {
+      before: L(["src"], ["x"]),
+      inst: {
+        variables: { p: F(), q: F() },
+        modules: {
+          left: L(["x"], ["p"]), left2: L(["p"], ["a"]),
+          right: L(["y"], ["q"]), right2: L(["q"], ["b"]),
+        },
+      },
+      afterA: L(["a"], ["a2"]),
+      afterB: L(["b"], ["b2"]),
+      left: L(["other"], ["z"]),
+      other: {
+        variables: { r: F() },
+        modules: { oleaf: L(["k"], ["r"]), oleaf2: L(["r"], ["m"]) },
+      },
+      afterM: L(["m"], ["m2"]),
+    },
+  };
+}
+
+const branchEdges = [
+  E("before", "inputs", 0, "src"), E("before", "outputs", 0, "x"),
+  E("inst", "inputs", 0, "x"), E("inst", "inputs", 1, "y"),
+  E("inst", "outputs", 0, "a"), E("inst", "outputs", 1, "b"),
+  E("afterA", "inputs", 0, "a"), E("afterA", "outputs", 0, "a2"),
+  E("afterB", "inputs", 0, "b"), E("afterB", "outputs", 0, "b2"),
+  E("left", "inputs", 0, "other"), E("left", "outputs", 0, "z"),
+  E("other", "inputs", 0, "k"), E("other", "outputs", 0, "m"),
+  E("afterM", "inputs", 0, "m"), E("afterM", "outputs", 0, "m2"),
+];
+
+const branchBindings = () => [
+  libraryBinding("inst", [["p_x", "x"], ["p_y", "y"]], [["p_a", "a"], ["p_b", "b"]]),
+  libraryBinding("other", [["p_k", "k"]], [["p_m", "m"]], "inst_ba9876543210"),
+];
+
+// Two bound instances in a row: t -> first -> u -> second -> v -> tail -> w.
+function chainedBound() {
+  return {
+    version: 2,
+    variables: Object.fromEntries(["s", "t", "u", "v", "w"].map((name) => [name, F()])),
+    modules: {
+      head: L(["s"], ["t"]),
+      first: { variables: { f: F() }, modules: { fa: L(["t"], ["f"]), fb: L(["f"], ["u"]) } },
+      second: { variables: { g: F() }, modules: { ga: L(["u"], ["g"]), gb: L(["g"], ["v"]) } },
+      tail: L(["v"], ["w"]),
+    },
+  };
+}
+
+const chainBoundEdges = [
+  E("head", "inputs", 0, "s"), E("head", "outputs", 0, "t"),
+  E("first", "inputs", 0, "t"), E("first", "outputs", 0, "u"),
+  E("second", "inputs", 0, "u"), E("second", "outputs", 0, "v"),
+  E("tail", "inputs", 0, "v"), E("tail", "outputs", 0, "w"),
+];
+
+const chainBoundBindings = [
+  libraryBinding("first", [["p_in", "t"]], [["p_out", "u"]]),
+  libraryBinding("second", [["p_in", "u"]], [["p_out", "v"]], "inst_ba9876543210"),
+];
+
+// Nested inner subgraph with embedded private W/b at inst and K in inner.
+// X/Y are real parent names substituted at the boundary.
+function embeddedBound() {
+  return {
+    version: 2,
+    variables: Object.fromEntries(["src", "X", "Y", "OUT"].map((name) => [name, F()])),
+    modules: {
+      before: L(["src"], ["X"]),
+      inst: {
+        variables: {
+          W: { dtype: "float32", embedded: "W" }, b: { dtype: "float32", embedded: "b" },
+          Z: F(), T: F(),
+        },
+        modules: {
+          mm: L(["X", "W"], ["Z"]), addb: L(["Z", "b"], ["T"]),
+          inner: {
+            variables: { K: { dtype: "float32", embedded: "K" }, P: F(), Q: F() },
+            modules: {
+              use: L(["T", "K"], ["P"]), usew: L(["P", "W"], ["Q"]),
+              finish: L(["Q", "Q"], ["Y"]),
+            },
+          },
+        },
+      },
+      after: L(["Y"], ["OUT"]),
+    },
+  };
+}
+
+const embeddedEdges = [
+  E("before", "inputs", 0, "src"), E("before", "outputs", 0, "X"),
+  E("inst", "inputs", 0, "X"), E("inst", "outputs", 0, "Y"),
+  E("after", "inputs", 0, "Y"), E("after", "outputs", 0, "OUT"),
+];
+
+const embeddedBindings = [libraryBinding("inst", [["p_x", "X"]], [["p_y", "Y"]])];
+
+// Bound instance nested at ["outer"], boundary names declared at the root;
+// inner privately declares a, shadowing root a.
+function shadowBound() {
+  return {
+    version: 2,
+    variables: Object.fromEntries(
+      ["x", "a", "y", "b", "y2", "b2", "x0"].map((name) => [name, F()]),
+    ),
+    modules: {
+      outer: {
+        variables: {},
+        modules: {
+          before: L(["x0"], ["x"]),
+          inst: {
+            variables: { t: F() },
+            modules: {
+              useX: L(["x"], ["t"]), toY: L(["t"], ["y"]),
+              inner: {
+                variables: { a: F(), h: F() },
+                modules: { shadowIn: L(["a"], ["h"]), shadowOut: L(["h"], ["b"]) },
+              },
+            },
+          },
+          afterY: L(["y"], ["y2"]),
+          afterB: L(["b"], ["b2"]),
+        },
+      },
+    },
+  };
+}
+
+const shadowEdges = [
+  E("before", "inputs", 0, "x0"), E("before", "outputs", 0, "x"),
+  E("inst", "inputs", 0, "x"), E("inst", "inputs", 1, "a"),
+  E("inst", "outputs", 0, "y"), E("inst", "outputs", 1, "b"),
+  E("afterY", "inputs", 0, "y"), E("afterY", "outputs", 0, "y2"),
+  E("afterB", "inputs", 0, "b"), E("afterB", "outputs", 0, "b2"),
+];
+
+const shadowBindings = [libraryBinding(
+  "inst", [["p_x", "x"], ["p_a", "a"]], [["p_y", "y"], ["p_b", "b"]],
+  "inst_0123456789ab", ["outer"],
+)];
 
 // ---- edgeKey / edgeFromDataset ---------------------------------------------
 
@@ -534,7 +717,10 @@ function buildLensRig(spec) {
     return [...new Set(out)];
   };
   svg.contains = () => true;
-  const state = { doc: spec.doc, path: spec.path || [], selection: spec.selection || [], shapes: spec.shapes || {}, selectedEdge: null, blocked: false };
+  const state = {
+    doc: spec.doc, path: spec.path || [], selection: spec.selection || [],
+    shapes: spec.shapes || {}, bindings: spec.bindings || [], selectedEdge: null, blocked: false,
+  };
   const calls = { act: [], notify: [] };
   const lens = createFlowLens({
     svg, canvas: { parentElement: area }, context: () => state, point: () => ({ x: 0, y: 0 }),
@@ -724,4 +910,281 @@ test("createFlowLens: blocked gestures suppress the edge hover tooltip", () => w
   assert.equal(tooltipOf(rig).hidden, false);
   rig.svg.dispatch("pointerdown", {});
   assert.equal(tooltipOf(rig).hidden, true);
+}));
+
+// ---- bound composition-library pass-through ---------------------------------
+
+test("traceFlow: a bound instance passes through independent branches and parent chains", () => {
+  const doc = boundBranches();
+  const edges = branchEdges;
+  const bindings = branchBindings();
+  assert.equal(bindingAt(bindings, [], "inst").name, "inst");
+  const key = (module, kind, index) => edgeKeyAt(edges, module, kind, index);
+
+  // x -> left -> p -> left2 -> a -> afterA -> a2 only; the right branch stays off.
+  const xDown = traceAt(doc, edges, "x", bindings);
+  assert.equal(xDown.active, true);
+  assert.equal(xDown.cycle, false);
+  assert.deepEqual(xDown.down.variables, ["a", "a2"]);
+  assert.deepEqual(xDown.down.modules, ["afterA", "inst"]);
+  assert.deepEqual(new Set(xDown.down.edges), new Set([
+    key("inst", "inputs", 0), key("inst", "outputs", 0),
+    key("afterA", "inputs", 0), key("afterA", "outputs", 0),
+  ]));
+  assert.deepEqual(xDown.up.variables, ["src"]);
+  assert.deepEqual(xDown.up.modules, ["before"]);
+  assert.deepEqual(xDown.up.edges, [key("before", "inputs", 0), key("before", "outputs", 0)]);
+  assert.deepEqual(xDown.cross, []);
+  assert.ok(!xDown.down.modules.includes("left"), "internal leaf must not light its parent namesake");
+  assert.ok(!xDown.down.modules.includes("afterB"));
+  assert.ok(!xDown.down.variables.includes("b"));
+
+  // Reverse from b reaches y, not x or the left branch; its downstream stays b2.
+  const bUp = traceAt(doc, edges, "b", bindings);
+  assert.deepEqual(bUp.up.variables, ["y"]);
+  assert.deepEqual(bUp.up.modules, ["inst"]);
+  assert.deepEqual(bUp.up.edges, [key("inst", "inputs", 1), key("inst", "outputs", 1)]);
+  assert.deepEqual(bUp.down.variables, ["b2"]);
+  assert.deepEqual(bUp.down.modules, ["afterB"]);
+  assert.deepEqual(bUp.down.edges, [key("afterB", "inputs", 0), key("afterB", "outputs", 0)]);
+  assert.deepEqual(bUp.cross, []);
+  assert.ok(!bUp.up.variables.includes("x"));
+  assert.ok(!bUp.up.variables.includes("a"));
+});
+
+test("traceFlow: chained bound instances continue through several levels", () => {
+  const doc = chainedBound();
+  const edges = chainBoundEdges;
+  const bindings = chainBoundBindings;
+  const key = (module, kind, index) => edgeKeyAt(edges, module, kind, index);
+
+  const down = traceAt(doc, edges, "t", bindings);
+  assert.deepEqual(down.down.variables, ["u", "v", "w"]);
+  assert.deepEqual(down.down.modules, ["first", "second", "tail"]);
+  assert.deepEqual(new Set(down.down.edges), new Set([
+    key("first", "inputs", 0), key("first", "outputs", 0),
+    key("second", "inputs", 0), key("second", "outputs", 0),
+    key("tail", "inputs", 0), key("tail", "outputs", 0),
+  ]));
+  assert.deepEqual(down.cross, []);
+
+  const up = traceAt(doc, edges, "w", bindings);
+  assert.deepEqual(up.up.variables, ["s", "t", "u", "v"]);
+  assert.deepEqual(up.up.modules, ["first", "head", "second", "tail"]);
+  assert.deepEqual(new Set(up.up.edges), new Set([
+    key("head", "inputs", 0), key("head", "outputs", 0),
+    key("first", "inputs", 0), key("first", "outputs", 0),
+    key("second", "inputs", 0), key("second", "outputs", 0),
+    key("tail", "inputs", 0), key("tail", "outputs", 0),
+  ]));
+  assert.deepEqual(up.cross, []);
+});
+
+test("traceFlow: nested bound body keeps embedded and local names out of parent results", () => {
+  const doc = embeddedBound();
+  const edges = embeddedEdges;
+  const bindings = embeddedBindings;
+  const key = (module, kind) => edgeKeyAt(edges, module, kind, 0);
+
+  const down = traceAt(doc, edges, "X", bindings);
+  assert.deepEqual(down.down.variables, ["OUT", "Y"]);
+  assert.deepEqual(down.down.modules, ["after", "inst"]);
+  assert.deepEqual(new Set(down.down.edges), new Set([
+    key("inst", "inputs"), key("inst", "outputs"),
+    key("after", "inputs"), key("after", "outputs"),
+  ]));
+  assert.deepEqual(down.cross, []);
+
+  // Y's upstream reaches real X and its parent producer, not embedded W/b/K.
+  const up = traceAt(doc, edges, "Y", bindings);
+  assert.deepEqual(up.up.variables, ["X", "src"]);
+  assert.deepEqual(up.up.modules, ["before", "inst"]);
+  assert.deepEqual(new Set(up.up.edges), new Set([
+    key("inst", "inputs"), key("inst", "outputs"),
+    key("before", "inputs"), key("before", "outputs"),
+  ]));
+  assert.deepEqual(up.cross, []);
+});
+
+test("traceFlow: nearest shadowing and ancestor declarations inside a nested bound instance", () => {
+  const doc = shadowBound();
+  const edges = shadowEdges;
+  const bindings = shadowBindings;
+  const path = ["outer"];
+  const run = (name) => traceAt(doc, edges, name, bindings, path);
+  const key = (module, kind, index) => edgeKeyAt(edges, module, kind, index);
+  const crossNames = (trace) => trace.cross.map((c) => c.target.name).sort();
+
+  // x -> inst -> y -> afterY -> y2 through root-declared names; inherited out
+  // crosses for x0/y2 stay as before.
+  const xDown = run("x");
+  assert.deepEqual(xDown.down.variables, ["y", "y2"]);
+  assert.deepEqual(xDown.down.modules, ["afterY", "inst"]);
+  assert.deepEqual(crossNames(xDown), ["x0", "y2"]);
+  assert.deepEqual(xDown.up.variables, ["x0"]);
+
+  // inner's private a shadows root a: neither direction reaches across it.
+  const aDown = run("a");
+  assert.deepEqual(aDown.down.variables, []);
+  assert.deepEqual(aDown.down.modules, ["inst"]);
+  assert.deepEqual(aDown.down.edges, [key("inst", "inputs", 1)]);
+  assert.deepEqual(crossNames(aDown), ["a"]);
+
+  const bUp = run("b");
+  assert.deepEqual(bUp.up.variables, []);
+  assert.deepEqual(bUp.up.modules, ["inst"]);
+  assert.deepEqual(bUp.up.edges, [key("inst", "outputs", 1)]);
+  assert.deepEqual(crossNames(bUp), ["b2"]);
+});
+
+test("traceFlow: ordinary, unmatched and malformed bindings stay safe and boundary-only", () => {
+  const doc = boundBranches();
+  const edges = branchEdges;
+  const bindings = branchBindings();
+  const x = traceAt(doc, edges, "x", []);
+  assert.deepEqual(x.down.variables, []);
+  assert.deepEqual(x.down.modules, ["inst"]);
+  assert.deepEqual(x.down.edges, [edgeKeyAt(edges, "inst", "inputs", 0)]);
+  assert.equal(x.cross.length, 1);
+  assert.deepEqual(x.cross[0].target, { kind: "subgraph", path: [], name: "inst" });
+  for (const wrong of [undefined, null, "nope", 7, {}, [null, 0],
+    [{ ...bindings[0], path: ["outer"] }], [{ ...bindings[0], name: "other" }]]) {
+    const got = traceAt(doc, edges, "x", wrong);
+    assert.deepEqual(got.down, x.down);
+    assert.deepEqual(got.cross, x.cross);
+  }
+  // Sparse/empty metadata still uses the parent's real boundary edges, branch-scoped.
+  for (const sparse of [[{ path: [], name: "inst" }],
+    [{ ...bindings[0], ports: undefined, portOrder: undefined }],
+    [{ ...bindings[0], ports: {}, portOrder: [] }]]) {
+    const got = traceAt(doc, edges, "x", sparse);
+    assert.deepEqual(got.down.variables, ["a", "a2"]);
+    assert.deepEqual(got.down.modules, ["afterA", "inst"]);
+    assert.deepEqual(got.cross, []);
+  }
+  // A plain subgraph is unaffected while unrelated bindings are present.
+  const plain = traceAt(subgraphDoc(), parentBlockEdges(), "x", bindings);
+  assert.deepEqual(plain.down.variables, []);
+  assert.deepEqual(plain.down.modules, ["block"]);
+  assert.equal(plain.cross.length, 1);
+});
+
+test("traceFlow: a cycle inside a bound instance terminates and still reaches the boundary", () => {
+  const doc = {
+    version: 2,
+    variables: { x: F(), y: F(), z: F() },
+    modules: {
+      inst: {
+        variables: { p: F(), q: F() },
+        modules: { n1: L(["p"], ["q"]), n2: L(["x", "q"], ["p"]), n3: L(["q"], ["y"]) },
+      },
+      after: L(["y"], ["z"]),
+    },
+  };
+  const edges = [
+    E("inst", "inputs", 0, "x"), E("inst", "outputs", 0, "y"),
+    E("after", "inputs", 0, "y"), E("after", "outputs", 0, "z"),
+  ];
+  const res = traceAt(doc, edges, "x", [libraryBinding("inst", [["p_in", "x"]], [["p_out", "y"]])]);
+  assert.equal(res.cycle, true);
+  assert.deepEqual(res.down.variables, ["y", "z"]);
+  assert.deepEqual(res.down.modules, ["after", "inst"]);
+  assert.ok(!res.down.variables.includes("p"));
+  assert.ok(!res.down.variables.includes("q"));
+});
+
+test("createFlowLens: ctx.bindings passes through and data-bound nodes get up/down, dim and cleanup", () => withFakeDocument(() => {
+  const doc = boundBranches();
+  const edges = branchEdges;
+  const bindings = branchBindings();
+  const rig = buildLensRig({
+    doc, edges, bindings,
+    variables: Object.keys(doc.variables), nodes: Object.keys(doc.modules),
+    selection: [rootItem("variable", "x")],
+  });
+  const node = (name) => rig.nodes.find((el) => el.dataset.name === name);
+  const variable = (name) => rig.vars.find((el) => el.dataset.name === name);
+  const edge = (module, kind, index) => rig.edges.find((el) => (
+    el.dataset.edgeModule === module && el.dataset.edgeKind === kind
+    && Number(el.dataset.edgeIndex) === index
+  ));
+  const inst = node("inst");
+  const other = node("other");
+  // The canvas marks bound instances with real data-* attributes (getAttribute).
+  inst.setAttribute("data-bound", "true");
+  inst.setAttribute("data-instance", "inst_0123456789ab");
+  other.setAttribute("data-bound", "true");
+  inst.classList.add("version-pill");
+  assert.equal(inst.getAttribute("data-bound"), "true");
+  assert.equal(other.getAttribute("data-bound"), "true");
+
+  rig.lens.render();
+  assert.deepEqual(lensClasses(inst), ["lens-down"], "related bound instance is highlighted");
+  assert.deepEqual(lensClasses(other), ["lens-dim"], "unrelated bound instance is dimmed");
+  assert.deepEqual(lensClasses(node("before")), ["lens-up"]);
+  assert.deepEqual(lensClasses(node("afterA")), ["lens-down"]);
+  assert.deepEqual(lensClasses(node("afterB")), ["lens-dim"]);
+  assert.deepEqual(lensClasses(node("left")), ["lens-dim"], "internal leaf name must not light parent decoy");
+  assert.deepEqual(lensClasses(variable("src")), ["lens-up"]);
+  assert.deepEqual(lensClasses(variable("a")), ["lens-down"]);
+  assert.deepEqual(lensClasses(variable("a2")), ["lens-down"]);
+  assert.deepEqual(lensClasses(variable("p")), ["lens-dim"]);
+  assert.deepEqual(lensClasses(edge("inst", "inputs", 0)), ["lens-down"]);
+  assert.deepEqual(lensClasses(edge("inst", "outputs", 0)), ["lens-down"]);
+  assert.deepEqual(lensClasses(edge("inst", "outputs", 1)), ["lens-dim"]);
+  assert.equal(crossBarOf(rig), undefined, "bound pass-through has no into cross bar");
+  assert.equal(inst.getAttribute("data-bound"), "true");
+  assert.equal(other.getAttribute("data-bound"), "true");
+  assert.equal(inst.classList.contains("version-pill"), true);
+
+  // Removing just the binding returns to the old boundary stop (with its cross bar).
+  rig.state.bindings = [];
+  rig.lens.render();
+  assert.deepEqual(lensClasses(inst), ["lens-down"]);
+  assert.deepEqual(lensClasses(node("afterA")), ["lens-dim"]);
+  assert.deepEqual(lensClasses(variable("a")), ["lens-dim"]);
+  assert.equal(crossBarOf(rig).children.length, 1);
+  // Missing ctx.bindings is safe and equivalent.
+  rig.state.bindings = undefined;
+  rig.lens.render();
+  assert.deepEqual(lensClasses(node("afterA")), ["lens-dim"]);
+
+  // Switch to the other bound branch: inst dims, other highlights; then select
+  // the upstream output a: inst is lens-up and the unrelated other stays dim.
+  rig.state.bindings = bindings;
+  rig.state.selection = [rootItem("variable", "k")];
+  rig.lens.render();
+  assert.deepEqual(lensClasses(inst), ["lens-dim"]);
+  assert.deepEqual(lensClasses(other), ["lens-down"]);
+  assert.deepEqual(lensClasses(node("afterM")), ["lens-down"]);
+  assert.deepEqual(lensClasses(node("afterB")), ["lens-dim"]);
+  rig.state.selection = [rootItem("variable", "a")];
+  rig.lens.render();
+  assert.deepEqual(lensClasses(inst), ["lens-up"]);
+  assert.deepEqual(lensClasses(other), ["lens-dim"]);
+  assert.deepEqual(lensClasses(node("afterA")), ["lens-down"]);
+
+  // Clearing the selection clears every highlight but keeps bound/version markers.
+  rig.state.selection = [];
+  rig.lens.render();
+  for (const el of rig.all) assert.deepEqual(lensClasses(el), []);
+  assert.equal(inst.getAttribute("data-bound"), "true");
+  assert.equal(other.getAttribute("data-bound"), "true");
+  assert.equal(inst.classList.contains("version-pill"), true);
+
+  // Toggling tracing off clears highlights; on restores them.
+  rig.state.selection = [rootItem("variable", "x")];
+  rig.lens.render();
+  assert.deepEqual(lensClasses(inst), ["lens-down"]);
+  assert.equal(rig.lens.toggle(), false);
+  for (const el of rig.all) assert.deepEqual(lensClasses(el), []);
+  assert.equal(rig.lens.toggle(), true);
+  assert.deepEqual(lensClasses(inst), ["lens-down"]);
+  assert.deepEqual(lensClasses(other), ["lens-dim"]);
+
+  // A selected node stays protected.
+  inst.classList.add("selected");
+  rig.lens.render();
+  assert.deepEqual(lensClasses(inst), []);
+  assert.equal(inst.classList.contains("selected"), true);
 }));

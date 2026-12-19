@@ -7,6 +7,7 @@
 import { getScope, visibleVariables, isSubgraph, formatShape } from './doc.mjs';
 import { resolveErrorPath } from './paths.mjs';
 import { soleSelection } from './selection.mjs';
+import { bindingAt } from './subgraph.mjs';
 
 const LENS_CLASSES = ['lens-up', 'lens-down', 'lens-dim', 'lens-focus', 'lens-error-source', 'lens-error-related'];
 const TRACE_UP = 'upstream';
@@ -186,17 +187,112 @@ function inactive(reason) {
   return { active: false, reason, focus: null, up: emptySets(), down: emptySets(), cross: [], cycle: false };
 }
 
+const EXT_VAR_PREFIX = 'ext:';
+
+function internalVariableId(scopePath, name) {
+  return JSON.stringify(['decl', ...scopePath, name]);
+}
+
+/**
+ * Flatten the actual document of one bound instance into variable-level reachability.
+ * Leaf modules keep the original all-inputs -> all-outputs semantics; nested plain
+ * subgraphs are laid out with lexical resolution so ancestor declarations and the
+ * nearest same-name shadow win over a boundary actual. External names have no local
+ * declaration on the chain and are keyed by their actual parent variable name. Only
+ * the current-scope instance's rendered boundary edges decide which external names
+ * are input/output endpoints, so internal names can never leak into the parent sets.
+ */
+function buildThroughRelation(graph, name) {
+  const scope = graph && graph.scope;
+  const node = scope && scope.modules && typeof scope.modules === 'object' ? scope.modules[name] : null;
+  if (!node || typeof node !== 'object' || !isSubgraph(node)) return null;
+  const inputs = new Set((graph.inputEdgesOf.get(name) || []).map((edge) => edge.variable));
+  const outputs = new Set((graph.outputEdgesOf.get(name) || []).map((edge) => edge.variable));
+  const next = new Map();
+  const prev = new Map();
+  const addArc = (from, to) => {
+    if (!next.has(from)) next.set(from, new Set());
+    next.get(from).add(to);
+    if (!prev.has(to)) prev.set(to, new Set());
+    prev.get(to).add(from);
+  };
+  const visit = (scopeNode, scopePath, chain) => {
+    if (!scopeNode || typeof scopeNode !== 'object' || !scopeNode.modules || typeof scopeNode.modules !== 'object') return;
+    const own = scopeNode.variables && typeof scopeNode.variables === 'object' ? scopeNode.variables : {};
+    const nextChain = chain.concat([{ path: scopePath, vars: own }]);
+    const resolve = (variable) => {
+      if (typeof variable !== 'string') return null;
+      for (let i = nextChain.length - 1; i >= 0; i -= 1) {
+        const entry = nextChain[i];
+        if (Object.prototype.hasOwnProperty.call(entry.vars, variable)) {
+          return internalVariableId(entry.path, variable);
+        }
+      }
+      return EXT_VAR_PREFIX + variable;
+    };
+    for (const moduleName of Object.keys(scopeNode.modules)) {
+      const child = scopeNode.modules[moduleName];
+      if (!child || typeof child !== 'object') continue;
+      if (isSubgraph(child)) {
+        visit(child, [...scopePath, moduleName], nextChain);
+        continue;
+      }
+      const leafInputs = Array.isArray(child.inputs) ? child.inputs : [];
+      const leafOutputs = Array.isArray(child.outputs) ? child.outputs : [];
+      const inIds = leafInputs.map(resolve).filter((id) => id !== null);
+      const outIds = leafOutputs.map(resolve).filter((id) => id !== null);
+      for (const from of inIds) {
+        for (const to of outIds) addArc(from, to);
+      }
+    }
+  };
+  visit(node, [], []);
+  return { inputs, outputs, next, prev };
+}
+
+/** Walk one flattened instance relation from a boundary actual; report reachable peers and any cycle. */
+function reachThrough(relation, variable, direction) {
+  const adj = direction === TRACE_UP ? relation.prev : relation.next;
+  const endpoints = direction === TRACE_UP ? relation.inputs : relation.outputs;
+  const peers = new Set();
+  const visited = new Set();
+  const active = new Set();
+  let cycle = false;
+  const walk = (id) => {
+    if (active.has(id)) { cycle = true; return; }
+    if (visited.has(id)) return;
+    active.add(id);
+    const targets = adj.get(id);
+    if (targets) {
+      for (const target of targets) {
+        if (typeof target === 'string' && target.startsWith(EXT_VAR_PREFIX)) {
+          const peer = target.slice(EXT_VAR_PREFIX.length);
+          if (endpoints.has(peer)) peers.add(peer);
+        }
+        walk(target);
+      }
+    }
+    active.delete(id);
+    visited.add(id);
+  };
+  walk(EXT_VAR_PREFIX + variable);
+  return { peers, cycle };
+}
+
 /**
  * Multi-hop dependency trace from one selected variable in the current scope.
  * Upstream follows a variable's writer module and its inputs; downstream follows
  * readers and their outputs. Cycles terminate via a DFS stack and set cycle=true.
  * Repeated input ports dedupe variables but keep every edge key. Subgraph boundary
- * nodes and inherited boundary variables produce cross-level locate targets.
+ * nodes and inherited boundary variables produce cross-level locate targets; a
+ * bound instance hit by bindingAt at this exact scope is followed through its real
+ * internal document instead and produces no into cross.
  */
 export function traceFlow(options) {
   const opts = options || {};
   const { doc, item, edges, enabled } = opts;
   const path = Array.isArray(opts.path) ? opts.path : [];
+  const bindings = Array.isArray(opts.bindings) ? opts.bindings : [];
   if (enabled === false) return inactive('disabled');
   if (!item || item.kind !== 'variable' || !item.name || !Array.isArray(item.path)
     || !samePath(item.path, path)) {
@@ -213,6 +309,26 @@ export function traceFlow(options) {
 
   const upDone = new Set(), upStack = new Set();
   const downDone = new Set(), downStack = new Set();
+  const bindingCache = new Map();
+  const throughCache = new Map();
+
+  function bindingFor(moduleName) {
+    if (bindingCache.has(moduleName)) return bindingCache.get(moduleName);
+    let found = null;
+    try {
+      if (bindings.length > 0) found = bindingAt(bindings, path, moduleName);
+    } catch { found = null; }
+    bindingCache.set(moduleName, found || null);
+    return found || null;
+  }
+
+  function throughFor(moduleName) {
+    if (throughCache.has(moduleName)) return throughCache.get(moduleName);
+    let relation = null;
+    try { relation = buildThroughRelation(graph, moduleName); } catch { relation = null; }
+    throughCache.set(moduleName, relation);
+    return relation;
+  }
 
   function walkUp(v) {
     if (upStack.has(v)) { cycle = true; return; }
@@ -228,6 +344,21 @@ export function traceFlow(options) {
       const M = w.module;
       upMods.add(M);
       if (graph.moduleKind.get(M) === 'subgraph') {
+        if (bindingFor(M)) {
+          const relation = throughFor(M);
+          if (relation) {
+            const reached = reachThrough(relation, v, TRACE_UP);
+            if (reached.cycle) cycle = true;
+            for (const peer of reached.peers) {
+              for (const ie of graph.inputEdgesOf.get(M) || []) {
+                if (ie.variable === peer) upEdges.add(edgeKey(ie));
+              }
+              upVars.add(peer);
+              walkUp(peer);
+            }
+            continue;
+          }
+        }
         if (inheritedInside(doc, [...path, M], v)) cross.push(intoCross(TRACE_UP, w, path, v));
         continue;
       }
@@ -256,6 +387,21 @@ export function traceFlow(options) {
       const M = r.module;
       downMods.add(M);
       if (graph.moduleKind.get(M) === 'subgraph') {
+        if (bindingFor(M)) {
+          const relation = throughFor(M);
+          if (relation) {
+            const reached = reachThrough(relation, v, TRACE_DOWN);
+            if (reached.cycle) cycle = true;
+            for (const peer of reached.peers) {
+              for (const oe of graph.outputEdgesOf.get(M) || []) {
+                if (oe.variable === peer) downEdges.add(edgeKey(oe));
+              }
+              downVars.add(peer);
+              walkDown(peer);
+            }
+            continue;
+          }
+        }
         if (inheritedInside(doc, [...path, M], v)) cross.push(intoCross(TRACE_DOWN, r, path, v));
         continue;
       }
@@ -377,7 +523,7 @@ export function mapErrors(options) {
     }
     if (t.kind === 'variable') {
       srcVars.add(t.name);
-      const tr = traceFlow({ doc: opts.doc, path: p, item: { kind: 'variable', path: [...p], name: t.name }, edges: opts.edges, enabled: true });
+      const tr = traceFlow({ doc: opts.doc, path: p, item: { kind: 'variable', path: [...p], name: t.name }, edges: opts.edges, enabled: true, bindings: opts.bindings });
       if (tr.active) {
         tr.up.variables.forEach((x) => relVars.add(x));
         tr.down.variables.forEach((x) => relVars.add(x));
@@ -498,7 +644,7 @@ export function createFlowLens(api) {
 
     svg.querySelectorAll('g.node[data-name]').forEach((el) => {
       const name = el.dataset.name;
-      if (el.classList.contains('selected') || el.getAttribute('data-bound') === 'true') return;
+      if (el.classList.contains('selected')) return;
       if (upM.has(name)) el.classList.add('lens-up');
       else if (downM.has(name)) el.classList.add('lens-down');
       else el.classList.add('lens-dim');
@@ -673,12 +819,13 @@ export function createFlowLens(api) {
     clearLensClasses(svg);
     hideTooltip();
     const edges = collectEdges(svg);
-    const errorModel = mapErrors({ doc, path, issues, edges });
+    const bindings = Array.isArray(ctx.bindings) ? ctx.bindings : [];
+    const errorModel = mapErrors({ doc, path, issues, edges, bindings });
     let trace = { active: false, cross: [], up: emptySets(), down: emptySets(), focus: null };
     if (enabled) {
       const sel = soleSelection(Array.isArray(ctx.selection) ? ctx.selection : [], 'variable');
       if (doc && sel && samePath(sel.path, path)) {
-        trace = traceFlow({ doc, path, item: sel, edges, enabled: true });
+        trace = traceFlow({ doc, path, item: sel, edges, enabled: true, bindings });
       }
     }
     if (trace.active) applyTrace(svg, trace);

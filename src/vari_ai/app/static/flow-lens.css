@@ -1,6 +1,8 @@
 /* flow-lens.css — 上下游追踪、连线悬停提示、服务器错误标记与跨层定位提示；仅 flow-lens.mjs 使用，不改 style.css。 */
 
-/* 上游蓝、下游绿；:not 排除选中/子图实例，绝不覆盖 selected/is-selected/锁定样式。 */
+/* 上游蓝、下游绿；:not 排除选中，绝不覆盖 selected/is-selected/锁定/版本标识。
+   绑定实例（data-bound）与普通节点同样参与追踪：相关蓝/绿、无关淡化；
+   展开预览覆盖在原 node-box 之上，所以预览框也要跟随同一描边。 */
 .graph path.edge.lens-up:not(.is-selected):not(.selected),
 .graph path.edge-arrow.lens-up:not(.is-selected):not(.selected) { stroke: var(--lens-up, #2563eb); }
 .graph path.edge.lens-down:not(.is-selected):not(.selected),
@@ -11,8 +13,10 @@
 
 .graph g.variable.lens-up:not(.selected) .chip { stroke: var(--lens-up, #2563eb); stroke-width: 1.8; }
 .graph g.variable.lens-down:not(.selected) .chip { stroke: var(--lens-down, #15803d); stroke-width: 1.8; }
-.graph g.node.lens-up:not(.selected):not([data-bound=true]) .node-box { stroke: var(--lens-up, #2563eb); }
-.graph g.node.lens-down:not(.selected):not([data-bound=true]) .node-box { stroke: var(--lens-down, #15803d); }
+.graph g.node.lens-up:not(.selected) .node-box,
+.graph g.node.lens-up:not(.selected) .sg-preview-frame { stroke: var(--lens-up, #2563eb); }
+.graph g.node.lens-down:not(.selected) .node-box,
+.graph g.node.lens-down:not(.selected) .sg-preview-frame { stroke: var(--lens-down, #15803d); }
 
 /* 服务器错误：来源强红，关联链路红色虚线；同样避开选中/锁定实例。 */
 .graph path.edge.lens-error-source:not(.is-selected):not(.selected) { stroke: var(--danger, #d93025); stroke-width: 2.6; opacity: 1; }
