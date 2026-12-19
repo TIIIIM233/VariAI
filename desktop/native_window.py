@@ -7,9 +7,10 @@ lines with it.  Requests are handled in memory by
 ``desktop.local_transport.LocalTransport(state, dispatch)`` (task-214); this
 module owns the pipe loop, the file-menu queue, model switching with unsaved
 confirmation and lock/registry rollback, generation-guarded reload events,
-EOF lock release, the host-owned Open dialog for "open" (top-level ownedOpen
-capability on the pipe) and the hidden-Tk native dialog/doc viewer for old
-hosts and the pre-launch startup flow.
+EOF lock release, the host-owned Open/switch dialogs (top-level ownedOpen and
+ownedSwitch capabilities on the pipe), and temporary withdrawn Tk roots only
+for Tk-only operations (save pickers, old-host fallback, docs, errors,
+clipboard) -- no resident hidden Tk root is kept.
 
 The old ``desktop.gui`` startup chain (management Tk main loop, accept loop,
 external browser auto-open) is not used; only its locks, welcome/import,
@@ -41,6 +42,8 @@ ACTION_VISUAL = "visual"
 ACTION_AI = "ai"
 IMPORT_ACTION = "import"
 
+IMPORT_COPY_TITLE = "已创建独立副本"
+
 WRITE_METHODS = frozenset({"PUT", "POST", "PATCH", "DELETE"})
 
 HOST_EXE_REL = ("desktop", "webview", "VariAI.Window.exe")
@@ -62,6 +65,26 @@ def _same_path(x, y):
         return Path(x).resolve() == Path(y).resolve()
     except Exception:
         return str(x).lower() == str(y).lower()
+
+
+def _import_copy_notice(path):
+    """Single source for the import-copy success title and message text."""
+    return (IMPORT_COPY_TITLE,
+            "副本绝对路径已复制：" + str(path) + "。副本不含布局、自定义算子和版本绑定。")
+
+
+def _notify_import_copy(services, path):
+    """Clipboard write + success notice, one temporary root when the service batches it.
+
+    NativeTkFacade.notify_import_copy keeps both in one root lifespan; injected
+    fake/old services keep the existing copy_text + show_info contract.
+    """
+    notify = getattr(services, "notify_import_copy", None)
+    if callable(notify):
+        notify(path)
+        return
+    services.copy_text(str(path))
+    services.show_info(*_import_copy_notice(path))
 
 
 def _parse_message(line):
@@ -253,7 +276,16 @@ def _real_transport_factory(dispatch, path, library_dir=None):
 
 
 def _build_native_services(gui, resource_root):
-    """Hidden Tk root plus reused file dialogs; docs open in a native text window."""
+    """On-demand native Tk services: no hidden root is kept resident.
+
+    Owned open/switch, live collaboration and exit never create Tk at all.
+    Operations that still need TkServices (Tk pickers for old hosts/save-as,
+    confirmation fallback, messageboxes, docs, clipboard) get one fresh
+    withdrawn temporary root, used only for that operation and destroyed in
+    finally (also on cancel or exception).  Import's clipboard write and its
+    success info share one temporary root so the clipboard has taken the path
+    before that root is destroyed.
+    """
     import tkinter as tk
     from desktop.gui import TkServices, visual_doc, ai_doc
 
@@ -320,9 +352,71 @@ def _build_native_services(gui, resource_root):
                 with contextlib.suppress(Exception):
                     self.show_info(title, text[:4000])
 
-    root = tk.Tk()
-    root.withdraw()
-    return NativeTkServices(root)
+    class NativeTkFacade:
+        """Explicit per-operation Tk lifecycle (no resident root, no __getattr__)."""
+
+        @contextlib.contextmanager
+        def _temporary(self):
+            root = tk.Tk()
+            try:
+                root.withdraw()
+                yield NativeTkServices(root)
+            finally:
+                with contextlib.suppress(Exception):
+                    root.destroy()
+
+        def ask_open_model(self):
+            with self._temporary() as services:
+                return services.ask_open_model()
+
+        def ask_save_new(self, default_name, initial_dir):
+            with self._temporary() as services:
+                return services.ask_save_new(default_name, initial_dir)
+
+        def ask_save_demo(self, default_name, initial_dir):
+            with self._temporary() as services:
+                return services.ask_save_demo(default_name, initial_dir)
+
+        def confirm_switch(self, old_path, new_path):
+            with self._temporary() as services:
+                return services.confirm_switch(old_path, new_path)
+
+        def confirm_stop(self, model_path):
+            with self._temporary() as services:
+                return services.confirm_stop(model_path)
+
+        def show_error(self, title, message):
+            with self._temporary() as services:
+                services.show_error(title, message)
+
+        def show_info(self, title, message):
+            with self._temporary() as services:
+                services.show_info(title, message)
+
+        def view_doc(self, kind, doc_root):
+            with self._temporary() as services:
+                services.view_doc(kind, doc_root)
+
+        def copy_text(self, text):
+            with self._temporary() as services:
+                services.copy_text(text)
+
+        def notify_import_copy(self, path):
+            # Clipboard + success info in one root lifetime: the clipboard must
+            # have taken the path before the temporary root is destroyed.
+            with self._temporary() as services:
+                services.copy_text(str(path))
+                services.show_info(*_import_copy_notice(path))
+
+        def restore_window(self):
+            # The visible native host is the only window; nothing to restore.
+            return None
+
+        def open_url(self, uri):
+            # The native host is the only window; never hand a URI to a browser.
+            return False
+
+    return NativeTkFacade()
 
 
 class NativeSession:
@@ -731,10 +825,7 @@ class NativeSession:
                 self.services.show_error("创建副本失败", _readable(self.gui, exc))
             return None
         with contextlib.suppress(Exception):
-            self.services.copy_text(str(path))
-            self.services.show_info(
-                "已创建独立副本",
-                "副本绝对路径已复制：" + str(path) + "。副本不含布局、自定义算子和版本绑定。")
+            _notify_import_copy(self.services, path)
         if self._switch_model(Path(path), is_import=True) == "switched":
             return {"event": "reload", "title": Path(path).name}
         return None
@@ -884,6 +975,19 @@ def run_native(initial_model=None, resource_root=None, *,
             services.show_error("无法启动原生窗口", msg)
         return 2
 
+    def _startup_open_fallback():
+        # Both startup fallbacks share this: a normal cancel returns 0; a Tk
+        # temporary-root failure (e.g. tk.Tk() cannot be created) prints a
+        # Chinese error and returns 1 instead of escaping run_native.
+        try:
+            chosen = services.ask_open_model()
+        except Exception as exc:
+            print("无法初始化原生窗口对话框：" + _readable(gui, exc), file=sys.stderr)
+            return None, 1
+        if chosen is not None and Path(chosen).is_file():
+            return Path(chosen), 0
+        return None, 0
+
     model_path = None
     if initial_model is not None:
         candidate = Path(initial_model)
@@ -892,22 +996,20 @@ def run_native(initial_model=None, resource_root=None, *,
         else:
             with contextlib.suppress(Exception):
                 services.show_error("无法打开模型", "模型文件不存在或不是文件：" + str(candidate))
-            chosen = services.ask_open_model()
-            if chosen is not None and Path(chosen).is_file():
-                model_path = Path(chosen)
-            else:
-                return 0
+            fallback_path, fallback_rc = _startup_open_fallback()
+            if fallback_path is None:
+                return fallback_rc
+            model_path = fallback_path
     else:
         try:
             model_path = gui.ensure_welcome(base, root)
         except gui.WelcomeUnavailable as exc:
             with contextlib.suppress(Exception):
                 services.show_error("欢迎模型初始化失败", _readable(gui, exc))
-            chosen = services.ask_open_model()
-            if chosen is not None and Path(chosen).is_file():
-                model_path = Path(chosen)
-            else:
-                return 0
+            fallback_path, fallback_rc = _startup_open_fallback()
+            if fallback_path is None:
+                return fallback_rc
+            model_path = fallback_path
 
     try:
         lock = gui.acquire_path_lock(model_path)

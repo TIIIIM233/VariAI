@@ -9,12 +9,14 @@ stdin/stdout pipes, the LocalTransport boundary and the gui helpers are faked.
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # Run from the worktree root with PYTHONPATH=src; make the worktree importable
 # even when invoked as `python -m unittest tests.test_native_window`.
@@ -26,6 +28,7 @@ import desktop.native_window as nw  # noqa: E402
 
 
 VALID = {"version": 2, "variables": {}, "modules": {}}
+_DEFAULT_MODEL = object()
 
 
 class ModelLockError(Exception):
@@ -382,12 +385,13 @@ class NativeWindowTestBase(unittest.TestCase):
         return proc, _popen
 
     def run_native(self, *, gui, services, popen, transport_factory, lines=None,
-                   exe_path=None, model=None, registry_isolation=None, activate_ops=None, static_dir=None):
+                   exe_path=None, model=_DEFAULT_MODEL, registry_isolation=None,
+                   activate_ops=None, static_dir=None):
         activate = activate_ops
         if activate is None:
             activate = lambda p: self.activate_calls.append(str(p))
         return nw.run_native(
-            model if model is not None else self.model_a,
+            self.model_a if model is _DEFAULT_MODEL else model,
             self.root,
             gui=gui,
             transport_factory=transport_factory,
@@ -1089,18 +1093,11 @@ class _RaisingStdout:
         self._inner.close()
 
 
-class OwnedSwitchTests(NativeWindowTestBase):
-    """Fake-pipe tests for the host-owned switch confirmation protocol (ownedSwitch).
-
-    A capable host adds top-level ownedSwitch:true to every request.  At the
-    original _switch_model confirmation point Python sends confirmSwitch and
-    reads the pipe until one matching confirmedSwitch (same generation and
-    dialogId) arrives; non-confirmation messages that arrive meanwhile are kept
-    FIFO for the main loop.  Old hosts/without the top-level bool keep the Tk path.
-    """
+class _ActionProtocolHelpers:
+    """Shared synthetic-pipe helpers for the owned* session test classes."""
 
     def _action(self, action, mid=1, *, owned_open=None, owned_switch=True,
-                body_extra=None, headers=None):
+                body_extra=None, headers=None, generation=None):
         body = {"action": action}
         if body_extra:
             body.update(body_extra)
@@ -1111,6 +1108,8 @@ class OwnedSwitchTests(NativeWindowTestBase):
             msg["ownedOpen"] = owned_open
         if owned_switch is not None:
             msg["ownedSwitch"] = owned_switch
+        if generation is not None:
+            msg["generation"] = generation
         return msg
 
     def _import(self, mid=1, *, owned_switch=True, body=None, headers=None):
@@ -1132,16 +1131,30 @@ class OwnedSwitchTests(NativeWindowTestBase):
     def _events(self, proc, name):
         return [o for o in self.written(proc) if o.get("event") == name]
 
-    def _run(self, lines, *, gui=None, services_kw=None, factory_kw=None, **run_kw):
+    def _run(self, lines, *, gui=None, services=None, services_kw=None,
+             factory=None, factory_kw=None, expect_rc=0, **run_kw):
         order = []
         gui = gui if gui is not None else self.make_gui()
-        services = self.make_services(order, **(services_kw or {}))
-        factory = FakeTransportFactory(gui, **(factory_kw or {}))
+        if services is None:
+            services = self.make_services(order, **(services_kw or {}))
+        if factory is None:
+            factory = FakeTransportFactory(gui, **(factory_kw or {}))
         proc, popen = self.popen_for(lines, order, [])
         rc = self.run_native(gui=gui, services=services, popen=popen,
                              transport_factory=factory, lines=lines, **run_kw)
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, expect_rc)
         return order, gui, services, factory, proc
+
+
+class OwnedSwitchTests(_ActionProtocolHelpers, NativeWindowTestBase):
+    """Fake-pipe tests for the host-owned switch confirmation protocol (ownedSwitch).
+
+    A capable host adds top-level ownedSwitch:true to every request.  At the
+    original _switch_model confirmation point Python sends confirmSwitch and
+    reads the pipe until one matching confirmedSwitch (same generation and
+    dialogId) arrives; non-confirmation messages that arrive meanwhile are kept
+    FIFO for the main loop.  Old hosts/without the top-level bool keep the Tk path.
+    """
 
     def test_owned_switch_full_pick_confirm_reload(self):
         lines = [self._action("open", 1, owned_open=True, owned_switch=True),
@@ -1546,6 +1559,229 @@ class OwnedSwitchTests(NativeWindowTestBase):
         self.assertEqual(services.switch_confirms, [])
         self.assertEqual([r["generation"] for r in self._events(proc, "reload")], [1])
         self.assertTrue(new_path.is_file())
+
+
+class _FakeTkEnv:
+    """MagicMock temporary-root recorder: no real Tk, widgets, clipboard or dialogs."""
+
+    def __init__(self, **kw):
+        self.roots, self.calls = [], []
+        self.open_result = self.save_result = ""
+        self.yesno_result = True
+        self.fail_root = self.fail_save = self.fail_toplevel = self.fail_info = None
+        self.__dict__.update(kw)
+
+    def __enter__(self):
+        import tkinter
+        import tkinter.filedialog as fd
+        import tkinter.messagebox as mb
+        import desktop.gui  # import ttk before replacing tkinter widget classes
+        stack = self._stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(tkinter, "Tk", self.new_root))
+        stack.enter_context(mock.patch.object(tkinter, "Toplevel", self.new_toplevel))
+        for name in ("Frame", "Scrollbar", "Text", "Button"):
+            stack.enter_context(mock.patch.object(tkinter, name, mock.MagicMock()))
+        for module, name, fn in ((fd, "askopenfilename", self.ask_open),
+                                 (fd, "asksaveasfilename", self.ask_save),
+                                 (mb, "askyesno", self.ask_yes),
+                                 (mb, "showinfo", self.show_info),
+                                 (mb, "showerror", self.show_error)):
+            stack.enter_context(mock.patch.object(module, name, fn))
+        return self
+
+    def __exit__(self, *exc):
+        self._stack.close()
+
+    def new_root(self):
+        if self.fail_root is not None:
+            raise self.fail_root
+        root = mock.MagicMock()
+        root.withdrawn = root.destroyed = False
+        root.clipboard = []
+        root.withdraw.side_effect = lambda: setattr(root, "withdrawn", True)
+        root.destroy.side_effect = lambda: setattr(root, "destroyed", True)
+        root.clipboard_clear.side_effect = root.clipboard.clear
+        root.clipboard_append.side_effect = root.clipboard.append
+        self.roots.append(root)
+        return root
+
+    def new_toplevel(self, *a, **k):
+        if self.fail_toplevel is not None: raise self.fail_toplevel
+        return mock.MagicMock()
+
+    def record(self, kind, kw):
+        parent = kw.get("parent")
+        self.calls.append({"kind": kind, "kwargs": kw, "parent": parent,
+                           "alive": not getattr(parent, "destroyed", True),
+                           "clipboard": list(getattr(parent, "clipboard", []))})
+
+    def ask_open(self, *a, **k):
+        self.record("open", k); return self.open_result
+
+    def ask_save(self, *a, **k):
+        self.record("save", k)
+        if self.fail_save is not None: raise self.fail_save
+        return self.save_result
+
+    def ask_yes(self, *a, **k):
+        self.record("yesno", k); return self.yesno_result
+
+    def show_info(self, *a, **k):
+        self.record("info", k)
+        if self.fail_info is not None: raise self.fail_info
+
+    def show_error(self, *a, **k):
+        self.record("error", k)
+
+
+class _LiveFactory(FakeTransportFactory):
+    def __init__(self, gui, live):
+        super().__init__(gui)
+        self.live = live
+
+    def __call__(self, dispatch, path, library_dir=None):
+        transport = super().__call__(dispatch, path, library_dir=library_dir)
+        transport.live = self.live
+        return transport
+
+
+class NoResidentRootTests(_ActionProtocolHelpers, NativeWindowTestBase):
+    """Native mode keeps no hidden Tk root; only Tk-only operations get a temp root."""
+
+    def _services(self, gui=None):
+        return nw._build_native_services(gui or self.make_gui(), self.root)
+
+    def test_build_and_owned_flow_live_exit_use_no_tk_root(self):
+        with _FakeTkEnv() as env:
+            gui = self.make_gui()
+            live = mock.MagicMock(enabled=False)
+            live.set_enabled.side_effect = lambda v: setattr(live, "enabled", bool(v))
+            services = self._services(gui)
+            self.assertEqual(env.roots, [])
+            proc = self._run([
+                self._action("open", 1, owned_open=True, owned_switch=True),
+                self._picked(0, 1, str(self.model_b)),
+                self._confirmed(0, 2, True),
+                self._action("ai-live", 2, owned_open=True, owned_switch=True, generation=1),
+            ], gui=gui, services=services, factory=_LiveFactory(gui, live))[-1]
+            self.assertEqual([(r["generation"], r["title"])
+                              for r in self._events(proc, "reload")], [(1, self.model_b.name)])
+            self.assertTrue(live.enabled)
+            self.assertEqual(env.roots, [], "owned open/switch + live + exit must not create Tk")
+
+    def test_temp_operations_withdraw_destroy_and_keep_prompts(self):
+        with _FakeTkEnv() as env:
+            services = self._services()
+            env.save_result = str(self.root / "saved.json")
+            env.open_result = str(self.model_b)
+            env.yesno_result = False
+            self.assertEqual(services.ask_save_new("新模型.json", self.root), Path(env.save_result))
+            self.assertEqual(services.ask_open_model(), self.model_b)
+            self.assertIs(services.confirm_switch(self.model_a, self.model_b), False)
+            services.show_error("错误", "出错了")
+            services.show_info("提示", "请先按 Ctrl+S 保存")
+            services.show_info("提示2", "再次")
+            self.assertEqual(len(env.roots), 6)
+            self.assertTrue(all(r.withdrawn and r.destroyed for r in env.roots))
+            self.assertTrue(all(c["alive"] for c in env.calls))
+            self.assertEqual([c["kind"] for c in env.calls],
+                             ["save", "open", "yesno", "error", "info", "info"])
+            self.assertIn("Ctrl+S", env.calls[2]["kwargs"]["message"])
+            self.assertIn("Ctrl+S", env.calls[4]["kwargs"]["message"])
+
+    def test_temp_root_destroyed_on_exceptions_and_doc_fallback(self):
+        with _FakeTkEnv() as env:
+            services = self._services()
+            env.fail_save = OSError("save failed")
+            with self.assertRaises(OSError):
+                services.ask_save_new("x.json", self.root)
+            env.fail_save = None
+            env.fail_info = RuntimeError("info failed")
+            services.show_info("提示", "内容")
+            env.fail_info = None
+            self.assertTrue(env.roots[0].withdrawn and env.roots[0].destroyed)
+            self.assertTrue(env.roots[1].destroyed)
+            services.view_doc("visual", self.root)  # missing doc fallback
+            self.assertEqual(env.calls[-1]["kwargs"]["title"], "说明书未生成")
+            self.assertTrue(env.calls[-1]["alive"])
+            docs = self.root / "docs" / "desktop"
+            docs.mkdir(parents=True, exist_ok=True)
+            (docs / "visual.html").write_text("<html><body><p>hello</p></body></html>", encoding="utf-8")
+            env.fail_toplevel = RuntimeError("toplevel failed")
+            services.view_doc("visual", self.root)  # fallback on the same root
+            self.assertEqual(env.calls[-1]["kwargs"]["title"], "visual.html")
+            self.assertTrue(env.calls[-1]["alive"])
+            self.assertEqual(len(env.roots), 4)
+            self.assertTrue(all(r.withdrawn and r.destroyed for r in env.roots))
+
+    def test_import_copy_and_info_share_one_temporary_root(self):
+        with _FakeTkEnv() as env:
+            gui = self.make_gui()
+            services = self._services(gui)
+            proc = self._run([self._import(1, owned_switch=True), self._confirmed(0, 1, True)],
+                             gui=gui, services=services, factory=FakeTransportFactory(gui))[-1]
+            imported = gui.import_copies[0]
+            self.assertEqual(len(env.roots), 1)
+            root = env.roots[0]
+            self.assertTrue(root.withdrawn and root.destroyed)
+            infos = [c for c in env.calls if c["kind"] == "info"]
+            self.assertEqual(len(infos), 1)
+            self.assertEqual(infos[0]["kwargs"]["title"], "已创建独立副本")
+            self.assertIn(imported, infos[0]["kwargs"]["message"])
+            self.assertIs(infos[0]["parent"], root)
+            self.assertTrue(infos[0]["alive"])
+            self.assertEqual(infos[0]["clipboard"], [imported])
+            self.assertEqual([r["generation"] for r in self._events(proc, "reload")], [1])
+
+    def test_old_host_switch_uses_temp_roots_and_keeps_prompts(self):
+        new_path = self.root / "TkNew.json"
+        with _FakeTkEnv(save_result=str(new_path), yesno_result=False) as env:
+            gui = self.make_gui()
+            services = self._services(gui)
+            proc = self._run([self._action("new", 1, owned_switch=None)], gui=gui,
+                             services=services, factory=FakeTransportFactory(gui))[-1]
+            self.assertTrue(new_path.is_file())
+            self.assertEqual(self._events(proc, "reload"), [])
+            self.assertEqual([c["kind"] for c in env.calls], ["save", "yesno", "info"])
+            self.assertIn("Ctrl+S", env.calls[1]["kwargs"]["message"])
+            self.assertEqual(env.calls[2]["kwargs"]["title"], "已取消切换")
+            self.assertEqual(len(env.roots), 3)
+            self.assertTrue(all(r.withdrawn and r.destroyed for r in env.roots))
+
+    def test_startup_cancel_is_zero_and_tk_root_failure_returns_one(self):
+        with _FakeTkEnv(open_result="") as env:
+            gui = self.make_gui()
+            proc, popen = self.popen_for([], [], [])
+            rc = self.run_native(gui=gui, services=self._services(gui), popen=popen,
+                                 transport_factory=FakeTransportFactory(gui),
+                                 lines=[], model=self.root / "missing-start.json")
+            self.assertEqual(rc, 0)
+            self.assertEqual([c["kind"] for c in env.calls], ["error", "open"])
+            self.assertEqual(len(env.roots), 2)
+            self.assertTrue(all(r.withdrawn and r.destroyed for r in env.roots))
+        for label in ("missing-file", "welcome-unavailable"):
+            with self.subTest(fallback=label):
+                with _FakeTkEnv(fail_root=RuntimeError("Tk init failed")) as env:
+                    gui = self.make_gui()
+                    model = None
+                    if label == "welcome-unavailable":
+                        def boom(base, resource_root):
+                            raise gui.WelcomeUnavailable("welcome gone")
+                        gui.ensure_welcome = boom
+                    else:
+                        model = self.root / "missing-start.json"
+                    factory = FakeTransportFactory(gui)
+                    proc, popen = self.popen_for([], [], [])
+                    buf = io.StringIO()
+                    with contextlib.redirect_stderr(buf):
+                        rc = self.run_native(gui=gui, services=self._services(gui),
+                                             popen=popen, transport_factory=factory,
+                                             lines=[], model=model)
+                    self.assertEqual(rc, 1, label)
+                    self.assertIn("无法初始化原生窗口对话框", buf.getvalue())
+                    self.assertEqual(factory.transports, [])
+                    self.assertEqual(env.roots, [])
+
 
 
 class MenuAndHelpTests(NativeWindowTestBase):
