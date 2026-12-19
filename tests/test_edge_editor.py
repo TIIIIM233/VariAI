@@ -76,8 +76,8 @@ class EdgeEditorContractTests(unittest.TestCase):
 
     def test_draw_graph_uses_editor_draw_without_inline_loop(self):
         body = function_body(self.app, "drawGraph")
-        self.assertIn("planEdgeRoutes", body)
-        self.assertIn(".draw(", body)
+        self.assertIn("edgeEditor.draw(", body)
+        self.assertIn("planCanvasRoutes(", body[:body.index("edgeEditor.draw(")])
         # Edge/arrow DOM insertion lives in the paint callback, not drawGraph.
         self.assertNotIn("edgeEl(", body)
         # Repaint must not clear the current edge selection.
