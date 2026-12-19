@@ -2135,5 +2135,137 @@ class NativeDialogPipeTests(_ActionProtocolHelpers, NativeWindowTestBase):
         self.assertEqual(services.errors, [("宿主异常", "宿主已退出")])
 
 
+class NativeWindowMigrationRegressionTests(_ActionProtocolHelpers, NativeWindowTestBase):
+    """Focused regressions for startup recovery, native manuals and FIFO dialogs."""
+
+    @staticmethod
+    def _native_result(generation, dialog_id, ok, file=""):
+        return {"event": "nativeDialogResult", "generation": generation,
+                "dialogId": dialog_id, "ok": ok, "file": file}
+
+    def _run_native_dialog_case(self, lines, *, gui=None, model=None):
+        gui = gui or self.make_gui()
+        services = FakeNativeServices(order=[])
+        factory = FakeTransportFactory(gui)
+        proc, popen = self.popen_for(lines, [], [])
+        rc = self.run_native(gui=gui, services=services, popen=popen,
+                             transport_factory=factory, lines=lines, model=model)
+        self.assertEqual(rc, 0)
+        return gui, services, factory, proc
+
+    def test_missing_recovery_first_new_uses_dialog_id_three_and_cancel_preserves_model(self):
+        missing = self.root / "missing-start.json"
+        original = self.model_b.read_bytes()
+        target = self.root / "cancelled-new.json"
+        lines = [
+            self._native_result(0, 1, True),
+            self._picked(0, 2, str(self.model_b)),
+            self._action("new", 3, owned_switch=True),
+            self._native_result(0, 3, False),
+        ]
+        gui, services, factory, proc = self._run_native_dialog_case(lines, model=missing)
+        events = [o for o in self.written(proc) if o.get("event")]
+        self.assertEqual([o["event"] for o in events],
+                         ["nativeDialog", "pickOpen", "startEditor", "title", "nativeDialog"])
+        dialogs = self._events(proc, "nativeDialog")
+        self.assertEqual([d["dialogId"] for d in dialogs], [1, 3])
+        self.assertEqual(dialogs[-1]["kind"], "saveNew")
+        self.assertEqual(self._events(proc, "reload"), [])
+        self.assertFalse(target.exists(), "cancelled new must not create a target")
+        self.assertEqual(self.model_b.read_bytes(), original,
+                         "cancelled new must preserve the recovered model contents")
+        self.assertIsNotNone(factory.for_path(self.model_b))
+        self.assertNotIn(str(target), gui.release_log)
+        self.assertEqual(services.errors, [])
+
+    def test_native_new_and_demo_reject_existing_targets_and_companions(self):
+        starter = self.root / "starter.json"
+        starter.write_bytes(self.model_a.read_bytes())
+        cases = (
+            ("new-existing", "new", True),
+            ("new-companion", "new", False),
+            ("demo-existing", "demo", True),
+            ("demo-companion", "demo", False),
+        )
+        for label, action, target_exists in cases:
+            with self.subTest(case=label):
+                target = self.root / (label + ".json")
+                original = b"keep-me" if target_exists else None
+                if target_exists:
+                    target.write_bytes(original)
+                else:
+                    Path(str(target) + ".ops.json").write_text("sidecar", encoding="utf-8")
+                gui = self.make_gui()
+                if action == "demo":
+                    gui.starter_path = lambda _root, starter=starter: starter
+                lines = [self._action(action, 1, owned_switch=True),
+                         self._native_result(0, 1, True, str(target)),
+                         self._native_result(0, 2, False)]
+                gui, services, factory, proc = self._run_native_dialog_case(lines, gui=gui)
+                dialogs = self._events(proc, "nativeDialog")
+                expected_kind = "saveNew" if action == "new" else "saveDemo"
+                self.assertEqual([d["kind"] for d in dialogs], [expected_kind, "error"])
+                self.assertIn("拒绝覆盖", dialogs[-1]["title"])
+                self.assertEqual(self._events(proc, "reload"), [])
+                self.assertIsNone(factory.for_path(target), "rejected target must not get a transport")
+                if target_exists:
+                    self.assertEqual(target.read_bytes(), original)
+                else:
+                    self.assertFalse(target.exists())
+                self.assertEqual(services.errors, [])
+
+    def test_native_manual_reads_real_visual_and_ai_documents(self):
+        import desktop.gui as real_gui
+        visual = self.root / "visual.md"
+        ai = self.root / "ai.md"
+        visual.write_text("视觉手册正文", encoding="utf-8")
+        ai.write_text("AI 手册正文", encoding="utf-8")
+        lines = [self._action("visual", 1), self._native_result(0, 1, False),
+                 self._action("ai", 2), self._native_result(0, 2, False)]
+        with mock.patch.object(real_gui, "visual_doc", return_value=visual), \
+                mock.patch.object(real_gui, "ai_doc", return_value=ai):
+            gui, services, factory, proc = self._run_native_dialog_case(lines)
+        manuals = [d for d in self._events(proc, "nativeDialog") if d["kind"] == "manual"]
+        self.assertEqual([(m["title"], m["message"]) for m in manuals],
+                         [(visual.name, "视觉手册正文"), (ai.name, "AI 手册正文")])
+        self.assertEqual(services.view_docs, [], "native manuals must not use FakeServices.view_doc")
+
+    def test_native_manual_missing_docs_report_native_info(self):
+        import desktop.gui as real_gui
+        missing = self.root / "not-generated.md"
+        lines = [self._action("visual", 1), self._native_result(0, 1, False),
+                 self._action("ai", 2), self._native_result(0, 2, False)]
+        with mock.patch.object(real_gui, "visual_doc", return_value=missing), \
+                mock.patch.object(real_gui, "ai_doc", return_value=missing):
+            gui, services, factory, proc = self._run_native_dialog_case(lines)
+        infos = [d for d in self._events(proc, "nativeDialog") if d["kind"] == "info"]
+        self.assertEqual([(d["title"], d["message"]) for d in infos],
+                         [("说明书未生成", "内置说明书尚未生成。"),
+                          ("说明书未生成", "内置说明书尚未生成。")])
+        self.assertEqual(services.view_docs, [])
+
+    def test_matching_pick_open_is_deferred_during_cancelled_native_dialog(self):
+        lines = [
+            self._action("open", 1, owned_open=True, owned_switch=False),
+            self._action("manage", 2, owned_switch=False),
+            self._picked(0, 1, str(self.model_b)),
+            self._native_result(0, 2, False),
+        ]
+        gui, services, factory, proc = self._run_native_dialog_case(lines)
+        objs = self.written(proc)
+        self.assertEqual([o["id"] for o in objs if "id" in o], [1, 2])
+        events = [o for o in objs if o.get("event")]
+        self.assertEqual([o["event"] for o in events],
+                         ["title", "pickOpen", "nativeDialog", "reload"])
+        idx = {name: next(i for i, o in enumerate(events) if o.get("event") == name)
+               for name in ("pickOpen", "nativeDialog", "reload")}
+        self.assertLess(idx["pickOpen"], idx["nativeDialog"])
+        self.assertLess(idx["nativeDialog"], idx["reload"],
+                        "matching pickedOpen must be processed after the cancelled dialog")
+        self.assertEqual(self._events(proc, "reload")[0]["title"], self.model_b.name)
+        self.assertEqual(services.errors, [])
+        self.assertIsNotNone(factory.for_path(self.model_b))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
