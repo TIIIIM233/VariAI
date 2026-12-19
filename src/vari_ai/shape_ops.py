@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import ast
 import keyword
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -40,11 +41,12 @@ from .parameters import (
     validate_description,
 )
 from .port_schema import normalize_ports, validate_counts
-from .shape import Shape, resolve_dim
+from .shape import Shape, broadcast_shape, resolve_dim
 
 MAX_SOURCE_CHARS = 4096
 MAX_LINES = 120
-MAX_AST_NODES = 200
+MAX_AST_NODES = 1024
+MAX_AST_DEPTH = 400
 MAX_PARAMS = 8
 MAX_OP_NAME = 32
 MAX_TUPLE_ITEMS = 64
@@ -236,17 +238,48 @@ def _check_limits(source: str) -> None:
         )
 
 
-def _check_node_count(tree: ast.Module) -> None:
-    nodes = list(ast.walk(tree))
-    if len(nodes) > MAX_AST_NODES:
-        for node in nodes[MAX_AST_NODES:]:
-            if hasattr(node, "lineno"):
-                raise _node_error(
-                    "limit", f"AST 节点过多（上限 {MAX_AST_NODES} 个）", node
-                )
-        raise ShapeOpError(
-            "limit", f"AST 节点过多（上限 {MAX_AST_NODES} 个）", line=1, column=1
-        )
+def _depth_limit_error() -> ShapeOpError:
+    """One stable located error for nesting that slips past the budget."""
+    return ShapeOpError(
+        "limit",
+        f"AST 嵌套过深（上限 {MAX_AST_DEPTH} 层）",
+        line=1,
+        column=1,
+    )
+
+
+def _check_ast_budget(tree: ast.Module) -> None:
+    """Enforce node count and nesting depth in one non-recursive breadth walk.
+
+    Breadth-first order reports a node overrun before deeper nesting would be
+    reached.  Every node inherits its nearest located ancestor's line/column
+    (operators and context nodes carry no position); ast.Load-style singletons
+    are tracked by traversal position, never by object id.
+    """
+    queue: deque[tuple[ast.AST, int, int, int]] = deque([(tree, 1, 1, 1)])
+    count = 0
+    while queue:
+        node, depth, line, column = queue.popleft()
+        if getattr(node, "lineno", None) is not None:
+            line = node.lineno
+            column = (node.col_offset or 0) + 1
+        count += 1
+        if count > MAX_AST_NODES:
+            raise ShapeOpError(
+                "limit",
+                f"AST 节点过多（上限 {MAX_AST_NODES} 个）",
+                line=line,
+                column=column,
+            )
+        if depth > MAX_AST_DEPTH:
+            raise ShapeOpError(
+                "limit",
+                f"AST 嵌套过深（上限 {MAX_AST_DEPTH} 层）",
+                line=line,
+                column=column,
+            )
+        for child in ast.iter_child_nodes(node):
+            queue.append((child, depth + 1, line, column))
 
 
 def _normalise_param_defs(raw: object) -> dict[str, dict[str, object]]:
@@ -390,14 +423,20 @@ def _parse_source(
             line=exc.lineno or 1,
             column=exc.offset or 1,
         ) from None
-    except (ValueError, TypeError, MemoryError, RecursionError) as exc:
+    except (RecursionError, MemoryError):
+        # CPython 3.12+ reports a parser stack overflow as MemoryError.
+        raise _depth_limit_error() from None
+    except (ValueError, TypeError) as exc:
         raise ShapeOpError(
             "syntax", f"无法解析源码: {exc}", line=1, column=1
         ) from None
-    _check_node_count(tree)
-    op, def_node = _parse_module(
-        tree, source, normalised_defs, normalised_description, normalised_ports
-    )
+    _check_ast_budget(tree)
+    try:
+        op, def_node = _parse_module(
+            tree, source, normalised_defs, normalised_description, normalised_ports
+        )
+    except RecursionError:
+        raise _depth_limit_error() from None
     if check_registry and op.name in registered():
         raise _node_error("op-exists", f"算子名已存在: {op.name}", def_node)
     return op, tree
@@ -965,6 +1004,8 @@ class _StaticChecker:
                 "unsupported", "函数调用不支持关键字或 * 展开参数", node
             )
         name = func.id
+        if name == "broadcast":
+            return self._check_broadcast(node, env)
         if name == "range":
             raise _node_error(
                 "unsupported", "range 只能直接作为 for 的迭代对象", node
@@ -991,6 +1032,65 @@ class _StaticChecker:
                 types.append(typ)
             return "int" if all(typ == "int" for typ in types) else "dim"
         raise _node_error("unsupported", f"不支持的函数调用: {name}", node)
+
+    def _check_broadcast(self, node: ast.Call, env: Mapping[str, str]) -> str:
+        # A parameter, local or declared parameter named ``broadcast`` keeps
+        # its old value semantics, but the name cannot be called: only an
+        # unbound builtin call is accepted, never an arbitrary object.
+        if (
+            "broadcast" in env
+            or "broadcast" in self._locals
+            or "broadcast" in self._all_param_set
+        ):
+            raise _node_error(
+                "unsupported",
+                "broadcast 已被同名参数或局部变量占用，不能作为内建函数调用",
+                node,
+            )
+        args = node.args
+        if not args:
+            raise _node_error(
+                "arity",
+                "broadcast 至少需要 2 个 shape，或 1 个 shapes 序列",
+                node,
+            )
+        if len(args) == 1:
+            arg = args[0]
+            arg_type = self._check_expr(arg, env)
+            if arg_type == "shapes":
+                if isinstance(arg, ast.List) and not arg.elts:
+                    raise _node_error(
+                        "arity", "broadcast 的 shapes 序列不能为空", node
+                    )
+                return "shape"
+            if arg_type == "shape":
+                raise _node_error(
+                    "arity",
+                    "broadcast 需要 2–64 个 shape；单个 shape 不算 shapes 序列",
+                    node,
+                )
+            raise _node_error(
+                "shape",
+                "broadcast 的参数必须是 shape 或 shapes 序列"
+                "（不能是数字、整数数组或布尔值）",
+                arg,
+            )
+        if len(args) > MAX_TUPLE_ITEMS:
+            raise _node_error(
+                "limit",
+                f"broadcast 最多接受 {MAX_TUPLE_ITEMS} 个 shape",
+                node,
+            )
+        for arg in args:
+            arg_type = self._check_expr(arg, env)
+            if arg_type != "shape":
+                raise _node_error(
+                    "shape",
+                    "broadcast 的每个参数都必须是 shape"
+                    "（不能是数字、整数数组或 shapes 序列）",
+                    arg,
+                )
+        return "shape"
 
     def _check_subscript(
         self, node: ast.Subscript, env: Mapping[str, str]
@@ -1324,8 +1424,8 @@ class _Evaluator:
 
     # -- budget ----------------------------------------------------------
 
-    def _tick(self, node: ast.AST) -> None:
-        self._steps += 1
+    def _tick(self, node: ast.AST, cost: int = 1) -> None:
+        self._steps += cost
         if self._steps > MAX_EVAL_STEPS:
             raise _node_error(
                 "limit",
@@ -1541,6 +1641,8 @@ class _Evaluator:
 
     def _interpret_call(self, node: ast.Call) -> object:
         name = node.func.id
+        if name == "broadcast":
+            return self._interpret_broadcast(node)
         if name == "len":
             value = self._interpret(node.args[0])
             if not isinstance(value, (tuple, list)):
@@ -1563,6 +1665,88 @@ class _Evaluator:
                 )
             return min(values) if name == "min" else max(values)
         raise _node_error("unsupported", f"不支持的函数调用: {name}", node)
+
+    def _interpret_broadcast(self, node: ast.Call) -> tuple:
+        """Call the one native broadcast algorithm over all shapes at once."""
+        args = node.args
+        if len(args) == 1:
+            value = self._interpret(args[0])
+            if isinstance(value, list):
+                shapes: list[object] = value
+                if not shapes:
+                    raise _node_error(
+                        "arity", "broadcast 的 shapes 序列不能为空", node
+                    )
+                if len(shapes) > MAX_TUPLE_ITEMS:
+                    raise _node_error(
+                        "limit",
+                        f"broadcast 的 shapes 序列最多 {MAX_TUPLE_ITEMS} 项",
+                        node,
+                    )
+            elif isinstance(value, tuple):
+                # Static checks already reject a lone shape; keep the runtime
+                # contract identical for any hand-annotated tree.
+                raise _node_error(
+                    "arity",
+                    "broadcast 需要 2–64 个 shape；单个 shape 不算 shapes 序列",
+                    node,
+                )
+            else:
+                raise _node_error(
+                    "shape",
+                    "broadcast 的参数必须是 shape 或 shapes 序列",
+                    args[0],
+                )
+        else:
+            shapes = []
+            for arg in args:
+                value = self._interpret(arg)
+                if not isinstance(value, tuple):
+                    raise _node_error(
+                        "shape", "broadcast 的每个参数都必须是 shape", arg
+                    )
+                shapes.append(value)
+        # Native broadcast resolves every axis, so charge that work to the
+        # step budget before entering it; a loop cannot hide 64x64 work in
+        # one ordinary Call step.
+        cost = len(shapes) * max((len(shape) for shape in shapes), default=0)
+        if cost:
+            self._tick(node, cost)
+        try:
+            merged = broadcast_shape(*shapes)  # type: ignore[arg-type]
+        except ShapeError as exc:
+            raise self._expression_error(exc, node) from None
+        except RecursionError:
+            raise _node_error(
+                "limit", "broadcast 的符号表达式嵌套过深", node
+            ) from None
+        except (MemoryError, OverflowError):
+            raise _node_error(
+                "limit", "broadcast 的结果超出计算预算", node
+            ) from None
+        except (TypeError, ValueError) as exc:
+            raise _node_error(
+                "shape", f"broadcast 失败: {exc}", node
+            ) from None
+        if len(merged) > MAX_RANK:
+            raise _node_error(
+                "limit",
+                f"broadcast 的结果秩 {len(merged)} 超过上限 {MAX_RANK}",
+                node,
+            )
+        resolved: list[int | str] = []
+        for dim in merged:
+            if isinstance(dim, str):
+                resolved.append(self._normalise_symbol(dim, node))
+            elif type(dim) is int and dim >= 0:
+                resolved.append(dim)
+            else:
+                raise _node_error(
+                    "shape", "broadcast 的结果包含非法维度", node
+                )
+        return tuple(resolved)
+
+
 
     def _interpret_subscript(self, node: ast.Subscript) -> object:
         base = self._interpret(node.value)
@@ -2016,7 +2200,10 @@ def evaluate_shape_op(
         )
     shapes = tuple(_coerce_input(index, shape) for index, shape in enumerate(raw))
     resolved = _resolve_instance_params(checked, params)
-    return _Evaluator(tree, checked, shapes, resolved).run()
+    try:
+        return _Evaluator(tree, checked, shapes, resolved).run()
+    except RecursionError:
+        raise _depth_limit_error() from None
 
 
 def _counts_error(exc: ValueError) -> ShapeOpError:
@@ -2087,7 +2274,10 @@ def evaluate_shape_outputs(
     evaluator = PortEvaluator(
         tree, checked, shapes, resolved, output_count=expected
     )
-    return evaluator.run_outputs(expected=expected)
+    try:
+        return evaluator.run_outputs(expected=expected)
+    except RecursionError:
+        raise _depth_limit_error() from None
 
 
 # --- installing as a Module -------------------------------------------------
@@ -2305,6 +2495,7 @@ def parse_shape_op(
 
 __all__ = [
     "MAX_AST_NODES",
+    "MAX_AST_DEPTH",
     "MAX_DIM_LITERAL",
     "MAX_EVAL_STEPS",
     "MAX_LINES",

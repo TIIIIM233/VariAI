@@ -756,7 +756,7 @@ class PythonOpRegistrationContractTests(StaticTestCase):
         self.assertGreater(html.index('id="op-dialog"'), html.index('id="inspector"'))
         self.assertLess(html.index('id="op-dialog"'), html.index('src="/app.mjs"'))
 
-    def test_tutorial_and_ten_one_click_examples_cover_the_subset(self):
+    def test_tutorial_and_eleven_one_click_examples_cover_the_subset(self):
         html = self._html()
         app = self._app()
         tutorial = html[html.index('id="op-dialog-lead"'):html.index('id="op-source"')]
@@ -800,6 +800,10 @@ class PythonOpRegistrationContractTests(StaticTestCase):
             "and/or/not",
             "Flatten",
             "B, M * N",
+            "broadcast(x, y, …)",
+            "B, 128, 256",
+            "AST ≤ 1,024",
+            "嵌套深度 ≤ 400",
             "10,000 步",
             "64 次循环",
             "16 个局部变量",
@@ -827,11 +831,11 @@ class PythonOpRegistrationContractTests(StaticTestCase):
             self.assertIn(fragment, app)
         self.assertIn('data-example="rowsum"', html)
         self.assertIn('data-example="flatten"', html)
-        self.assertEqual(html.count('data-example="'), 10)
+        self.assertEqual(html.count('data-example="'), 11)
         self.assertEqual(
             re.findall(r'data-example="([^"]+)"', html),
             [
-                "rowsum", "transpose", "keep", "adddim", "joindims", "flatten",
+                "rowsum", "transpose", "keep", "adddim", "joindims", "flatten", "broadcast",
                 "dynamicout", "matchinputs", "zeroin", "splitpair",
             ],
         )
@@ -842,6 +846,7 @@ class PythonOpRegistrationContractTests(StaticTestCase):
             "AddDim · 扩维",
             "JoinDims · 拼接多输入",
             "Flatten · 展平尾维",
+            "Broadcast · 广播",
             "FanOut · 动态输出",
             "Mirror · 随输入数量",
             "ZeroIn · 零输入",
@@ -886,7 +891,10 @@ class PythonOpRegistrationContractTests(StaticTestCase):
         start = app.index("const OP_EXAMPLES = {")
         block = app[start:app.index("\n};", start)]
         examples = re.findall(r'source: "((?:[^"\\]|\\.)*)"', block)
-        self.assertEqual(len(examples), 6)
+        self.assertEqual(len(examples), 7)
+        self.assertIn("  broadcast: {", block)
+        self.assertEqual(examples[6], "def BroadcastPair(x, y):\\n    return broadcast(x, y)")
+        self.assertIn('inputs: ["B, 1, 256", "1, 128, 256"]', block)
         line_counts = [text.count("\\n") + 1 for text in examples]
         # The tallest built-in example (Flatten, 7 lines) must be fully visible
         # in the default textarea without internal scrolling after a reset.
@@ -1050,6 +1058,9 @@ class PythonOpRegistrationContractTests(StaticTestCase):
             "max",
             "无法证明",
             "10,000",
+            "broadcast",
+            "BroadcastPair",
+            "1,024",
             "64",
             "16",
             "X-VariAI-Request",

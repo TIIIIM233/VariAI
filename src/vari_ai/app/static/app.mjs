@@ -1473,6 +1473,10 @@ const OP_EXAMPLES = {
     source: "def Flatten(x):\n    if len(x) <= 2:\n        return x\n    size = 1\n    for dim in x[1:]:\n        size *= dim\n    return (x[0], size)",
     inputs: ["B, N, M"],
   },
+  broadcast: {
+    source: "def BroadcastPair(x, y):\n    return broadcast(x, y)",
+    inputs: ["B, 1, 256", "1, 128, 256"],
+  },
 };
 
 // Local state of the registration dialog only: never part of the document.

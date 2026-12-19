@@ -217,7 +217,10 @@ class ParseRejectTests(ShapeOpTestCase):
         self.assertOpError(
             "def Big(x):\n" + "\n" * 120 + "    return x\n", "limit", line=121, column=1,
         )
-        source = "def Big(x):\n    return " + " + ".join(["x"] * 120) + "\n"
+        # 257 operands exceed the 1024-node AST budget; the old 120-fold
+        # concatenation (483 nodes) is valid again and is covered in
+        # test_shape_ast_budget.py.
+        source = "def Big(x):\n    return " + " + ".join(["x"] * 257) + "\n"
         error = self.assertOpError(source, "limit")
         self.assertEqual(error.line, 2)
 
