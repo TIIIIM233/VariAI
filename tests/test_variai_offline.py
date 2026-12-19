@@ -188,6 +188,47 @@ SHADOW_DOC = {
 }
 
 
+# Strict delete_selection fixture. Root declares x/w/scaled/y/trash/buf plus a
+# variable named like module "scale"; block privately declares x and mid, deep
+# privately declares k. block/seed reads root scaled and w; block/join writes
+# root y; block/deep reads block's own x (which shadows root x).
+DELETE_DOC = {
+    "version": 2,
+    "variables": {
+        "x": {"dtype": "float32", "shape": ["B", "N"]},
+        "w": {"dtype": "float32", "shape": ["B", "N"]},
+        "scaled": {"dtype": "float32", "shape": ["B", "N"]},
+        "y": {"dtype": "float32", "shape": ["B", "N"]},
+        "trash": {"dtype": "float32", "shape": ["B", "N"]},
+        "buf": {"dtype": "float32", "shape": ["B", "N"]},
+        "scale": {"dtype": "float32", "shape": ["B", "N"]},
+        "unused": {"dtype": "float32"},
+    },
+    "modules": {
+        "scale": {"op": "mul", "inputs": ["x", "w"], "outputs": ["scaled"]},
+        "sink": {"op": "add", "inputs": ["scaled", "x"], "outputs": ["trash"]},
+        "tail": {"op": "add", "inputs": ["trash", "w"], "outputs": ["buf"]},
+        "block": {
+            "variables": {
+                "x": {"dtype": "float32", "shape": ["B", "N"]},
+                "mid": {"dtype": "float32", "shape": ["B", "N"]},
+            },
+            "modules": {
+                "seed": {"op": "add", "inputs": ["scaled", "w"], "outputs": ["x"]},
+                "deep": {
+                    "variables": {"k": {"dtype": "float32", "shape": ["B", "N"]}},
+                    "modules": {
+                        "twice": {"op": "add", "inputs": ["x", "x"], "outputs": ["k"]},
+                        "mix": {"op": "mul", "inputs": ["k", "x"], "outputs": ["mid"]},
+                    },
+                },
+                "join": {"op": "add", "inputs": ["mid", "x"], "outputs": ["y"]},
+            },
+        },
+    },
+}
+
+
 # Rename reverse capture: renaming outer x to t would pull references to
 # outer x inside this subtree into block's existing private t.  Both variants
 # must be refused, and must not rewrite those references to the private t.
@@ -1418,6 +1459,11 @@ class GraphEditTests(OfflineCase):
         doc = json.loads(raw.decode("utf-8"))
         return data, doc
 
+    def delete_fixture(self):
+        model = self.models / "严格删除模型.json"
+        model.write_bytes(dumps(DELETE_DOC).encode("utf-8"))
+        return model, self.edit_base(model)
+
     def test_put_replace_delete_and_scope_defaults(self):
         original = snapshot(self.model)
         # Sequential batch: new variable + new writer, a nested declaration and a replacement.
@@ -1757,6 +1803,348 @@ class GraphEditTests(OfflineCase):
                          "no reference to root t is captured from inside block")
         self.assertEqual(set(block["boundary"]["inputs"]), {"w"})
         self.assertEqual(set(block["boundary"]["outputs"]), {"y"})
+
+    def test_delete_selection_single_leaf_subgraph_and_variable(self):
+        model, base = self.delete_fixture()
+        original = snapshot(model)
+
+        # Omitted scope means root. Removing a leaf keeps its output variable,
+        # the downstream reader and the nested block exactly as written.
+        out = self.exports / "delete-leaf.json"
+        leaf = [{"kind": "module", "name": "scale"}]
+        data, doc = self.edit_ok(
+            [{"op": "delete_selection", "items": leaf}], out, model=model, base=base)
+        expected = copy_doc(DELETE_DOC)
+        del expected["modules"]["scale"]
+        self.assertEqual(doc, expected)
+        self.assertEqual(doc["modules"]["sink"]["inputs"], ["scaled", "x"])
+        self.assertEqual(doc["variables"], DELETE_DOC["variables"])
+        self.assertEqual(data["applied"],
+                         [{"op": "delete_selection", "scope": [], "items": leaf}])
+        self.assertEqual(data["steps"], 1)
+        self.assertIs(data.get("structure_changed"), True)
+
+        # A variable-only delete leaves same-named module "scale" alone and is
+        # not a structure change.
+        out = self.exports / "delete-same-name-variable.json"
+        data, doc = self.edit_ok(
+            [{"op": "delete_selection", "scope": [],
+              "items": [{"kind": "variable", "name": "scale"}]}],
+            out, model=model, base=base)
+        self.assertEqual(set(doc["variables"]), set(DELETE_DOC["variables"]) - {"scale"})
+        self.assertEqual(doc["modules"], DELETE_DOC["modules"])
+        self.assertIs(data.get("structure_changed"), False)
+
+        # A subgraph is always removed as its whole tree; root declarations stay.
+        out = self.exports / "delete-subgraph.json"
+        data, doc = self.edit_ok(
+            [{"op": "delete_selection", "items": [{"kind": "subgraph", "name": "block"}]}],
+            out, model=model, base=base)
+        expected = copy_doc(DELETE_DOC)
+        del expected["modules"]["block"]
+        self.assertEqual(doc, expected)
+        self.assertIs(data.get("structure_changed"), True)
+
+        # The same name may be selected once as a module and once as a variable.
+        out = self.exports / "delete-both-same-name.json"
+        both = [{"kind": "module", "name": "scale"},
+                {"kind": "variable", "name": "scale"}]
+        data, doc = self.edit_ok(
+            [{"op": "delete_selection", "items": both}], out, model=model, base=base)
+        expected = copy_doc(DELETE_DOC)
+        del expected["variables"]["scale"]
+        del expected["modules"]["scale"]
+        self.assertEqual(doc, expected)
+        self.assertEqual(data["applied"][0]["items"], both)
+
+        # Deleting a custom-op leaf never edits or removes its registered operator
+        # sidecar, and the candidate only drops the selected module.
+        custom_doc = copy_doc(DELETE_DOC)
+        custom_doc["variables"]["tail_out"] = {"dtype": "float32", "shape": ["B", "N"]}
+        custom_doc["modules"]["rowtail"] = {"op": "RowTail", "inputs": ["x"],
+                                            "outputs": ["tail_out"]}
+        custom_model = self.models / "带算子删除模型.json"
+        custom_model.write_text(dumps(custom_doc), encoding="utf-8")
+        ops_file = self.models / "带算子删除模型.json.ops.json"
+        ops_bytes = dumps({"version": 1, "ops": [
+            {"name": "RowTail", "source": "def RowTail(x):\n    return x\n"}]}).encode("utf-8")
+        ops_file.write_bytes(ops_bytes)
+        custom_base = self.edit_base(custom_model)
+        out = self.exports / "delete-custom-op.json"
+        _, doc = self.edit_ok(
+            [{"op": "delete_selection", "items": [{"kind": "module", "name": "rowtail"}]}],
+            out, model=custom_model, base=custom_base)
+        expected = copy_doc(custom_doc)
+        del expected["modules"]["rowtail"]
+        self.assertEqual(doc, expected)
+        self.assertNotIn("RowTail", json.dumps(doc, ensure_ascii=False))
+        self.assertEqual(ops_file.read_bytes(), ops_bytes)
+        self.assertEqual(custom_model.read_text(encoding="utf-8"), dumps(custom_doc))
+        self.assertEqual(snapshot(model), original)
+
+    def test_delete_selection_batch_removes_modules_first_and_is_order_independent(self):
+        model, base = self.delete_fixture()
+        original = snapshot(model)
+        items_a = [
+            {"kind": "variable", "name": "scaled"},
+            {"kind": "module", "name": "scale"},
+            {"kind": "module", "name": "sink"},
+            {"kind": "subgraph", "name": "block"},
+        ]
+        items_b = list(reversed(items_a))
+        out_a = self.exports / "delete-batch-a.json"
+        out_b = self.exports / "delete-batch-b.json"
+        data_a, doc_a = self.edit_ok(
+            [{"op": "delete_selection", "scope": [], "items": items_a}], out_a,
+            model=model, base=base)
+        data_b, doc_b = self.edit_ok(
+            [{"op": "delete_selection", "items": items_b}], out_b, model=model, base=base)
+        self.assertEqual(doc_a, doc_b)
+        expected = copy_doc(DELETE_DOC)
+        del expected["variables"]["scaled"]
+        del expected["modules"]["scale"]
+        del expected["modules"]["sink"]
+        del expected["modules"]["block"]
+        self.assertEqual(doc_a, expected)
+        # Unselected declarations and the unrelated tail chain remain, even
+        # though selected nodes used to write y and trash.
+        self.assertEqual(set(doc_a["variables"]),
+                         {"x", "w", "y", "trash", "buf", "scale", "unused"})
+        self.assertEqual(set(doc_a["modules"]), {"tail"})
+        self.assertEqual(doc_a["modules"]["tail"], DELETE_DOC["modules"]["tail"])
+        self.assertEqual(data_a["applied"][0]["items"], items_a)
+        self.assertEqual(data_b["applied"][0]["items"], items_b)
+        self.assertEqual(data_a["applied"][0]["scope"], [])
+        self.assertIs(data_a.get("structure_changed"), True)
+        self.assertEqual(snapshot(model), original)
+
+    def test_delete_selection_respects_shadowing_and_outer_fallback(self):
+        model, base = self.delete_fixture()
+        original = snapshot(model)
+
+        # block's private x still has local readers/writers: it must be refused
+        # even though deleting it would fall back to the outer x.
+        out = self.exports / "delete-shadow-refused.json"
+        data = self.refused_any(GRAPH, self.edit_argv(
+            [{"op": "delete_selection", "scope": ["block"],
+              "items": [{"kind": "variable", "name": "x"}]}], out, model=model, base=base),
+            "x", "引用")
+        self.assertIn("计划第 1 步", data["error"])
+        self.assertFalse(out.exists())
+
+        # Selecting the local writer and every local reader deletes block's x
+        # only; the outer x and the other layers are untouched.
+        out = self.exports / "delete-block-x.json"
+        local = [
+            {"kind": "variable", "name": "x"},
+            {"kind": "module", "name": "seed"},
+            {"kind": "subgraph", "name": "deep"},
+            {"kind": "module", "name": "join"},
+        ]
+        _, doc = self.edit_ok(
+            [{"op": "delete_selection", "scope": ["block"], "items": local}], out,
+            model=model, base=base)
+        expected = copy_doc(DELETE_DOC)
+        del expected["modules"]["block"]["variables"]["x"]
+        expected["modules"]["block"]["modules"] = {}
+        self.assertEqual(doc, expected)
+        self.assertEqual(doc["variables"], DELETE_DOC["variables"])
+        self.assertIn("x", doc["variables"])
+
+        # Deleting the outer x only needs its own layer's writer/readers gone;
+        # references to block's shadowing x are a different variable.
+        out = self.exports / "delete-root-x.json"
+        root = [
+            {"kind": "variable", "name": "x"},
+            {"kind": "module", "name": "scale"},
+            {"kind": "module", "name": "sink"},
+        ]
+        _, doc = self.edit_ok(
+            [{"op": "delete_selection", "items": root}], out, model=model, base=base)
+        expected = copy_doc(DELETE_DOC)
+        del expected["variables"]["x"]
+        del expected["modules"]["scale"]
+        del expected["modules"]["sink"]
+        self.assertEqual(doc, expected)
+        self.assertEqual(doc["modules"]["block"], DELETE_DOC["modules"]["block"])
+
+        # The same rules apply two scopes deep: remove deep's local k together
+        # with its writer/reader, leaving the enclosing block and root alone.
+        out = self.exports / "delete-deep-k.json"
+        deep = [
+            {"kind": "variable", "name": "k"},
+            {"kind": "module", "name": "twice"},
+            {"kind": "module", "name": "mix"},
+        ]
+        _, doc = self.edit_ok(
+            [{"op": "delete_selection", "scope": ["block", "deep"], "items": deep}], out,
+            model=model, base=base)
+        expected = copy_doc(DELETE_DOC)
+        expected["modules"]["block"]["modules"]["deep"] = {"variables": {}, "modules": {}}
+        self.assertEqual(doc, expected)
+
+        # A child scope cannot select an outer declaration or module.
+        out = self.exports / "delete-outer-variable.json"
+        self.refused_any(GRAPH, self.edit_argv(
+            [{"op": "delete_selection", "scope": ["block"],
+              "items": [{"kind": "variable", "name": "w"}]}], out, model=model, base=base),
+            "w", "外层", "本地", "作用域", "不存在")
+        self.assertFalse(out.exists())
+        out = self.exports / "delete-outer-module.json"
+        self.refused_any(GRAPH, self.edit_argv(
+            [{"op": "delete_selection", "scope": ["block"],
+              "items": [{"kind": "module", "name": "scale"}]}], out, model=model, base=base),
+            "scale", "作用域", "不存在", "当前")
+        self.assertFalse(out.exists())
+        self.assertEqual(snapshot(model), original)
+
+    def test_delete_selection_refuses_references_and_bad_items_atomically(self):
+        model, base = self.delete_fixture()
+        original = snapshot(model)
+        exports_before = snapshot(self.exports)
+
+        def one(kind, name):
+            return [{"kind": kind, "name": name}]
+
+        def step(items, **extra):
+            return dict({"op": "delete_selection", "items": items}, **extra)
+
+        cases = [
+            ("read variable", [step(one("variable", "w"))], ("w", "引用")),
+            ("write variable", [step(one("variable", "buf"))], ("buf", "引用")),
+            ("descendant writer", [step(one("variable", "y"))], ("y", "引用")),
+            ("descendant reader", [step(one("variable", "scaled"))], ("scaled", "引用")),
+            ("shadowed local variable",
+             [step(one("variable", "x"), scope=["block"])], ("x", "引用")),
+            ("one blocked variable blocks whole step",
+             [step(one("variable", "unused") + one("variable", "w"))], ("w", "引用")),
+            ("blocked variable blocks selected modules too",
+             [step(one("module", "scale") + one("variable", "w"))], ("w", "引用")),
+            ("outer variable",
+             [step(one("variable", "w"), scope=["block"])],
+             ("w", "外层", "本地", "作用域", "不存在")),
+            ("outer module",
+             [step(one("module", "scale"), scope=["block"])],
+             ("scale", "作用域", "不存在", "当前")),
+            ("nested variable from root", [step(one("variable", "k"))],
+             ("k", "不存在", "作用域")),
+            ("nested module from root", [step(one("module", "seed"))],
+             ("seed", "不存在", "作用域")),
+            ("module kind on subgraph", [step(one("module", "block"))],
+             ("block", "子图")),
+            ("subgraph kind on leaf", [step(one("subgraph", "scale"))],
+             ("scale", "子图", "模块")),
+            ("variable kind on module", [step(one("variable", "sink"))],
+             ("sink", "不存在", "变量")),
+            ("module kind on variable", [step(one("module", "scaled"))],
+             ("scaled", "不存在", "模块")),
+            ("unknown kind", [step([{"kind": "port", "name": "scale"}])],
+             ("port", "kind", "类型")),
+            ("empty items", [step([])], ("items", "至少", "空")),
+            ("missing items", [{"op": "delete_selection"}], ("items", "缺少")),
+            ("items not array",
+             [{"op": "delete_selection", "items": {"kind": "module", "name": "scale"}}],
+             ("items", "数组")),
+            ("item not object", [step(["scale"])], ("对象",)),
+            ("missing item kind", [step([{"name": "unused"}])],
+             ("kind", "缺少", "类型")),
+            ("missing item name", [step([{"kind": "module"}])],
+             ("name", "缺少", "名称")),
+            ("non-string item name", [step([{"kind": "module", "name": 7}])],
+             ("name", "名称", "字符串")),
+            ("unknown item field",
+             [step([{"kind": "module", "name": "scale", "path": []}])],
+             ("未知", "字段", "path")),
+            ("unknown step field", [dict(step(one("variable", "unused")), bogus=1)],
+             ("未知", "字段", "bogus")),
+            ("legacy fields on new op",
+             [{"op": "delete_selection", "kind": "module", "name": "scale",
+               "items": one("module", "scale")}], ("未知", "字段", "kind")),
+            ("duplicate module",
+             [step(one("module", "scale") + one("module", "scale"))],
+             ("重复", "scale")),
+            ("duplicate variable",
+             [step(one("variable", "unused") + one("variable", "unused"))],
+             ("重复", "unused")),
+            ("missing module", [step(one("module", "ghost"))], ("ghost", "不存在")),
+            ("missing variable", [step(one("variable", "ghost"))], ("ghost", "不存在")),
+            ("missing subgraph", [step(one("subgraph", "ghost"))], ("ghost", "不存在")),
+            ("scope not array", [step(one("module", "scale"), scope="block")],
+             ("scope", "数组")),
+            ("missing scope", [step(one("module", "scale"), scope=["nope"])],
+             ("scope", "不存在", "nope")),
+            ("scope is leaf", [step(one("module", "sink"), scope=["scale"])],
+             ("scope", "子图", "scale")),
+        ]
+        for position, (label, plan, words) in enumerate(cases):
+            with self.subTest(case=label):
+                out = self.exports / ("bad-%02d.json" % position)
+                data = self.refused_any(
+                    GRAPH, self.edit_argv(plan, out, model=model, base=base), *words)
+                self.assertTrue(data["error"].startswith("计划第 1 步: "), data["error"])
+                self.assertEqual(data["issues"][0].get("path"), "plan[0]")
+                self.assertFalse(out.exists(),
+                                 "refused delete_selection must not write a candidate")
+        self.assertEqual(snapshot(self.exports), exports_before)
+        self.assertEqual(snapshot(model), original)
+
+    def test_delete_selection_failure_is_atomic_and_legacy_delete_unchanged(self):
+        model, base = self.delete_fixture()
+        original = snapshot(model)
+        exports_before = snapshot(self.exports)
+
+        # A valid first step followed by a refused strict step must leave no
+        # candidate at all (not a half-applied model).
+        out = self.exports / "partial.json"
+        plan = [
+            {"op": "delete_selection", "items": [{"kind": "module", "name": "scale"}]},
+            {"op": "delete_selection", "items": [{"kind": "variable", "name": "scaled"}]},
+        ]
+        data = self.refused(GRAPH, self.edit_argv(plan, out, model=model, base=base))
+        self.assertIn("计划第 2 步", data["error"])
+        self.assertEqual(data["issues"][0].get("path"), "plan[1]")
+        self.assertTrue(any("scaled" in str(item.get("message", ""))
+                            for item in data["issues"]))
+        self.assertFalse(out.exists())
+        self.assertEqual(snapshot(self.exports), exports_before)
+        self.assertEqual(snapshot(model), original)
+
+        # An occupied --out is still refused and keeps its bytes.
+        occupied = self.exports / "occupied.json"
+        occupied.write_text("keep", encoding="utf-8")
+        self.refused_any(GRAPH, self.edit_argv(
+            [{"op": "delete_selection", "items": [{"kind": "variable", "name": "unused"}]}],
+            occupied, model=model, base=base), "存在", "覆盖")
+        self.assertEqual(occupied.read_text(encoding="utf-8"), "keep")
+        occupied.unlink()
+
+        # Legacy delete keeps its permissive behaviour: a referenced variable is
+        # still removed with warnings instead of blocking, and the candidate is
+        # only an unvalidated proposal.
+        legacy_out = self.exports / "legacy-variable.json"
+        data = self.ok(GRAPH, self.edit_argv(
+            [{"op": "delete", "kind": "variable", "name": "w"}], legacy_out,
+            model=model, base=base))
+        self.assertIs(data.get("validated"), False)
+        self.assertFalse(data.get("structure_ok"))
+        joined = " ".join(str(warning) for warning in data.get("warnings", []))
+        self.assertIn("w", joined)
+        self.assertIn("引用", joined)
+        doc = json.loads(legacy_out.read_text(encoding="utf-8"))
+        self.assertNotIn("w", doc["variables"])
+        self.assertEqual(doc["modules"]["scale"], DELETE_DOC["modules"]["scale"])
+        self.assertEqual(doc["modules"]["tail"], DELETE_DOC["modules"]["tail"])
+
+        # Legacy delete of a leaf module is unchanged as well (variables stay).
+        legacy_leaf = self.exports / "legacy-leaf.json"
+        data = self.ok(GRAPH, self.edit_argv(
+            [{"op": "delete", "kind": "module", "name": "scale"}], legacy_leaf,
+            model=model, base=base))
+        self.assertIs(data.get("validated"), False)
+        doc = json.loads(legacy_leaf.read_text(encoding="utf-8"))
+        self.assertEqual(set(doc["modules"]), {"sink", "tail", "block"})
+        self.assertEqual(doc["variables"], DELETE_DOC["variables"])
+        self.assertEqual(snapshot(model), original)
 
     @staticmethod
     def _scope(mapped, path):
@@ -2232,6 +2620,16 @@ class CliSurfaceTests(OfflineCase):
                 self.assertTrue(data["error"].strip())
         self.assertEqual(sorted(p.name for p in SCRIPTS.iterdir()), before_scripts,
                          "running the tools must not create __pycache__ or other files")
+
+    def test_edit_help_lists_delete_selection(self):
+        self.need(GRAPH)
+        rc, _data, stdout, stderr = self.cli(GRAPH, ["edit", "--help"])
+        self.assertEqual(rc, 0, msg=stdout + stderr)
+        text = stdout + stderr
+        for word in ("delete_selection", "items", "scope", "module", "subgraph",
+                     "variable", "delete"):
+            self.assertIn(word, text)
+
 
     def test_success_and_failure_are_single_json_from_arbitrary_cwd(self):
         for script in (EDIT, GRAPH, BUILD):

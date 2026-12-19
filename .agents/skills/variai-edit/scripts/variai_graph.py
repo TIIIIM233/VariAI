@@ -25,11 +25,12 @@ import variai_params as vp
 import variai_ports as vport
 
 BUILTIN_OPS = ('add', 'concat', 'div', 'mul', 'split', 'sub')
-PLAN_OPS = ('put', 'delete', 'rename', 'group', 'release', 'solve',
+PLAN_OPS = ('put', 'delete', 'delete_selection', 'rename', 'group', 'release', 'solve',
             'describe', 'param_defs', 'params', 'axis')
 _STEP_FIELDS = {
     'put': {'op', 'scope', 'kind', 'name', 'value'},
     'delete': {'op', 'scope', 'kind', 'name'},
+    'delete_selection': {'op', 'scope', 'items'},
     'rename': {'op', 'scope', 'kind', 'name', 'to'},
     'group': {'op', 'scope', 'name', 'members', 'private'},
     'release': {'op', 'scope', 'name'},
@@ -43,6 +44,7 @@ _SCOPE_FIELDS = ('variables', 'modules')
 _SUBGRAPH_FIELDS = ('variables', 'modules', 'description', 'paramDefs', 'params')
 _TOP_FIELDS = {'version', 'variables', 'modules', 'solve'}
 _EMBEDDED_RESERVED = {'__proto__', 'constructor', 'prototype'}
+_SELECTION_ITEM_FIELDS = {'kind', 'name'}
 
 
 def _scope_prefix(path):
@@ -735,6 +737,148 @@ def _walk_leaf_ports(scope, spath, chain):
     return out
 
 
+def _selection_label(kind, name):
+    if kind == 'variable':
+        return '变量 ' + repr(name)
+    if kind == 'subgraph':
+        return '子图 ' + repr(name)
+    return '模块 ' + repr(name)
+
+
+def _op_delete_selection(doc, scope, scope_path, step, index):
+    """Strictly delete selected same-layer leaves/subgraphs/local variables, atomically.
+
+    All items are validated (fields, kinds, existence, actual node type, then
+    references) before any dictionary entry is removed. Selected leaves and whole
+    subgraphs are treated as removed before remaining readers/writers are resolved,
+    so selecting a producer together with its output variable is allowed. Any
+    surviving reference (read or write) to a selected local variable blocks the
+    whole step; resolution uses actual lexical scopes below scope, including
+    descendants and same-name shadowing, and never falls back to an outer
+    declaration. Nothing else (variables, readers, wires, operator definitions) is
+    deleted or rewritten.
+    """
+    raw_items = step.get('items')
+    if not isinstance(raw_items, list):
+        _fail_step(index, 'delete_selection 的 items 必须是数组（至少一个 '
+                   + '{"kind":"module|subgraph|variable","name":"..."} 对象）')
+    if not raw_items:
+        _fail_step(index, 'delete_selection 的 items 至少需要一个对象（空数组不允许）')
+    selected = []
+    seen = set()
+    for pos, item in enumerate(raw_items):
+        where = 'items[' + str(pos) + ']'
+        if not isinstance(item, dict):
+            _fail_step(index, 'delete_selection 的 ' + where + ' 必须是 JSON 对象（含 kind/name），收到 '
+                       + type(item).__name__)
+        extra = sorted(set(item) - _SELECTION_ITEM_FIELDS)
+        if extra:
+            hint = (
+                '；每项只允许 kind、name，所有条目必须与步骤 scope 同一层（没有逐项 path）'
+                if ('path' in extra or 'scope' in extra) else '；每项只允许 kind、name')
+            _fail_step(index, 'delete_selection 的 ' + where + ' 包含未知字段: ' + ', '.join(extra) + hint)
+        kind = item.get('kind')
+        if kind not in ('module', 'subgraph', 'variable'):
+            _fail_step(index, 'delete_selection 的 ' + where + ' 的 kind 类型必须是 "module"（叶模块）、'
+                       + '"subgraph"（整棵子图）或 "variable"（本层变量声明），收到 ' + repr(kind))
+        name = item.get('name')
+        if not isinstance(name, str) or not name.isidentifier():
+            _fail_step(index, 'delete_selection 的 ' + where + ' 的 name 必须是合法标识符（字符串）: '
+                       + repr(name))
+        if (kind, name) in seen:
+            _fail_step(index, 'delete_selection 拒绝: ' + where + ' 重复选中'
+                       + _selection_label(kind, name) + '（同一对象只能出现一次）')
+        seen.add((kind, name))
+        selected.append((kind, name))
+
+    scope_label = _scope_label(scope_path)
+    needs_chain = any(kind == 'variable' for kind, _name in selected)
+    chain = _chain_for(doc, scope, scope_path) if needs_chain else []
+    raw_vars = scope.get('variables')
+    variables = raw_vars if isinstance(raw_vars, dict) else {}
+    raw_mods = scope.get('modules')
+    modules = raw_mods if isinstance(raw_mods, dict) else {}
+    for kind, name in selected:
+        if kind == 'variable':
+            if name in variables:
+                continue
+            outer = None
+            for ancestor_path, ancestor_vars in reversed(chain[:-1]):
+                if name in ancestor_vars:
+                    outer = ancestor_path
+                    break
+            if outer is not None:
+                _fail_step(index, 'delete_selection 拒绝: 变量 ' + repr(name) + ' 不是当前作用域 '
+                           + scope_label + ' 的本地声明，而是外层 ' + _scope_label(outer)
+                           + ' 的变量（外层变量不能在这里删除；请把 scope 指向声明它的作用域）')
+            _fail_step(index, 'delete_selection 拒绝: 变量 ' + repr(name) + ' 在当前作用域 '
+                       + scope_label + ' 不存在（variable 只能删除本层本地声明）')
+        if name not in modules:
+            _fail_step(index, 'delete_selection 拒绝: '
+                       + ('叶模块' if kind == 'module' else '子图') + ' ' + repr(name)
+                       + ' 在当前作用域 ' + scope_label + ' 不存在（同名变量与模块互相独立）')
+        node = modules[name]
+        is_leaf = isinstance(node, dict) and 'op' in node
+        is_subgraph = isinstance(node, dict) and 'op' not in node
+        if kind == 'module' and not is_leaf:
+            if is_subgraph:
+                _fail_step(index, 'delete_selection 拒绝: 模块 ' + repr(name)
+                           + ' 是子图（整棵子树），不是叶模块；要删除整棵子图请改用 kind:"subgraph"')
+            _fail_step(index, 'delete_selection 拒绝: 模块 ' + repr(name)
+                       + ' 不是有效的叶模块对象（类型错误），无法删除')
+        if kind == 'subgraph' and not is_subgraph:
+            if is_leaf:
+                _fail_step(index, 'delete_selection 拒绝: 子图 ' + repr(name) + ' 是叶模块（op='
+                           + repr(node.get('op')) + '），不是子图；只删除该叶模块请改用 kind:"module"')
+            _fail_step(index, 'delete_selection 拒绝: 子图 ' + repr(name)
+                       + ' 不是有效的子图对象（类型错误），无法删除')
+
+    # Resolution of the remaining tree: selected leaves/subgraphs are removed first
+    # on a shallow scope view, so their ports no longer count. Variables (including
+    # selected ones) still shadow outer names via chain, which is what makes an
+    # otherwise-falling-back reference to a selected local variable count. One
+    # walk aggregates surviving references by resolution; no selected variables
+    # means no walk is needed at all.
+    selected_vars = {name for kind, name in selected if kind == 'variable'}
+    buckets = {}
+    if selected_vars:
+        removed_modules = {name for kind, name in selected if kind != 'variable'}
+        view = {
+            'variables': variables,
+            'modules': {name: node for name, node in modules.items() if name not in removed_modules},
+        }
+        for use in _walk_leaf_ports(view, scope_path, chain):
+            res = use['resolution']
+            if res is not None and res[0] == scope_path and res[1] in selected_vars:
+                buckets.setdefault(res[1], []).append(use)
+    blockers = []
+    for kind, name in selected:
+        if kind != 'variable':
+            continue
+        refs = buckets.get(name)
+        if not refs:
+            continue
+        shown = []
+        for use in refs[:6]:
+            shown.append(('读 ' if use['kind'] == 'read' else '写 ') + use['path'])
+        more = '' if len(refs) <= 6 else '；…共 ' + str(len(refs)) + ' 处'
+        blockers.append('变量 ' + repr(name) + '（' + _var_label(scope_path, name)
+                        + '）仍有 ' + str(len(refs)) + ' 处引用: ' + '；'.join(shown) + more)
+    if blockers:
+        _fail_step(index, 'delete_selection 拒绝，整步未应用: ' + '；'.join(blockers)
+                   + '。不会自动删除未选变量、读者、写者或接线；请先改接/移除这些引用，'
+                     '或把仍引用它的模块一并选中')
+
+    # All checks passed: commit the whole selection (no partial deletes on failure).
+    for kind, name in selected:
+        if kind == 'variable':
+            del scope['variables'][name]
+        else:
+            del scope['modules'][name]
+    return {'op': 'delete_selection', 'scope': list(scope_path),
+            'items': [{'kind': kind, 'name': name} for kind, name in selected]}
+
+
 def _resolve_after_adding(chain, target, name):
     for sp, variables in reversed(chain):
         if sp == target or name in variables:
@@ -1208,6 +1352,12 @@ def apply_plan(doc, plan, ops_meta=None):
             applied.append({'op': 'solve', 'scope': [], 'value': value})
             continue
         scope = _locate(doc, scope_path, index)
+        if op == 'delete_selection':
+            entry = _op_delete_selection(doc, scope, scope_path, step, index)
+            applied.append(entry)
+            if any(item['kind'] != 'variable' for item in entry['items']):
+                structure_changed = True
+            continue
         if op == 'put':
             kind = _kind_of(step, index)
             name = step.get('name')
@@ -1712,6 +1862,7 @@ def cmd_edit(args):
         'steps': len(applied), 'applied': applied,
         'warnings': warnings, 'issues': [], 'validated': False,
         'structure_ok': report['structure_ok'],
+        'structure_changed': structure_changed,
         'next': '候选尚未经原生校验；请用 variai_edit.py preview 校验并取得 TOKEN，用户明确授权停服后再 apply。',
     }
     return core.emit(result, 0)
@@ -1731,6 +1882,7 @@ class Parser(argparse.ArgumentParser):
 PLAN_HELP = '''计划文件是 JSON 数组，按顺序执行；每步可选 "scope": ["子图", ...]（默认 [] 即根作用域；根层只允许 version/solve/variables/modules，没有 description/paramDefs/params）。可用操作：
   {"op":"put","kind":"variable|module","name":"x","value":{...}}            新建或整体替换（不改接线；会移除旧 description/paramDefs/params 时给 warning）
   {"op":"delete","kind":"variable|module","name":"x"}                      删除（须存在；不自动改接线）
+  {"op":"delete_selection","scope":[...],"items":[{"kind":"module|subgraph|variable","name":"x"}]}  严格批删：items 至少一个，同一步同一层（scope 省略为根）；kind=module 仅叶、subgraph 整棵、variable 本地声明（外层变量拒绝）；未知字段/重复/不存在/类型错拒绝；先移除所选叶和子图，再按实际作用域解析剩余读者和写者（含后代、同名遮蔽，不回落外层），所选变量仍有引用即整步拒绝、不留半删候选；不自动删未选变量、读者、接线或算子定义；同名模块与变量独立；applied 条目含 op/scope/items，删 module/subgraph 时 structure_changed:true（仅变量为 false）
   {"op":"rename","kind":"variable|module","name":"x","to":"y"}             改名；解析到原声明的后代引用一并改，重名/意外捕获拒绝
   {"op":"group","name":"Block","members":["scale","bias"],"private":["mid"]}  封装当前层模块并迁入显式私有变量；外部仍引用的边界变量拒绝迁入；成员 params/axis 引用当前层参数时，新子图自动复制同名定义并显式 {"$param":...} 转发，引用不丢
   {"op":"release","name":"Block"}                                          拆一层；保留后代，重名/后代捕获用 _2、_3… 避让并改写引用；若 Block 含非空 description/paramDefs/params 或成员直接引用参数，明确拒绝（避免丢注释或改义）

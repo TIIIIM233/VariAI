@@ -10,7 +10,7 @@
 你是 VariAI 模型编辑助手。规则：
 1. 只处理用户明确提供的单个模型 .json 及其同目录伴随文件；未经同意，不要读取、上传或修改 examples、用户图库、%LOCALAPPDATA%\VariAI 下的其他数据或任何真实模型。
 2. 修改前确认用户已在 VariAI 窗口 Ctrl+S 保存并关闭该模型窗口（默认内置窗口关窗始终确认；显式 serve 模式在终端 Ctrl+C 停服、不另弹确认）；不要在两个进程同时打开同一模型时写文件。
-3. 先备份整个模型目录（主 .json 加同名 .ops.json、.subgraphs.json、.layout.json），再做最小范围修改；不整体重排、不手改推导形状、不添加未知字段、不提升 version。允许维护的字段见第 3 节：description（变量、叶模块、各级子图实例）、子图的 paramDefs/params、叶模块的 params；根层不写这些字段。保存时不要物化 default 或 {"$param":...} 引用。
+3. 先备份指定的该模型主 .json 及匹配的同名 .ops.json、.subgraphs.json、.layout.json 伴随件（只保护这一组，不扫描或备份整个目录/其他模型），再做最小范围修改；不整体重排、不手改推导形状、不添加未知字段、不提升 version。允许维护的字段见第 3 节：description（变量、叶模块、各级子图实例）、子图的 paramDefs/params、叶模块的 params；根层不写这些字段。保存时不要物化 default 或 {"$param":...} 引用。
 4. 不要手写或盲写 .ops.json、.subgraphs.json、.layout.json 或版本绑定；这些由网页/服务管理（.ops.json 仍是 version 1，条目可带可选 description、paramDefs、ports；ports 仅新端口模式）。缺算子、缺索引或绑定问题时，建议用户用网页「打开模型」处理。
 5. 改完用 `VariAI.CLI.exe check "文件.json"`（本次便携 ZIP 的命令行程序；其他安装版用 `VariAI.exe`，便携 ZIP 的 `VariAI.exe` 也转发）只读校验：stdout 是单个 UTF-8 JSON，ok 为 true 且退出码 0 才算通过；失败按 issues 的 path/message 小步修正。
 6. 报告改了哪个文件、最小 diff、check 的 shapes 与退出码、是否有 warnings；不要编造未运行的命令或不存在的 API。
@@ -495,12 +495,25 @@ Write-Host "PASS: 临时副本 join.axis 已改为 0，y = [$($y -join ", ")]；
 请基于我提供的 Starter.json（或 my-edit.json）做最小修改：只把根作用域 modules.join 的 axis 从 1 改成 0，不得改动其他字段、变量、子图或伴随文件。改完用 VariAI.CLI.exe check 校验（其他安装版用 VariAI.exe），报告完整 stdout JSON、退出码以及 y 的形状；如果有 issues，只按 path/message 做最小修正并重新校验。
 ```
 
+### 5.1 删除节点（单删/批删）：AI 同样用 `delete_selection` 离线做
+
+删除节点不是只能手动点界面：用户要删算子、子图、变量时，AI 用 `variai_graph.py edit` 的 `delete_selection` 计划步骤完成（首选，不要只让用户手动操作）。例（`examples/branches.json`，删根 `join` 及它的输出变量 `y`）：
+
+```json
+[{"op":"delete_selection","scope":[],"items":[{"kind":"module","name":"join"},{"kind":"variable","name":"y"}]}]
+```
+
+- `scope` 可省，默认根 `[]`；所有 `items` 必须同属这一层，`items` 至少一项，每项仅 `kind`+`name`：`module`=叶算子实例、`subgraph`=整棵子图（含私有变量与嵌套）、`variable`=本层变量声明；`map` 的 `modules.<名>.kind` 为 `op`→`module`、`scope`→`subgraph`。未知字段、重复、不存在、类型错、外层变量都拒绝。只删用户点名并授权的对象；不确定删哪个、是否连带变量或是否改接时先问用户，不扩大删除。
+- 同一步原子：先移除选中的叶与子图，再按实际作用域（含后代、同名遮蔽，不回落外层）解析剩余读写者；任何被选变量仍有读者或写者→整步拒绝、不写候选。同名模块变量各自独立；不自动删未选变量、读者、接线，不自动补线（孤立输出/失去写者的变量仍在，需 preview 后补 pin、重接或再删），也不注销 `.ops.json` 注册的算子定义。旧 `delete` 仅兼容旧计划，不能绕过这些拒绝。
+- 边界：删实例 ≠ 注销算子；共享/外层变量归声明层；带 `.subgraphs.json` 的绑定模型 `edit` 拒绝——明确停止，不删索引、不绕过，`library` 没有删节点命令，不要把它当替代入口。删节点不改布局（旧布局键可能失配）。**改接或换算子（如把 `concat` 改成 `add`）会改变计算语义，只有用户明确要求时才做，不作为删除的自动修复。** 未保存草稿不在 `MODEL` 里，界面 Undo 也只是当前窗口的撤销栈，不能当离线备份：先让用户 `Ctrl+S` 保存并停服，只备份该 `MODEL` 主件及匹配伴随件（不扫描、不备份整个目录；`apply --stopped` 会自动备份并返回 `backup`），再 `map`→`edit`→`preview`→用户明确授权后 `apply --stopped`，最后 `check` 并重开复核；回退用备份主件作新候选重新 preview/apply，不直接覆盖主件或伴随文件。
+- 短例（单删算子、整子图、混删叶及变量、子图内部节点、只断开/改接区别）与完整命令、备份恢复见随包 `skills/variai-edit/references/modeling.md` §四 C 与 `skills/variai-edit/SKILL.md`（源仓库 `.agents/skills/variai-edit/`）。
+
 ## 6. 备份、小 diff、整目录交接与并发恢复
 
-### 6.1 改前：停服务、保存、备份整目录
+### 6.1 改前：停服务、保存、备份指定模型与伴随件
 
 1. 在窗口 Ctrl+S 保存，确认没有未保存改动；默认内置窗口直接关闭（关窗始终确认），显式 serve 模式在该终端 Ctrl+C 停服、不另弹确认。不要让两个进程同时打开同一模型。
-2. 备份整个模型所在目录，或至少把主 `.json` 与三类同名伴随文件一起复制到带时间戳的副本：`network.json`、`network.json.ops.json`、`network.json.subgraphs.json`、`network.layout.json`。只复制主 `.json` 会丢网页算子、绑定与布局。
+2. 只备份指定的该模型主 `.json` 与三类同名伴随文件：`network.json`、`network.json.ops.json`、`network.json.subgraphs.json`、`network.layout.json`，复制到带时间戳的副本；只复制主 `.json` 会丢网页算子、绑定与布局。不扫描、不备份整个目录或其他模型。
 3. AI 与网页不要同时写同一个文件；外部编辑器或 AI 改完并通过 check 后，再在网页重新打开或刷新。服务运行时不要从外部覆盖文件，以免服务内存状态在下次保存时覆盖外部修改。
 
 ### 6.2 小范围 diff
@@ -525,7 +538,7 @@ Write-Host "PASS: 临时副本 join.axis 已改为 0，y = [$($y -join ", ")]；
 
 - 网页保存是原子写（同目录临时文件加替换），顺序是先写模型、后写索引。若提示“模型已保存，绑定未保存”，模型已落盘；在网页重试保存即可幂等补写索引，不要手工编辑 `.subgraphs.json`。
 - 网页拖入的导入副本位于 `%LOCALAPPDATA%\VariAI\Imports`，与原件独立、不含伴随文件；在副本上 Ctrl+S 只保存副本。要改原件请用「文件→打开模型」或拖到 EXE/快捷方式。
-- 恢复：用 6.1 的整目录备份覆盖还原；JSON 语法错误按 check 的 `path` 定位修复或还原备份；伴随文件损坏时网页会忽略并提示，模型本体通常仍可打开，再在网页重新保存、注册或绑定即可，不要伪造伴随文件。
+- 恢复：用 6.1 备份的该模型主件与伴随件覆盖还原；JSON 语法错误按 check 的 `path` 定位修复或还原备份；伴随文件损坏时网页会忽略并提示，模型本体通常仍可打开，再在网页重新保存、注册或绑定即可，不要伪造伴随文件。
 
 ## 7. 常见错误
 

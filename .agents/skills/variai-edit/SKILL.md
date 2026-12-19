@@ -1,6 +1,6 @@
 ---
 name: variai-edit
-description: Use when 用户明确给出 VariAI v2 模型文件，或要新建、建模、修改 v2 模型（变量、形状、子图、算子、连线、作用域、注释、参数定义/实例值/引用、自定义形状算子、布局），或要操作组合模块图库（发布并内嵌输入、插入实例、检查绑定、批量调整内嵌形状/reset、升级）并离线检查、预览、写回；也用于只查现有模型错误。
+description: Use when 用户明确给出 VariAI v2 模型文件，或要新建、建模、修改 v2 模型（变量、形状、子图、算子、连线、作用域、删除节点/单删批删/删子图/删变量/删算子实例、注释、参数定义/实例值/引用、自定义形状算子、布局），或要操作组合模块图库（发布并内嵌输入、插入实例、检查绑定、批量调整内嵌形状/reset、升级）并离线检查、预览、写回；也用于只查现有模型错误。
 ---
 
 # variai-edit
@@ -19,7 +19,7 @@ VariAI v2 离线检查、新建与受控修改；中文讲解。`python -B "<技
 
 - `references/library.md`：组合模块图库 `VariAI.exe library list/show/inspect`；`publish`（`--embedded-inputs`）、`insert`（`--embedded-values`）、`embedded`（批量形状与 `null` reset）、`upgrade`（保留真实覆盖、`--bindings`）；令牌、`--stopped`、退出码 0/1/2/3、错误码与完整命令示例。
 - `references/model-v2.md`：字段/`shape`/pin/`solve`/作用域/轴/广播/`split`/错误；**beta.3** `description`、`paramDefs`、实例 `params`、`{"$param":...}` 引用与 `axis` 引用，以及可选 `embedded` 内嵌声明、各类型/限制/报错。
-- `references/modeling.md`：从零建模、配方、遮蔽重命名、`group`/`release`、复制嵌套、联动增删、注释/参数化/自定义算子的编辑配方与 `describe`/`param_defs`/`params`/`axis` 计划操作。
+- `references/modeling.md`：从零建模、配方、遮蔽重命名、`group`/`release`、复制嵌套、**删除节点（`delete_selection` 单删/批删、整子图、混删叶及变量、子图内部节点；§四 C）**、注释/参数化/自定义算子的编辑配方与 `describe`/`param_defs`/`params`/`axis` 计划操作。
 - `examples/branches.json`：完整双分支示例（`x[B,N]`→`Left`/`Right`→`join`→`y[B,2*N]`，无新算子）；`examples/parameterized.json` 及其 `parameterized.json.ops.json`：带注释、子图 `paramDefs`/`params`、嵌套显式传参、`axis` 引用与自定义 `Project(x, width)` 形状算子的完整示例。
 - `references/assets.md`：自定义形状算子（`.ops.json` 的 `description`/`paramDefs`/`ports`，`ShapeOp.params`/`.param_defs`/`.description`/`.ports`）、布局、绑定，以及 `/api/ops`、`/api/ops/preview` 的元数据字段与新端口模式。
 
@@ -47,9 +47,10 @@ VariAI v2 离线检查、新建与受控修改；中文讲解。`python -B "<技
 
 - **只查错**：`VariAI.exe check "MODEL"`（只读；不保证数值/布局/绑定）。查绑定、实例当前内嵌值/形状用 `VariAI.exe library inspect`（含 `instanceId`）。结构用 `variai_graph.py map "MODEL"`（只读作用域/读写者/遮蔽/`ops`/`ops_meta`/`BASE`/`bound`/`structure_ok`/`description`/`paramDefs`/`params`/`resolvedParams`/`resolvedAxis`；不推导形状，`ok:true` 不等于通过）。`variai_edit.py inspect "MODEL"` 的 `summary.annotations` 是顶层/嵌套注释与参数元数据的只读摘要（`summary.has_descriptions`）。
 - **改现有**：`variai_edit.py`：`inspect "MODEL"` 取 `BASE` → 私有临时目录做 `NEW`（小改：字节复制后编辑；结构/注释/参数改：`map`→写 `PLAN`→`variai_graph.py edit "MODEL" --base BASE --plan "PLAN" --out "NEW"`，`validated:false` 须再校验）→ `preview "MODEL" --candidate "NEW" --checker "EXE" --base BASE`（得 `token`/`shapes`/`warnings`/`diff`；issue 重 preview；`BASE` 变重取）→ 获授权停服后 `apply` 同参数加 `--expect TOKEN --stopped`。
+- **删除节点（单删/批删）**：先 `variai_graph.py map "MODEL"` 确认真实名字、读写者与 `shadows`（各层独立）；`modules.<名>.kind` 为 `op`→叶模块、`scope`→整棵子图，对应 item 的 `kind:"module"`/`"subgraph"`；`variables` 是本层声明，用 `kind:"variable"`。在私有临时目录写 `PLAN`，例（`examples/branches.json` 删根 `join` 与其输出 `y`，一行合法 JSON）：`[{"op":"delete_selection","scope":[],"items":[{"kind":"module","name":"join"},{"kind":"variable","name":"y"}]}]` → 按上条 `edit`→`preview`→获授权停服后 `apply --stopped`。首选 `delete_selection`；只删用户点名并授权的对象；不确定名字、是否连带变量或是否改接时先问用户，不扩大删除；改接/换算子仅在用户明确要求改变计算语义时才做，不作为删除的自动修复；旧 `delete` 仅兼容，不能绕过拒绝。不自动补线、不删未选变量、不注销算子定义；绑定模型（`.subgraphs.json`）`edit` 拒绝：明确停止、不删索引、不把 `library` 当删除入口；短例与备份恢复见 `references/modeling.md` §四 C。
 - **新建/重建伴随件**：`variai_build.py`：写完整独立 `DRAFT`（文件名即主件名；可仿示例）→ `preview "DRAFT" --out "DIR" --checker "EXE" [--ops "OPS"] [--layout "LAYOUT"] [--from "MODEL" --base BASE]`（`DIR` 父目录已存在、自身不存在；不建；得 `token`/`shapes`/`warnings`/`diff`/`files`）→ 授权后 `apply` 同参数加 `--expect TOKEN`（只新建、永不覆盖、无需 `--stopped`）。派生旧模型须 `--from`+`--base`；未给 `--ops` 沿用旧 ops（给了替换）；未给 `--layout` 则旧布局不兼容时省略并 `warnings`；绑定原件/草稿拒绝；完成后在 VariAI 重开确认。
 - **注释/参数编辑**：优先用计划定向操作（避免 `put` 整体替换丢失元数据）：`describe` 设置/删除 `description`；`param_defs` 设置/替换/删除子图 `paramDefs`；`params` 设置/删除叶或子图实例 `params`（可含 `{"$param":"上级名"}` 引用）；`axis` 设置/删除内置 `concat`/`split` 的 `axis`（整数或引用）。`put` 仍是整体替换，若会移除旧 `description`/`paramDefs`/`params`/`embedded` 会返回 warning——必须读并把旧字段写回或改用定向操作（`embedded` 值改走 `library embedded`，不要手改或误删）。自定义形状算子注册先按 `assets.md` 写 `OPS` 候选（`description`/`paramDefs`）并走 `variai_build.py --ops`；不能手写伴随。
-- `edit` 计划：JSON 数组按序（`scope` 可选，子图名数组，默认根 `[]`；`param_defs` 的 `scope` 是目标子图本身；`params kind:"scope"` 的 `scope` 是目标子图本身）。`put`（`kind`/`name`/`value`；整体新建/替换）、`delete`（`kind`/`name`；先改接再删）、`rename`（`kind`/`name`/`to`；同步解析到原声明的后代引用，遮蔽不动；重名/捕获拒绝）、`group`（`name`/`members`/可选 `private`；边界留外层）、`release`（`name`；拆层留后代，重名避 `_2`…）、`solve`（`value` 布尔，仅根）、`describe`、`param_defs`、`params`、`axis`。详细字段与配方见 `references/modeling.md`。
+- `edit` 计划：JSON 数组按序（`scope` 可选，子图名数组，默认根 `[]`；`param_defs` 的 `scope` 是目标子图本身；`params kind:"scope"` 的 `scope` 是目标子图本身）。`put`（`kind`/`name`/`value`；整体新建/替换）、`delete_selection`（`items` 非空，每项仅 `kind`+`name`；同层原子安全删除，所选变量仍有读写→整步拒绝；详见 §四 C）、`delete`（旧计划兼容：单项 `kind`/`name`；不改接线，仍有引用只给 warning；不能绕过 `delete_selection` 的拒绝）、`rename`（`kind`/`name`/`to`；同步解析到原声明的后代引用，遮蔽不动；重名/捕获拒绝）、`group`（`name`/`members`/可选 `private`；边界留外层）、`release`（`name`；拆层留后代，重名避 `_2`…）、`solve`（`value` 布尔，仅根）、`describe`、`param_defs`、`params`、`axis`。详细字段与配方见 `references/modeling.md`。
 - **组合模块/内嵌变量（专用库入口）**：`VariAI.exe library`：`list`/`show`/`inspect` 查询 → `publish preview`（先看全量 `candidates`；再 `--embedded-inputs W,b` 重预览，保留全量输入候选、不把已内嵌项放进 `ports`/`portMap`）→ 同参数 + `--token-file`/`--stopped` 的 `publish apply` → `insert preview`（`--bindings` + `--embedded-values`，批量形状）→ apply → `inspect` 取 `instanceId`/当前值/`shapes` → `embedded preview/apply`（`--instance-id`；批量改值、`null` reset、形状冲突）→ `upgrade preview/apply`（看 `embeddedChanges` 与端口绑定；真实覆盖保留、不兼容显式失败）。退出码 0 成功 / 1 业务 / 2 用法 / 3 过期冲突；冲突重预览。完整命令、字段与错误码见 `references/library.md`。
 
 `validated:false`/`structure_ok:false` 不是通过。
