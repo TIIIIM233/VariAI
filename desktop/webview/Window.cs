@@ -632,7 +632,7 @@ namespace VariAI.Desktop.WebView
             catch
             {
                 MessageBox.Show(this, "已创建独立副本，但复制路径失败：" + copyText
-                    + "。副本不含布局、自定义算子和版本绑定。", title,
+                    + "。副本不含布局、自定义模块和版本绑定。", title,
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return false;
             }

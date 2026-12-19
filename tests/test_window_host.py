@@ -553,7 +553,7 @@ class WindowHostSourceTest(unittest.TestCase):
         self.assertEqual(self.cs.count("Clipboard."), 1)
         failure = brace_block(show, "catch")
         self.assertIn('MessageBox.Show(this, "已创建独立副本，但复制路径失败：" + copyText', failure)
-        self.assertIn("副本不含布局、自定义算子和版本绑定。", failure)
+        self.assertIn("副本不含布局、自定义模块和版本绑定。", failure)
         self.assertIn("return false;", failure)
         self.assertNotIn("message", failure)
         self.assertNotIn("已复制", failure)
