@@ -76,7 +76,7 @@ def _same_path(x, y):
 def _import_copy_notice(path):
     """Single source for the import-copy success title and message text."""
     return (IMPORT_COPY_TITLE,
-            "副本绝对路径已复制：" + str(path) + "。副本不含布局、自定义算子和版本绑定。")
+            "副本绝对路径已复制：" + str(path) + "。副本不含布局、自定义模块和版本绑定。")
 
 
 def _notify_import_copy(services, path):
@@ -313,6 +313,19 @@ class NativeSession:
         self._owned_switch_request = False
         self._deferred_lines = deque()
 
+    def _new_dialog_id(self):
+        self._next_dialog_id += 1
+        return self._next_dialog_id
+
+    def _matches_dialog(self, message, event, dialog_id, generation=None):
+        generation = self.generation if generation is None else generation
+        return (isinstance(message, dict) and message.get("event") == event
+                and type(generation) is int and type(dialog_id) is int
+                and type(message.get("generation")) is int
+                and type(message.get("dialogId")) is int
+                and message.get("generation") == generation
+                and message.get("dialogId") == dialog_id)
+
     def run_loop(self, proc):
         self.proc = proc
         stdin = proc.stdin
@@ -418,8 +431,7 @@ class NativeSession:
         stdout = getattr(self.proc, "stdout", None)
         if stdin is None or stdout is None:
             return "failed", None
-        self._next_dialog_id += 1
-        dialog_id = self._next_dialog_id
+        dialog_id = self._new_dialog_id()
         try:
             request = make_native_dialog_request(
                 self.generation, dialog_id, kind, title, message,
@@ -429,12 +441,9 @@ class NativeSession:
             return "failed", None
         if not self._write(stdin, request):
             return "failed", None
-        if expect_file:
-            accept = lambda msg: parse_native_dialog_result(
-                msg, self.generation, dialog_id, require_file=True)
-        else:
-            accept = lambda msg: (msg.get("ok")
-                                  if type(msg.get("ok")) is bool else None)
+        def accept(msg):
+            value = parse_native_dialog_result(msg, self.generation, dialog_id)
+            return True if not expect_file and value is not None else value
         return self._wait_pipe_result(
             "nativeDialogResult", dialog_id, accept)
 
@@ -458,49 +467,34 @@ class NativeSession:
             if isinstance(event, str) and event in protocol_events:
                 if event == "pickedOpen" and event != expected_event:
                     pending = self._pending_open
-                    if (pending is not None and type(msg.get("generation")) is int
-                            and type(msg.get("dialogId")) is int
-                            and msg.get("generation") == pending.get("generation")
-                            and msg.get("dialogId") == pending.get("dialogId")):
+                    if (pending is not None and self._matches_dialog(
+                            msg, event, pending.get("dialogId"), pending.get("generation"))):
                         self._deferred_lines.append(line)
                     continue
                 if event != expected_event:
                     continue
-                generation = msg.get("generation")
-                got_id = msg.get("dialogId")
-                if (type(generation) is not int or type(got_id) is not int
-                        or generation != self.generation or got_id != dialog_id):
+                if not self._matches_dialog(msg, event, dialog_id):
                     continue
                 value = accept(msg)
                 return ("ok", value) if value is not None else ("cancel", None)
             self._deferred_lines.append(line)
 
-    def _show_native_info(self, title, message):
+    def _show_message(self, kind, title, message):
         if self.native_mode:
             status, _ = self._native_dialog(
-                "info", str(title), str(message), expect_file=False)
-            if status == "failed":
-                self.services.show_info(title, message)
-            return
-        self.services.show_info(title, message)
+                kind, str(title), str(message), expect_file=False)
+            if status != "failed":
+                return
+        fallback = self.services.show_error if kind == "error" else self.services.show_info
+        fallback(title, message)
+
+    def _show_native_info(self, title, message):
+        self._show_message("info", title, message)
 
     def _show_native_error(self, title, message):
-        if self.native_mode:
-            status, _ = self._native_dialog(
-                "error", str(title), str(message), expect_file=False)
-            if status == "failed":
-                self.services.show_error(title, message)
-            return
-        self.services.show_error(title, message)
+        self._show_message("error", title, message)
 
-    def _native_manual(self, title, text):
-        if self.native_mode:
-            status, _ = self._native_dialog(
-                "manual", str(title), str(text), expect_file=False)
-            if status == "failed":
-                self.services.show_info(title, text)
-            return
-        self.services.view_doc(title, text)
+
 
     def _show_manual(self, kind):
         if not self.native_mode:
@@ -517,7 +511,7 @@ class NativeSession:
             return
         raw_text = _read_doc_text(Path(path))
         text = raw_text if raw_text.strip() else "（说明书内容为空）"
-        self._native_manual(Path(path).name, text)
+        self._show_message("manual", Path(path).name, text)
 
     def _native_save(self, kind, title, default_name, initial_dir):
         if self.native_mode:
@@ -541,8 +535,7 @@ class NativeSession:
             self._close_host(proc)
             return 1
 
-        self._next_dialog_id += 1
-        pick_id = self._next_dialog_id
+        pick_id = self._new_dialog_id()
         if not self._write(proc.stdin, {"event": "pickOpen",
                                         "generation": self.generation,
                                         "dialogId": pick_id}):
@@ -608,8 +601,7 @@ class NativeSession:
         if stdin is None or stdout is None:
             return False
         generation = self.generation
-        self._next_dialog_id += 1
-        dialog_id = self._next_dialog_id
+        dialog_id = self._new_dialog_id()
         if not self._write(stdin, {"event": "confirmSwitch",
                                    "generation": generation, "dialogId": dialog_id}):
             return False  # send/flush failed: cancel instead of waiting for a reply
@@ -764,8 +756,7 @@ class NativeSession:
                 pending = None
             if pending is not None:
                 return None  # one dialog at a time; extra open requests are ignored
-            self._next_dialog_id += 1
-            dialog_id = self._next_dialog_id
+            dialog_id = self._new_dialog_id()
             # Keep the switch-confirm capability with the pending pick: the later
             # pickedOpen event itself carries no top-level ownedSwitch field.
             self._pending_open = {"generation": self.generation, "dialogId": dialog_id,

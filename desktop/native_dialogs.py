@@ -68,8 +68,8 @@ def make_native_dialog_request(generation, dialog_id, kind, title, message,
     return request
 
 
-def parse_native_dialog_result(message, generation, dialog_id, *, require_file=True):
-    """Return the selected file for a successful matching result, else None."""
+def parse_native_dialog_result(message, generation, dialog_id):
+    """Return the file (or empty acknowledgement) for a matching success."""
     if not isinstance(message, dict) or message.get("event") != "nativeDialogResult":
         return None
     if (type(message.get("generation")) is not int
@@ -78,8 +78,7 @@ def parse_native_dialog_result(message, generation, dialog_id, *, require_file=T
             or message.get("dialogId") != dialog_id
             or type(message.get("ok")) is not bool
             or not message.get("ok")
-            or (require_file and (not isinstance(message.get("file"), str)
-                                  or not message.get("file")))):
+            or ("file" in message and not isinstance(message.get("file"), str))):
         return None
     value = message.get("file", "")
     return value if isinstance(value, str) else ""

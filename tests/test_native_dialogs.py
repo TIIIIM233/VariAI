@@ -46,15 +46,13 @@ class NativeDialogProtocolTests(unittest.TestCase):
             "saveNew", "saveDemo", "info", "error", "manual", "importCopy",
         })
 
-    def test_result_requires_matching_strict_types_and_nonempty_file_for_success(self):
+    def test_result_requires_matching_strict_types_and_reports_success(self):
         self.assertEqual(parse_native_dialog_result(
             {"event": "nativeDialogResult", "generation": 0, "dialogId": 1,
              "ok": True, "file": "C:/x.json"}, 0, 1), "C:/x.json")
         for message in (
             {"event": "nativeDialogResult", "generation": 0, "dialogId": 1,
              "ok": False, "file": ""},
-            {"event": "nativeDialogResult", "generation": 0, "dialogId": 1,
-             "ok": True, "file": ""},
             {"event": "nativeDialogResult", "generation": True, "dialogId": 1,
              "ok": True, "file": "x"},
             {"event": "nativeDialogResult", "generation": 0, "dialogId": 1,
@@ -67,7 +65,7 @@ class NativeDialogProtocolTests(unittest.TestCase):
             {"event": "nativeDialogResult", "generation": 0, "dialogId": 1, "ok": True},
             {"event": "nativeDialogResult", "generation": 0, "dialogId": 1, "ok": True, "file": ""},
         ):
-            self.assertEqual(parse_native_dialog_result(message, 0, 1, require_file=False), "")
+            self.assertEqual(parse_native_dialog_result(message, 0, 1), "")
 
     def test_request_rejects_invalid_kind_and_identifiers(self):
         with self.assertRaises(ValueError):

@@ -1580,77 +1580,6 @@ class OwnedSwitchTests(_ActionProtocolHelpers, NativeWindowTestBase):
         self.assertTrue(new_path.is_file())
 
 
-class _FakeTkEnv:
-    """MagicMock temporary-root recorder: no real Tk, widgets, clipboard or dialogs."""
-
-    def __init__(self, **kw):
-        self.roots, self.calls = [], []
-        self.open_result = self.save_result = ""
-        self.yesno_result = True
-        self.fail_root = self.fail_save = self.fail_toplevel = self.fail_info = None
-        self.__dict__.update(kw)
-
-    def __enter__(self):
-        import tkinter
-        import tkinter.filedialog as fd
-        import tkinter.messagebox as mb
-        import desktop.gui  # import ttk before replacing tkinter widget classes
-        stack = self._stack = contextlib.ExitStack()
-        stack.enter_context(mock.patch.object(tkinter, "Tk", self.new_root))
-        stack.enter_context(mock.patch.object(tkinter, "Toplevel", self.new_toplevel))
-        for name in ("Frame", "Scrollbar", "Text", "Button"):
-            stack.enter_context(mock.patch.object(tkinter, name, mock.MagicMock()))
-        for module, name, fn in ((fd, "askopenfilename", self.ask_open),
-                                 (fd, "asksaveasfilename", self.ask_save),
-                                 (mb, "askyesno", self.ask_yes),
-                                 (mb, "showinfo", self.show_info),
-                                 (mb, "showerror", self.show_error)):
-            stack.enter_context(mock.patch.object(module, name, fn))
-        return self
-
-    def __exit__(self, *exc):
-        self._stack.close()
-
-    def new_root(self):
-        if self.fail_root is not None:
-            raise self.fail_root
-        root = mock.MagicMock()
-        root.withdrawn = root.destroyed = False
-        root.clipboard = []
-        root.withdraw.side_effect = lambda: setattr(root, "withdrawn", True)
-        root.destroy.side_effect = lambda: setattr(root, "destroyed", True)
-        root.clipboard_clear.side_effect = root.clipboard.clear
-        root.clipboard_append.side_effect = root.clipboard.append
-        self.roots.append(root)
-        return root
-
-    def new_toplevel(self, *a, **k):
-        if self.fail_toplevel is not None: raise self.fail_toplevel
-        return mock.MagicMock()
-
-    def record(self, kind, kw):
-        parent = kw.get("parent")
-        self.calls.append({"kind": kind, "kwargs": kw, "parent": parent,
-                           "alive": not getattr(parent, "destroyed", True),
-                           "clipboard": list(getattr(parent, "clipboard", []))})
-
-    def ask_open(self, *a, **k):
-        self.record("open", k); return self.open_result
-
-    def ask_save(self, *a, **k):
-        self.record("save", k)
-        if self.fail_save is not None: raise self.fail_save
-        return self.save_result
-
-    def ask_yes(self, *a, **k):
-        self.record("yesno", k); return self.yesno_result
-
-    def show_info(self, *a, **k):
-        self.record("info", k)
-        if self.fail_info is not None: raise self.fail_info
-
-    def show_error(self, *a, **k):
-        self.record("error", k)
 
 
 class _LiveFactory(FakeTransportFactory):
@@ -2034,7 +1963,7 @@ class NativeDialogPipeTests(_ActionProtocolHelpers, NativeWindowTestBase):
         self.assertEqual(self._events(proc, "nativeDialog"), [{
             "event": "nativeDialog", "generation": 0, "dialogId": 1,
             "kind": "importCopy", "title": "已创建独立副本",
-            "message": "副本绝对路径已复制：" + str(imported) + "。副本不含布局、自定义算子和版本绑定。",
+            "message": "副本绝对路径已复制：" + str(imported) + "。副本不含布局、自定义模块和版本绑定。",
             "copyText": str(imported),
         }])
         self.assertEqual(services.copied, [])
