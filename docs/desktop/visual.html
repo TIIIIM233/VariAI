@@ -117,11 +117,12 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 <li>安装程序面向当前用户，默认安装到 <code>%LOCALAPPDATA%\Programs\VariAI</code>；安装包会创建「开始」菜单与桌面快捷方式。</li>
 <li>安装程序<strong>不会</strong>接管或覆盖 <code>.json</code> 文件关联，你已有的 JSON 文件打开方式保持不变。</li>
 <li>以后升级或卸载，都不会删除 <code>%LOCALAPPDATA%\VariAI</code> 下的数据，也不会删除你自己选择位置保存的模型。</li>
-<li><code>VariAI.exe</code> 与全部说明书（本人工可视化编辑说明书、AI 编辑指南、快速开始、第三方许可等）在同一目录，可离线查看。</li>
+<li><code>VariAI.exe</code> 与全部说明书（本人工可视化编辑说明书、AI 编辑指南、快速开始、第三方许可等）在同一目录，可离线查看。本次便携 ZIP 的同一目录另有 <code>VariAI.CLI.exe</code>（原始命令行程序，见第 13 章）。</li>
 </ul>
 
 <h3>1.2 双击直达画布</h3>
 <p>双击 <code>VariAI.exe</code>，或双击安装后生成的桌面 / 开始菜单快捷方式：<strong>无须先选择模型文件</strong>。系统直接打开 VariAI 内置窗口（WebView2）显示画布，<strong>不起本地服务、不占端口、也不打开外部浏览器</strong>；需要 Microsoft Edge WebView2 Runtime 与 .NET Framework 4.6.2 或更高版本（x64），缺少宿主或运行时时给出明确中文错误，不会静默回退到浏览器或旧版窗口，命令行可显式用 <code>check</code>、<code>serve</code>、<code>library</code>（见第 13 章）。</p>
+<p><strong>本次便携 ZIP 的入口拆分：</strong>解压目录中的 <code>VariAI.exe</code> 是无控制台的 Windows GUI 引导程序，双击或拖放模型只打开内置窗口，不会出现控制台或命令行（cmd）窗口；同目录的 <code>VariAI.CLI.exe</code> 是原始命令行程序，终端交互、脚本需要标准输出及退出码、显式 <code>serve</code> 与 Agent 调用推荐使用它（见第 13 章）；<code>VariAI.exe</code> 也转发旧参数。以上拆分仅限本次便携 ZIP，其他安装版未变。</p>
 <p>不带参数启动时，使用默认工作文件 <code>%LOCALAPPDATA%\VariAI\Projects\Welcome.json</code>。第一次运行只会用内置教学示例 <code>Starter.json</code> 初始化一次：</p>
 <ul>
 <li>如果 <code>Welcome.json</code> 还不存在，就从 <code>Starter.json</code> 复制生成；</li>
@@ -635,19 +636,21 @@ footer{max-width:1240px;margin:0 auto;padding:22px 24px 40px;color:var(--muted);
 </section>
 <section id="cli">
 <h2><span class="num">13</span>命令行：check / serve / self-test</h2>
-<p class="lead">双击 / 拖放默认打开内置原生窗口（见第 1、2、11 章）；此外 <code>VariAI.exe</code> 在终端提供只读校验、显式本地服务、离线图库通道与自动验收子命令。以下命令在终端运行，标准输出为 UTF-8。</p>
-<div class="callout note"><p>请先在<strong>安装目录或解压目录</strong>打开 PowerShell；PowerShell 默认不运行当前目录里的程序，命令前要加 <code>.\</code>，例如 <code>.\VariAI.exe check "模型路径.json"</code>。第 10、12 章与本章的命令示例均按此书写；双击与拖放是图形操作，不需要此前缀。</p></div>
+<p class="lead">双击 / 拖放默认打开内置原生窗口（见第 1、2、11 章）；命令行提供只读校验、显式本地服务、离线图库通道与自动验收子命令。本次便携 ZIP 中，同目录的 <code>VariAI.CLI.exe</code> 是原始命令行程序：终端交互、脚本需要标准输出及退出码、显式 <code>serve</code> 与 Agent 调用推荐用它；默认 <code>VariAI.exe</code> 是无控制台 GUI 引导程序，也转发旧参数。以下命令在终端运行，标准输出为 UTF-8。</p>
+<div class="callout note"><p><strong>本次便携 ZIP 的入口：</strong>默认 <code>VariAI.exe</code> 是无控制台的 Windows GUI 引导程序，双击或拖入模型只打开内置窗口，不会出现命令行（cmd）窗口；同目录 <code>VariAI.CLI.exe</code> 才是原始命令行程序。<code>VariAI.exe</code> 也转发旧参数（<code>check</code> / <code>serve</code> / <code>self-test</code> / <code>library</code>），所以第 10、12 章与本章旧的 <code>.\VariAI.exe ...</code> 示例仍兼容；但终端里看 <code>serve</code> 首行 URL、按 <kbd>Ctrl</kbd>+<kbd>C</kbd> 停止时，推荐用 <code>.\VariAI.CLI.exe ...</code>。以上拆分仅限本次便携 ZIP，其他安装版未变（命令行入口仍是 <code>VariAI.exe</code>）。</p></div>
+<div class="callout note"><p>请先在<strong>安装目录或解压目录</strong>打开 PowerShell；PowerShell 默认不运行当前目录里的程序，命令前要加 <code>.\</code>，例如 <code>.\VariAI.CLI.exe check "模型路径.json"</code>（其他安装版为 <code>.\VariAI.exe check ...</code>，便携 ZIP 的 <code>VariAI.exe</code> 也转发兼容）。第 10、12 章与本章旧的 <code>.\VariAI.exe</code> 示例在便携 ZIP 中仍可直接复制；双击与拖放是图形操作，不需要此前缀。</p></div>
 <div class="table-wrap"><table>
 <thead><tr><th>命令</th><th>作用与输出</th><th>退出 / 停止</th></tr></thead>
 <tbody>
-<tr><td><code>.\VariAI.exe check "模型路径.json"</code></td><td>只读校验模型，不修改文件。标准输出打印单份 JSON，至少含 <code>ok</code>（布尔）、<code>shapes</code>（根作用域变量到维度列表）、<code>issues</code>（<code>{"path","message"}</code> 列表）、<code>warnings</code>（字符串列表）。</td><td>通过退出码为 0，失败为非 0。</td></tr>
-<tr><td><code>.\VariAI.exe serve "模型路径.json" --port 0</code></td><td>仅绑定 <code>127.0.0.1</code> 回环地址提供画布服务；标准输出第一行打印访问 URL；不自动打开浏览器。每个进程只服务一个模型。</td><td>在终端按 <kbd>Ctrl</kbd>+<kbd>C</kbd> 停止。</td></tr>
-<tr><td><code>.\VariAI.exe self-test</code></td><td>在隔离临时目录验证内置资源与教学样例，不依赖桌面互动。</td><td>用于自动验收，按结果返回退出码。</td></tr>
-<tr><td><code>.\VariAI.exe library list --library DIR</code><br><code>... library publish|insert|embedded|upgrade preview|apply ...</code></td><td>无服务的组合模块图库与内嵌变量通道（Agent / 脚本）：list/show/inspect 只读，publish/insert/embedded/upgrade 分 preview 与 apply；apply 需预览 token 与 <code>--stopped</code>，<code>--library</code>/<code>--model</code> 显式给出。</td><td>退出码 0 成功 / 1 业务拒绝 / 2 用法或授权 / 3 过期冲突；详见随包 <code>skills/variai-edit/references/library.md</code>。</td></tr>
+<tr><td><code>.\VariAI.CLI.exe check "模型路径.json"</code></td><td>只读校验模型，不修改文件。标准输出打印单份 JSON，至少含 <code>ok</code>（布尔）、<code>shapes</code>（根作用域变量到维度列表）、<code>issues</code>（<code>{"path","message"}</code> 列表）、<code>warnings</code>（字符串列表）。</td><td>通过退出码为 0，失败为非 0。</td></tr>
+<tr><td><code>.\VariAI.CLI.exe serve "模型路径.json" --port 0</code></td><td>仅绑定 <code>127.0.0.1</code> 回环地址提供画布服务；标准输出第一行打印访问 URL；不自动打开浏览器。每个进程只服务一个模型。</td><td>在终端按 <kbd>Ctrl</kbd>+<kbd>C</kbd> 停止。</td></tr>
+<tr><td><code>.\VariAI.CLI.exe self-test</code></td><td>在隔离临时目录验证内置资源与教学样例，不依赖桌面互动。</td><td>用于自动验收，按结果返回退出码。</td></tr>
+<tr><td><code>.\VariAI.CLI.exe library list --library DIR</code><br><code>... library publish|insert|embedded|upgrade preview|apply ...</code></td><td>无服务的组合模块图库与内嵌变量通道（Agent / 脚本）：list/show/inspect 只读，publish/insert/embedded/upgrade 分 preview 与 apply；apply 需预览 token 与 <code>--stopped</code>，<code>--library</code>/<code>--model</code> 显式给出。</td><td>退出码 0 成功 / 1 业务拒绝 / 2 用法或授权 / 3 过期冲突；详见随包 <code>skills/variai-edit/references/library.md</code>。</td></tr>
 </tbody>
 </table></div>
 <ul>
 <li>不带子命令双击 <code>VariAI.exe</code>，或把已有 <code>.json</code> 拖到 EXE / 快捷方式上：打开内置原生窗口、以原路径就地编辑保存，不起服务或外部浏览器（见第 1、11 章）；缺宿主 / 运行时明确报错，不回退旧窗口。</li>
+<li>本次便携 ZIP 中，<code>VariAI.CLI.exe</code> 是原始命令行程序（推荐用于终端交互、脚本标准输出及退出码、显式 <code>serve</code> 与 Agent）；默认 <code>VariAI.exe</code> 是无控制台 GUI 引导程序，双击 / 拖放不出现 cmd 窗口，也转发 <code>check</code> / <code>serve</code> / <code>self-test</code> / <code>library</code> 旧参数。其他安装版未变。</li>
 <li><code>serve</code> 与图形模式共用同一套内置资源（教学示例 <code>Starter.json</code>、本人工说明书、AI 编辑指南）。服务无登录鉴权、只监听回环地址，请勿暴露到网络。</li>
 <li><code>check</code> 适合在交给 AI 或接入脚本前后做只读核对：它不写模型，也会只读加载并校验模型旁 <code>.ops.json</code>（含 <code>description</code> / <code>paramDefs</code>）且不写它；<code>warnings</code> 是不阻断的提醒，<code>issues</code> 中每项带 <code>path</code> 与 <code>message</code> 便于定位。</li>
 <li><code>check</code> 也校验说明文字、参数定义 / 实例值 / 引用、<code>axis</code> 引用与受限形状算子；但它不执行张量数据、不检查数值结果，也仍不验证图库绑定。</li>

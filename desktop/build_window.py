@@ -14,6 +14,11 @@
 - 旧 fixture / 精简检出没有 ``Window.cs``（也没有 SDK/技能）时，``prepare_window_runtime``
   返回 ``skipped`` 以保持 legacy 构建兼容；一旦存在窗口源码（真实发布），SDK 缺失或
   布局不完整即为硬错误，不静默回退。
+- 免控制台图形引导 ``QuietStart.cs`` 独立于宿主：``build_quiet_csc_argv`` /
+  ``prepare_quiet_start`` 仅用 csc 默认引用 + ``System.Windows.Forms`` 把它编译为 stage
+  根 ``<name>.exe``（不编入 Window.cs 程序集、无需 SDK/manifest、不引用 QuietStart 之外的
+  源码）；须先暂存 ``<name>.CLI.exe``。旧 fixture 没有该源码可跳过；正式构建（存在 Window.cs
+  宿主）缺失即 WindowBuildError，由 ``build_portable_dir`` 在启动构建前预检。
 - 本模块不启动任何窗口或 EXE：``csc`` 仅为编译器，测试用注入的 fake runner 替代；
   产物 EXE 绝不会在构建/单测中被运行。
 """
@@ -37,6 +42,9 @@ DEFAULT_CSC_EXE = CSC_EXE
 HOST_SOURCE_REL = pathlib.Path("desktop") / "webview" / "Window.cs"
 HOST_MANIFEST_REL = pathlib.Path("desktop") / "webview" / "Window.manifest"
 WEBVIEW_STAGE_REL = pathlib.Path("desktop") / "webview"
+HOST_SOURCE_RELS = (HOST_SOURCE_REL,)
+# 免控制台图形引导独立于 Window.cs 宿主，必须用独立 csc 调用编译到 stage 根。
+QUIET_SOURCE_REL = pathlib.Path("desktop") / "webview" / "QuietStart.cs"
 
 # SDK 根下必须存在的运行时文件（NuGet 包 net462 + x64 native loader + 许可）。
 SDK_REQUIRED_FILES = (
@@ -95,16 +103,30 @@ def resolve_sdk_root(sdk_root=None, environ=None) -> pathlib.Path:
 
 
 def find_host_sources(repo_root):
-    """返回宿主 C# 源文件列表；没有 Window.cs（旧 fixture / 宿主未落地）时返回 None。"""
+    """返回宿主原始 C# 源文件列表；没有 Window.cs（旧 fixture / 宿主未落地）时返回 None。
+
+    只返回原本的宿主来源（Window.cs）。同目录的 QuietStart.cs 是独立图形引导，
+    绝不能混入宿主程序集；它由 prepare_quiet_start() 单独编译。
+    """
     repo_root = pathlib.Path(repo_root)
-    webview_dir = repo_root / HOST_SOURCE_REL.parent
-    window_cs = repo_root / HOST_SOURCE_REL
-    if not window_cs.is_file():
-        return None
-    sources = sorted(p for p in webview_dir.glob("*.cs") if p.is_file())
-    if not sources:
-        return None
-    return sources
+    sources = [repo_root / rel for rel in HOST_SOURCE_RELS if (repo_root / rel).is_file()]
+    return sources or None
+
+
+def find_quiet_source(repo_root):
+    """返回免控制台引导源码；旧 fixture / 精简检出没有 QuietStart.cs 时返回 None。"""
+    path = pathlib.Path(repo_root) / QUIET_SOURCE_REL
+    return path if path.is_file() else None
+
+
+def require_quiet_source(repo_root):
+    """正式构建（存在宿主 Window.cs）必须有引导源码；缺失即 WindowBuildError。"""
+    source = find_quiet_source(repo_root)
+    if source is None:
+        raise WindowBuildError(
+            "正式构建已包含 desktop/webview/Window.cs 宿主，但缺少免控制台引导源码 "
+            "desktop/webview/QuietStart.cs，无法生成根图形入口；请补齐源码后重试。")
+    return source
 
 
 def build_csc_argv(*, csc_exe, sources, sdk_root, output_exe, manifest=None):
@@ -131,6 +153,71 @@ def build_csc_argv(*, csc_exe, sources, sdk_root, output_exe, manifest=None):
         argv.append("/win32manifest:" + str(pathlib.Path(manifest)))
     argv.extend(str(pathlib.Path(s)) for s in sources)
     return argv
+
+
+def build_quiet_csc_argv(*, csc_exe, source, output_exe, icon=None):
+    """构造 QuietStart.cs -> 根 <name>.exe 的 csc 命令行（不执行）。
+
+    只引用 System.Windows.Forms（其余用 csc 默认程序集），不嵌入宿主 manifest，
+    也不引用 WebView2 SDK：引导程序只负责无控制台启动同目录 <name>.CLI.exe。
+    """
+    argv = [
+        str(csc_exe),
+        "/nologo",
+        "/target:winexe",
+        "/platform:x64",
+        "/out:" + str(pathlib.Path(output_exe)),
+        "/reference:System.Windows.Forms.dll",
+    ]
+    if icon is not None:
+        argv.append("/win32icon:" + str(pathlib.Path(icon)))
+    argv.append(str(pathlib.Path(source)))
+    return argv
+
+
+def prepare_quiet_start(*, repo_root, stage_top, name="VariAI", runner=None,
+                        csc_exe=None, icon=None, required=False):
+    """把 QuietStart.cs 编译为 stage 根 <name>.exe（只编译，不运行 EXE）。
+
+    调用方须先把 PyInstaller 的 <name>.CLI.exe 暂存到 stage_top：本函数在 stage
+    根直接产出图形入口；旧 fixture 没有 QuietStart.cs 且 required=False 时返回
+    skipped 保持兼容；正式构建（有 Window.cs 宿主）以 required=True 强制要求引导。
+    """
+    source = find_quiet_source(repo_root)
+    if source is None:
+        if required:
+            require_quiet_source(repo_root)  # 抛出 WindowBuildError
+        return {"skipped": True, "reason": "no-quiet-source", "exe": None, "files": []}
+
+    stage_top = pathlib.Path(stage_top)
+    # 顺序约束（先 CLI 后 GUI）：同目录的 <name>.CLI.exe 必须先由 PyInstaller 产出并暂存。
+    cli_exe = stage_top / f"{name}.CLI.exe"
+    if not cli_exe.is_file() or cli_exe.stat().st_size == 0:
+        raise WindowBuildError(
+            f"生成图形入口前必须先把命令行程序暂存到 stage 根: {cli_exe}（先 CLI 后 GUI）")
+    output_exe = stage_top / f"{name}.exe"
+    if output_exe.exists():
+        raise WindowBuildError(f"暂存目录已存在图形入口，拒绝覆盖: {output_exe}")
+    if icon is not None and not pathlib.Path(icon).is_file():
+        raise WindowBuildError(f"图标文件不存在，无法嵌入图形入口: {icon}")
+
+    argv = build_quiet_csc_argv(
+        csc_exe=csc_exe or DEFAULT_CSC_EXE, source=source,
+        output_exe=output_exe, icon=icon)
+    run = runner or subprocess.run
+    res = run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    rc = getattr(res, "returncode", 0)
+    if rc != 0:
+        err = getattr(res, "stderr", "") or getattr(res, "stdout", "") or ""
+        raise WindowBuildError(f"csc 图形入口编译失败 (exit {rc}): {str(err)[-2000:]}")
+    if not output_exe.is_file() or output_exe.stat().st_size == 0:
+        raise WindowBuildError(f"csc 未产出有效图形入口 EXE: {output_exe}")
+    return {
+        "skipped": False,
+        "exe": str(output_exe),
+        "source": str(source),
+        "files": [output_exe.name],
+    }
 
 
 def _copy_required(src: pathlib.Path, dest_dir: pathlib.Path, dest_name: str, copied: list) -> None:

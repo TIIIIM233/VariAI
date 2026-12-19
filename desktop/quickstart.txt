@@ -5,6 +5,7 @@ VariAI 快速开始
 - 双击 VariAI.exe（或安装后的开始菜单 / 桌面快捷方式）：直接打开 VariAI 内置窗口（WebView2），不起本地服务、不占端口、也不开外部浏览器；需要 Microsoft Edge WebView2 Runtime 与 .NET Framework 4.6.2+（x64），缺宿主或运行时明确报错、不回退浏览器或旧窗口。
   无需先选择文件。首次运行仅在 $env:LOCALAPPDATA\VariAI\Projects\Welcome.json 用内置 Starter
   示例初始化一次；该文件已存在时不会覆盖，初始化失败会给出安全选择入口。
+- 本次便携 ZIP 的 VariAI.exe 是无控制台 Windows GUI 引导程序：双击或把模型拖到 VariAI.exe / 快捷方式上不会弹出控制台或命令行（cmd）窗口；同目录 VariAI.CLI.exe 是原始命令行程序（见下方【命令行】）。其他安装版未变。
 - 把一个已有模型 .json 拖到 VariAI.exe 或其快捷方式上（也可用文件管理器选择模型打开）：
   直接按原路径打开该模型，模型就地保存（Ctrl+S）。不要用两个进程同时打开同一个模型。
 - 窗口左上「文件」菜单：打开模型… / 新建模型… / 体验示例… / 当前模型信息 / 人工编辑说明 / AI 编辑说明。
@@ -29,26 +30,34 @@ VariAI 快速开始
   只做保存校验与回显。
 - 更多步骤、参数表示例与故障处理见同目录《人工可视化编辑说明书》与《AI编辑说明书》。
 
-【命令行：在 VariAI.exe 所在文件夹打开 PowerShell，以下示例可直接复制运行】
+【命令行：在 VariAI.exe 所在文件夹打开 PowerShell】
+- 同目录的 VariAI.CLI.exe 是原始命令行程序：终端交互、脚本需要标准输出及退出码、显式 serve、
+  以及 Agent 调用，都推荐使用它。以下示例可直接复制运行：
+  .\VariAI.CLI.exe check ".\Starter.json"
+  .\VariAI.CLI.exe serve ".\Starter.json" --port 0
+  .\VariAI.CLI.exe self-test
+- 旧写法仍兼容：VariAI.exe 也转发旧参数（check、serve、self-test、library），参数原样、
+  stdout/stderr 与退出码透传；下面原示例照旧可用（终端交互推荐换成 VariAI.CLI.exe）：
   .\VariAI.exe
   .\VariAI.exe check ".\Starter.json"
   .\VariAI.exe serve ".\Starter.json" --port 0
   .\VariAI.exe self-test
-
+- 以上入口拆分仅限本次便携 ZIP；其他安装版未变，命令行入口仍是 VariAI.exe。
 - check：只读校验模型；stdout 输出单个 UTF-8 JSON，含 ok（布尔）、shapes（根变量到维度列表）、
   issues（对象数组，每项含 path 与 message）、warnings（字符串数组）；通过 exit 0，失败非 0。
   把 ".\Starter.json" 换成你要校验的模型路径；check 不写文件、不访问用户图库。
 - serve：显式启动回环网页服务（双击 / 拖放默认走内置窗口、不起服务）；仅绑定 127.0.0.1；stdout 首行打印访问 URL；不自动打开浏览器；Ctrl+C 停止并释放端口。
   --port 0 表示由系统分配空闲端口；要固定端口就把 0 换成端口号，例如 --port 8080。
 - self-test：在隔离临时目录自检资源与内置样例，无需桌面互动，可用于自动验收。
-- 无参数运行 .\VariAI.exe 等同于双击：打开内置原生窗口，不起服务、不开外部浏览器。
+- 无参数运行 .\VariAI.exe 等同于双击：打开内置原生窗口，不起服务、不开外部浏览器，也不出现命令行窗口。
 
 【内嵌变量与 AI / Agent】
 - 发布组合模块时可把输入（如 Y=XW+b 里的 W、b）勾选为「内嵌」：该版本对外只暴露其余输入（如 X），
   W/b 成为每个实例可单独配置的内嵌变量，原图与连线不变；插入实例或在父作用域选中实例可填 dtype/shape，
   形状冲突在预览 / 校验中报错且不写盘，清空（null）恢复该版本默认，保存后随模型写回。
 - 随包 skills\variai-edit\（SKILL.md、references\library.md、examples\）指导 AI 走离线
-  VariAI.exe library 子命令（list/show/inspect，publish/insert/embedded/upgrade 的 preview/apply），
+  VariAI.CLI.exe library 子命令（list/show/inspect，publish/insert/embedded/upgrade 的 preview/apply；
+  VariAI.exe 也转发旧参数），
   绝不手改 .subgraphs.json 等绑定文件；apply 需预览 token 与 --stopped。
 
 【数据、手册与许可】

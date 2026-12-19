@@ -57,6 +57,7 @@ for _k, _v in _SAVED_ENV.items():
 HOST_CS_REL = pathlib.Path("desktop") / "webview" / "Window.cs"
 HOST_MANIFEST_REL = pathlib.Path("desktop") / "webview" / "Window.manifest"
 HOST_EXE_NAME = "VariAI.Window.exe"
+QUIET_CS_REL = pathlib.Path("desktop") / "webview" / "QuietStart.cs"
 
 
 def make_fake_sdk(tmp: pathlib.Path) -> pathlib.Path:
@@ -88,6 +89,15 @@ def add_window_source(root: pathlib.Path) -> None:
         '    <requestedExecutionLevel level="asInvoker" uiAccess="false"/>\n'
         '  </requestedPrivileges></security></trustInfo>\n'
         '</assembly>\n',
+        encoding="utf-8")
+
+
+def add_quiet_source(root: pathlib.Path) -> None:
+    wv = root / "desktop" / "webview"
+    wv.mkdir(parents=True, exist_ok=True)
+    (wv / "QuietStart.cs").write_text(
+        "// synthetic quiet bootstrap fixture, not the shipping source\n"
+        "namespace VariAI { static class QuietEntry { static void Main() { } } }\n",
         encoding="utf-8")
 
 
@@ -129,8 +139,32 @@ class WindowFakeRunner(FakeRunner):
                     out = pathlib.Path(x.split(":", 1)[1])
             if out is not None:
                 out.parent.mkdir(parents=True, exist_ok=True)
-                out.write_bytes(b"MZ fake compiled VariAI.Window.exe")
+                if out.name == HOST_EXE_NAME:
+                    out.write_bytes(b"MZ fake compiled VariAI.Window.exe")
+                else:
+                    out.write_bytes(b"MZ fake compiled " + out.name.encode("utf-8"))
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return super().__call__(cmd, **kwargs)
+
+
+class QuietWindowFakeRunner(WindowFakeRunner):
+    """Also records whether the CLI sibling was already staged when GUI csc ran."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.quiet_cli_present = None
+        self.quiet_gui_out = None
+
+    def __call__(self, cmd, **kwargs):
+        cmd = [str(x) for x in cmd]
+        if "/target:winexe" in cmd:
+            out = None
+            for x in cmd:
+                if x[:5].lower() in ("/out:", "-out:"):
+                    out = pathlib.Path(x.split(":", 1)[1])
+            if out is not None and out.name != HOST_EXE_NAME:
+                self.quiet_cli_present = (out.parent / "VariAI.CLI.exe").is_file()
+                self.quiet_gui_out = out
         return super().__call__(cmd, **kwargs)
 
 
@@ -204,9 +238,11 @@ class SdkAndSourceTests(unittest.TestCase):
         (repo / "desktop").mkdir(parents=True, exist_ok=True)
         self.assertIsNone(bw.find_host_sources(repo))
         add_window_source(repo)
+        add_quiet_source(repo)
         sources = bw.find_host_sources(repo)
         self.assertIsNotNone(sources)
-        self.assertTrue(any(s.name == "Window.cs" for s in sources))
+        self.assertEqual([s.name for s in sources], ["Window.cs"],
+                         "宿主只编译原来源 Window.cs，绝不包含 QuietStart.cs")
 
 
 class CscArgvTests(unittest.TestCase):
@@ -239,6 +275,133 @@ class CscArgvTests(unittest.TestCase):
             self.assertTrue(any(a.startswith("/win32manifest:") and "Window.manifest" in a for a in argv), argv)
             # No debug/stdout noise flags; IPC is the host source's responsibility.
             self.assertFalse(any("/debug" in a for a in argv))
+
+
+class QuietStartBuildTests(unittest.TestCase):
+    """QuietStart.cs -> stage-root GUI exe (separate from the Window.cs host compile)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="variai-bw-quiet-")
+        self.tmp = pathlib.Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        self.repo = self.tmp / "repo"
+        (self.repo / "desktop").mkdir(parents=True, exist_ok=True)
+        self.stage = self.tmp / "stage" / "VariAI-Portable"
+        self.stage.mkdir(parents=True, exist_ok=True)
+        (self.stage / "VariAI.CLI.exe").write_bytes(b"MZ staged CLI")
+        self.icon = self.tmp / "variai.ico"
+        self.icon.write_bytes(b"\x00\x00\x01\x00fake")
+
+    def test_build_quiet_csc_argv_exact_recipe(self):
+        add_quiet_source(self.repo)
+        source = self.repo / QUIET_CS_REL
+        out = self.stage / "VariAI.exe"
+        argv = bw.build_quiet_csc_argv(
+            csc_exe=bw.CSC_EXE, source=source, output_exe=out, icon=self.icon)
+        self.assertEqual(argv[0], bw.CSC_EXE)
+        for flag in ("/nologo", "/target:winexe", "/platform:x64",
+                     "/reference:System.Windows.Forms.dll"):
+            self.assertIn(flag, argv)
+        self.assertIn("/out:" + str(out), argv)
+        self.assertIn("/win32icon:" + str(self.icon), argv)
+        self.assertEqual(pathlib.Path(argv[-1]), source)
+        self.assertEqual([a for a in argv if a.lower().endswith(".cs")], [str(source)])
+        self.assertFalse(any(a.startswith("/win32manifest:") for a in argv), argv)
+        self.assertFalse(any("Window.cs" in a for a in argv), argv)
+        self.assertEqual(
+            [a for a in argv if a.lower().startswith(("/r:", "/reference:"))],
+            ["/reference:System.Windows.Forms.dll"])
+        # 图标是可选增强：无图标时仍只有同一个 Forms 引用。
+        argv_no_icon = bw.build_quiet_csc_argv(
+            csc_exe=bw.CSC_EXE, source=source, output_exe=out, icon=None)
+        self.assertFalse(any(a.startswith("/win32icon:") for a in argv_no_icon))
+
+    def test_prepare_quiet_start_skips_without_source(self):
+        runner = make_csc_recorder()
+        result = bw.prepare_quiet_start(
+            repo_root=self.repo, stage_top=self.stage, name="VariAI",
+            runner=runner, icon=self.icon)
+        self.assertTrue(result.get("skipped"))
+        self.assertEqual(runner.calls, [])
+        self.assertFalse((self.stage / "VariAI.exe").exists())
+        self.assertEqual((self.stage / "VariAI.CLI.exe").read_bytes(), b"MZ staged CLI")
+
+    def test_prepare_quiet_start_required_source_missing_raises(self):
+        runner = make_csc_recorder()
+        with self.assertRaises(bw.WindowBuildError) as ctx:
+            bw.prepare_quiet_start(
+                repo_root=self.repo, stage_top=self.stage, name="VariAI",
+                runner=runner, icon=self.icon, required=True)
+        self.assertIn("QuietStart.cs", str(ctx.exception))
+        self.assertEqual(runner.calls, [])
+        self.assertFalse((self.stage / "VariAI.exe").exists())
+
+    def test_prepare_quiet_start_compiles_into_stage_root(self):
+        add_quiet_source(self.repo)
+        (self.stage / "Foo.CLI.exe").write_bytes(b"MZ staged Foo CLI")
+        (self.stage / "VariAI.CLI.exe").unlink()
+        runner = make_csc_recorder()
+        result = bw.prepare_quiet_start(
+            repo_root=self.repo, stage_top=self.stage, name="Foo",
+            runner=runner, icon=self.icon)
+        self.assertFalse(result.get("skipped"))
+        self.assertEqual(pathlib.Path(result["exe"]), self.stage / "Foo.exe")
+        self.assertEqual(len(runner.calls), 1)
+        argv = runner.calls[0]
+        for flag in ("/target:winexe", "/platform:x64",
+                     "/reference:System.Windows.Forms.dll"):
+            self.assertIn(flag, argv)
+        self.assertIn("/out:" + str(self.stage / "Foo.exe"), argv)
+        self.assertIn("/win32icon:" + str(self.icon), argv)
+        self.assertEqual(pathlib.Path(argv[-1]), self.repo / QUIET_CS_REL)
+        self.assertTrue((self.stage / "Foo.exe").is_file())
+        self.assertGreater((self.stage / "Foo.exe").stat().st_size, 0)
+        self.assertEqual((self.stage / "Foo.CLI.exe").read_bytes(), b"MZ staged Foo CLI")
+        self.assertEqual(sorted(p.name for p in self.stage.iterdir()),
+                         ["Foo.CLI.exe", "Foo.exe"])
+
+    def test_prepare_quiet_start_requires_staged_cli_before_compile(self):
+        add_quiet_source(self.repo)
+        (self.stage / "VariAI.CLI.exe").unlink()
+        runner = make_csc_recorder()
+        with self.assertRaises(bw.WindowBuildError) as ctx:
+            bw.prepare_quiet_start(
+                repo_root=self.repo, stage_top=self.stage, name="VariAI",
+                runner=runner, icon=self.icon)
+        self.assertIn("VariAI.CLI.exe", str(ctx.exception))
+        self.assertEqual(runner.calls, [], "CLI 未暂存时不得先编译 GUI")
+        self.assertFalse((self.stage / "VariAI.exe").exists())
+
+    def test_prepare_quiet_start_csc_failure_raises(self):
+        add_quiet_source(self.repo)
+        runner = make_csc_recorder(fail=True)
+        with self.assertRaises(bw.WindowBuildError):
+            bw.prepare_quiet_start(
+                repo_root=self.repo, stage_top=self.stage, name="VariAI",
+                runner=runner, icon=self.icon)
+        self.assertIn("/target:winexe", runner.calls[0])
+        self.assertFalse((self.stage / "VariAI.exe").exists())
+        self.assertEqual((self.stage / "VariAI.CLI.exe").read_bytes(), b"MZ staged CLI")
+
+    def test_prepare_quiet_start_missing_output_raises(self):
+        add_quiet_source(self.repo)
+        runner = make_csc_recorder(no_exe=True)
+        with self.assertRaises(bw.WindowBuildError):
+            bw.prepare_quiet_start(
+                repo_root=self.repo, stage_top=self.stage, name="VariAI",
+                runner=runner, icon=self.icon)
+        self.assertFalse((self.stage / "VariAI.exe").exists())
+
+    def test_prepare_quiet_start_refuses_overwriting_existing_stage_exe(self):
+        add_quiet_source(self.repo)
+        (self.stage / "VariAI.exe").write_bytes(b"EXISTING")
+        runner = make_csc_recorder()
+        with self.assertRaises(bw.WindowBuildError):
+            bw.prepare_quiet_start(
+                repo_root=self.repo, stage_top=self.stage, name="VariAI",
+                runner=runner, icon=self.icon)
+        self.assertEqual(runner.calls, [])
+        self.assertEqual((self.stage / "VariAI.exe").read_bytes(), b"EXISTING")
 
 
 class StageAndPrepareTests(unittest.TestCase):
@@ -293,6 +456,27 @@ class StageAndPrepareTests(unittest.TestCase):
         # Source tree keeps only .cs/.manifest (no compiled artifacts written by build).
         src_names = sorted(p.name for p in (self.repo / "desktop" / "webview").iterdir())
         self.assertEqual(src_names, ["Window.cs", "Window.manifest"])
+
+    def test_host_compile_excludes_quiet_start_source(self):
+        add_window_source(self.repo)
+        add_quiet_source(self.repo)
+        runner = make_csc_recorder()
+        result = bw.prepare_window_runtime(
+            repo_root=self.repo, build_tmp=self.build_tmp,
+            stage_resource_root=self.stage_internal, runner=runner,
+            sdk_root=str(self.sdk), environ={})
+        self.assertFalse(result.get("skipped"), result)
+        self.assertEqual(len(runner.calls), 1)
+        argv = runner.calls[0]
+        self.assertTrue(any(a.endswith("Window.cs") for a in argv), argv)
+        self.assertFalse(any("QuietStart.cs" in a for a in argv), argv)
+        self.assertFalse(any("QuietStart.exe" in a for a in result.get("files", [])), result)
+        wv = self.stage_internal / "desktop" / "webview"
+        self.assertFalse((wv / "QuietStart.exe").exists())
+        self.assertFalse(any(p.suffix == ".cs" for p in wv.iterdir()))
+        # 源码树里两个 .cs 都保留，编译不得删改源码。
+        self.assertTrue((self.repo / HOST_CS_REL).is_file())
+        self.assertTrue((self.repo / QUIET_CS_REL).is_file())
 
     def test_missing_sdk_raises_when_source_present(self):
         add_window_source(self.repo)
@@ -429,14 +613,16 @@ class HiddenImportTests(unittest.TestCase):
 
 
 class PortablePipelineIntegrationTests(unittest.TestCase):
-    def _run_portable(self, tmp, *, extend, sdk=None, env_patch=None):
+    def _run_portable(self, tmp, *, extend, sdk=None, env_patch=None, quiet=True):
         root, probe = make_fake_repo(tmp)
         if extend:
             add_window_source(root)
             add_skill_bundle(root)
+            if quiet:
+                add_quiet_source(root)
         dist = tmp / "dist"
         build = tmp / "build"
-        runner = WindowFakeRunner(probe, onedir=True)
+        runner = QuietWindowFakeRunner(probe, onedir=True)
         env = {"VARIAI_WEBVIEW2_SDK": str(sdk)} if sdk else {}
         env = {**env, **(env_patch or {})}
         with mock.patch.dict(os.environ, env, clear=False):
@@ -465,10 +651,13 @@ class PortablePipelineIntegrationTests(unittest.TestCase):
                         "_internal/desktop/webview/WebView2Loader.dll",
                         "_internal/desktop/webview/LICENSE.txt"):
                 self.assertIn(f"{top}/{rel}", names, rel)
+            # Both entry points sit at the portable root: quiet GUI + unchanged console CLI.
+            self.assertIn(f"{top}/VariAI.exe", names)
+            self.assertIn(f"{top}/VariAI.CLI.exe", names)
             # No C# source / manifest / cache in the packaged compiled dir.
             wv_names = [n for n in names if "/desktop/webview/" in n]
             self.assertTrue(wv_names)
-            self.assertFalse(any(n.endswith(".cs") or n.endswith(".manifest") for n in wv_names), wv_names)
+            self.assertFalse(any(n.endswith(".cs") or n.endswith(".manifest") for n in names), names)
             # Skill bundle at ZIP top, whitelist only.
             for rel in ("skills/variai-edit/SKILL.md",
                         "skills/variai-edit/references/library.md",
@@ -481,11 +670,42 @@ class PortablePipelineIntegrationTests(unittest.TestCase):
             self.assertFalse(any("__pycache__" in n or n.endswith(".pyc") for n in names), names)
             # Source tree keeps only .cs/.manifest; build wrote no binaries into it.
             src_wv = sorted(p.name for p in (root / "desktop" / "webview").iterdir())
-            self.assertEqual(src_wv, ["Window.cs", "Window.manifest"])
-            # csc was invoked exactly once for the host.
+            self.assertEqual(src_wv, ["QuietStart.cs", "Window.cs", "Window.manifest"])
+            # csc ran exactly twice: once for the host, once for the quiet bootstrap.
             csc_calls = [c for c in runner.calls if "/target:winexe" in c]
-            self.assertEqual(len(csc_calls), 1)
-            self.assertTrue(any("Window.cs" in a for a in csc_calls[0]))
+            self.assertEqual(len(csc_calls), 2, csc_calls)
+
+            def _out(argv):
+                return pathlib.Path(next(a for a in argv if a.startswith("/out:")).split(":", 1)[1])
+
+            host_csc = next(c for c in csc_calls if _out(c).name == HOST_EXE_NAME)
+            quiet_csc = next(c for c in csc_calls if _out(c).name == "VariAI.exe")
+            self.assertTrue(any(a.endswith("Window.cs") for a in host_csc), host_csc)
+            self.assertFalse(any("QuietStart.cs" in a for a in host_csc), host_csc)
+            self.assertTrue(any(a.startswith("/win32manifest:") for a in host_csc), host_csc)
+            self.assertTrue(any(a.endswith("QuietStart.cs") for a in quiet_csc), quiet_csc)
+            self.assertFalse(any("Window.cs" in a for a in quiet_csc), quiet_csc)
+            self.assertIn("/reference:System.Windows.Forms.dll", quiet_csc)
+            self.assertFalse(any(a.startswith("/win32manifest:") for a in quiet_csc), quiet_csc)
+            self.assertTrue(any(a.startswith("/win32icon:") for a in quiet_csc), quiet_csc)
+            self.assertEqual(_out(quiet_csc).parent.name, bp.PORTABLE_TOP,
+                             "GUI 必须编译到 stage 根")
+            self.assertFalse(str(_out(quiet_csc)).startswith(str(root)), quiet_csc)
+
+            # Ordering: CLI first; by the time GUI csc ran its sibling CLI was already staged.
+            pyi_calls = [c for c in runner.calls
+                         if len(c) >= 3 and c[1] == "-m" and c[2] == "PyInstaller"]
+            self.assertEqual(len(pyi_calls), 1)
+            self.assertLess(runner.calls.index(pyi_calls[0]), runner.calls.index(quiet_csc))
+            self.assertEqual(runner.quiet_cli_present, True)
+
+            # GUI and CLI are distinct files; compiling GUI must not overwrite the console CLI.
+            with zipfile.ZipFile(zpath) as zf:
+                gui_bytes = zf.read(f"{top}/VariAI.exe")
+                cli_bytes = zf.read(f"{top}/VariAI.CLI.exe")
+            self.assertEqual(gui_bytes, b"MZ fake compiled VariAI.exe")
+            self.assertEqual(cli_bytes, b"MZ fake onedir exe")
+            self.assertNotEqual(gui_bytes, cli_bytes)
             # Temp build dir cleaned.
             self.assertEqual(list(build.glob("variai-portable-*")), [])
 
@@ -501,11 +721,26 @@ class PortablePipelineIntegrationTests(unittest.TestCase):
             import zipfile
             with zipfile.ZipFile(zpath) as zf:
                 names = [n.replace("\\", "/") for n in zf.namelist()]
+            self.assertIn(f"{bp.PORTABLE_TOP}/VariAI.CLI.exe", names)
+            self.assertNotIn(f"{bp.PORTABLE_TOP}/VariAI.exe", names)
             self.assertFalse(any("/desktop/webview/" in n for n in names), names)
             self.assertFalse(any("skills/variai-edit" in n for n in names), names)
             self.assertFalse(any("examples" in n for n in names), names)
             csc_calls = [c for c in runner.calls if "/target:winexe" in c]
             self.assertEqual(csc_calls, [])
+
+    def test_host_present_without_quiet_source_fails_without_artifacts(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+            sdk = make_fake_sdk(tmp)
+            rc, root, dist, build, runner = self._run_portable(
+                tmp, extend=True, sdk=sdk, quiet=False)
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(runner.calls, [], "缺失引导必须在外层构建/编译前失败")
+            self.assertFalse((dist / bp.PORTABLE_DIRNAME).exists())
+            self.assertFalse((dist / bp.PORTABLE_ZIP_FILENAME).exists())
+            self.assertTrue((root / HOST_CS_REL).is_file())
+            self.assertFalse((root / QUIET_CS_REL).exists())
 
 
 if __name__ == "__main__":

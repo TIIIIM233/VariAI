@@ -86,7 +86,7 @@ $py = "$env:TEMP/VariAI-Build/venv/Scripts/python.exe"
 
 ## 5. 产物布局
 
-`dist/VariAI/`（与 ZIP 内 `VariAI/` 一致，安装包组直接使用）：
+`dist/VariAI/`（与 ZIP 内 `VariAI/` 一致，安装包组直接使用；本轮未变。便携 onedir 版另含 `VariAI.CLI.exe`，布局见第 9 节）：
 
 ```
 VariAI/
@@ -153,7 +153,20 @@ ICO 生成、完整成功流水线（dist 目录 + ZIP 布局/无 examples/许�
 
 复用同一套白名单资源、离线 HTML、图标、第三方许可与 PyInstaller 参数（仅 `--onefile` 改为
 `--onedir`，同样 `--noupx`、不联网、不提权），由独立小工具 `desktop/build_portable_dir.py` 编排；
-默认单文件流程与产物严格不变。
+默认单文件流程与产物严格不变。本轮便携版把入口拆成两个：
+
+- `VariAI.exe`（根，默认名；`--name Foo` 时为 `Foo.exe`）：由 `desktop/webview/QuietStart.cs`
+  用本机 csc（`/target:winexe /platform:x64 /reference:System.Windows.Forms.dll`，可带
+  `/win32icon:<ico>`；无 manifest、无新依赖）编译的 Windows GUI 引导程序。双击或拖入模型
+  不建控制台（无 cmd 黑框）、不经 cmd/shell，原路径与 cwd 保留。
+- `VariAI.CLI.exe`（默认名；`--name Foo` 时为 `Foo.CLI.exe`）：原先的 PyInstaller `--onedir`
+  控制台程序改名而来，仍是原始命令行入口；终端交互、脚本标准输出与退出码、显式 `serve` 与
+  Agent 调用推荐它。`VariAI.exe check|serve|self-test|library` 也把参数原样转发给同目录
+  `VariAI.CLI.exe`，stdout/stderr 与退出码透传；GUI 引导自身失败才弹中文框，CLI 错误只写 stderr。
+
+构建顺序：先跑 PyInstaller `--onedir --name <name>.CLI` 并把整个目录移入 `stage/<top>/`；
+再在 `stage/<top>/` 根用 csc 编译 `QuietStart.cs` 为 `<name>.exe`（先 CLI 后 GUI；存在
+`Window.cs` 宿主时必须先有 `QuietStart.cs`，缺失在构建前失败；旧 fixture 无该源时可跳过 GUI）。
 
 ```powershell
 # 承接第 2 节的干净 venv：$py = "$env:TEMP/VariAI-Build/venv/Scripts/python.exe"
@@ -163,23 +176,28 @@ ICO 生成、完整成功流水线（dist 目录 + ZIP 布局/无 examples/许�
 产物使用独立新名称，不覆盖单文件 `dist/VariAI/`、`dist/VariAI-windows-x64.zip` 或安装包
 `dist/VariAI-Setup-x64.msi`；若同名便携产物已存在则拒绝覆盖：
 
-- `dist/VariAI-Portable/`：根目录 `VariAI.exe`、`_internal/`、`Starter.json`、`AI编辑说明书.md`、
-  `AI编辑说明书.html`、`人工可视化编辑说明书.html`、`快速开始.txt`、`第三方许可/`。
+- `dist/VariAI-Portable/`：根目录 `VariAI.exe`（无控制台 GUI 引导）、`VariAI.CLI.exe`（原命令行程序）、
+  `_internal/`、`Starter.json`、`AI编辑说明书.md`、`AI编辑说明书.html`、`人工可视化编辑说明书.html`、
+  `快速开始.txt`、`第三方许可/`、`skills/variai-edit/`。
 - `dist/VariAI-Portable-x64.zip`：ZIP 内固定一层 `VariAI-Portable/`。
 
 包内 `快速开始.txt` 在构建时于顶部追加文件夹版提醒（仓库源文件不改动）：解压后保留整个
-`VariAI-Portable` 文件夹、不要只复制 `VariAI.exe`（它依赖同目录 `_internal/`），可右键发送桌面快捷方式。
+`VariAI-Portable` 文件夹、不要只复制 `VariAI.exe` 或 `VariAI.CLI.exe`（它们依赖同目录 `_internal/`），
+可右键发送桌面快捷方式；提醒并说明双击 `VariAI.exe` 不弹黑框，终端 / 脚本 / Agent 请用 `VariAI.CLI.exe`。
 
 onedir 不解压临时目录，自检使用默认系统 TEMP 即可（无需重定向 TEMP/TMP）：
 
 ```powershell
-& "./dist/VariAI-Portable/VariAI.exe" self-test
+& "./dist/VariAI-Portable/VariAI.CLI.exe" self-test
+# 旧写法 .\VariAI.exe self-test 也转发给 CLI；终端 / 脚本 / Agent 推荐直接用 CLI
 ```
 
-定向测试（假 OnedirRunner，不跑真实 PyInstaller、不构建成品）：
+定向测试（假 OnedirRunner，不跑真实 PyInstaller、不构建成品；QuietStart 源码只做静态 / 隔离编译检查，不运行生成的 EXE）：
 
 ```powershell
 & $py tests/test_portable_dir.py
+& $py tests/test_build_window.py
+& $py tests/test_quiet_start.py
 ```
 ## 10. 原生窗口宿主、WebView2 运行时与随包技能（本轮）
 
@@ -188,5 +206,7 @@ onedir 不解压临时目录，自检使用默认系统 TEMP 即可（无需重�
 - **运行时依赖：**目标机器需 Microsoft Edge WebView2 Runtime，以及 .NET Framework 4.6.2 或更高版本（x64）。只有**缺宿主程序或窗口组件**（`desktop/webview/VariAI.Window.exe` 不存在，或 `desktop.native_window` 无法导入）时，`desktop/launcher.py` 的 `run_gui_action` 才向 stderr 打印中文错误并返回退出码 2，**不静默回退**到浏览器或旧 Tk 窗口；宿主已启动但 WebView2 Runtime 加载异常时由 C# 宿主弹原生错误框（MessageBox）提示，这不是 Python 退出码 2，宿主关闭后 Python 经管道 EOF 收尾；用户正常确认关窗时宿主关闭管道，Python 读 EOF 后返回 0 并释放锁。命令行 `check`、`serve`、`library`、`self-test` 不依赖该 GUI 宿主，仍可单独使用。
 - **构建环境：**宿主 `desktop/webview/VariAI.Window.exe` 是 C# .NET Framework 4.6.2+ x64 WinForms WebView2 程序，用本机 `csc.exe` 编译（winexe），不联网下载 SDK。构建机需显式设置 `VARIAI_WEBVIEW2_SDK` 指向微软签名 WebView2 SDK 根目录；构建只在隔离临时 stage 的 `resource_root/desktop/webview/` 放入 `VariAI.Window.exe`、签名 SDK DLL（Core / WinForms / `WebView2Loader.dll`）与 license。源码树 `desktop/webview/` 只保留 `Window.cs`、`Window.manifest` 等源文件，不提交编译物。资源加载不使用 `SetVirtualHostNameToFolderMapping`（离屏实测该文件夹映射会抢走 `WebResourceRequested` 并返回 `ERR_ACCESS_DENIED`）；发布宿主改用统一 `WebResourceRequested` 对 `https://variai.invalid` 全同源拦截：`/`、`/index.html`（注入与 `bridge.py` 一致的文件菜单）与 `/api/*` 走父子内存 JSON-lines 管道，`.mjs`、`.css` 等静态资源由宿主从安全 assets 目录读取并返回正确 MIME、未知路径 404；外域导航、下载、弹窗与跨域仍拒绝，且不监听端口。
 - **PyInstaller 资源与 hidden imports：**`build_release.py` / `build_portable_dir.py` 的数据白名单需纳入 `desktop/webview/` 与随包技能 `skills/variai-edit/`（`SKILL.md`、`references/library.md`、`examples/` 三个示例），hidden imports 增加 `desktop.library_cli`、`desktop.native_window`、`desktop.local_transport`；Python 侧入口仍是 `desktop/launcher.py`，旧 `desktop/gui.py` 启动链默认禁用，仅复用文件 / 锁辅助。
+- **无控制台入口与参数转发（本轮）：**`desktop/webview/QuietStart.cs` 独立编译为 stage 根 `<name>.exe`（`/target:winexe /platform:x64 /reference:System.Windows.Forms.dll`，可带 `/win32icon`；不编入 `Window.cs` 宿主程序集、无 manifest、无新依赖）；原 PyInstaller `--onedir` 控制台程序以 `<name>.CLI.exe` 保留在同目录。`VariAI.exe` 的 `check` / `serve` / `self-test` / `library` 参数原样转发给同目录 `VariAI.CLI.exe`，stdout/stderr 与退出码透传；双击 / 拖放不建控制台；终端交互、脚本与 Agent 推荐直接用 `VariAI.CLI.exe`。`--name Foo` 对应 `Foo.exe` + `Foo.CLI.exe`。仅本次 onedir 便携版这样分流；`build_release.py` 的单文件与 MSI 安装版未变（仍为单个 `VariAI.exe`）。
 - **examples 边界与分发：**只排除仓库顶层用户 `examples/`（含 `model.json`，禁止读写 / 打包）；随包技能 `skills/variai-edit/examples/` 的三个示例（`branches.json`、`parameterized.json`、`parameterized.json.ops.json`）是技能资源，必须保留。打包员在独立新目录（隔离 stage / 分发目录，不覆盖仓库 `dist/` 旧产物）组装与分发，**不启动成品 EXE**；真实 WebView2 交互 / Evergreen 运行时不在代理验证范围，验收如需可另编独立测试宿主，与发布宿主 `VariAI.Window.exe` 分离。
 - **定向测试：**宿主 / 传输 / 启动以假流或静态读源码的隔离单测验证（如 `tests/test_native_window.py`、`tests/test_window_launch.py`、`tests/test_window_host.py` 及传输 / 构建测试），不启真实窗口、子进程或 EXE；文档与资源契约见 `tests/test_portable_build.py`、`tests/test_portable_dir.py`。
+- **无控制台入口定向测试：**新增 `tests/test_quiet_start.py`（QuietStart.cs 契约 + 可用时在独立临时目录用框架 csc 编译并静态检查 PE，不运行 EXE），以及 `tests/test_build_window.py` / `tests/test_portable_dir.py` 的 QuietStart / 转发用例；仍不启动成品 EXE。

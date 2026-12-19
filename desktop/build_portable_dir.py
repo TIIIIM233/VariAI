@@ -3,8 +3,13 @@
 
 复用 desktop/build_release.py 的白名单资源、离线 HTML、图标、第三方许可与
 PyInstaller 参数，仅把单文件 --onefile 改为 --onedir，并组装成：
-  dist/VariAI-Portable/            根 VariAI.exe + _internal/ + 外置手册/样例/许可
+  dist/VariAI-Portable/            根 <name>.exe（免控制台图形引导）+ <name>.CLI.exe
+                                   （原命令行版）+ _internal/ + 外置手册/许可/技能
   dist/VariAI-Portable-x64.zip     ZIP 内一层 VariAI-Portable/
+默认 name=VariAI；--name Foo 时两入口分别为 Foo.exe 与 Foo.CLI.exe。先由 PyInstaller
+产出 --name <name>.CLI 的 onedir 目录，再在 stage 根用 csc 编译 QuietStart.cs。
+旧 fixture 没有 desktop/webview/QuietStart.cs 时跳过图形入口（仅保留 CLI）；
+正式构建只要存在 Window.cs 宿主，就必须有 QuietStart.cs 并成功产出根图形入口。
 
 onedir 运行时直接从文件夹的 _internal 加载，不像 onefile 那样解压到临时 TEMP，
 可规避“EXE 在 D:、TEMP 在 C: 时 Could not create temporary directory”。
@@ -61,6 +66,8 @@ QUICKSTART_NOTICE = """=========================================================
   拖到 VariAI.exe 或其快捷方式上，仍按原路径打开并就地保存（Ctrl+S）。
 - 本版本运行时不再向系统临时目录解压单文件缓存，适合放在 D: 等非系统盘；
   但请始终保持 VariAI.exe 与 _internal 在同一个文件夹内。
+- 双击 VariAI.exe 不会弹出命令行黑框；如需在终端或脚本中使用命令行 / Agent，
+  请运行同目录的 VariAI.CLI.exe（参数、输出、退出码与原命令行程序一致）。
 ============================================================
 
 """
@@ -104,6 +111,11 @@ def run_portable_build(argv=None, *, runner=None) -> int:
                 "检测到既有便携版产物，拒绝覆盖: " + "; ".join(existing)
                 + "。请先移动/删除旧 VariAI-Portable 产物，或用 --dist-dir 指定新目录。")
 
+        # 正式构建（有 Window.cs 宿主）必须有 QuietStart.cs：缺失立即失败，不启动任何构建。
+        has_host = bw.find_host_sources(root) is not None
+        if has_host:
+            bw.require_quiet_source(root)
+
         build_dir.mkdir(parents=True, exist_ok=True)
         tmp = pathlib.Path(tempfile.mkdtemp(prefix="variai-portable-", dir=str(build_dir)))
 
@@ -144,10 +156,12 @@ def run_portable_build(argv=None, *, runner=None) -> int:
         except Exception as exc:  # 图标为增强项，失败不阻断
             print(f"警告: 图标生成失败，继续无图标: {exc}", file=sys.stderr)
 
+        # 原 PyInstaller 控制台版保留为同目录 <name>.CLI.exe；GUI 引导随后单独编译。
+        pyi_name = f"{args.name}.CLI"
         argv = br.build_pyinstaller_argv(
             python_exe=args.python, root=root, generated_dir=gen,
             distpath=tmp / "pydist", workpath=tmp / "pybuild", specpath=tmp,
-            icon=icon_arg, include_z3=include_z3, name=args.name, mode="onedir")
+            icon=icon_arg, include_z3=include_z3, name=pyi_name, mode="onedir")
         print("[P3/5] PyInstaller --onedir 构建（相同白名单/参数，--noupx）...")
         res = runner(argv)
         rc = getattr(res, "returncode", 0)
@@ -155,8 +169,8 @@ def run_portable_build(argv=None, *, runner=None) -> int:
             err = getattr(res, "stderr", "") or getattr(res, "stdout", "") or ""
             raise br.BuildError(f"PyInstaller onedir 构建失败 (exit {rc}): {str(err)[-2000:]}")
 
-        app_dir = tmp / "pydist" / args.name
-        exe_in_app = app_dir / f"{args.name}.exe"
+        app_dir = tmp / "pydist" / pyi_name
+        exe_in_app = app_dir / f"{pyi_name}.exe"
         internal_dir = app_dir / "_internal"
         if not app_dir.is_dir() or not exe_in_app.is_file():
             listing = ""
@@ -173,6 +187,9 @@ def run_portable_build(argv=None, *, runner=None) -> int:
         stage_root.mkdir(parents=True, exist_ok=True)
         stage_top = stage_root / PORTABLE_TOP
         shutil.move(str(app_dir), str(stage_top))
+        cli_stage_exe = stage_top / f"{pyi_name}.exe"
+        if not cli_stage_exe.is_file() or cli_stage_exe.stat().st_size == 0:
+            raise br.BuildError(f"暂存根缺少 CLI 程序，无法继续组装: {cli_stage_exe}")
 
         items = br.external_resource_items(root=root, generated_dir=gen)
         br.copy_resource_items(stage_top, items)
@@ -196,11 +213,20 @@ def run_portable_build(argv=None, *, runner=None) -> int:
         else:
             print("[P4b/5] 原生窗口宿主已暂存到 _internal/desktop/webview：" + ", ".join(win.get("files", [])))
 
+        # --- 免控制台图形入口（必须晚于 CLI 暂存到 stage 根）---
+        quiet = bw.prepare_quiet_start(
+            repo_root=root, stage_top=stage_top, name=args.name,
+            runner=runner, icon=icon_arg, required=has_host)
+        if quiet.get("skipped"):
+            print("[P4c/5] 未发现 desktop/webview/QuietStart.cs，跳过免控制台图形入口（旧 fixture 兼容；仅保留 CLI）。")
+        else:
+            print("[P4c/5] 免控制台图形入口已编译到根：" + pathlib.Path(quiet["exe"]).name)
+
         skill = br.copy_portable_skills(root=root, stage_top=stage_top)
         if skill.get("skipped"):
-            print("[P4c/5] 未发现 .agents/skills/variai-edit，跳过技能打包（仅旧 fixture 模拟构建允许）。")
+            print("[P4d/5] 未发现 .agents/skills/variai-edit，跳过技能打包（仅旧 fixture 模拟构建允许）。")
         else:
-            print("[P4c/5] 技能包已复制到 skills/variai-edit（%d 个文件，含 references/library.md）。" % len(skill.get("files", [])))
+            print("[P4d/5] 技能包已复制到 skills/variai-edit（%d 个文件，含 references/library.md）。" % len(skill.get("files", [])))
 
         zip_tmp = tmp / PORTABLE_ZIP_FILENAME
         br.make_zip(stage_top, zip_tmp, top_dir=PORTABLE_TOP)
@@ -208,8 +234,15 @@ def run_portable_build(argv=None, *, runner=None) -> int:
             names = zf.namelist()
         if not names or not all(n.startswith(PORTABLE_TOP + "/") for n in names):
             raise br.BuildError("便携 ZIP 内部布局校验失败（应统一在 VariAI-Portable/ 下）")
-        if f"{PORTABLE_TOP}/{args.name}.exe" not in names:
-            raise br.BuildError(f"便携 ZIP 缺少根 {PORTABLE_TOP}/{args.name}.exe")
+        cli_rel = f"{PORTABLE_TOP}/{args.name}.CLI.exe"
+        gui_rel = f"{PORTABLE_TOP}/{args.name}.exe"
+        if cli_rel not in names:
+            raise br.BuildError(f"便携 ZIP 缺少根 {cli_rel}（命令行程序）")
+        if quiet.get("skipped"):
+            if gui_rel in names:
+                raise br.BuildError(f"便携 ZIP 意外包含根 {gui_rel}（未编译图形入口）")
+        elif gui_rel not in names:
+            raise br.BuildError(f"便携 ZIP 缺少根 {gui_rel}（免控制台图形入口）")
         if not any(n.startswith(PORTABLE_TOP + "/_internal/") for n in names):
             raise br.BuildError("便携 ZIP 缺少 _internal/ 内容")
         forbidden_examples = br.find_forbidden_zip_examples(names, top_dir=PORTABLE_TOP)
