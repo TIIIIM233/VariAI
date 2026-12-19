@@ -49,23 +49,27 @@ class NativeDialogProtocolTests(unittest.TestCase):
     def test_result_requires_matching_strict_types_and_reports_success(self):
         self.assertEqual(parse_native_dialog_result(
             {"event": "nativeDialogResult", "generation": 0, "dialogId": 1,
-             "ok": True, "file": "C:/x.json"}, 0, 1), "C:/x.json")
+             "ok": True, "file": "C:/x.json"}, 0, 1, require_file=True), "C:/x.json")
         for message in (
             {"event": "nativeDialogResult", "generation": 0, "dialogId": 1,
              "ok": False, "file": ""},
+            {"event": "nativeDialogResult", "generation": 0, "dialogId": 1,
+             "ok": True, "file": ""},
+            {"event": "nativeDialogResult", "generation": 0, "dialogId": 1,
+             "ok": True, "file": 7},
             {"event": "nativeDialogResult", "generation": True, "dialogId": 1,
              "ok": True, "file": "x"},
             {"event": "nativeDialogResult", "generation": 0, "dialogId": 1,
              "ok": 1, "file": "x"},
         ):
-            self.assertIsNone(parse_native_dialog_result(message, 0, 1))
+            self.assertIsNone(parse_native_dialog_result(message, 0, 1, require_file=True))
 
     def test_non_file_dialog_result_accepts_missing_or_empty_file(self):
         for message in (
             {"event": "nativeDialogResult", "generation": 0, "dialogId": 1, "ok": True},
             {"event": "nativeDialogResult", "generation": 0, "dialogId": 1, "ok": True, "file": ""},
         ):
-            self.assertEqual(parse_native_dialog_result(message, 0, 1), "")
+            self.assertEqual(parse_native_dialog_result(message, 0, 1, require_file=False), "")
 
     def test_request_rejects_invalid_kind_and_identifiers(self):
         with self.assertRaises(ValueError):

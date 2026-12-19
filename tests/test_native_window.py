@@ -2090,7 +2090,7 @@ class NativeWindowMigrationRegressionTests(_ActionProtocolHelpers, NativeWindowT
             self._native_result(0, 1, True),
             self._picked(0, 2, str(self.model_b)),
             self._action("new", 3, owned_switch=True),
-            self._native_result(0, 3, False),
+            self._native_result(0, 3, False, str(target)),
         ]
         gui, services, factory, proc = self._run_native_dialog_case(lines, model=missing)
         events = [o for o in self.written(proc) if o.get("event")]

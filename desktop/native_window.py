@@ -442,7 +442,8 @@ class NativeSession:
         if not self._write(stdin, request):
             return "failed", None
         def accept(msg):
-            value = parse_native_dialog_result(msg, self.generation, dialog_id)
+            value = parse_native_dialog_result(
+                msg, self.generation, dialog_id, require_file=expect_file)
             return True if not expect_file and value is not None else value
         return self._wait_pipe_result(
             "nativeDialogResult", dialog_id, accept)
