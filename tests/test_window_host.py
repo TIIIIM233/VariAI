@@ -447,6 +447,122 @@ class WindowHostSourceTest(unittest.TestCase):
         self.assertEqual(show.count("SendSwitchConfirm("), 2,
                          "busy-false and the single final result are the only reply paths")
 
+    def test_25_deferred_start_waits_for_parent_without_disabling_pipe(self):
+        main = brace_block(self.cs, "private static void Main(")
+        self.assertIn("bool deferNavigation = false;", main)
+        self.assertIn('a == "--defer-navigation"', main)
+        self.assertIn("deferNavigation = true;", main)
+        self.assertRegex(main, r"new HostForm\([^;]+, deferNavigation\)")
+        self.assertIn("_deferNavigation = deferNavigation;", brace_block(self.cs, "public HostForm("))
+        init = brace_block(self.cs, "private async Task InitAsync(")
+        self.assertLess(init.index("StartPipe();"), init.index("if (!_deferNavigation)"))
+        self.assertRegex(init, r"if \(!_deferNavigation\)\s+_core.Navigate\(HostConfig.HomeUrl\);")
+        handle = brace_block(self.cs, "private void HandleEvent(")
+        start = brace_block(handle, 'ev == "startEditor"')
+        self.assertIn("Ui(", start)
+        self.assertIn("!_deferNavigation", start)
+        self.assertIn("_allowClose", start)
+        self.assertIn("_shuttingDown", start)
+        self.assertLess(start.index("_deferNavigation = false;"), start.index("_core.Navigate("))
+        for branch in (init, start):
+            self.assertIn("FailStartup(ex);", branch)
+        failure = brace_block(self.cs, "private void FailStartup(")
+        self.assertIn("MessageBox.Show(this,", failure)
+        self.assertIn("Environment.Exit(3);", failure)
+        reload = brace_block(handle, 'ev == "reload"')
+        self.assertLess(reload.index("if (_deferNavigation) return;"), reload.index("_core.Navigate("))
+
+    def test_26_private_native_dialog_has_one_scoped_fail_closed_reply(self):
+        handle = brace_block(self.cs, "private void HandleEvent(")
+        event = brace_block(handle, 'ev == "nativeDialog"')
+        self.assertIn("Ui(() => ShowNativeDialog(msg))", event)
+        for entry in ("private async void OnWebResourceRequested(", "private static string BuildRequestJson("):
+            web = brace_block(self.cs, entry)
+            for token in ("nativeDialog", "dialogId", "copyText", "defaultName", "initialDir", "startEditor"):
+                self.assertNotIn(token, web)
+        self.assertNotIn("WebMessageReceived", self.cs)
+        show = brace_block(self.cs, "private void ShowNativeDialog(")
+        self.assertIn('DialogNumber(msg, "generation")', show)
+        self.assertIn('DialogNumber(msg, "dialogId")', show)
+        self.assertIn("is long", brace_block(self.cs, "private static long DialogNumber("))
+        live = brace_block(self.cs, "private bool CanShowDialog(")
+        for guard in ("!InvokeRequired", "IsHandleCreated", "!IsDisposed", "!_shuttingDown",
+                      "!_allowClose", "generation == _generation"):
+            self.assertIn(guard, live)
+        before, after = show.split("RunNativeDialog(", 1)
+        self.assertIn("CanShowDialog(generation)", before)
+        self.assertIn("CanShowDialog(generation)", after)
+        for busy in ("_pickOpenActive", "_switchConfirmActive", "_closeConfirmActive", "_nativeDialogActive"):
+            self.assertIn(busy, before)
+        self.assertIn("dialogId > _lastNativeDialogId", before)
+        self.assertIn("_lastNativeDialogId = dialogId;", before)
+        self.assertIn("_nativeDialogActive = true;", before)
+        self.assertIn("_nativeDialogActive = false;", brace_block(after, "finally"))
+        self.assertIn("bool ok = false;", before)
+        self.assertIn("ok = false;", brace_block(after, "catch"))
+        self.assertEqual(show.count("SendLine("), 1)
+        self.assertEqual(show.count('reply["'), 5)
+        for key, value in (("event", '"nativeDialogResult"'), ("generation", "generation"),
+                           ("dialogId", "dialogId"), ("ok", "ok"), ("file", 'ok ? file : ""')):
+            self.assertIn(f'reply["{key}"] = {value};', show)
+        for method in ("private void ShowOwnedOpenDialog(", "private void ShowOwnedSwitchConfirm(",
+                       "protected override void OnFormClosing("):
+            self.assertIn("_nativeDialogActive", brace_block(self.cs, method))
+        run = brace_block(self.cs, "private bool RunNativeDialog(")
+        for key in ("title", "message", "kind"):
+            self.assertIn(f'msg, "{key}"', run)
+        for kind, icon in (("info", "Information"), ("error", "Error")):
+            self.assertIn(f'case "{kind}":', run)
+            self.assertIn("MessageBoxIcon." + icon, run)
+        self.assertIn("MessageBox.Show(this,", run)
+        self.assertRegex(run, r"default:\s*return false;")
+
+    def test_27_new_and_demo_pick_candidates_without_opening_or_overwriting(self):
+        run = brace_block(self.cs, "private bool RunNativeDialog(")
+        self.assertRegex(run, r'case "saveNew":\s*case "saveDemo":')
+        self.assertIn("using (SaveFileDialog dialog = new SaveFileDialog())", run)
+        for token in ('msg, "defaultName"', 'msg, "initialDir"', "dialog.Title = title;",
+                      "dialog.InitialDirectory =", "dialog.FileName =", 'dialog.DefaultExt = "json";',
+                      'dialog.Filter = "JSON 模型|*.json|所有文件|*.*";', "dialog.AddExtension = true;",
+                      "dialog.RestoreDirectory = true;", "dialog.OverwritePrompt = false;"):
+            self.assertIn(token, run)
+        # The same Python path + companions check and exclusive create own both writes.
+        self.assertRegex(run, r'if \(dialog.ShowDialog\(this\) != DialogResult.OK\) return false;\s*'
+                              r'file = dialog.FileName[^;]*;\s*return !string.IsNullOrWhiteSpace\(file\);')
+        for write in ("File.Write", "File.Create", "File.Open", "File.Delete", "FileStream", ".OpenFile("):
+            self.assertNotIn(write, self.cs)
+
+    def test_28_manual_is_owned_scrollable_local_plain_text(self):
+        run = brace_block(self.cs, "private bool RunNativeDialog(")
+        self.assertRegex(run, r'case "manual":\s*return ShowManual\(title, message\);')
+        manual = brace_block(self.cs, "private bool ShowManual(")
+        for token in ("new Form()", "FormStartPosition.CenterParent", "ShowInTaskbar = false",
+                      "Text = title", "new TextBox()", "ReadOnly = true", "Multiline = true",
+                      "ScrollBars = ScrollBars.Vertical", "Dock = DockStyle.Fill",
+                      r'Replace("\n", "\r\n")', "ShowDialog(this) == DialogResult.OK"):
+            self.assertIn(token, manual)
+        for forbidden in ("WebView", "Navigate(", "File.", "RichTextBox", "Process.Start"):
+            self.assertNotIn(forbidden, manual)
+
+    def test_29_import_copy_never_claims_success_if_clipboard_fails(self):
+        run = brace_block(self.cs, "private bool RunNativeDialog(")
+        self.assertRegex(run, r'case "importCopy":\s*return ShowImportCopy\(title, message, DialogText\(msg, "copyText"\)\);')
+        show = brace_block(self.cs, "private bool ShowImportCopy(")
+        self.assertIn("string.IsNullOrWhiteSpace(copyText)", show)
+        self.assertIn("Clipboard.SetText(copyText);", brace_block(show, "try"))
+        self.assertEqual(self.cs.count("Clipboard."), 1)
+        failure = brace_block(show, "catch")
+        self.assertIn('MessageBox.Show(this, "已创建独立副本，但复制路径失败：" + copyText', failure)
+        self.assertIn("副本不含布局、自定义算子和版本绑定。", failure)
+        self.assertIn("return false;", failure)
+        self.assertNotIn("message", failure)
+        self.assertNotIn("已复制", failure)
+        self.assertLess(show.index(failure), show.index("MessageBox.Show(this, message, title,"))
+
+    def test_30_framework_compiler_can_identify_utf8_chinese_source(self):
+        # The Framework compiler command has no explicit source code page.
+        self.assertTrue(CS_PATH.read_bytes().startswith(b"\xef\xbb\xbf"), "retain the UTF-8 BOM")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

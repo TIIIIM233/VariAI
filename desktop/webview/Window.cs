@@ -2,8 +2,8 @@
 // C# 5 / .NET Framework 4.6.2+ / x64 / WinForms + Microsoft.Web.WebView2.
 // stdin/stdout are the private UTF-8 (no BOM) JSON-lines pipes inherited from
 // the Python launcher. There is no socket listener and no shell/browser start.
-// Outgoing pipe lines go through a background serial writer queue so a Python
-// modal file dialog that pauses reading never blocks the WebView2 UI thread.
+// Outgoing pipe lines go through a background serial writer queue so a slow
+// parent never blocks the WebView2 UI thread.
 using System;
 using System.Collections;
 using System.Collections.Concurrent;
@@ -273,18 +273,22 @@ namespace VariAI.Desktop.WebView
         private readonly Dictionary<int, PendingRequest> _pending = new Dictionary<int, PendingRequest>();
         private int _nextId = 0;
         private int _generation = 0;
+        private bool _deferNavigation;
         private bool _pickOpenActive = false;
         private bool _switchConfirmActive = false;
         private bool _closeConfirmActive = false;
+        private bool _nativeDialogActive;
+        private long _lastNativeDialogId;
         private string _title = "";
 
         private volatile bool _allowClose = false;
         private volatile bool _shuttingDown = false;
 
-        public HostForm(string assets, string profile)
+        public HostForm(string assets, string profile, bool deferNavigation)
         {
             _assets = assets;
             _profile = profile;
+            _deferNavigation = deferNavigation;
             Text = "VariAI";
             Width = 1280;
             Height = 820;
@@ -332,24 +336,29 @@ namespace VariAI.Desktop.WebView
                 _core.DownloadStarting += OnDownloadStarting;
 
                 StartPipe();
-                // Auto GET https://variai.invalid/ without waiting for a parent message.
-                _core.Navigate(HostConfig.HomeUrl);
+                // Recovery starts the pipe first so the same form can own the picker.
+                if (!_deferNavigation) _core.Navigate(HostConfig.HomeUrl);
             }
             catch (Exception ex)
             {
-                _allowClose = true;
-                try
-                {
-                    MessageBox.Show(
-                        "WebView2 运行时初始化失败，无法打开 VariAI 窗口。\n"
-                        + "请确认已安装 Microsoft Edge WebView2 Runtime（Evergreen），并检查 VariAI 程序文件是否完整。\n\n"
-                        + "详细信息：" + ex.Message,
-                        "VariAI", MessageBoxButtons.OK, MessageBoxIcon.Error, MessageBoxDefaultButton.Button1);
-                }
-                catch { }
-                try { Application.Exit(); } catch { }
-                Environment.Exit(3);
+                FailStartup(ex);
             }
+        }
+
+        private void FailStartup(Exception ex)
+        {
+            _allowClose = true;
+            try
+            {
+                MessageBox.Show(this,
+                    "WebView2 运行时初始化失败，无法打开 VariAI 窗口。\n"
+                    + "请确认已安装 Microsoft Edge WebView2 Runtime（Evergreen），并检查 VariAI 程序文件是否完整。\n\n"
+                    + "详细信息：" + ex.Message,
+                    "VariAI", MessageBoxButtons.OK, MessageBoxIcon.Error, MessageBoxDefaultButton.Button1);
+            }
+            catch { }
+            try { Application.Exit(); } catch { }
+            Environment.Exit(3);
         }
 
         private void OnNavigationStarting(object sender, CoreWebView2NavigationStartingEventArgs e)
@@ -461,13 +470,25 @@ namespace VariAI.Desktop.WebView
         private void HandleEvent(Dictionary<string, object> msg)
         {
             string ev = Str(msg, "event");
-            if (ev == "reload")
+            if (ev == "startEditor")
+            {
+                Ui(() =>
+                {
+                    if (!_deferNavigation || _allowClose || _shuttingDown
+                        || InvokeRequired || IsDisposed || !IsHandleCreated) return;
+                    _deferNavigation = false;
+                    try { _core.Navigate(HostConfig.HomeUrl); }
+                    catch (Exception ex) { FailStartup(ex); }
+                });
+            }
+            else if (ev == "reload")
             {
                 int gen = _generation + 1;
                 if (msg.ContainsKey("generation")) gen = ToInt(msg, "generation");
                 string title = Str(msg, "title");
                 Ui(() =>
                 {
+                    if (_deferNavigation) return;
                     _generation = gen;
                     if (!string.IsNullOrEmpty(title)) { _title = title; Text = title; }
                     AbortStale(gen);
@@ -491,6 +512,10 @@ namespace VariAI.Desktop.WebView
                     try { Close(); } catch { }
                 });
             }
+            else if (ev == "nativeDialog")
+            {
+                Ui(() => ShowNativeDialog(msg));
+            }
             else if (ev == "pickOpen")
             {
                 // Parent asks the visible HostForm to own the native open dialog.
@@ -510,6 +535,136 @@ namespace VariAI.Desktop.WebView
             }
         }
 
+        // The JSON reader represents integer literals as Int64. Do not coerce
+        // booleans, decimals or strings into the id of a waiting request.
+        private static long DialogNumber(Dictionary<string, object> msg, string key)
+        {
+            object value;
+            return msg.TryGetValue(key, out value) && value is long ? (long)value : -1;
+        }
+
+        private bool CanShowDialog(long generation)
+        {
+            return !InvokeRequired && IsHandleCreated && !IsDisposed
+                && !_shuttingDown && !_allowClose && generation == _generation;
+        }
+
+        private void ShowNativeDialog(Dictionary<string, object> msg)
+        {
+            long generation = DialogNumber(msg, "generation");
+            long dialogId = DialogNumber(msg, "dialogId");
+            bool ok = false;
+            string file = "";
+            if (dialogId > _lastNativeDialogId && CanShowDialog(generation)
+                && !_pickOpenActive && !_switchConfirmActive && !_closeConfirmActive && !_nativeDialogActive)
+            {
+                _lastNativeDialogId = dialogId;
+                _nativeDialogActive = true;
+                try
+                {
+                    // A modal message loop can process a reload or close.
+                    ok = RunNativeDialog(msg, out file) && CanShowDialog(generation);
+                }
+                catch { ok = false; }
+                finally { _nativeDialogActive = false; }
+            }
+
+            Dictionary<string, object> reply = new Dictionary<string, object>();
+            reply["event"] = "nativeDialogResult";
+            reply["generation"] = generation;
+            reply["dialogId"] = dialogId;
+            reply["ok"] = ok;
+            reply["file"] = ok ? file : "";
+            SendLine(Json.Serialize(reply));
+        }
+
+        private static string DialogText(Dictionary<string, object> msg, string key)
+        {
+            object value;
+            return msg.TryGetValue(key, out value) ? value as string : null;
+        }
+
+        private bool RunNativeDialog(Dictionary<string, object> msg, out string file)
+        {
+            file = "";
+            string title = DialogText(msg, "title");
+            string message = DialogText(msg, "message");
+            if (title == null || message == null) return false;
+            switch (DialogText(msg, "kind"))
+            {
+                case "saveNew":
+                case "saveDemo":
+                    using (SaveFileDialog dialog = new SaveFileDialog())
+                    {
+                        dialog.Title = title;
+                        dialog.Filter = "JSON 模型|*.json|所有文件|*.*";
+                        dialog.DefaultExt = "json";
+                        dialog.AddExtension = true;
+                        dialog.RestoreDirectory = true;
+                        dialog.FileName = DialogText(msg, "defaultName") ?? "";
+                        dialog.InitialDirectory = DialogText(msg, "initialDir") ?? "";
+                        // Only select a candidate. Python rejects existing models and
+                        // companions before exclusive creation; never offer to overwrite.
+                        dialog.OverwritePrompt = false;
+                        if (dialog.ShowDialog(this) != DialogResult.OK) return false;
+                        file = dialog.FileName ?? "";
+                        return !string.IsNullOrWhiteSpace(file);
+                    }
+                case "info":
+                    return MessageBox.Show(this, message, title, MessageBoxButtons.OK,
+                        MessageBoxIcon.Information) == DialogResult.OK;
+                case "error":
+                    return MessageBox.Show(this, message, title, MessageBoxButtons.OK,
+                        MessageBoxIcon.Error) == DialogResult.OK;
+                case "manual":
+                    return ShowManual(title, message);
+                case "importCopy":
+                    return ShowImportCopy(title, message, DialogText(msg, "copyText"));
+                default:
+                    return false;
+            }
+        }
+
+        private bool ShowImportCopy(string title, string message, string copyText)
+        {
+            if (string.IsNullOrWhiteSpace(copyText)) return false;
+            try { Clipboard.SetText(copyText); }
+            catch
+            {
+                MessageBox.Show(this, "已创建独立副本，但复制路径失败：" + copyText
+                    + "。副本不含布局、自定义算子和版本绑定。", title,
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+            return MessageBox.Show(this, message, title, MessageBoxButtons.OK,
+                MessageBoxIcon.Information) == DialogResult.OK;
+        }
+
+        private bool ShowManual(string title, string message)
+        {
+            using (Form dialog = new Form())
+            {
+                dialog.Text = title;
+                dialog.StartPosition = FormStartPosition.CenterParent;
+                dialog.ShowInTaskbar = false;
+                dialog.Width = 820;
+                dialog.Height = 640;
+                dialog.Controls.Add(new TextBox()
+                {
+                    Dock = DockStyle.Fill,
+                    Multiline = true,
+                    ReadOnly = true,
+                    ScrollBars = ScrollBars.Vertical,
+                    Text = message.Replace("\r\n", "\n").Replace("\r", "\n").Replace("\n", "\r\n")
+                });
+                dialog.Controls.Add(new Button
+                {
+                    Text = "关闭", Dock = DockStyle.Bottom, DialogResult = DialogResult.OK
+                });
+                return dialog.ShowDialog(this) == DialogResult.OK;
+            }
+        }
+
         /// <summary>
         /// Show the native "open model" picker owned by this HostForm on the UI
         /// thread and report exactly one pickedOpen result over the private pipe.
@@ -526,7 +681,8 @@ namespace VariAI.Desktop.WebView
             {
                 // Only the current generation of a live, non-closing host may show
                 // the picker; stale or shutting-down requests keep the empty reply.
-                if (!IsDisposed && IsHandleCreated && !_shuttingDown && !_allowClose
+                if (!_nativeDialogActive && !_switchConfirmActive && !_closeConfirmActive
+                    && !InvokeRequired && !IsDisposed && IsHandleCreated && !_shuttingDown && !_allowClose
                     && generation == _generation)
                 {
                     using (OpenFileDialog dialog = new OpenFileDialog())
@@ -574,7 +730,7 @@ namespace VariAI.Desktop.WebView
         private void ShowOwnedSwitchConfirm(int generation, int dialogId)
         {
             if (_switchConfirmActive) return; // one confirmation at a time; duplicates are ignored
-            if (_pickOpenActive || _closeConfirmActive)
+            if (_pickOpenActive || _closeConfirmActive || _nativeDialogActive)
             {
                 // Another native modal owns the window: answer false immediately so
                 // the waiting parent never blocks forever.
@@ -877,6 +1033,11 @@ namespace VariAI.Desktop.WebView
         {
             base.OnFormClosing(e);
             if (_allowClose) return; // parent close event, EOF shutdown, or already confirmed
+            if (_nativeDialogActive || _pickOpenActive || _switchConfirmActive || _closeConfirmActive)
+            {
+                e.Cancel = true;
+                return;
+            }
 
             // Local native confirmation only: no Python round-trip (the parent has no close RPC).
             // Default button is No so Enter/Escape cannot discard unsaved work. Yes closes and the
@@ -1049,11 +1210,13 @@ namespace VariAI.Desktop.WebView
         {
             string assets = null;
             string profile = null;
+            bool deferNavigation = false;
             for (int i = 0; i < args.Length; i++)
             {
                 string a = args[i];
                 if (a == "--assets" && i + 1 < args.Length) { assets = args[++i]; }
                 else if (a == "--profile" && i + 1 < args.Length) { profile = args[++i]; }
+                else if (a == "--defer-navigation") { deferNavigation = true; }
                 else if (a != null && a.StartsWith("--assets=", StringComparison.Ordinal)) { assets = a.Substring("--assets=".Length); }
                 else if (a != null && a.StartsWith("--profile=", StringComparison.Ordinal)) { profile = a.Substring("--profile=".Length); }
             }
@@ -1070,7 +1233,7 @@ namespace VariAI.Desktop.WebView
             Application.SetCompatibleTextRenderingDefault(false);
 
             HostForm form;
-            try { form = new HostForm(Path.GetFullPath(assets), Path.GetFullPath(profile)); }
+            try { form = new HostForm(Path.GetFullPath(assets), Path.GetFullPath(profile), deferNavigation); }
             catch (Exception ex)
             {
                 try
