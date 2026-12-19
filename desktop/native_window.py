@@ -7,7 +7,9 @@ lines with it.  Requests are handled in memory by
 ``desktop.local_transport.LocalTransport(state, dispatch)`` (task-214); this
 module owns the pipe loop, the file-menu queue, model switching with unsaved
 confirmation and lock/registry rollback, generation-guarded reload events,
-EOF lock release and the hidden-Tk native dialog/doc viewer.
+EOF lock release, the host-owned Open dialog for "open" (top-level ownedOpen
+capability on the pipe) and the hidden-Tk native dialog/doc viewer for old
+hosts and the pre-launch startup flow.
 
 The old ``desktop.gui`` startup chain (management Tk main loop, accept loop,
 external browser auto-open) is not used; only its locks, welcome/import,
@@ -343,6 +345,9 @@ class NativeSession:
         self.activate_ops = activate_ops
         self.generation = 0
         self.proc = None
+        self._next_dialog_id = 0
+        self._pending_open = None
+        self._owned_open_request = False
 
     def run_loop(self, proc):
         self.proc = proc
@@ -360,29 +365,39 @@ class NativeSession:
             msg = _parse_message(line)
             if msg is None:
                 continue
+            if "event" in msg:
+                # Host-originated events are not web requests and get no HTTP reply.
+                if msg.get("event") == "pickedOpen":
+                    self._handle_picked_open(msg, stdin)
+                continue
             mid = msg.get("id")
             if self._is_stale_write(msg):
                 self._write(stdin, _error_response(
                     mid, 409, "stale-generation",
                     "模型已切换，旧页面滞后的保存或布局请求已忽略；请使用新窗口。"))
                 continue
+            # Capability comes only from the host-built top-level field of this
+            # request (never headers/body and never the web page), and only the
+            # transport-authorised ACTION_OPEN dispatched below can use it.
+            self._owned_open_request = msg.get("ownedOpen") is True
             try:
-                resp = self.transport.request(msg)
-            except Exception as exc:
-                resp = _error_response(mid, 500, "desktop",
-                                       "请求处理失败: " + _readable(self.gui, exc))
-            if not isinstance(resp, dict):
-                resp = _error_response(mid, 502, "transport", "传输层返回了无效响应。")
-            resp["id"] = mid
-            resp.setdefault("status", 200)
-            resp.setdefault("headers", {"Content-Type": "application/json"})
-            resp.setdefault("body", "")
-            # Reply is flushed before any modal menu/dialog work runs.
-            self._write(stdin, resp)
-            for ev in self._drain_queue():
-                if ev.get("event") == "reload":
-                    ev["generation"] = self.generation
-                self._write(stdin, ev)
+                try:
+                    resp = self.transport.request(msg)
+                except Exception as exc:
+                    resp = _error_response(mid, 500, "desktop",
+                                           "请求处理失败: " + _readable(self.gui, exc))
+                if not isinstance(resp, dict):
+                    resp = _error_response(mid, 502, "transport", "传输层返回了无效响应。")
+                resp["id"] = mid
+                resp.setdefault("status", 200)
+                resp.setdefault("headers", {"Content-Type": "application/json"})
+                resp.setdefault("body", "")
+                # Reply is flushed before any modal menu/dialog work runs.
+                self._write(stdin, resp)
+                for ev in self._drain_queue():
+                    self._write_event(stdin, ev)
+            finally:
+                self._owned_open_request = False
         return 0
 
     def cleanup(self, proc=None):
@@ -406,6 +421,43 @@ class NativeSession:
             stdin.flush()
         except (OSError, ValueError):
             pass  # host gone; the next readline reaches EOF and exits
+
+    def _write_event(self, stdin, ev):
+        if isinstance(ev, dict) and ev.get("event") == "reload":
+            ev["generation"] = self.generation
+        self._write(stdin, ev)
+
+    def _handle_picked_open(self, msg, stdin):
+        """Accept exactly one matching host dialog result; ignore forged/stale/replay.
+
+        A result is usable only while one owned pick is pending and its integer
+        generation+dialogId strictly match that pending entry (booleans/floats/
+        strings are rejected by the type check). Empty file means cancelled and
+        has no side effects; a non-empty path goes through the same existence
+        check and _switch_model confirmation/lock/rollback/reload as the Tk path.
+        """
+        pending = self._pending_open
+        if pending is None:
+            return
+        generation = msg.get("generation")
+        dialog_id = msg.get("dialogId")
+        if type(generation) is not int or type(dialog_id) is not int:
+            return
+        if (generation != self.generation or generation != pending["generation"]
+                or dialog_id != pending["dialogId"]):
+            return
+        self._pending_open = None  # one-shot: the same result can never be replayed
+        chosen = msg.get("file")
+        if not isinstance(chosen, str) or not chosen:
+            return  # cancelled (or malformed empty result): no side effects
+        try:
+            ev = self._open_chosen(chosen)
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                self.services.show_error("操作失败", _readable(self.gui, exc))
+            ev = None
+        if ev:
+            self._write_event(stdin, ev)
 
     def _is_stale_write(self, msg):
         if not isinstance(msg, dict):
@@ -469,7 +521,23 @@ class NativeSession:
                 + "\n\n切换、新建或关闭窗口前，请先在编辑窗口按 Ctrl+S 保存；未保存的修改可能丢失。")
 
     def _action_open(self):
+        if self._owned_open_request:
+            pending = self._pending_open
+            if pending is not None and pending.get("generation") != self.generation:
+                self._pending_open = None  # defensive: never keep a stale pending
+                pending = None
+            if pending is not None:
+                return None  # one dialog at a time; extra open requests are ignored
+            self._next_dialog_id += 1
+            dialog_id = self._next_dialog_id
+            self._pending_open = {"generation": self.generation, "dialogId": dialog_id}
+            return {"event": "pickOpen", "generation": self.generation,
+                    "dialogId": dialog_id}
         chosen = self.services.ask_open_model()
+        return self._open_chosen(chosen)
+
+    def _open_chosen(self, chosen):
+        """Existence check + switch/reload shared by the Tk and owned-dialog paths."""
         if not chosen:
             return None
         path = Path(chosen)
@@ -623,6 +691,7 @@ class NativeSession:
             self.model_path = new_path
             self.lock = new_lock
             self.generation += 1
+            self._pending_open = None  # a generation switch invalidates any old dialog
         except Exception as exc:
             # Activation failed after the baseline reset: best-effort restore
             # the previous model registrations and keep the old transport/lock.

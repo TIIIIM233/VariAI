@@ -273,6 +273,7 @@ namespace VariAI.Desktop.WebView
         private readonly Dictionary<int, PendingRequest> _pending = new Dictionary<int, PendingRequest>();
         private int _nextId = 0;
         private int _generation = 0;
+        private bool _pickOpenActive = false;
         private string _title = "";
 
         private volatile bool _allowClose = false;
@@ -488,6 +489,67 @@ namespace VariAI.Desktop.WebView
                     try { Close(); } catch { }
                 });
             }
+            else if (ev == "pickOpen")
+            {
+                // Parent asks the visible HostForm to own the native open dialog.
+                // One modal dialog at a time: invalid ids and duplicates are ignored.
+                int gen = ToInt(msg, "generation");
+                int dialogId = ToInt(msg, "dialogId");
+                if (dialogId > 0) Ui(() => ShowOwnedOpenDialog(gen, dialogId));
+            }
+        }
+
+        /// <summary>
+        /// Show the native "open model" picker owned by this HostForm on the UI
+        /// thread and report exactly one pickedOpen result over the private pipe.
+        /// The page never sees the path and cannot supply one. A cancelled,
+        /// disposed or failed dialog reports an empty file; no always-on-top or
+        /// global focus call is used - the owned ShowDialog is the only foreground action.
+        /// </summary>
+        private void ShowOwnedOpenDialog(int generation, int dialogId)
+        {
+            if (_pickOpenActive) return; // one modal dialog at a time; duplicates are ignored
+            _pickOpenActive = true;
+            string file = "";
+            try
+            {
+                // Only the current generation of a live, non-closing host may show
+                // the picker; stale or shutting-down requests keep the empty reply.
+                if (!IsDisposed && IsHandleCreated && !_shuttingDown && !_allowClose
+                    && generation == _generation)
+                {
+                    using (OpenFileDialog dialog = new OpenFileDialog())
+                    {
+                        dialog.Title = "打开模型";
+                        dialog.Filter = "JSON 模型|*.json|所有文件|*.*";
+                        dialog.CheckFileExists = true;
+                        dialog.Multiselect = false;
+                        dialog.RestoreDirectory = true;
+                        // Re-check after the modal loop: a reload/close may have
+                        // changed host state or generation while the user chose.
+                        if (dialog.ShowDialog(this) == DialogResult.OK
+                            && !IsDisposed && IsHandleCreated && !_shuttingDown && !_allowClose
+                            && generation == _generation)
+                        {
+                            file = dialog.FileName ?? "";
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                file = "";
+            }
+            finally
+            {
+                _pickOpenActive = false;
+            }
+            Dictionary<string, object> reply = new Dictionary<string, object>();
+            reply["event"] = "pickedOpen";
+            reply["generation"] = generation;
+            reply["dialogId"] = dialogId;
+            reply["file"] = file;
+            SendLine(Json.Serialize(reply));
         }
 
         private void AbortStale(int newGen)
@@ -786,6 +848,9 @@ namespace VariAI.Desktop.WebView
             Dictionary<string, object> o = new Dictionary<string, object>();
             o["id"] = id;
             o["generation"] = gen;
+            // Host capability for the parent's open-model picker: a constant top-level
+            // protocol fact, never derived from a web header/body or page-supplied path.
+            o["ownedOpen"] = true;
             o["method"] = method;
             o["path"] = path;
             Dictionary<string, object> h = new Dictionary<string, object>();

@@ -639,6 +639,395 @@ class SwitchGenerationTests(NativeWindowTestBase):
         self.assertEqual(self.iso_log, ["enter", "exit"], "isolation context must always close (rollback)")
 
 
+class OwnedOpenTests(NativeWindowTestBase):
+    """Fake-pipe tests for the host-owned native Open dialog protocol.
+
+    A capable host declares a top-level ownedOpen:true on its request.  Python
+    replies to that HTTP action first, then sends one pickOpen and keeps reading
+    the pipe; only one strictly matching pickedOpen result is accepted.  All
+    paths below are synthetic temp files and the dialog itself is a scripted
+    pipe line, so no real window, Tk dialog or process is ever started.
+    """
+
+    def _open_action(self, mid=1, *, owned=True, body_extra=None, headers=None):
+        body = {"action": "open"}
+        if body_extra:
+            body.update(body_extra)
+        msg = {"id": mid, "method": "POST", "path": "/api/desktop/action",
+               "headers": dict(headers if headers is not None else {"X-VariAI-Request": "1"}),
+               "body": json.dumps(body, ensure_ascii=False)}
+        if owned is not None:
+            msg["ownedOpen"] = owned
+        return msg
+
+    def _new_action(self, mid=1, *, owned=True):
+        msg = {"id": mid, "method": "POST", "path": "/api/desktop/action",
+               "headers": {"X-VariAI-Request": "1"},
+               "body": json.dumps({"action": "new"})}
+        if owned is not None:
+            msg["ownedOpen"] = owned
+        return msg
+
+    def _picked(self, generation, dialog_id, file):
+        return {"event": "pickedOpen", "generation": generation,
+                "dialogId": dialog_id, "file": file}
+
+    def _events(self, proc, name):
+        return [o for o in self.written(proc) if o.get("event") == name]
+
+    def _run(self, lines, *, gui=None, services_kw=None, factory_kw=None, **run_kw):
+        self.iso_log.clear()
+        order = []
+        gui = gui if gui is not None else self.make_gui()
+        services = self.make_services(order, **(services_kw or {}))
+        factory = FakeTransportFactory(gui, **(factory_kw or {}))
+        proc, popen = self.popen_for(lines, order, [])
+        rc = self.run_native(gui=gui, services=services, popen=popen,
+                             transport_factory=factory, lines=lines, **run_kw)
+        self.assertEqual(rc, 0)
+        return order, gui, services, factory, proc
+
+    def test_owned_open_replies_first_then_picks_unicode_model(self):
+        unicode_path = self.root / "中文 模型 Θ.json"
+        unicode_path.write_text(json.dumps({
+            "version": 2,
+            "variables": {"输入": {"dtype": "float32", "shape": ["B"]}},
+            "modules": {},
+        }, ensure_ascii=False), encoding="utf-8")
+        lines = [self._open_action(1), self._picked(0, 1, str(unicode_path))]
+        order, gui, services, factory, proc = self._run(
+            lines, services_kw={"open_path": self.model_b, "confirm_switch": True})
+        objs = self.written(proc)
+        responses = [o for o in objs if "id" in o]
+        self.assertEqual([o["id"] for o in responses], [1])
+        self.assertEqual(responses[0]["status"], 200)
+        self.assertNotIn(str(unicode_path), json.dumps(responses, ensure_ascii=False),
+                         "the picked path must never be sent back as a web response")
+        picks = self._events(proc, "pickOpen")
+        self.assertEqual(picks, [{"event": "pickOpen", "generation": 0, "dialogId": 1}])
+        self.assertIs(type(picks[0]["generation"]), int)
+        self.assertIs(type(picks[0]["dialogId"]), int)
+        reloads = self._events(proc, "reload")
+        self.assertEqual(len(reloads), 1)
+        self.assertEqual(reloads[0]["generation"], 1)
+        self.assertEqual(reloads[0]["title"], unicode_path.name)
+        idx_resp = next(i for i, o in enumerate(objs) if o.get("id") == 1)
+        idx_pick = next(i for i, o in enumerate(objs) if o.get("event") == "pickOpen")
+        idx_reload = next(i for i, o in enumerate(objs) if o.get("event") == "reload")
+        self.assertLess(idx_resp, idx_pick, "HTTP response must be flushed before the dialog request")
+        self.assertLess(idx_pick, idx_reload)
+        self.assertNotIn("ask_open_model", services.calls)
+        self.assertEqual(services.errors, [])
+        self.assertEqual(services.switch_confirms, [(str(self.model_a), str(unicode_path))])
+        self.assertIsNotNone(factory.for_path(unicode_path))
+        self.assertEqual([m["id"] for m in factory.for_path(self.model_a).requests], [1])
+        self.assertEqual(factory.for_path(unicode_path).requests, [])
+        self.assertIn(str(self.model_a), gui.release_log)
+        self.assertIn(str(unicode_path), gui.release_log)
+        raw = bytes(proc.stdin.buf)
+        self.assertIn("中文 模型 Θ.json".encode("utf-8"), raw, "Unicode must be raw UTF-8")
+
+    def test_dialog_pending_does_not_block_pipe_and_reply_precedes_it(self):
+        after = {"id": 2, "method": "GET", "path": "/api/model", "ownedOpen": True}
+        lines = [self._open_action(1), after, self._picked(0, 1, str(self.model_b))]
+        order, gui, services, factory, proc = self._run(
+            lines, services_kw={"open_path": None, "confirm_switch": True})
+        objs = self.written(proc)
+        self.assertEqual([o["id"] for o in objs if "id" in o], [1, 2])
+        self.assertEqual([o["event"] for o in objs if "event" in o],
+                         ["title", "pickOpen", "reload"])
+        idx_resp = next(i for i, o in enumerate(objs) if o.get("id") == 1)
+        idx_pick = next(i for i, o in enumerate(objs) if o.get("event") == "pickOpen")
+        idx_after = next(i for i, o in enumerate(objs) if o.get("id") == 2)
+        idx_reload = next(i for i, o in enumerate(objs) if o.get("event") == "reload")
+        self.assertLess(idx_resp, idx_pick)
+        self.assertEqual(idx_pick + 1, idx_after,
+                         "while the dialog result is pending the next pipe request is still served")
+        self.assertLess(idx_after, idx_reload)
+        self.assertEqual([m["id"] for m in factory.for_path(self.model_a).requests], [1, 2])
+        self.assertIsNotNone(factory.for_path(self.model_b))
+        self.assertNotIn("ask_open_model", services.calls)
+        self.assertEqual(services.errors, [])
+
+    def test_cancel_is_side_effect_free_and_next_open_gets_new_dialog_id(self):
+        after_cancel = {"id": 2, "method": "GET", "path": "/api/model"}
+        lines = [
+            self._open_action(1),
+            self._picked(0, 1, ""),
+            after_cancel,
+            self._open_action(3),
+            self._picked(0, 2, str(self.model_b)),
+        ]
+        order, gui, services, factory, proc = self._run(
+            lines, services_kw={"open_path": None, "confirm_switch": True})
+        picks = self._events(proc, "pickOpen")
+        self.assertEqual(picks, [
+            {"event": "pickOpen", "generation": 0, "dialogId": 1},
+            {"event": "pickOpen", "generation": 0, "dialogId": 2},
+        ])
+        reloads = self._events(proc, "reload")
+        self.assertEqual(len(reloads), 1)
+        self.assertEqual(reloads[0]["generation"], 1)
+        self.assertEqual(reloads[0]["title"], self.model_b.name)
+        self.assertEqual(services.errors, [])
+        self.assertEqual(services.infos, [])
+        self.assertEqual(services.switch_confirms, [(str(self.model_a), str(self.model_b))])
+        self.assertNotIn("ask_open_model", services.calls)
+        old_t = factory.for_path(self.model_a)
+        self.assertEqual([m["id"] for m in old_t.requests], [1, 2, 3])
+        new_t = factory.for_path(self.model_b)
+        self.assertIsNotNone(new_t)
+        self.assertEqual(new_t.requests, [])
+
+    def test_forged_stale_and_replayed_results_are_ignored(self):
+        lines = [
+            self._picked(0, 1, str(self.model_b)),       # no pending yet
+            self._open_action(1),                        # -> pickOpen (0, 1)
+            self._picked(0, 99, str(self.model_b)),      # wrong dialogId
+            self._picked(1, 1, str(self.model_b)),       # wrong generation
+            self._picked(0, True, str(self.model_b)),    # bool dialogId == 1 in Python
+            self._picked(0, 1.0, str(self.model_b)),     # float dialogId == 1 in Python
+            self._picked(0, "1", str(self.model_b)),     # string dialogId
+            self._picked("0", 1, str(self.model_b)),     # string generation
+            {"id": 2, "method": "GET", "path": "/api/model"},
+            self._picked(0, 1, str(self.model_b)),       # the one valid result
+            self._picked(0, 1, str(self.model_b)),       # replay after consume/switch
+            self._picked(1, 2, str(self.model_b)),       # never issued at generation 1
+            {"id": 3, "method": "GET", "path": "/api/model"},
+        ]
+        order, gui, services, factory, proc = self._run(
+            lines, services_kw={"open_path": None, "confirm_switch": True})
+        self.assertEqual(self._events(proc, "pickOpen"),
+                         [{"event": "pickOpen", "generation": 0, "dialogId": 1}])
+        reloads = self._events(proc, "reload")
+        self.assertEqual(len(reloads), 1)
+        self.assertEqual(reloads[0]["generation"], 1)
+        self.assertEqual(reloads[0]["title"], self.model_b.name)
+        responses = {o["id"]: o for o in self.written(proc) if "id" in o}
+        self.assertEqual(sorted(responses), [1, 2, 3])
+        self.assertTrue(all(o.get("status") == 200 for o in responses.values()))
+        old_t = factory.for_path(self.model_a)
+        self.assertEqual([m["id"] for m in old_t.requests], [1, 2])
+        new_t = factory.for_path(self.model_b)
+        self.assertIsNotNone(new_t)
+        self.assertEqual([m["id"] for m in new_t.requests], [3])
+        self.assertEqual(services.errors, [])
+        self.assertEqual(len(services.switch_confirms), 1)
+        self.assertNotIn("ask_open_model", services.calls)
+
+    def test_other_switch_clears_pending_and_new_generation_requires_new_dialog(self):
+        new_path = self.root / "NewModel.json"
+        lines = [
+            self._open_action(1),                    # pickOpen (0, 1)
+            self._new_action(2, owned=True),         # Tk save-new switches -> generation 1
+            self._picked(0, 1, str(self.model_b)),   # stale: old pending was cleared
+            self._open_action(3),                    # -> pickOpen (1, 2)
+            self._picked(0, 1, str(self.model_b)),   # stale while a newer pending exists
+            self._picked(1, 2, str(self.model_b)),   # valid -> generation 2
+        ]
+        order, gui, services, factory, proc = self._run(
+            lines, services_kw={"open_path": None, "save_path": new_path, "confirm_switch": True})
+        self.assertEqual(self._events(proc, "pickOpen"), [
+            {"event": "pickOpen", "generation": 0, "dialogId": 1},
+            {"event": "pickOpen", "generation": 1, "dialogId": 2},
+        ])
+        reloads = self._events(proc, "reload")
+        self.assertEqual([(r["generation"], r["title"]) for r in reloads],
+                         [(1, new_path.name), (2, self.model_b.name)])
+        self.assertIn("ask_save_new", services.calls)
+        self.assertNotIn("ask_open_model", services.calls)
+        self.assertTrue(new_path.is_file())
+        self.assertEqual(services.errors, [])
+        self.assertEqual(services.switch_confirms, [
+            (str(self.model_a), str(new_path)),
+            (str(new_path), str(self.model_b)),
+        ])
+        self.assertIsNotNone(factory.for_path(new_path))
+        self.assertIsNotNone(factory.for_path(self.model_b))
+        self.assertEqual(factory.for_path(self.model_b).requests, [])
+
+    def test_second_open_while_pending_does_not_emit_another_dialog(self):
+        lines = [
+            self._open_action(1),
+            self._open_action(2),
+            self._picked(0, 1, str(self.model_b)),
+        ]
+        order, gui, services, factory, proc = self._run(
+            lines, services_kw={"open_path": None, "confirm_switch": True})
+        self.assertEqual(self._events(proc, "pickOpen"),
+                         [{"event": "pickOpen", "generation": 0, "dialogId": 1}])
+        responses = {o["id"]: o for o in self.written(proc) if "id" in o}
+        self.assertEqual(sorted(responses), [1, 2])
+        self.assertTrue(all(o.get("status") == 200 for o in responses.values()))
+        reloads = self._events(proc, "reload")
+        self.assertEqual(len(reloads), 1)
+        self.assertEqual(reloads[0]["generation"], 1)
+        old_t = factory.for_path(self.model_a)
+        self.assertEqual([m["id"] for m in old_t.requests], [1, 2])
+        self.assertEqual(len(services.switch_confirms), 1)
+        self.assertNotIn("ask_open_model", services.calls)
+
+    def test_owned_open_failures_keep_old_model_and_are_one_shot(self):
+        with self.subTest(case="missing-file"):
+            missing = str(self.root / "missing-model.json")
+            lines = [
+                self._open_action(1),
+                self._picked(0, 1, missing),
+                self._open_action(3),
+                self._picked(0, 2, str(self.model_b)),
+            ]
+            order, gui, services, factory, proc = self._run(
+                lines, services_kw={"open_path": None, "confirm_switch": True})
+            picks = self._events(proc, "pickOpen")
+            self.assertEqual([(p["generation"], p["dialogId"]) for p in picks],
+                             [(0, 1), (0, 2)], "failed pick is one-shot; generation unchanged")
+            self.assertEqual([r["generation"] for r in self._events(proc, "reload")], [1])
+            self.assertEqual(len(services.errors), 1)
+            self.assertIn("模型不存在", services.errors[0][0])
+            self.assertIn(missing, services.errors[0][1])
+            self.assertNotIn("ask_open_model", services.calls)
+            old_t = factory.for_path(self.model_a)
+            self.assertEqual([m["id"] for m in old_t.requests], [1, 3])
+            self.assertEqual(len(services.switch_confirms), 1,
+                             "only the valid second pick switches")
+        with self.subTest(case="lock-failure"):
+            lines = [self._open_action(1), self._picked(0, 1, str(self.model_b)),
+                     {"id": 2, "method": "GET", "path": "/api/model"}, self._open_action(3)]
+            order, gui, services, factory, proc = self._run(
+                lines, gui=self.make_gui(locked_paths=[self.model_b]),
+                services_kw={"open_path": None, "confirm_switch": True})
+            picks = self._events(proc, "pickOpen")
+            self.assertEqual([(p["generation"], p["dialogId"]) for p in picks],
+                             [(0, 1), (0, 2)])
+            self.assertEqual(self._events(proc, "reload"), [])
+            self.assertTrue(any("其他进程" in title for title, _ in services.errors), services.errors)
+            self.assertIsNone(factory.for_path(self.model_b))
+            old_t = factory.for_path(self.model_a)
+            self.assertEqual([m["id"] for m in old_t.requests], [1, 2, 3])
+            self.assertNotIn("ask_open_model", services.calls)
+        with self.subTest(case="preflight-failure"):
+            lines = [self._open_action(1), self._picked(0, 1, str(self.model_b)),
+                     {"id": 2, "method": "GET", "path": "/api/model"}, self._open_action(3)]
+            order, gui, services, factory, proc = self._run(
+                lines, services_kw={"open_path": None, "confirm_switch": True},
+                factory_kw={"fail_paths": [self.model_b]})
+            self.assertEqual(self._events(proc, "reload"), [])
+            self.assertTrue(any("无法打开模型" in title for title, _ in services.errors), services.errors)
+            self.assertIn(str(self.model_b), gui.release_log, "failed candidate lock released")
+            self.assertIsNone(factory.for_path(self.model_b))
+            old_t = factory.for_path(self.model_a)
+            self.assertEqual([m["id"] for m in old_t.requests], [1, 2, 3])
+            self.assertEqual(self.iso_log, ["enter", "exit"])
+            self.assertEqual([(p["generation"], p["dialogId"]) for p in self._events(proc, "pickOpen")],
+                             [(0, 1), (0, 2)])
+        with self.subTest(case="confirm-cancel"):
+            lines = [self._open_action(1), self._picked(0, 1, str(self.model_b)),
+                     {"id": 2, "method": "GET", "path": "/api/model"}, self._open_action(3)]
+            order, gui, services, factory, proc = self._run(
+                lines, services_kw={"open_path": None, "confirm_switch": False})
+            self.assertEqual(self._events(proc, "reload"), [])
+            self.assertTrue(any("已取消切换" in title for title, _ in services.infos), services.infos)
+            self.assertIn(str(self.model_b), gui.release_log,
+                          "candidate lock released when switch is cancelled")
+            new_t = factory.for_path(self.model_b)
+            self.assertIsNotNone(new_t)
+            self.assertEqual(new_t.requests, [])
+            old_t = factory.for_path(self.model_a)
+            self.assertEqual([m["id"] for m in old_t.requests], [1, 2, 3])
+            self.assertEqual([(p["generation"], p["dialogId"]) for p in self._events(proc, "pickOpen")],
+                             [(0, 1), (0, 2)])
+        with self.subTest(case="activation-rollback"):
+            calls = []
+            def activate(path):
+                calls.append(str(path))
+                if str(path) == str(self.model_b):
+                    raise RuntimeError("activation boom")
+            lines = [self._open_action(1), self._picked(0, 1, str(self.model_b)),
+                     {"id": 2, "method": "GET", "path": "/api/model"}, self._open_action(3)]
+            order, gui, services, factory, proc = self._run(
+                lines, services_kw={"open_path": None, "confirm_switch": True},
+                activate_ops=activate)
+            self.assertEqual(self._events(proc, "reload"), [])
+            self.assertTrue(any("无法切换模型" in title for title, _ in services.errors), services.errors)
+            self.assertIn(str(self.model_b), gui.release_log)
+            self.assertIn(str(self.model_a), calls, "old ops restored best-effort")
+            old_t = factory.for_path(self.model_a)
+            self.assertEqual([m["id"] for m in old_t.requests], [1, 2, 3])
+            self.assertEqual([(p["generation"], p["dialogId"]) for p in self._events(proc, "pickOpen")],
+                             [(0, 1), (0, 2)])
+
+    def test_old_host_and_spoofed_capability_use_tk_and_ignore_body_paths(self):
+        for label, owned in (("absent", None), ("false", False),
+                             ("string", "true"), ("int", 1)):
+            with self.subTest(host=label):
+                inject = {"ownedOpen": True, "path": str(self.model_b),
+                          "file": str(self.model_b)}
+                msg = self._open_action(
+                    1, owned=owned, body_extra=inject,
+                    headers={"X-VariAI-Request": "1", "X-Owned-Open": "true"})
+                lines = [msg, {"id": 2, "method": "GET", "path": "/api/model"}]
+                order, gui, services, factory, proc = self._run(
+                    lines, services_kw={"open_path": None, "confirm_switch": True})
+                self.assertEqual(self._events(proc, "pickOpen"), [],
+                                 "no owned dialog without top-level boolean true")
+                self.assertEqual(self._events(proc, "reload"), [])
+                self.assertIn("ask_open_model", services.calls)
+                self.assertEqual(services.errors, [])
+                old_t = factory.for_path(self.model_a)
+                self.assertEqual([m["id"] for m in old_t.requests], [1, 2])
+                self.assertIsNone(factory.for_path(self.model_b),
+                                  "header/body path must never be opened")
+
+        # Capable host: claimed header/body paths still do nothing; only the
+        # pipe dialog result (here empty = cancel) can select a file.
+        inject = {"ownedOpen": True, "path": str(self.model_b), "file": str(self.model_b)}
+        msg = self._open_action(1, owned=True, body_extra=inject,
+                                headers={"X-VariAI-Request": "1", "X-Owned-Open": "true"})
+        lines = [msg, self._picked(0, 1, ""),
+                 {"id": 2, "method": "GET", "path": "/api/model"}]
+        order, gui, services, factory, proc = self._run(
+            lines, services_kw={"open_path": None, "confirm_switch": True})
+        self.assertEqual(len(self._events(proc, "pickOpen")), 1)
+        self.assertEqual(self._events(proc, "reload"), [])
+        self.assertNotIn("ask_open_model", services.calls)
+        self.assertIsNone(factory.for_path(self.model_b),
+                          "request body/header paths must not open anything")
+        old_t = factory.for_path(self.model_a)
+        self.assertEqual([m["id"] for m in old_t.requests], [1, 2])
+        self.assertEqual(services.errors, [])
+
+    def test_owned_host_still_uses_tk_save_for_new_model(self):
+        new_path = self.root / "NewOwned.json"
+        lines = [self._new_action(1, owned=True)]
+        order, gui, services, factory, proc = self._run(
+            lines, services_kw={"open_path": None, "save_path": new_path,
+                                "confirm_switch": True})
+        self.assertEqual(self._events(proc, "pickOpen"), [],
+                         "only opening an existing model may use the owned dialog")
+        self.assertIn("ask_save_new", services.calls)
+        self.assertNotIn("ask_open_model", services.calls)
+        self.assertTrue(new_path.is_file())
+        reloads = self._events(proc, "reload")
+        self.assertEqual([(r["generation"], r["title"]) for r in reloads],
+                         [(1, new_path.name)])
+        self.assertIsNotNone(factory.for_path(new_path))
+
+    def test_startup_before_host_still_uses_tk_open_dialog(self):
+        missing = self.root / "missing-startup.json"
+        order = []
+        gui = self.make_gui()
+        services = self.make_services(order, open_path=self.model_b, confirm_switch=True)
+        factory = FakeTransportFactory(gui)
+        proc, popen = self.popen_for([], order, [])
+        rc = self.run_native(gui=gui, services=services, popen=popen,
+                             transport_factory=factory, lines=[], model=missing)
+        self.assertEqual(rc, 0)
+        self.assertIn("ask_open_model", services.calls)
+        self.assertEqual(self._events(proc, "pickOpen"), [])
+        self.assertIsNotNone(factory.for_path(self.model_b))
+        self.assertIn(str(self.model_b), gui.release_log)
+
+
 class MenuAndHelpTests(NativeWindowTestBase):
     def test_11_help_visual_ai_uses_native_viewer_not_browser(self):
         order = []

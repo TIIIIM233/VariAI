@@ -6,6 +6,7 @@ Win32 manifest and asserts the wire/security contract from the embedded plan.
 from __future__ import annotations
 
 import unittest
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -18,6 +19,24 @@ BRIDGE_PATH = ROOT / "desktop" / "bridge.py"
 VIRTUAL_HOST = "variai.invalid"
 HOME_URL = "https://variai.invalid/"
 Q = chr(34)
+
+
+def brace_block(source: str, needle: str) -> str:
+    """Return the balanced {...} block whose opening brace follows ``needle``."""
+    at = source.find(needle)
+    if at < 0:
+        raise AssertionError("missing C# source: " + needle)
+    start = source.index("{", at)
+    depth = 0
+    for index in range(start, len(source)):
+        char = source[index]
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start:index + 1]
+    raise AssertionError("unbalanced braces after " + needle)
 
 
 class WindowHostSourceTest(unittest.TestCase):
@@ -226,6 +245,90 @@ class WindowHostSourceTest(unittest.TestCase):
         self.assertIn("RespondEmpty(e, 502", self.cs)
         # Deferral is always completed on these terminal paths.
         self.assertIn("TryComplete(deferral)", self.cs)
+
+    def test_15_build_request_announces_owned_open_capability(self):
+        # The private pipe request carries a top-level capability flag meaning this
+        # visible WinForms host can own the native open dialog. It is a constant
+        # protocol fact, never derived from a web header/body, and no page-supplied
+        # path is forwarded: the page only ever asks for the fixed "open" action.
+        body = brace_block(self.cs, "private static string BuildRequestJson(")
+        self.assertEqual(self.cs.count('"ownedOpen"'), 1,
+                         "ownedOpen belongs only to the host request builder")
+        match = re.search(r'o\["ownedOpen"\]\s*=\s*([^;]+);', body)
+        self.assertIsNotNone(match, "BuildRequestJson must set the top-level ownedOpen field")
+        self.assertEqual(match.group(1).strip(), "true")
+        self.assertNotIn('h["ownedOpen"]', body, "capability must not be a web header")
+        self.assertNotIn('"file"', body, "web requests must not carry a model file path")
+
+    def test_16_pick_open_event_runs_on_ui_thread_with_hostform_owner(self):
+        handle = brace_block(self.cs, "private void HandleEvent(")
+        self.assertIn('ev == "pickOpen"', handle)
+        branch = handle[handle.index('ev == "pickOpen"'):].split("else if", 1)[0]
+        self.assertIn('ToInt(msg, "generation")', branch)
+        self.assertIn('ToInt(msg, "dialogId")', branch)
+        self.assertIn("dialogId > 0", branch)
+        self.assertRegex(branch, r"Ui\s*\(\s*\(\)\s*=>\s*ShowOwnedOpenDialog\s*\(")
+        # Ui marshals to the form's UI thread (BeginInvoke when required).
+        ui = brace_block(self.cs, "private void Ui(")
+        self.assertIn("InvokeRequired", ui)
+        self.assertIn("BeginInvoke", ui)
+        show = brace_block(self.cs, "private void ShowOwnedOpenDialog(")
+        self.assertIn("dialog.ShowDialog(this)", show, "the HostForm must own the dialog")
+        self.assertNotIn("ShowDialog()", self.cs, "never show an ownerless dialog")
+
+    def test_17_open_dialog_keeps_title_filters_and_safe_options(self):
+        show = brace_block(self.cs, "private void ShowOwnedOpenDialog(")
+        self.assertIn('dialog.Title = "打开模型"', show)
+        match = re.search(r'dialog\.Filter\s*=\s*"([^"]+)"', show)
+        self.assertIsNotNone(match, "dialog must set the existing model file filter")
+        parts = match.group(1).split("|")
+        self.assertEqual(len(parts), 4, "exactly two filter entries: JSON model, all files")
+        self.assertIn("JSON 模型", parts[0])
+        self.assertEqual(parts[1], "*.json")
+        self.assertIn("所有文件", parts[2])
+        self.assertEqual(parts[3], "*.*")
+        self.assertIn("dialog.CheckFileExists = true", show)
+        self.assertIn("dialog.Multiselect = false", show)
+        self.assertIn("dialog.RestoreDirectory = true", show)
+        self.assertIn("using (OpenFileDialog dialog = new OpenFileDialog())", show)
+
+    def test_18_pick_result_reply_is_single_empty_safe_pipe_event(self):
+        show = brace_block(self.cs, "private void ShowOwnedOpenDialog(")
+        # One modal dialog at a time: a duplicate pickOpen is ignored (no reply),
+        # and the active flag is always released.
+        self.assertLess(show.index("if (_pickOpenActive)"), show.index("ShowDialog(this)"))
+        self.assertIn("_pickOpenActive = false", show)
+        self.assertIn("finally", show)
+        # Stale generation / closing host state never shows a picker, and a result
+        # is discarded if host state or generation changed while the dialog was up.
+        before, after = show.split("dialog.ShowDialog(this)", 1)
+        for token in ("generation == _generation", "!_shuttingDown", "!_allowClose", "IsHandleCreated"):
+            self.assertIn(token, before)
+            self.assertIn(token, after)
+        self.assertIn("!IsDisposed", before)
+        self.assertIn("!IsDisposed", after)
+        # Cancel keeps the empty default; only an accepted, still-current OK may
+        # assign a path; exceptions also report "".
+        self.assertIn('string file = "";', show)
+        self.assertIn("DialogResult.OK", show)
+        self.assertEqual(show.count("dialog.FileName"), 1)
+        self.assertRegex(show, r"catch\s*\{\s*file\s*=\s*\"\"\s*;")
+        # Exactly one pipe reply carrying numeric generation/dialogId and the file.
+        self.assertIn('reply["event"] = "pickedOpen"', show)
+        self.assertIn('reply["generation"] = generation;', show)
+        self.assertIn('reply["dialogId"] = dialogId;', show)
+        self.assertIn('reply["file"] = file;', show)
+        self.assertIn("SendLine(Json.Serialize(reply))", show)
+        self.assertEqual(show.count("SendLine("), 1, "exactly one pickedOpen reply per dialog")
+
+    def test_19_owned_open_never_globally_steals_focus_or_uses_win32(self):
+        for forbidden in ("TopMost", "SetForegroundWindow", "BringToFront", "Activate(",
+                          "SetWindowPos", "AttachThreadInput", "DllImport", "User32",
+                          "ShowWindow", "SetFocus", "AllowSetForegroundWindow"):
+            self.assertNotIn(forbidden, self.cs, "owned open must not use " + forbidden)
+        web = brace_block(self.cs, "private async void OnWebResourceRequested(")
+        for token in ('"pickOpen"', '"pickedOpen"', '"file"'):
+            self.assertNotIn(token, web, "web request path must not mention " + token)
 
 
 if __name__ == "__main__":
