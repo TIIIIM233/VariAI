@@ -29,13 +29,19 @@ _MAX_ACTION_BODY = 4 * 1024
 _MAX_IMPORT_BODY = 8 * 1024 * 1024
 _MODEL_TOP_KEYS = frozenset({"version", "variables", "modules", "solve"})
 
-def attach_desktop(server: Any, dispatch: Callable[..., Any]) -> Any:
+def _desktop_actions(native=False):
+    """Menu actions allowed for this page; the AI toggle is native-only."""
+    return _DESKTOP_ACTIONS | ({"ai-live"} if native else set())
+
+
+def attach_desktop(server: Any, dispatch: Callable[..., Any], *, native: bool = False) -> Any:
     if not callable(dispatch):
         raise TypeError("dispatch 必须是可调用对象（通常是 actions.put）")
     if getattr(server, "_variai_desktop_attached", False):
         server._variai_desktop_dispatch = dispatch
         return server
     server._variai_desktop_dispatch = dispatch
+    native_ai = bool(native)
     original_cls = server.RequestHandlerClass
 
     class DesktopHandler(original_cls):
@@ -104,7 +110,7 @@ def attach_desktop(server: Any, dispatch: Callable[..., Any]) -> Any:
                 )
                 return
             action = payload.get("action")
-            if not isinstance(action, str) or action not in _DESKTOP_ACTIONS:
+            if not isinstance(action, str) or action not in _desktop_actions(native_ai):
                 self._respond_failure(
                     HTTPStatus.BAD_REQUEST, "action", "request",
                     "不支持的桌面动作",
@@ -204,7 +210,7 @@ def attach_desktop(server: Any, dispatch: Callable[..., Any]) -> Any:
                         name = Path(self.server.state.path).name
                     except Exception:
                         name = ""
-                    body = _inject_homepage(bytes(body), name)
+                    body = _inject_homepage(bytes(body), name, native=native_ai)
             except Exception:
                 pass
             super()._respond(status, body, content_type, extra_headers)
@@ -220,14 +226,20 @@ def attach_desktop(server: Any, dispatch: Callable[..., Any]) -> Any:
     return server
 
 
-def _inject_homepage(body: bytes, model_name: str) -> bytes:
+def _inject_homepage(body: bytes, model_name: str, *, native: bool = False) -> bytes:
     if not isinstance(body, (bytes, bytearray)):
         return body
     raw = bytes(body)
     if b"vai-dsk-menu" in raw:
         return raw
     name_attr = html.escape(model_name or "", quote=True)
-    fragment = _INJECTION.replace("__VAI_DSK_NAME__", name_attr).encode("utf-8")
+    fragment = _INJECTION.replace("__VAI_DSK_NAME__", name_attr)
+    if native:
+        # Native-window only: the AI live toggle, header state badge and its
+        # status polling bridge.  Older serve/GUI pages keep the original six
+        # file-menu items and never receive an /api/ai surface.
+        fragment = fragment + _AI_LIVE_CSS + _AI_LIVE_HTML + _AI_LIVE_JS
+    fragment = fragment.encode("utf-8")
     lower = raw.lower()
     idx = lower.rfind(b"</body>")
     if idx != -1:
@@ -517,3 +529,117 @@ _JS_C = r"""
 </script>"""
 
 _INJECTION = _CSS + _HTML + _JS_A + _JS_B + _JS_C
+
+_AI_LIVE_CSS = r"""<style>
+.vai-ai-live-state{display:inline-block;vertical-align:middle;max-width:190px;padding:3px 9px;font-size:12px;font-weight:600;color:var(--accent-deep);background:var(--accent-soft);border:1px solid var(--accent);border-radius:7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.vai-ai-live-state[hidden]{display:none}
+#vai-ai-live[aria-checked="true"]{color:var(--accent-deep);font-weight:600}
+</style>"""
+
+_AI_LIVE_HTML = r"""
+<button type="button" id="vai-ai-live" class="vai-dsk-item" role="menuitemcheckbox" aria-checked="false" data-action="ai-live">AI 实时协作（本模型）</button>
+<span id="vai-ai-live-state" class="vai-ai-live-state" role="status" hidden>AI 实时协作已开启</span>
+"""
+
+_AI_LIVE_JS = r"""<script>
+(function(){
+  "use strict";
+  if (window.__vaiAiLiveMenu) return;
+  window.__vaiAiLiveMenu = true;
+  var btn = document.getElementById("vai-ai-live");
+  var badge = document.getElementById("vai-ai-live-state");
+  var panel = document.getElementById("vai-dsk-panel");
+  var menu = document.getElementById("vai-dsk-menu");
+  var trigger = document.getElementById("vai-dsk-trigger");
+  var toast = document.getElementById("vai-dsk-toast");
+  if (btn && panel) panel.appendChild(btn);
+  if (badge && menu && menu.parentNode) menu.parentNode.insertBefore(badge, menu.nextSibling);
+  if (!btn) return;
+  var current = {seen: false, bootId: "", enabled: false};
+  var toastTimer = null;
+  function paint(enabled) {
+    btn.setAttribute("aria-checked", enabled ? "true" : "false");
+    btn.textContent = enabled ? "AI 实时协作（本模型）· 已开启" : "AI 实时协作（本模型）";
+    if (badge) badge.hidden = !enabled;
+  }
+  function emit(detail, force) {
+    if (!detail || detail.ok !== true) return;
+    var bootId = String(detail.bootId || "");
+    var enabled = detail.enabled === true;
+    if (!force && current.seen && current.bootId === bootId && current.enabled === enabled) return;
+    current.seen = true; current.bootId = bootId; current.enabled = enabled;
+    paint(enabled);
+    try {
+      document.dispatchEvent(new CustomEvent("variai-ai-status", {detail: {ok: true, bootId: bootId, enabled: enabled}}));
+    } catch (e) {}
+  }
+  function showError(message) {
+    if (!toast) return;
+    toast.textContent = message || "AI 实时协作操作失败";
+    toast.setAttribute("data-error", "1");
+    toast.hidden = false;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function(){ toast.hidden = true; toast.removeAttribute("data-error"); }, 5200);
+  }
+  function clearError() {
+    if (toast && toast.getAttribute("data-error") === "1") { toast.hidden = true; toast.removeAttribute("data-error"); }
+  }
+  function getStatus() {
+    return fetch("/api/ai/status", {method: "GET", headers: {"Accept": "application/json"}, credentials: "same-origin", cache: "no-store"})
+      .then(function(r){ if (!r || !r.ok) throw new Error("无法读取 AI 实时协作状态"); return r.json(); })
+      .then(function(p){ if (!p || p.ok !== true) throw new Error("AI 实时协作状态响应无效"); return p; });
+  }
+  function closeMenu() {
+    if (panel) panel.hidden = true;
+    if (trigger) trigger.setAttribute("aria-expanded", "false");
+  }
+  btn.addEventListener("click", function(e){
+    // Own both the action POST and the status read: no fixed delays, no double
+    // POST through the legacy menu handler, and no polling while unauthorized.
+    if (e) { e.preventDefault(); if (e.stopPropagation) e.stopPropagation(); }
+    if (btn.getAttribute("data-busy") === "1") return;
+    btn.setAttribute("data-busy", "1");
+    btn.setAttribute("aria-disabled", "true");
+    closeMenu();
+    var actionOk = false;
+    fetch("/api/desktop/action", {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "X-VariAI-Request": "1"},
+      body: JSON.stringify({action: "ai-live"}),
+      credentials: "same-origin"
+    }).then(function(r){
+      return r.json().catch(function(){ return {}; }).then(function(p){
+        if (!r.ok || !p || p.ok !== true) {
+          var msg = (p && p.errors && p.errors[0] && p.errors[0].message) || ("操作失败（HTTP " + r.status + "）");
+          throw new Error(msg);
+        }
+      });
+    }).then(function(){
+      actionOk = true;
+      // NativeSession drains its menu queue before the next request is read, so
+      // this status read observes the toggle committed by the action response.
+      return getStatus();
+    }).then(function(p){
+      emit(p, true);
+      clearError();
+    }).catch(function(err){
+      var msg = err && err.message ? err.message : String(err);
+      if (msg === "Failed to fetch") {
+        showError(actionOk
+          ? "AI 实时协作操作已提交，但状态未确认；请重新打开菜单查看"
+          : "无法确认 AI 实时协作状态（无法连接本地桌面服务）；请重新打开菜单查看");
+      } else {
+        showError((actionOk ? "AI 实时协作操作已提交，但状态未确认：" : "AI 实时协作操作未确认：") + msg);
+      }
+      getStatus().then(function(p){ emit(p, false); }).catch(function(){});
+    }).then(function(){
+      btn.removeAttribute("data-busy");
+      btn.removeAttribute("aria-disabled");
+    });
+  });
+  // Only initialization (and an explicit click) reads status; no timer/polling.
+  getStatus().then(function(p){ emit(p, false); }).catch(function(err){
+    showError("无法读取 AI 实时协作状态：" + (err && err.message ? err.message : String(err)));
+  });
+})();
+</script>"""

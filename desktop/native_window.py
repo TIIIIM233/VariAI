@@ -382,6 +382,7 @@ class NativeSession:
             self._owned_open_request = msg.get("ownedOpen") is True
             try:
                 try:
+                    self._sync_live_generation()
                     resp = self.transport.request(msg)
                 except Exception as exc:
                     resp = _error_response(mid, 500, "desktop",
@@ -407,6 +408,7 @@ class NativeSession:
                 if stream is not None:
                     with contextlib.suppress(Exception):
                         stream.close()
+        self._close_live()
         if self.lock is not None:
             with contextlib.suppress(Exception):
                 self.lock.release()
@@ -510,7 +512,51 @@ class NativeSession:
         if item == ACTION_AI:
             self.services.view_doc(ACTION_AI, self.resource_root)
             return None
+        if item == "ai-live":
+            self._toggle_ai_live()
+            return None
         return None
+
+    def _live_session(self):
+        return getattr(self.transport, "live", None)
+
+    def _sync_live_generation(self):
+        """Keep any live session bound to the current model generation."""
+        live = self._live_session()
+        sync = getattr(live, "set_generation", None)
+        if callable(sync):
+            with contextlib.suppress(Exception):
+                sync(self.generation)
+
+    def _close_live(self, transport=None):
+        """Close only the live session attached to this (or the given) transport."""
+        target = self.transport if transport is None else transport
+        live = getattr(target, "live", None)
+        close = getattr(live, "close", None)
+        if callable(close):
+            with contextlib.suppress(Exception):
+                close()
+
+    def _toggle_ai_live(self):
+        """Native-only switch: the page can only ask, NativeSession owns state."""
+        live = self._live_session()
+        if live is None or not callable(getattr(live, "set_enabled", None)):
+            with contextlib.suppress(Exception):
+                self.services.show_error(
+                    "AI 实时协作不可用", "当前窗口未启用原生 AI 实时协作。")
+            return
+        wanted = not bool(getattr(live, "enabled", False))
+        try:
+            live.set_enabled(wanted)
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                self.services.show_error(
+                    "无法开启 AI 实时协作" if wanted else "无法关闭 AI 实时协作",
+                    _readable(self.gui, exc))
+            if wanted:
+                # A failed open must never leave a half-open authorization.
+                with contextlib.suppress(Exception):
+                    live.set_enabled(False)
 
     def _show_manage_info(self):
         name = str(self.model_path) if self.model_path is not None else "尚未选择模型"
@@ -681,6 +727,7 @@ class NativeSession:
                 return "cancelled"
         old_lock = self.lock
         old_path = self.model_path
+        old_transport = self.transport
         try:
             self.gui.restore_baseline_registries()
             # Commit: the new model sidecar ops become the live registrations.
@@ -692,6 +739,8 @@ class NativeSession:
             self.lock = new_lock
             self.generation += 1
             self._pending_open = None  # a generation switch invalidates any old dialog
+            self._close_live(old_transport)
+            self._sync_live_generation()
         except Exception as exc:
             # Activation failed after the baseline reset: best-effort restore
             # the previous model registrations and keep the old transport/lock.

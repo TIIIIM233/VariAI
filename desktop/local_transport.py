@@ -28,6 +28,15 @@ from urllib.parse import unquote, urlsplit
 
 from vari_ai.app.server import _Handler
 from desktop.bridge import attach_desktop
+from desktop.ai_live import (
+    AI_BODY_LIMIT,
+    AI_POST_PATHS,
+    AI_PREFIX,
+    AI_REPLY_BODY_LIMIT,
+    AI_REPLY_PATH,
+    AI_STATUS_PATH,
+    LiveSession,
+)
 
 _CR = chr(13)
 _LF = chr(10)
@@ -104,9 +113,9 @@ def _pipe_reject_forbidden(handler, *, drain=False):
     return False
 
 
-def _build_pipe_handler_class(server, dispatch):
+def _build_pipe_handler_class(server, dispatch, live):
     """Attach the desktop bridge once, then adapt the transport-level gate."""
-    attach_desktop(server, dispatch)
+    attach_desktop(server, dispatch, native=True)
     desktop_cls = server.RequestHandlerClass
 
     class _PipeHandler(desktop_cls):
@@ -119,6 +128,81 @@ def _build_pipe_handler_class(server, dispatch):
         def _reject_forbidden(self, *, drain=False):
             return _pipe_reject_forbidden(self, drain=drain)
 
+        def do_GET(self):
+            target = self._request_target()
+            if target.startswith(AI_PREFIX):
+                if self._reject_forbidden():
+                    return
+                if target != AI_STATUS_PATH:
+                    self._respond_missing(target)
+                    return
+                self._respond_json(HTTPStatus.OK, live.handle("GET", target, None))
+                return
+            super().do_GET()
+
+        def do_POST(self):
+            target = self._request_target()
+            if target.startswith(AI_PREFIX):
+                if self._reject_forbidden(drain=True):
+                    return
+                self._handle_ai_post(target)
+                return
+            super().do_POST()
+
+        def _handle_ai_post(self, target):
+            # Only /reply can carry a full snapshot; every other AI POST keeps
+            # the small 4 MiB limit.  A reply may be up to 20 MiB so a >16 MiB
+            # snapshot reaches the explicit rejected/too-large receipt path.
+            limit = AI_REPLY_BODY_LIMIT if target == AI_REPLY_PATH else AI_BODY_LIMIT
+            body = self._read_body(limit=limit)
+            if body is None:
+                return
+            if not self._is_json_request():
+                self._respond_failure(
+                    HTTPStatus.BAD_REQUEST, "", "content-type",
+                    "请求必须使用 Content-Type: application/json",
+                )
+                return
+            if self.headers.get("X-VariAI-Request") != "1":
+                self._respond_failure(
+                    HTTPStatus.FORBIDDEN, "", "forbidden",
+                    "缺少或错误的 X-VariAI-Request 请求头",
+                )
+                return
+            if target == AI_STATUS_PATH:
+                self._respond_json(HTTPStatus.METHOD_NOT_ALLOWED, {
+                    "ok": False, "status": "rejected",
+                    "errors": [{"path": "", "code": "method",
+                                "message": "AI 状态接口只接受 GET 请求"}],
+                })
+                return
+            if target not in AI_POST_PATHS:
+                self._respond_missing(target)
+                return
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+                self._respond_failure(
+                    HTTPStatus.BAD_REQUEST, "", "json",
+                    f"AI 实时协作请求不是合法 JSON: {exc}",
+                )
+                return
+            if not isinstance(payload, dict):
+                self._respond_failure(
+                    HTTPStatus.BAD_REQUEST, "", "request",
+                    "AI 实时协作请求体必须是 JSON 对象",
+                )
+                return
+            try:
+                result = live.handle("POST", target, payload)
+            except Exception as exc:
+                self._respond_failure(
+                    HTTPStatus.INTERNAL_SERVER_ERROR, target, "internal",
+                    "AI 实时协作请求处理失败: " + str(exc),
+                )
+                return
+            self._respond_json(HTTPStatus.OK, result)
+
     server.RequestHandlerClass = _PipeHandler
     return _PipeHandler
 
@@ -126,13 +210,14 @@ def _build_pipe_handler_class(server, dispatch):
 class LocalTransport:
     """Dispatch native host protocol messages through the real app handler."""
 
-    def __init__(self, state, dispatch):
+    def __init__(self, state, dispatch, *, live=None):
         if not callable(dispatch):
             raise TypeError("dispatch 必须是可调用对象（通常是 actions.put）")
         self.state = state
         self.dispatch = dispatch
+        self.live = live if live is not None else LiveSession(state)
         self._server = _TransportServer(state, dispatch)
-        self._handler_cls = _build_pipe_handler_class(self._server, dispatch)
+        self._handler_cls = _build_pipe_handler_class(self._server, dispatch, self.live)
 
     def request(self, message):
         mid = message.get("id") if isinstance(message, dict) else None
@@ -282,6 +367,9 @@ class LocalTransport:
         raw = handler.wfile.getvalue()
         status, headers, body = self._parse_raw(raw)
         if status == 200 and self._is_home_html(handler, headers):
+            # Serving the trusted native homepage starts a new page boot: every
+            # prior authorization, claim and trusted handle is revoked here.
+            self.live.on_homepage()
             body = self._adapt_home(body)
             headers["Content-Length"] = str(len(body.encode("utf-8")))
         return {"id": mid, "status": status, "headers": headers, "body": body}

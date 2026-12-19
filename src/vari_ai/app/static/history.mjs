@@ -295,17 +295,19 @@ export function moveRedoToUndo(history, entry) {
  * After a successful save, replace the top undo after-snapshot and the top
  * redo before-snapshot with the server-adopted canonical state so later
  * validation does not go stale. Adds no step and never clears either stack;
- * label, epoch, path and the other snapshots stay untouched.
+ * label, epoch, path and the other snapshots stay untouched. An AI insert
+ * entry is left exactly as-is: its doc+bindings snapshots live only in the
+ * native host and the page keeps just the opaque handle and both layouts.
  */
 export function rebaseTopAfter(history, after) {
   const h = asHistory(history) || createHistory();
   const entries = h.entries.slice();
-  if (entries.length > 0) {
+  if (entries.length > 0 && !isAiInsertEntry(entries[entries.length - 1])) {
     const index = entries.length - 1;
     entries[index] = { ...entries[index], after };
   }
   const redo = h.redo.slice();
-  if (redo.length > 0) {
+  if (redo.length > 0 && !isAiInsertEntry(redo[redo.length - 1])) {
     const index = redo.length - 1;
     redo[index] = { ...redo[index], before: after };
   }
@@ -334,6 +336,50 @@ function sortedPairs(map) {
     .filter((pair) => Array.isArray(pair) && pair.length >= 2 && typeof pair[0] === "string")
     .map(([key, value]) => [key, cloneJson(value)])
     .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+}
+
+/** Map of cloned key -> value pairs; a missing/odd layout half is empty. */
+function layoutPairsToMap(pairs) {
+  return new Map(
+    (Array.isArray(pairs) ? pairs : [])
+      .filter((pair) => Array.isArray(pair) && pair.length >= 2 && typeof pair[0] === "string")
+      .map(([key, value]) => [key, cloneJson(value)]),
+  );
+}
+
+/**
+ * Page-held layout half of an AI insert history entry: cloned, sorted
+ * positions and edge styles as pair arrays. Document, bindings, drafts,
+ * selection and view are deliberately never read.
+ */
+export function captureLayoutSnapshot(input) {
+  const source = input && typeof input === "object" ? input : {};
+  return {
+    positions: sortedPairs(source.positions),
+    edgeStyles: sortedPairs(source.edgeStyles),
+  };
+}
+
+/** Inverse of captureLayoutSnapshot; always returns fresh Maps. */
+export function restoreLayoutSnapshot(layout) {
+  const source = layout && typeof layout === "object" ? layout : {};
+  return {
+    positions: layoutPairsToMap(source.positions),
+    edgeStyles: layoutPairsToMap(source.edgeStyles),
+  };
+}
+
+/**
+ * Whether a history entry is an AI insert whose doc+bindings before/after
+ * snapshots live only in the native host. The page holds only this opaque
+ * handle plus the two layout halves, so snapshot validation and restore for
+ * such entries go through the native history/restore route instead.
+ */
+export function isAiInsertEntry(entry) {
+  return Boolean(entry && typeof entry === "object"
+    && entry.kind === "ai-insert"
+    && typeof entry.handle === "string"
+    && entry.handle !== "");
 }
 
 /**
@@ -463,7 +509,10 @@ export function validateUndo(history, current, options = {}) {
   }
 
   const target = entry.before;
-  if (!walkScope(target.doc, entry.path)) {
+  // AI steps may rename or delete the scope they were recorded in: undo goes
+  // back to the original scope (beforePath), redo to the converged one.
+  const targetPath = Array.isArray(entry.beforePath) ? entry.beforePath : entry.path;
+  if (!walkScope(target.doc, targetPath)) {
     return fail("missing", "操作所在的作用域已不存在，无法撤销");
   }
   if (!draftRefsMatch(target)) {
@@ -511,7 +560,8 @@ export function validateRedo(history, current, options = {}) {
   }
 
   const target = entry.after;
-  if (!walkScope(target.doc, entry.path)) {
+  const targetPath = Array.isArray(entry.afterPath) ? entry.afterPath : entry.path;
+  if (!walkScope(target.doc, targetPath)) {
     return fail("missing", "操作所在的作用域已不存在，无法重做");
   }
   if (!draftRefsMatch(target)) {

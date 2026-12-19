@@ -171,14 +171,18 @@ import {
 } from "./viewport.mjs";
 import {
   captureSnapshot,
+  captureLayoutSnapshot,
   createHistory,
+  isAiInsertEntry,
   moveRedoToUndo,
+  popRedo,
   popUndo,
   pushRedo,
   pushUndo,
   pushUndoCoalesced,
   rebaseTopAfter,
   resetHistory,
+  restoreLayoutSnapshot,
   restoreSnapshot,
   sameSnapshot,
   serverDocOf,
@@ -187,6 +191,7 @@ import {
   validateRedo,
   validateUndo,
 } from "./history.mjs";
+import { createAiLive } from "./ai-live.mjs";
 import { createEdgeEditor } from "./edge-ui.mjs";
 import { edgeKey, planReconnect, pruneEdgeStyles } from "./edge-edit.mjs";
 import { reconnectEdgeStyles, removePortStyles, wireEdgeStyles } from "./edge-style-move.mjs";
@@ -285,6 +290,12 @@ const state = {
   // document mutations are refused; `putKind` names the in-flight mutation.
   putInFlight: 0,
   putKind: null,
+  // True only while the AI live controller owns the serialized mutation chain:
+  // included in documentBusy so human edits cannot race an in-flight AI apply.
+  aiApplying: false,
+  // True only while an AI insert history restore holds that same chain; unlike
+  // an apply this must read busy to the controller too (it is not its own work).
+  aiRestoring: false,
   // Save state: `dirty` means an accepted PUT changed the in-memory document
   // since the last successful file save. `serverVersion` counts accepted PUTs
   // so a save can detect a mutation that raced its POST; `savedAt` is the time
@@ -2173,6 +2184,12 @@ async function saveModel() {
     renderErrors([issue("", "端口尚未补齐：请完成当前模块的端口修改，或按 Esc 取消暂存后再保存。")]);
     return;
   }
+  // An AI apply is a serialized transaction of its own: never wait for it and
+  // silently save its result. Ask the user to save again once it has settled.
+  if (state.aiApplying) {
+    renderErrors([issue("", "AI 正在应用修改，请稍候再保存")]);
+    return;
+  }
   if (state.saving) {
     renderErrors([issue("", "正在保存模型，请稍候…")]);
     return;
@@ -2646,7 +2663,7 @@ function formatSavedAt(date) {
 
 /** Paint the unsaved/saved marker and enable #save from the current state. */
 function renderHeader() {
-  els.save.disabled = !state.doc || state.saving;
+  els.save.disabled = !state.doc || state.saving || state.aiApplying;
   if (state.saving) {
     els.dirty.hidden = false;
     els.dirty.dataset.state = "saving";
@@ -2685,6 +2702,7 @@ function renderHeader() {
 /** Whether a document mutation is pending or in flight (R9). */
 function documentBusy() {
   return state.putInFlight > 0
+    || state.aiApplying
     || state.fieldTimer !== null
     || state.editBase !== null
     || state.varSaving
@@ -2739,6 +2757,12 @@ function markerSignature() {
 }
 
 function busyMessage() {
+  if (state.aiRestoring) {
+    return "AI 正在恢复插入历史…";
+  }
+  if (state.aiApplying) {
+    return "AI 正在应用修改…";
+  }
   if (state.saving) {
     return "正在保存模型…";
   }
@@ -2794,6 +2818,12 @@ function busyMessage() {
  */
 function renderBusy() {
   const busy = documentBusy();
+  // While an AI apply owns the mutation chain, the metadata editor is the one
+  // text surface not disabled by the field/name controls: make it inert so a
+  // keystroke cannot create local text that the adoption repaint would wipe.
+  if (els.metaEditorSlot) {
+    els.metaEditorSlot.inert = state.aiApplying === true;
+  }
   els.busy.hidden = !busy;
   if (busy) {
     els.busy.textContent = busyMessage();
@@ -7116,7 +7146,13 @@ function recordUndo(label, before, path, startEpoch, coalesce = null) {
   if (sameSnapshot(before, after)) {
     return;
   }
-  const entryPath = Array.isArray(path) ? path : [...state.path];
+  // A normal step passes the scope path array. An AI step may rename or delete
+  // the scope it was recorded in, so it passes { beforePath, afterPath }: undo
+  // returns to beforePath and redo lands on afterPath, each live in its own doc.
+  const paths = path && typeof path === "object" && !Array.isArray(path) ? path : null;
+  const entryPath = paths
+    ? (Array.isArray(paths.beforePath) ? [...paths.beforePath] : [...state.path])
+    : (Array.isArray(path) ? path : [...state.path]);
   const entry = {
     epoch,
     path: entryPath,
@@ -7124,6 +7160,10 @@ function recordUndo(label, before, path, startEpoch, coalesce = null) {
     before,
     after,
   };
+  if (paths) {
+    if (Array.isArray(paths.beforePath)) entry.beforePath = [...paths.beforePath];
+    if (Array.isArray(paths.afterPath)) entry.afterPath = [...paths.afterPath];
+  }
   if (coalesce && typeof coalesce === "object") {
     entry.coalesce = coalesce;
     // Zero window: continuity comes from the hold token, never from elapsed
@@ -7200,6 +7240,469 @@ function renderUndo() {
   }
 }
 
+// --- AI live canvas integration --------------------------------------------
+
+/** Convert a keyed layout Map to the plain object sent in an AI snapshot. */
+function aiMapToPlain(map) {
+  const out = {};
+  if (!(map instanceof Map)) {
+    return out;
+  }
+  for (const [key, value] of map) {
+    out[key] = cloneDoc(value);
+  }
+  return out;
+}
+
+/** Inverse of aiMapToPlain for the full layout replacement an AI step sends. */
+function aiPlainToMap(value) {
+  const map = new Map();
+  if (value instanceof Map) {
+    for (const [key, entry] of value) {
+      map.set(key, cloneDoc(entry));
+    }
+    return map;
+  }
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    for (const key of Object.keys(value)) {
+      map.set(key, cloneDoc(value[key]));
+    }
+  }
+  return map;
+}
+
+/** Whether `path` is `prefix` or a descendant of it. */
+function aiPrefixPath(path, prefix) {
+  return Array.isArray(path) && Array.isArray(prefix)
+    && path.length >= prefix.length
+    && prefix.every((segment, index) => path[index] === segment);
+}
+
+/** Apply renamed/moved nodes' old->new full paths to a scope path. */
+function aiMapPath(path, renames) {
+  const source = Array.isArray(path) ? path : [];
+  const list = renames && Array.isArray(renames.paths) ? renames.paths : [];
+  let best = null;
+  for (const rename of list) {
+    if (!rename || !Array.isArray(rename.from) || !Array.isArray(rename.to)) {
+      continue;
+    }
+    if (rename.from.length > source.length || !aiPrefixPath(source, rename.from)) {
+      continue;
+    }
+    if (best === null || rename.from.length > best.from.length) {
+      best = rename;
+    }
+  }
+  if (best === null) {
+    return [...source];
+  }
+  return [...best.to, ...source.slice(best.from.length)];
+}
+
+/** Closest live scope at or above `path` in `doc` (the root as last resort). */
+function aiNearestLivePath(doc, path) {
+  const source = Array.isArray(path) ? path : [];
+  for (let depth = source.length; depth >= 0; depth -= 1) {
+    const candidate = source.slice(0, depth);
+    try {
+      getScope(doc, candidate);
+      return candidate;
+    } catch {
+      /* climb to the closest surviving ancestor */
+    }
+  }
+  return [];
+}
+
+/** New variable name when the selected chip follows a renamed declaration. */
+function aiRenamedVariableName(doc, itemPath, name, renames) {
+  const variables = renames && Array.isArray(renames.variables) ? renames.variables : [];
+  for (const entry of variables) {
+    if (!entry || entry.name !== name || typeof entry.to !== "string" || entry.to === "") {
+      continue;
+    }
+    const scope = aiMapPath(Array.isArray(entry.scope) ? entry.scope : [], renames);
+    if (!aiPrefixPath(itemPath, scope)) {
+      continue;
+    }
+    // A local declaration is the selection's own scope; an inherited rename is
+    // followed only while no closer local declaration shadows the new name.
+    if (!samePath(itemPath, scope) && declaresVariable(doc, itemPath, entry.to)) {
+      continue;
+    }
+    return entry.to;
+  }
+  return null;
+}
+
+function aiSameSelection(left, right) {
+  const keys = (items) => normalizeSelection(items).map(selectionKey).join("|");
+  return keys(left) === keys(right);
+}
+
+/** Text-entry control (input/textarea/contenteditable) that can hold a draft. */
+function aiTextEntryControl(element) {
+  if (!element || element === document.body) return false;
+  if (element.isContentEditable === true) return true;
+  const tag = typeof element.tagName === "string" ? element.tagName.toUpperCase() : "";
+  if (tag === "TEXTAREA") return true;
+  if (tag !== "INPUT") return false;
+  const type = typeof element.type === "string" ? element.type.toLowerCase() : "text";
+  return !["button", "submit", "reset", "checkbox", "radio", "file", "image", "range", "color", "hidden"].includes(type);
+}
+
+/** Whether a control is actually shown (so a stale hidden value cannot block AI). */
+function aiControlVisible(control) {
+  if (!control || control.hidden === true || control.disabled === true) return false;
+  if (typeof control.offsetParent !== "undefined") return control.offsetParent !== null;
+  return true;
+}
+
+/**
+ * Local text a render could wipe: a focused text entry (name, shape, search,
+ * description...) or a visible inspector input not yet committed to the doc.
+ */
+function aiUncommittedInput() {
+  if (typeof document === "undefined" || !document) return false;
+  const active = document.activeElement;
+  if (active && active !== document.body && aiTextEntryControl(active)) return true;
+  if (typeof document.getElementById !== "function") return false;
+  const nodeName = document.getElementById("node-name");
+  if (nodeName && typeof nodeName.value === "string" && aiControlVisible(nodeName)) {
+    const selected = selectedModule();
+    if (nodeName.value !== (selected ? selected.name : "")) return true;
+  }
+  const dtype = document.getElementById("var-dtype");
+  const shape = document.getElementById("var-shape");
+  if ((aiControlVisible(dtype) || aiControlVisible(shape))) {
+    const variable = selectedVariable();
+    if (variable) {
+      const committedDtype = typeof variable.body.dtype === "string" ? variable.body.dtype : "";
+      if (aiControlVisible(dtype) && dtype.value.trim() !== committedDtype) return true;
+      if (aiControlVisible(shape) && shape.value !== formatShape(variable.body.shape)) return true;
+    }
+  }
+  for (const id of ["var-new-name", "new-var-name"]) {
+    const control = document.getElementById(id);
+    if (control && aiControlVisible(control)
+        && typeof control.value === "string" && control.value !== "") return true;
+  }
+  const subgraphName = document.getElementById("subgraph-name");
+  if (subgraphName && aiControlVisible(subgraphName)
+      && typeof subgraphName.value === "string"
+      && subgraphName.value.trim() !== ""
+      && subgraphName.value.trim() !== nextSubgraphName()) return true;
+  // A valid pending metadata edit enables the meta editor's apply button.
+  const metaApply = document.getElementById("meta-editor-apply");
+  if (metaApply && metaApply.disabled === false && aiControlVisible(metaApply)) return true;
+  return false;
+}
+
+/** Pending human work that must settle before an AI write may apply. */
+function aiPendingState() {
+  const reasons = [];
+  if (!state.doc) reasons.push("loading");
+  if (state.drafts.size > 0) reasons.push("drafts");
+  if (state.editBase !== null || state.fieldTimer !== null || state.fieldSaving) reasons.push("field");
+  if (state.portStage !== null) reasons.push("portStage");
+  if (anyDialogOpen()) reasons.push("dialog");
+  if (state.pendingDrop !== null) reasons.push("pendingDrop");
+  if (canvasGestureActive() || paletteBodyPress) reasons.push("gesture");
+  if (state.releasePending) reasons.push("release");
+  if (state.nudge || state.arrowHold || (nudgeScheduler && nudgeScheduler.isActive())) reasons.push("nudge");
+  if (state.putInFlight > 0 || state.varSaving || state.metaSaving || state.saving) reasons.push("saving");
+  if (aiUncommittedInput()) reasons.push("input");
+  return reasons.length > 0 ? { reasons } : null;
+}
+
+/** Snapshot read by the AI live controller for snapshot replies and revision. */
+function aiCanvasSnapshot() {
+  return {
+    doc: state.doc ? withoutDrafts(state.doc) : null,
+    shapes: cloneDoc(state.shapes || {}),
+    scope_shapes: cloneDoc(state.scopeShapes || {}),
+    bindings: cloneDoc(state.bindings || []),
+    layout: {
+      positions: aiMapToPlain(state.positions),
+      edgeStyles: aiMapToPlain(state.edgeStyles),
+    },
+    drafts: [...state.drafts].filter((key) => typeof key === "string").sort(),
+    epoch: state.history.epoch,
+    // The controller's own exclusive apply must not report itself busy; an
+    // insert restore is not its own work and stays busy. Human edits still make
+    // documentBusy true and every other request sees that.
+    busy: (documentBusy() && (!state.aiApplying || state.aiRestoring)) || !state.doc,
+    pending: aiPendingState(),
+    dirty: isDirty(),
+  };
+}
+
+/** Why an AI edit/insert must be refused right now, or "" when idle. */
+function aiWriteBlockReason() {
+  if (!state.doc) return "模型尚未加载";
+  if (state.releasePending) return "正在释放子图，请稍候";
+  if (documentBusy() && (!state.aiApplying || state.aiRestoring)) return busyMessage();
+  if (isLockedView()) return "锁定视图只读，不能应用 AI 修改";
+  const pending = aiPendingState();
+  if (pending) {
+    return pending.reasons.includes("input")
+      ? "输入框里还有未提交的内容，请先应用或清空后再让 AI 修改"
+      : "画布上有未完成的编辑或操作，请先完成或取消";
+  }
+  return "";
+}
+
+/** Busy gate shared by the AI controller and the snapshot's busy field. */
+function aiCanWrite() {
+  const reason = aiWriteBlockReason();
+  if (!reason) return { ok: true };
+  return { ok: false, status: "busy", errors: [issue("", reason)] };
+}
+
+/**
+ * Run one AI apply inside the editor's serialized mutation chain. The flag is
+ * set synchronously (so human input is blocked from this instant), `tx.undo`
+ * is captured just before the work starts, and the flag always clears.
+ */
+function aiExclusive(work) {
+  if (state.aiApplying) {
+    return Promise.resolve({
+      ok: false, status: "busy", errors: [issue("", "AI 正在应用修改，请稍候")],
+    });
+  }
+  state.aiApplying = true;
+  renderBusy();
+  const run = state.putChain.then(async () => {
+    try {
+      const undo = {
+        before: undoSnapshot(),
+        epoch: state.history.epoch,
+        path: [...state.path],
+      };
+      return await work({ undo });
+    } finally {
+      state.aiApplying = false;
+      renderBusy();
+    }
+  });
+  state.putChain = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+/** Adopt a committed AI payload + full layout replacement into the canvas. */
+function aiAdoptPayload(payload, layout) {
+  adoptShapes(payload);
+  state.doc = withDrafts(payload.doc, state.doc);
+  if (layout && typeof layout === "object") {
+    state.positions = aiPlainToMap(layout.positions);
+    state.edgeStyles = aiPlainToMap(layout.edgeStyles);
+  }
+  // Edge routing, the graph cache and the module-field form are derived; no
+  // view, selection or frame is touched here so the camera stays exactly where
+  // the user left it. Clearing fieldRenderKey refreshes unchanged-selection
+  // fields from the newly adopted document instead of keeping stale inputs.
+  graphCache.signature = null;
+  state.fieldRenderKey = null;
+  state.docVersion += 1;
+  markServerChanged();
+}
+
+/**
+ * Keep navigation where the user left it after an AI step: follow renames on
+ * the current path and still-valid selection, fall back to the closest live
+ * ancestor when that scope disappeared, and prune dead selection items. View,
+ * frame and unrelated scopes are never reset.
+ */
+function aiConvergeAfterAi(renames) {
+  state.path = aiNearestLivePath(state.doc, aiMapPath(state.path, renames));
+  const mapped = [];
+  for (const item of Array.isArray(state.selection) ? state.selection : []) {
+    if (!item || typeof item !== "object" || typeof item.name !== "string") {
+      continue;
+    }
+    const oldPath = Array.isArray(item.path) ? [...item.path] : [];
+    let path = aiMapPath(oldPath, renames);
+    let name = item.name;
+    if (item.kind === "variable") {
+      const renamed = aiRenamedVariableName(state.doc, path, item.name, renames);
+      if (renamed !== null) name = renamed;
+    } else {
+      const full = [...oldPath, item.name];
+      const list = renames && Array.isArray(renames.paths) ? renames.paths : [];
+      for (const entry of list) {
+        if (!entry || !Array.isArray(entry.from) || !samePath(entry.from, full)
+            || !Array.isArray(entry.to) || entry.to.length === 0) {
+          continue;
+        }
+        path = [...entry.to.slice(0, -1)];
+        name = entry.to[entry.to.length - 1];
+        break;
+      }
+    }
+    mapped.push({ ...item, path, name });
+  }
+  const next = pruneSelection(mapped, state.doc, state.path, state.drafts);
+  if (!aiSameSelection(state.selection, next)) {
+    applySelectionState(next, "ai");
+  }
+}
+
+/** Adopt an AI edit commit: doc/shapes/bindings + full layout + one undo step. */
+function aiApplyEdit(input) {
+  const change = input && typeof input === "object" ? input : {};
+  if (!change.payload || typeof change.payload !== "object" || !change.payload.doc) {
+    return { ok: false, status: "rejected", errors: [issue("", "AI 编辑缺少候选文档")] };
+  }
+  const undo = change.undo && typeof change.undo === "object" ? change.undo : null;
+  const beforePath = undo && Array.isArray(undo.path) ? [...undo.path] : [...state.path];
+  aiAdoptPayload(change.payload, change.layout);
+  aiConvergeAfterAi(change.renames);
+  const afterPath = [...state.path];
+  if (undo) {
+    recordUndo("AI 编辑", undo.before, { beforePath, afterPath }, undo.epoch);
+  }
+  renderErrors([]);
+  render();
+  return { ok: true, path: afterPath };
+}
+
+/**
+ * Adopt an AI insert commit: same payload/layout adoption, then append one
+ * trusted history entry holding only the opaque native handle and both layout
+ * halves. Prior history is kept; the redo stack clears like any new edit.
+ */
+function aiApplyInsert(input) {
+  const change = input && typeof input === "object" ? input : {};
+  if (!change.payload || typeof change.payload !== "object" || !change.payload.doc) {
+    return { ok: false, status: "rejected", errors: [issue("", "AI 插入缺少候选文档")] };
+  }
+  const handle = typeof change.handle === "string" ? change.handle : "";
+  if (!handle) {
+    return { ok: false, status: "rejected", errors: [issue("", "AI 插入缺少可信句柄")] };
+  }
+  const undo = change.undo && typeof change.undo === "object" ? change.undo : null;
+  const beforeLayout = captureLayoutSnapshot(state);
+  aiAdoptPayload(change.payload, change.layout);
+  aiConvergeAfterAi(change.renames);
+  const afterLayout = captureLayoutSnapshot(state);
+  const entry = {
+    epoch: undo ? undo.epoch : state.history.epoch,
+    kind: "ai-insert",
+    label: "AI 插入",
+    path: undo && Array.isArray(undo.path) ? [...undo.path] : [...state.path],
+    handle,
+    beforeLayout,
+    afterLayout,
+  };
+  state.history = pushUndo(state.history, entry);
+  renderUndo();
+  renderErrors([]);
+  render();
+  return { ok: true, entry };
+}
+
+function aiRestoreErrorMessage(result, fallback) {
+  const errors = result && Array.isArray(result.errors) ? result.errors : [];
+  const first = errors.find((item) => item && typeof item.message === "string" && item.message);
+  return first ? first.message : fallback;
+}
+
+/**
+ * Undo/redo an AI insert entry through the native trusted snapshot. The page
+ * only sends the opaque handle and adopts the returned payload + stored layout
+ * half; a rejected/stale/expired handle retires the entry without touching the
+ * canvas. Works whether or not the live toggle is still enabled.
+ */
+async function restoreAiInsert(direction) {
+  const entry = direction === "undo" ? topUndo(state.history) : topRedo(state.history);
+  if (!isAiInsertEntry(entry)) {
+    return false;
+  }
+  const undoWord = direction === "undo" ? "撤销" : "重做";
+  const fallback = "无法" + undoWord + " AI 插入";
+  if (entry.epoch !== state.history.epoch) {
+    renderErrors([issue("", "历史已因外部操作重置，无法" + undoWord + "旧操作")]);
+    return true;
+  }
+  if (!aiLive || typeof aiLive.restore !== "function") {
+    renderErrors([issue("", fallback + "：AI 实时协作不可用")]);
+    return true;
+  }
+  const stillTop = () => (
+    (direction === "undo" ? topUndo(state.history) : topRedo(state.history)) === entry
+  );
+  // The whole restore (request, wait, adoption, history move) runs inside the
+  // same exclusive chain as an AI apply, so human edits, a second undo/redo,
+  // Ctrl+S and AI polling all see busy until it settles. The stack top and
+  // epoch are re-checked after every await before anything is adopted/removed.
+  state.aiRestoring = true;
+  try {
+    const outcome = await aiExclusive(async () => {
+      if (!stillTop() || entry.epoch !== state.history.epoch) {
+        return true;
+      }
+      let result;
+      try {
+        result = await aiLive.restore(entry.handle, direction, state.history.epoch);
+      } catch (error) {
+        renderErrors([issue("", fallback + ": " + messageOf(error))]);
+        renderUndo();
+        return true;
+      }
+      // A hard boundary or another history mutation may have landed while the
+      // native snapshot was in flight: never adopt over it and never move a
+      // different top entry. (aiExclusive makes this defensive only.)
+      if (!stillTop() || entry.epoch !== state.history.epoch) {
+        return true;
+      }
+      if (!result || result.ok !== true) {
+        renderErrors([issue("", aiRestoreErrorMessage(result, fallback))]);
+        const status = result && typeof result.status === "string" ? result.status : "";
+        if (status !== "busy") {
+          // An unknown/stale handle can never become valid again; retire the entry
+          // without changing the document so a later undo cannot replay it.
+          state.history = direction === "undo"
+            ? popUndo(state.history)
+            : popRedo(state.history);
+        }
+        renderUndo();
+        return true;
+      }
+      const payload = result.payload;
+      if (!payload || typeof payload !== "object" || !payload.doc) {
+        renderErrors([issue("", fallback + "：回包缺少文档")]);
+        return true;
+      }
+      const layout = restoreLayoutSnapshot(
+        direction === "undo" ? entry.beforeLayout : entry.afterLayout,
+      );
+      aiAdoptPayload(payload, layout);
+      aiConvergeAfterAi(null);
+      if (direction === "undo") {
+        state.history = pushRedo(popUndo(state.history), entry);
+      } else {
+        state.history = moveRedoToUndo(state.history, entry);
+      }
+      state.history = rebaseTopAfter(state.history, undoSnapshot());
+      if (edgeEditor && typeof edgeEditor.clear === "function") {
+        edgeEditor.clear();
+      }
+      renderErrors([]);
+      render();
+      renderUndo();
+      return true;
+    });
+    return outcome === false ? false : true;
+  } catch (error) {
+    renderErrors([issue("", fallback + ": " + messageOf(error))]);
+    renderUndo();
+    return true;
+  } finally {
+    state.aiRestoring = false;
+  }
+}
+
 /**
  * Undo the top step. Validates first (busy/locked/stale/missing/epoch); a
  * rejected validation changes nothing. Pure local/draft steps restore without
@@ -7220,6 +7723,21 @@ async function undoHistory() {
   // Entry-level guard for active gestures and modals; the key handler guards too.
   if (anyDialogOpen() || state.wireDrag || state.pointerDrag
       || state.marqueeDrag || state.panDrag || state.paletteDrag || edgeActive()) {
+    return;
+  }
+  // AI insert entries hold only an opaque native handle and both layouts; the
+  // native trusted snapshot validates the current side and restores the other.
+  // Ordinary steps (including AI edits) keep using the page snapshot path.
+  if (isAiInsertEntry(topUndo(state.history))) {
+    if (state.releasePending) {
+      renderErrors([issue("", "正在释放子图，请稍候…")]);
+      return;
+    }
+    if (documentBusy() || isLockedView()) {
+      renderErrors([issue("", isLockedView() ? "锁定视图只读，不能撤销" : busyMessage())]);
+      return;
+    }
+    await restoreAiInsert("undo");
     return;
   }
   const current = undoSnapshot();
@@ -7280,8 +7798,9 @@ async function undoHistory() {
       state.history = pushRedo(popUndo(state.history), entry);
       state.history = rebaseTopAfter(state.history, undoSnapshot());
     }
-    if (Array.isArray(entry.path)) {
-      state.path = [...entry.path];
+    const undoDestination = Array.isArray(entry.beforePath) ? entry.beforePath : entry.path;
+    if (Array.isArray(undoDestination)) {
+      state.path = [...undoDestination];
     }
     applySelectionState([], "undo");
     if (edgeEditor && typeof edgeEditor.clear === "function") edgeEditor.clear();
@@ -7307,6 +7826,18 @@ async function redoHistory() {
   // Entry-level guard for active gestures and modals; the key handler guards too.
   if (anyDialogOpen() || state.wireDrag || state.pointerDrag
       || state.marqueeDrag || state.panDrag || state.paletteDrag || edgeActive()) {
+    return;
+  }
+  if (isAiInsertEntry(topRedo(state.history))) {
+    if (state.releasePending) {
+      renderErrors([issue("", "正在释放子图，请稍候…")]);
+      return;
+    }
+    if (documentBusy() || isLockedView()) {
+      renderErrors([issue("", isLockedView() ? "锁定视图只读，不能重做" : busyMessage())]);
+      return;
+    }
+    await restoreAiInsert("redo");
     return;
   }
   const current = undoSnapshot();
@@ -7360,8 +7891,9 @@ async function redoHistory() {
       state.history = moveRedoToUndo(state.history, entry);
       state.history = rebaseTopAfter(state.history, undoSnapshot());
     }
-    if (Array.isArray(entry.path)) {
-      state.path = [...entry.path];
+    const redoDestination = Array.isArray(entry.afterPath) ? entry.afterPath : entry.path;
+    if (Array.isArray(redoDestination)) {
+      state.path = [...redoDestination];
     }
     applySelectionState([], "redo");
     if (edgeEditor && typeof edgeEditor.clear === "function") edgeEditor.clear();
@@ -13773,6 +14305,31 @@ if (typeof installNoteTips === "function") {
   installNoteTips({ root: els.canvas, getContext: notesContext });
 }
 
+// AI live collaboration: the controller owns polling/prepare/commit/routes, the
+// canvas supplies read/adopt/history hooks. It starts only after the initial
+// load; without the native menu item the controller never polls or requests.
+const aiLive = createAiLive({
+  snapshot: aiCanvasSnapshot,
+  canWrite: aiCanWrite,
+  exclusive: aiExclusive,
+  applyEdit: aiApplyEdit,
+  applyInsert: aiApplyInsert,
+  hasNativeMenu: () => Boolean(document.getElementById("vai-ai-live")),
+  // Cheap readiness probe for the 400ms empty poll: no snapshot copies, no
+  // layout/probe/DOM reads. aiApplying also covers an in-flight restore.
+  ready: () => Boolean(state.doc) && !state.aiApplying,
+});
+
+window.addEventListener("pagehide", () => {
+  if (aiLive && typeof aiLive.stop === "function") {
+    aiLive.stop();
+  }
+});
+
 load().catch((error) => {
   renderErrors([issue("", `页面初始化失败: ${messageOf(error)}`)]);
+}).finally(() => {
+  if (aiLive && typeof aiLive.start === "function") {
+    aiLive.start();
+  }
 });

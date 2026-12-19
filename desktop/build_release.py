@@ -71,6 +71,22 @@ SKILL_DEST_REL = pathlib.Path("skills") / "variai-edit"
 SKILL_REQUIRED_FILES = ("SKILL.md", "references/library.md")
 SKILL_REFERENCE_GLOB = "references/*.md"
 SKILL_SCRIPT_GLOB = "scripts/*.py"
+# The live-canvas AI engine executes the read-only repo plan scripts from the
+# bundled copy (never from an installed/user skill directory).  --paths lets
+# PyInstaller find variai_graph and its siblings; the explicit hidden imports
+# freeze them even though the frozen loader reaches them via a function-local
+# import.  desktop.ai_live is imported by local_transport, and the AI engine
+# and mailbox are loaded lazily by ai_live, so name all three explicitly.
+SKILL_SCRIPTS_REL = SKILL_BUNDLE_REL / "scripts"
+LIVE_FROZEN_HIDDEN_IMPORTS = (
+    "variai_graph",
+    "variai_edit",
+    "variai_params",
+    "variai_ports",
+    "desktop.ai_commands",
+    "desktop.ai_live",
+    "desktop.ai_mailbox",
+)
 SKILL_EXAMPLE_FILES = (
     "branches.json",
     "parameterized.json",
@@ -287,6 +303,7 @@ def build_pyinstaller_argv(*, python_exe, root, generated_dir, distpath, workpat
         "--name", name,
         "--paths", str(root),
         "--paths", str(root / "src"),
+        "--paths", str(root / SKILL_SCRIPTS_REL),
         "--add-data", f"{starter}{sep}desktop",
         "--add-data", f"{ai_html}{sep}docs/desktop",
         "--add-data", f"{visual_html}{sep}docs/desktop",
@@ -297,6 +314,8 @@ def build_pyinstaller_argv(*, python_exe, root, generated_dir, distpath, workpat
         "--hidden-import", "desktop.library_cli",
         "--hidden-import", "desktop.native_window",
         "--hidden-import", "desktop.local_transport",
+        *[item for module in LIVE_FROZEN_HIDDEN_IMPORTS
+          for item in ("--hidden-import", module)],
         "--distpath", str(distpath),
         "--workpath", str(workpath),
         "--specpath", str(specpath),
