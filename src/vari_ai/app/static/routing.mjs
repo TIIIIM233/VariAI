@@ -299,8 +299,7 @@ function edgeSpecs(layout, nodes) {
  * port (`index`, `total`, `port` point) and `segments`; the shell paints the
  * segments as one `<path class="edge">`.
  */
-export function planEdgeRoutes(layout, nodes, textBoxes) {
-  const specs = edgeSpecs(layout, nodes);
+function planExactRoutesFromSpecs(layout, nodes, textBoxes, specs) {
   // Shared obstacle references for the manual-path avoidance pass: one object
   // per repaint, the exact layout arrays, never copies.
   const sharedObstacles = { modules: layout.modules, variables: layout.variables };
@@ -320,6 +319,10 @@ export function planEdgeRoutes(layout, nodes, textBoxes) {
     planned.push(route);
   }
   return routes;
+}
+
+export function planEdgeRoutes(layout, nodes, textBoxes) {
+  return planExactRoutesFromSpecs(layout, nodes, textBoxes, edgeSpecs(layout, nodes));
 }
 
 
@@ -431,8 +434,7 @@ function quickSegments(spec, start, end) {
  * `previousRoutes` (the last applied exact plan for the same scope path) is
  * consulted first so unchanged and rigidly nudged edges keep their drawn shape.
  */
-export function planQuickEdgeRoutes(layout, nodes, previousRoutes = []) {
-  const specs = edgeSpecs(layout, nodes);
+function planQuickRoutesFromSpecs(layout, specs, previousRoutes = []) {
   // Same shared obstacle references as planEdgeRoutes: styledRoute needs the
   // current module/variable boxes for manual elbow avoidance.
   const sharedObstacles = { modules: layout.modules, variables: layout.variables };
@@ -456,6 +458,22 @@ export function planQuickEdgeRoutes(layout, nodes, previousRoutes = []) {
       || quickSegments(spec, start, end);
     return { ...spec, obstacles: sharedObstacles, segments };
   });
+}
+
+export function planQuickEdgeRoutes(layout, nodes, previousRoutes = []) {
+  return planQuickRoutesFromSpecs(layout, edgeSpecs(layout, nodes), previousRoutes);
+}
+
+/** Plan exactly one canvas paint: quick routes for a worker settlement, or exact routes otherwise. */
+export function planCanvasRoutes(layout, nodes, textBoxes, previousRoutes = [], backgroundAvailable = false) {
+  const specs = edgeSpecs(layout, nodes);
+  const background = Boolean(backgroundAvailable) && shouldRouteInBackground(specs.length);
+  return {
+    background,
+    routes: background
+      ? planQuickRoutesFromSpecs(layout, specs, previousRoutes)
+      : planExactRoutesFromSpecs(layout, nodes, textBoxes, specs),
+  };
 }
 
 /**

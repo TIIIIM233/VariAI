@@ -85,10 +85,9 @@ import {
   edgePathData,
   graphSignature,
   orderedPorts,
+  planCanvasRoutes,
   planEdgeRoutes,
-  planQuickEdgeRoutes,
   portY,
-  shouldRouteInBackground,
   variableCenter,
 } from "./routing.mjs";
 import { createRouteRequest } from "./route-request.mjs";
@@ -4481,15 +4480,15 @@ function drawGraph(layout) {
   // when it arrives. Small scopes keep the original synchronous flow.
   const pathKey = JSON.stringify(state.path);
   const previousRoutes = pathKey === lastExactPathKey ? lastExactRoutes : [];
-  const quickRoutes = planQuickEdgeRoutes(layout, nodes, previousRoutes);
-  if (routeSettlement && shouldRouteInBackground(quickRoutes.length)) {
-    edgeEditor.draw(quickRoutes, anchor);
+  const planned = planCanvasRoutes(layout, nodes, textBoxes, previousRoutes, Boolean(routeSettlement));
+  if (planned.background) {
+    edgeEditor.draw(planned.routes, anchor);
     frameGraph(layout);
     orderGraphLayers();
     routeSettlement.start({ layout, nodes, textBoxes, pathKey });
     return;
   }
-  const routes = planEdgeRoutes(layout, nodes, textBoxes);
+  const routes = planned.routes;
   lastExactRoutes = routes;
   lastExactPathKey = pathKey;
   edgeEditor.draw(routes, anchor);

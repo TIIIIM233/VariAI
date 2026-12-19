@@ -485,20 +485,20 @@ function functionBlock(source, name) {
 test("test_app_wires_background_routing_and_pending_state", () => {
   const app = appSource();
   assert.ok(app.includes('import { createRouteRequest } from "./route-request.mjs";'));
-  for (const symbol of ("createRouteSettlement", "planQuickEdgeRoutes", "shouldRouteInBackground")) {
+  for (const symbol of ["createRouteSettlement", "planCanvasRoutes"]) {
     assert.ok(app.includes(symbol), symbol);
   }
   const draw = functionBlock(app, "drawGraph");
   assert.ok(draw.indexOf("routeSettlement.cancel()") >= 0);
   assert.ok(draw.indexOf("routeSettlement.cancel()") < draw.indexOf("svg.replaceChildren()"),
     "a new draw invalidates the old worker job before replacing the DOM");
-  assert.ok(draw.includes("planQuickEdgeRoutes(layout, nodes, previousRoutes)"));
-  assert.ok(draw.includes("shouldRouteInBackground(quickRoutes.length)"));
+  assert.ok(draw.includes("planCanvasRoutes(layout, nodes, textBoxes, previousRoutes, Boolean(routeSettlement))"));
+  assert.ok(draw.includes("planned.background"));
   assert.ok(draw.includes("routeSettlement.start({ layout, nodes, textBoxes, pathKey })"));
-  assert.ok(draw.includes("planEdgeRoutes(layout, nodes, textBoxes)"));
-  assert.ok(draw.indexOf("routeSettlement.start(") < draw.indexOf("planEdgeRoutes(layout, nodes, textBoxes)"),
-    "the large-graph branch returns before the sync exact plan");
-  assert.ok(draw.includes("edgeEditor.draw(quickRoutes, anchor)"));
+  assert.ok(draw.includes("const routes = planned.routes"));
+  assert.ok(draw.indexOf("routeSettlement.start(") < draw.indexOf("const routes = planned.routes"),
+    "the large-graph branch returns before the exact paint");
+  assert.ok(draw.includes("edgeEditor.draw(planned.routes, anchor)"));
   assert.ok(!draw.includes("edgeEl("), "edge paint stays inside the editor callback");
   assert.ok(!draw.includes(".clear("));
 
