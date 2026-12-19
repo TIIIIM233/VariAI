@@ -12,6 +12,7 @@ import contextlib
 import io
 import json
 import os
+import queue
 import sys
 import tempfile
 import unittest
@@ -189,6 +190,24 @@ class FakeServices:
     def open_url(self, uri):  # must never be used by the native session
         self.calls.append("open_url")
         raise AssertionError("native session must not launch an external browser: " + str(uri))
+
+
+class FakeNativeServices(FakeServices):
+    """HostForm-backed service marker; no Tk APIs are available."""
+
+    use_native_dialogs = True
+
+    def ask_open_model(self):
+        self.calls.append("ask_open_model")
+        return None
+
+    def ask_save_new(self, default_name, initial_dir):
+        self.calls.append("ask_save_new")
+        return None
+
+    def ask_save_demo(self, default_name, initial_dir):
+        self.calls.append("ask_save_demo")
+        return None
 
 
 class FakeTransport:
@@ -1646,143 +1665,43 @@ class _LiveFactory(FakeTransportFactory):
 
 
 class NoResidentRootTests(_ActionProtocolHelpers, NativeWindowTestBase):
-    """Native mode keeps no hidden Tk root; only Tk-only operations get a temp root."""
+    """Native mode is a pure pipe service and never creates Tk objects."""
 
     def _services(self, gui=None):
         return nw._build_native_services(gui or self.make_gui(), self.root)
 
-    def test_build_and_owned_flow_live_exit_use_no_tk_root(self):
-        with _FakeTkEnv() as env:
-            gui = self.make_gui()
-            live = mock.MagicMock(enabled=False)
-            live.set_enabled.side_effect = lambda v: setattr(live, "enabled", bool(v))
-            services = self._services(gui)
-            self.assertEqual(env.roots, [])
-            proc = self._run([
-                self._action("open", 1, owned_open=True, owned_switch=True),
-                self._picked(0, 1, str(self.model_b)),
-                self._confirmed(0, 2, True),
-                self._action("ai-live", 2, owned_open=True, owned_switch=True, generation=1),
-            ], gui=gui, services=services, factory=_LiveFactory(gui, live))[-1]
-            self.assertEqual([(r["generation"], r["title"])
-                              for r in self._events(proc, "reload")], [(1, self.model_b.name)])
-            self.assertTrue(live.enabled)
-            self.assertEqual(env.roots, [], "owned open/switch + live + exit must not create Tk")
+    def test_native_service_has_no_tk_or_resident_root(self):
+        services = self._services()
+        self.assertTrue(getattr(services, "use_native_dialogs", False))
+        self.assertNotIn("tkinter", (nw._build_native_services.__code__.co_names))
 
-    def test_temp_operations_withdraw_destroy_and_keep_prompts(self):
-        with _FakeTkEnv() as env:
-            services = self._services()
-            env.save_result = str(self.root / "saved.json")
-            env.open_result = str(self.model_b)
-            env.yesno_result = False
-            self.assertEqual(services.ask_save_new("新模型.json", self.root), Path(env.save_result))
-            self.assertEqual(services.ask_open_model(), self.model_b)
-            self.assertIs(services.confirm_switch(self.model_a, self.model_b), False)
-            services.show_error("错误", "出错了")
-            services.show_info("提示", "请先按 Ctrl+S 保存")
-            services.show_info("提示2", "再次")
-            self.assertEqual(len(env.roots), 6)
-            self.assertTrue(all(r.withdrawn and r.destroyed for r in env.roots))
-            self.assertTrue(all(c["alive"] for c in env.calls))
-            self.assertEqual([c["kind"] for c in env.calls],
-                             ["save", "open", "yesno", "error", "info", "info"])
-            self.assertIn("Ctrl+S", env.calls[2]["kwargs"]["message"])
-            self.assertIn("Ctrl+S", env.calls[4]["kwargs"]["message"])
+    def test_owned_open_switch_live_flow_keeps_zero_tk_surface(self):
+        gui = self.make_gui()
+        services = self._services(gui)
+        live = mock.MagicMock(enabled=False)
+        live.set_enabled.side_effect = lambda v: setattr(live, "enabled", bool(v))
+        proc = self._run([
+            self._action("open", 1, owned_open=True, owned_switch=True),
+            self._picked(0, 1, str(self.model_b)),
+            self._confirmed(0, 2, True),
+            self._action("ai-live", 2, owned_open=True, owned_switch=True, generation=1),
+        ], gui=gui, services=services, factory=_LiveFactory(gui, live))[-1]
+        self.assertEqual([(r["generation"], r["title"])
+                          for r in self._events(proc, "reload")], [(1, self.model_b.name)])
+        self.assertTrue(live.enabled)
 
-    def test_temp_root_destroyed_on_exceptions_and_doc_fallback(self):
-        with _FakeTkEnv() as env:
-            services = self._services()
-            env.fail_save = OSError("save failed")
-            with self.assertRaises(OSError):
-                services.ask_save_new("x.json", self.root)
-            env.fail_save = None
-            env.fail_info = RuntimeError("info failed")
-            services.show_info("提示", "内容")
-            env.fail_info = None
-            self.assertTrue(env.roots[0].withdrawn and env.roots[0].destroyed)
-            self.assertTrue(env.roots[1].destroyed)
-            services.view_doc("visual", self.root)  # missing doc fallback
-            self.assertEqual(env.calls[-1]["kwargs"]["title"], "说明书未生成")
-            self.assertTrue(env.calls[-1]["alive"])
-            docs = self.root / "docs" / "desktop"
-            docs.mkdir(parents=True, exist_ok=True)
-            (docs / "visual.html").write_text("<html><body><p>hello</p></body></html>", encoding="utf-8")
-            env.fail_toplevel = RuntimeError("toplevel failed")
-            services.view_doc("visual", self.root)  # fallback on the same root
-            self.assertEqual(env.calls[-1]["kwargs"]["title"], "visual.html")
-            self.assertTrue(env.calls[-1]["alive"])
-            self.assertEqual(len(env.roots), 4)
-            self.assertTrue(all(r.withdrawn and r.destroyed for r in env.roots))
-
-    def test_import_copy_and_info_share_one_temporary_root(self):
-        with _FakeTkEnv() as env:
-            gui = self.make_gui()
-            services = self._services(gui)
-            proc = self._run([self._import(1, owned_switch=True), self._confirmed(0, 1, True)],
-                             gui=gui, services=services, factory=FakeTransportFactory(gui))[-1]
-            imported = gui.import_copies[0]
-            self.assertEqual(len(env.roots), 1)
-            root = env.roots[0]
-            self.assertTrue(root.withdrawn and root.destroyed)
-            infos = [c for c in env.calls if c["kind"] == "info"]
-            self.assertEqual(len(infos), 1)
-            self.assertEqual(infos[0]["kwargs"]["title"], "已创建独立副本")
-            self.assertIn(imported, infos[0]["kwargs"]["message"])
-            self.assertIs(infos[0]["parent"], root)
-            self.assertTrue(infos[0]["alive"])
-            self.assertEqual(infos[0]["clipboard"], [imported])
-            self.assertEqual([r["generation"] for r in self._events(proc, "reload")], [1])
-
-    def test_old_host_switch_uses_temp_roots_and_keeps_prompts(self):
-        new_path = self.root / "TkNew.json"
-        with _FakeTkEnv(save_result=str(new_path), yesno_result=False) as env:
-            gui = self.make_gui()
-            services = self._services(gui)
-            proc = self._run([self._action("new", 1, owned_switch=None)], gui=gui,
-                             services=services, factory=FakeTransportFactory(gui))[-1]
-            self.assertTrue(new_path.is_file())
-            self.assertEqual(self._events(proc, "reload"), [])
-            self.assertEqual([c["kind"] for c in env.calls], ["save", "yesno", "info"])
-            self.assertIn("Ctrl+S", env.calls[1]["kwargs"]["message"])
-            self.assertEqual(env.calls[2]["kwargs"]["title"], "已取消切换")
-            self.assertEqual(len(env.roots), 3)
-            self.assertTrue(all(r.withdrawn and r.destroyed for r in env.roots))
-
-    def test_startup_cancel_is_zero_and_tk_root_failure_returns_one(self):
-        with _FakeTkEnv(open_result="") as env:
-            gui = self.make_gui()
-            proc, popen = self.popen_for([], [], [])
-            rc = self.run_native(gui=gui, services=self._services(gui), popen=popen,
-                                 transport_factory=FakeTransportFactory(gui),
-                                 lines=[], model=self.root / "missing-start.json")
-            self.assertEqual(rc, 0)
-            self.assertEqual([c["kind"] for c in env.calls], ["error", "open"])
-            self.assertEqual(len(env.roots), 2)
-            self.assertTrue(all(r.withdrawn and r.destroyed for r in env.roots))
-        for label in ("missing-file", "welcome-unavailable"):
-            with self.subTest(fallback=label):
-                with _FakeTkEnv(fail_root=RuntimeError("Tk init failed")) as env:
-                    gui = self.make_gui()
-                    model = None
-                    if label == "welcome-unavailable":
-                        def boom(base, resource_root):
-                            raise gui.WelcomeUnavailable("welcome gone")
-                        gui.ensure_welcome = boom
-                    else:
-                        model = self.root / "missing-start.json"
-                    factory = FakeTransportFactory(gui)
-                    proc, popen = self.popen_for([], [], [])
-                    buf = io.StringIO()
-                    with contextlib.redirect_stderr(buf):
-                        rc = self.run_native(gui=gui, services=self._services(gui),
-                                             popen=popen, transport_factory=factory,
-                                             lines=[], model=model)
-                    self.assertEqual(rc, 1, label)
-                    self.assertIn("无法初始化原生窗口对话框", buf.getvalue())
-                    self.assertEqual(factory.transports, [])
-                    self.assertEqual(env.roots, [])
-
-
+    def test_missing_start_model_cancels_without_tk_fallback(self):
+        gui = self.make_gui()
+        services = self._services(gui)
+        lines = [{"event": "nativeDialogResult", "generation": 0, "dialogId": 1, "ok": True, "file": ""},
+                 {"event": "pickedOpen", "generation": 0, "dialogId": 2, "file": ""}]
+        proc, popen = self.popen_for(lines, [], [])
+        rc = self.run_native(gui=gui, services=services, popen=popen,
+                             transport_factory=FakeTransportFactory(gui), lines=lines,
+                             model=self.root / "missing-start.json")
+        self.assertEqual(rc, 0)
+        self.assertIn(b'"event": "nativeDialog"', bytes(proc.stdin.buf))
+        self.assertIn(b'"event": "close"', bytes(proc.stdin.buf))
 
 class MenuAndHelpTests(NativeWindowTestBase):
     def test_11_help_visual_ai_uses_native_viewer_not_browser(self):
@@ -2056,6 +1975,164 @@ class EarlyExitAndAssetTests(NativeWindowTestBase):
         self.assertTrue(proc.waited)
         self.assertEqual(proc.terminated, [], "never kill the host")
         self.assertTrue(services.errors, "generic host failure should show one Python hint")
+
+
+class NativeDialogPipeTests(_ActionProtocolHelpers, NativeWindowTestBase):
+    """HostForm dialogs use the same private pipe and dialog-id sequence."""
+
+    def _native_result(self, generation, dialog_id, ok, file=""):
+        return {"event": "nativeDialogResult", "generation": generation,
+                "dialogId": dialog_id, "ok": ok, "file": file}
+
+    def _native_run(self, lines, gui=None):
+        gui = gui or self.make_gui()
+        services = FakeNativeServices(order=[])
+        factory = FakeTransportFactory(gui)
+        proc, popen = self.popen_for(lines, [], [])
+        rc = self.run_native(gui=gui, services=services, popen=popen,
+                             transport_factory=factory, lines=lines)
+        self.assertEqual(rc, 0)
+        return gui, services, factory, proc
+
+    def test_save_new_is_host_owned_and_preserves_shared_dialog_ids(self):
+        target = self.root / "new.json"
+        lines = [self._action("open", 1, owned_open=True, owned_switch=True),
+                 self._picked(0, 1, str(self.model_b)),
+                 self._confirmed(0, 2, True),
+                 self._action("new", 2, owned_switch=True, generation=1),
+                 self._native_result(1, 3, True, str(target)),
+                 self._confirmed(1, 4, True)]
+        gui, services, factory, proc = self._native_run(lines)
+        self.assertEqual(self._events(proc, "nativeDialog"), [{
+            "event": "nativeDialog", "generation": 1, "dialogId": 3,
+            "kind": "saveNew", "title": "新建模型：另存为全新文件", "message": "",
+            "defaultName": "新模型.json", "initialDir": str(self.model_b.parent),
+        }])
+        self.assertTrue(target.is_file())
+        self.assertNotIn("ask_save_new", services.calls)
+        self.assertEqual([(e["generation"], e["title"]) for e in self._events(proc, "reload")],
+                         [(1, self.model_b.name), (2, target.name)])
+
+    def test_save_demo_uses_legacy_title_in_native_dialog(self):
+        starter = self.root / "starter.json"
+        starter.write_text(json.dumps(VALID), encoding="utf-8")
+        target = self.root / "demo.json"
+        gui = self.make_gui()
+        gui.starter_path = lambda resource_root: starter
+        lines = [self._action("demo", 1, owned_switch=True),
+                 self._native_result(0, 1, True, str(target)),
+                 self._confirmed(0, 2, True)]
+        gui, services, factory, proc = self._native_run(lines, gui=gui)
+        self.assertEqual(self._events(proc, "nativeDialog")[0]["title"],
+                         "体验示例：另存为全新文件")
+        self.assertTrue(target.is_file())
+
+    def test_import_copy_request_has_copy_text_and_false_result_does_not_claim_copy(self):
+        lines = [self._import(1, owned_switch=False), self._native_result(0, 1, False)]
+        gui, services, factory, proc = self._native_run(lines)
+        imported = Path(gui.import_copies[0]).resolve()
+        self.assertEqual(self._events(proc, "nativeDialog"), [{
+            "event": "nativeDialog", "generation": 0, "dialogId": 1,
+            "kind": "importCopy", "title": "已创建独立副本",
+            "message": "副本绝对路径已复制：" + str(imported) + "。副本不含布局、自定义算子和版本绑定。",
+            "copyText": str(imported),
+        }])
+        self.assertEqual(services.copied, [])
+        self.assertEqual(services.infos, [])
+        self.assertEqual(len(self._events(proc, "reload")), 1)
+
+    def test_wrong_native_result_is_ignored_and_ordinary_request_is_deferred(self):
+        after = {"id": 2, "method": "GET", "path": "/api/model"}
+        target = self.root / "new.json"
+        lines = [self._action("new", 1, owned_switch=False),
+                 self._native_result(99, 7, True, str(target)), after,
+                 self._native_result(0, 1, True, str(target))]
+        gui, services, factory, proc = self._native_run(lines)
+        self.assertEqual(self._events(proc, "nativeDialog"), [{
+            "event": "nativeDialog", "generation": 0, "dialogId": 1,
+            "kind": "saveNew", "title": "新建模型：另存为全新文件", "message": "",
+            "defaultName": "新模型.json", "initialDir": str(self.model_a.parent),
+        }])
+        self.assertTrue(target.is_file())
+        self.assertEqual([o["id"] for o in self.written(proc) if "id" in o], [1, 2])
+
+    def test_missing_native_start_uses_deferred_host_then_reuses_pipe(self):
+        lines = [self._native_result(0, 1, True),
+                 self._picked(0, 2, str(self.model_b))]
+        gui = self.make_gui()
+        services = FakeNativeServices(order=[])
+        factory = FakeTransportFactory(gui)
+        proc, _unused = self.popen_for(lines, [], [])
+        calls = []
+        popen = lambda argv, **kw: calls.append((list(argv), kw)) or proc
+        rc = self.run_native(gui=gui, services=services, popen=popen,
+                             transport_factory=factory, lines=lines,
+                             model=self.root / "missing-start.json")
+        self.assertEqual(rc, 0)
+        events = [o for o in self.written(proc) if o.get("event")]
+        self.assertEqual([o["event"] for o in events],
+                         ["nativeDialog", "pickOpen", "startEditor", "title"] )
+        self.assertEqual([o["dialogId"] for o in events[:2]], [1, 2])
+        self.assertIn("--defer-navigation", calls[0][0])
+        self.assertIsNotNone(factory.for_path(self.model_b))
+
+    def test_missing_native_start_cancel_closes_without_lock_or_transport(self):
+        lines = [self._native_result(0, 1, True), self._picked(0, 2, "")]
+        gui = self.make_gui()
+        services = FakeNativeServices(order=[])
+        factory = FakeTransportFactory(gui)
+        proc, popen = self.popen_for(lines, [], [])
+        rc = self.run_native(gui=gui, services=services, popen=popen,
+                             transport_factory=factory, lines=lines,
+                             model=self.root / "missing-start.json")
+        self.assertEqual(rc, 0)
+        events = [o for o in self.written(proc) if o.get("event")]
+        self.assertEqual([o["event"] for o in events], ["nativeDialog", "pickOpen", "close"])
+        self.assertEqual(factory.transports, [])
+        self.assertEqual(gui.release_log, [])
+
+    def test_missing_native_start_eof_is_failure_not_cancel(self):
+        gui = self.make_gui()
+        services = FakeNativeServices(order=[])
+        factory = FakeTransportFactory(gui)
+        proc, popen = self.popen_for([{"event": "nativeDialogResult", "generation": 0, "dialogId": 1, "ok": True, "file": ""}], [], [])
+        rc = self.run_native(gui=gui, services=services, popen=popen,
+                             transport_factory=factory,
+                             lines=[{"event": "nativeDialogResult", "generation": 0, "dialogId": 1, "ok": True, "file": ""}],
+                             model=self.root / "missing-start.json")
+        self.assertEqual(rc, 1)
+        self.assertEqual([o["event"] for o in self.written(proc) if o.get("event")],
+                         ["nativeDialog", "pickOpen", "close"])
+
+    def test_missing_native_start_malformed_picked_open_is_failure(self):
+        for malformed in ({"event": "pickedOpen", "generation": 0, "dialogId": 2},
+                          {"event": "pickedOpen", "generation": 0, "dialogId": 2,
+                           "file": 42}):
+            with self.subTest(malformed=malformed):
+                gui = self.make_gui()
+                services = FakeNativeServices(order=[])
+                factory = FakeTransportFactory(gui)
+                lines = [self._native_result(0, 1, True), malformed]
+                proc, popen = self.popen_for(lines, [], [])
+                rc = self.run_native(gui=gui, services=services, popen=popen,
+                                     transport_factory=factory, lines=lines,
+                                     model=self.root / "missing-start.json")
+                self.assertEqual(rc, 1)
+                self.assertEqual([o["event"] for o in self.written(proc) if o.get("event")],
+                                 ["nativeDialog", "pickOpen", "close"])
+
+    def test_host_eof_routes_active_error_to_readable_fallback(self):
+        gui = self.make_gui()
+        services = FakeNativeServices(order=[])
+        factory = FakeTransportFactory(gui)
+        session = nw.NativeSession(
+            gui=gui, services=services, transport=factory(lambda _: None, self.model_a),
+            transport_factory=factory, dispatch=lambda _: None, queue_obj=queue.Queue(),
+            model_path=self.model_a, lock=None, resource_root=self.root, base=self.base,
+            library_dir=self.lib, registry_isolation=self.isolation)
+        session.proc = FakeProcess([], [], 0)
+        session._show_native_error("宿主异常", "宿主已退出")
+        self.assertEqual(services.errors, [("宿主异常", "宿主已退出")])
 
 
 if __name__ == "__main__":
