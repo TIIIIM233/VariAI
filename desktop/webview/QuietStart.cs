@@ -5,7 +5,8 @@
 // ShellExecute. It locates the sibling PyInstaller CLI as <own basename>.CLI.exe
 // in its own directory (no hardcoded product name, so a custom --name keeps
 // working) and starts it with CreateProcessW:
-//   - explicit check/library/serve/self-test -> transparent CLI pass-through:
+//   - explicit check/library/serve/self-test or an exact first-argument help
+//     token (--help, -h, /?) -> transparent CLI pass-through:
 //     the script-redirected stdin/stdout/stderr handles are duplicated as
 //     inheritable handles and handed over via STARTF_USESTDHANDLES; cwd/env are
 //     inherited; the bootstrap waits and exits with the child exit code, writes
@@ -34,7 +35,7 @@ namespace VariAI.Desktop.Bootstrap
 {
     internal static class QuietStartProgram
     {
-        internal static readonly string[] CliCommands = { "check", "library", "serve", "self-test" };
+        internal static readonly string[] CliCommands = { "check", "library", "serve", "self-test", "--help", "-h", "/?" };
 
         private const int StdInputHandle = -10;
         private const int StdOutputHandle = -11;
@@ -95,7 +96,8 @@ namespace VariAI.Desktop.Bootstrap
             return Path.Combine(directory, stem + ".CLI.exe");
         }
 
-        // Mirrors launcher._dispatch: only these exact, case-sensitive first tokens are CLI.
+        // Mirrors launcher._dispatch: only these exact, case-sensitive first tokens are CLI;
+        // the help aliases are explicit table entries, never prefix or wildcard matches.
         private static bool IsCliCommand(string[] args)
         {
             if (args == null || args.Length == 0) return false;

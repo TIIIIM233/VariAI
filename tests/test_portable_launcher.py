@@ -313,6 +313,41 @@ class GuiDispatchTests(unittest.TestCase):
         self.assertEqual(initial_model, Path(str(model)))
         self.assertEqual(resource_root, launcher.resource_root())
 
+    def test_help_switches_print_usage_without_starting_native(self):
+        for switch in ("--help", "-h", "/?"):
+            with self.subTest(switch=switch):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = launcher.main([switch])
+                text = out.getvalue()
+                self.assertEqual(code, 0)
+                self.assertEqual(err.getvalue(), "")
+                self.assertIn("用法", text)
+                for item in (
+                    "VariAI.exe [模型]", "check", "serve", "self-test",
+                    "library", "library --help", "--help", "-h", "/?",
+                ):
+                    self.assertIn(item, text)
+                self.assertEqual(self.calls, [])
+
+    def test_similar_ordinary_paths_still_open_gui(self):
+        for name in ("--help.json", "-h.json", "--help=1"):
+            with self.subTest(name=name):
+                self.calls.clear()
+                code = launcher.main([name])
+                self.assertEqual(code, 0)
+                self.assertEqual(self.calls, [(Path(name), launcher.resource_root())])
+
+    @mock.patch.object(launcher, "run_library", return_value=7)
+    def test_library_help_is_forwarded_not_intercepted(self, run_library):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = launcher.main(["library", "--help"])
+        self.assertEqual(code, 7)
+        self.assertEqual(out.getvalue() + err.getvalue(), "")
+        run_library.assert_called_once_with(["--help"])
+        self.assertEqual(self.calls, [])
+
 
 class ResourceRootTests(unittest.TestCase):
     def test_dev_resource_root_points_at_repo_with_starter(self):

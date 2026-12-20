@@ -32,6 +32,16 @@ from vari_ai.document import Document
 from vari_ai.errors import DocumentError, VariError
 
 
+_USAGE = """VariAI 用法:
+  VariAI.exe [模型]                         打开桌面窗口（可带一个模型路径）
+  VariAI.exe check <模型.json>              只读校验模型并输出 JSON
+  VariAI.exe serve <模型.json> [--port 0]   启动仅本机访问的本地服务
+  VariAI.exe self-test                      运行隔离自检（无窗口）
+  VariAI.exe library <命令>                 无服务图库命令
+  VariAI.exe library --help                 查看图库命令帮助
+  VariAI.exe --help | -h | /?               显示本帮助"""
+
+
 def _force_utf8_stdio():
     """Make stdout/stderr UTF-8 so non-ASCII paths and messages survive."""
     for stream in (sys.stdout, sys.stderr):
@@ -424,6 +434,9 @@ def _dispatch(argv):
     if not argv:
         return run_gui_action(None)
     first = argv[0]
+    if first in ("--help", "-h", "/?"):
+        print(_USAGE)
+        return 0
     if first == "check":
         return run_check(argv[1:])
     if first == "serve":

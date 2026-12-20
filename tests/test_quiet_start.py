@@ -22,7 +22,7 @@ WEBVIEW_DIR = ROOT / "desktop" / "webview"
 CS_PATH = WEBVIEW_DIR / "QuietStart.cs"
 CSC_EXE = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe")
 
-CLI_COMMANDS = ("check", "library", "serve", "self-test")
+CLI_COMMANDS = ("check", "library", "serve", "self-test", "--help", "-h", "/?")
 
 
 def _mask_csharp(source: str) -> str:
@@ -152,6 +152,20 @@ class QuietStartSourceTests(unittest.TestCase):
         self.assertIn("internal static readonly string[] CliCommands", self.raw)
         for token in CLI_COMMANDS:
             self.assertIn('"' + token + '"', self.raw)
+        table = re.search(
+            r"internal\s+static\s+readonly\s+string\[\]\s+CliCommands\s*=\s*\{([^}]*)\}",
+            self.code,
+        )
+        self.assertIsNotNone(table, "missing CliCommands table")
+        quotes = [i for i, ch in enumerate(table.group(1)) if ch == '"']
+        self.assertEqual(len(quotes) % 2, 0, "unbalanced string literal in CliCommands table")
+        base = table.start(1)
+        table_tokens = [
+            self.raw[base + quotes[i] + 1:base + quotes[i + 1]]
+            for i in range(0, len(quotes), 2)
+        ]
+        self.assertCountEqual(table_tokens, CLI_COMMANDS,
+                              "CliCommands table must list exactly the CLI command tokens")
         body, masked = self._body("IsCliCommand")
         self.assertIn("args.Length", masked)
         self.assertIn("string.Equals", masked)
