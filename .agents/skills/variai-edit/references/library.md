@@ -58,6 +58,13 @@
 - 预览会整图校验并返回原生 `shapes`、`scope_shapes`、生效的 `embeddedVariables`、`embeddedNames`（稳定 key -> 实例内实际变量名）、`errors`、`canApply`、`token`。未知 key 报 `embedded-unknown`，坏 dtype/shape 或多余字段（如 `description`）报 `embedded-invalid`；形状冲突由原生引擎报错（如 `C`/`add` 路径）且 `canApply:false`，`shapes` 为空。失败预览不绑定、不写文件；改了值就重新 preview，再次 apply 需新 token。
 - 预览 `canApply:true` 后同选项加 `--token-file`（或 `--token`）与 `--stopped` apply，输出 `applied`（`kind:"insert"`、`instanceId`、`embeddedVariables`、`embeddedNames` 等）并保存模型+索引。保存重开仍能加载；之后用 `inspect` 读当前值。
 
+### 复用输出与作用域
+
+插入或升级用 `create:false` 复用输出时，绑定的是**插入作用域按词法可见的那个声明**（从当前作用域向外找到的第一处），并非所有同名 `variables`；只有按词法仍解析到这个旧声明的子图外读者才阻止下移，同名但由其它作用域声明遮蔽的读者不算。复用的输出写入后，变量从插入作用域逐层上行：**第一层消费（读取）它的作用域即成为该层局部**；途中仍是输出边界就继续上行，到根仍只是输出边界（或本就在根层插入）则不动。无外读时只把这**一个**声明连同 `dtype`/`shape`/`description` 等元数据移入该层，外层不留它的空副本；旧模型里其它同名、遮蔽、旧副本或未接线声明都是别的身份，不会被按名清理。例（在 `outer.sub` 插入并复用 `y`）：仅 `outer.sub.sink` 读 → 归 `outer.sub`；仅 `outer` 下同级 `sibling` 读 → 归 `outer`；`sub.sink` 与根 `use` 双读 → 根读者仍解析到旧声明、读不到新输出，报 `output-scope-split`。
+
+- `output-scope-split`：`path` 为 `bindings.<portId>`（`<portId>` 是本次复用输出的目标端口 id，取本次 preview 的 `ports`/`--bindings`）；消息列出新局部作用域与仍解析旧声明的读者路径（如 `modules.use.inputs[0]`）。preview 得 `canApply:false`，apply 在写盘前整体拒绝，不改模型/绑定/文件。按读者路径逐条核对：要共享这个输出，插入选在这些读者的共同父作用域；**升级不能靠改 `--path` 迁移已有实例**，须先显式改接/移除读者或调整结构。只有确认要独立输出才用 `create:true` 新名，它不会自动改接旧读者；任何路径/绑定调整后重新 preview 取**新 token**。旧版校验/旧预览成功只证明旧图，不证明升级后的输出仍连着原读者；以本次 preview 的绑定、`scope_shapes` 和读者路径为准。
+- 与 `output-still-read` 的区别：后者 `path` 同样是 `bindings.<portId>`，但指升级中**被移除/改绑的旧输出端口**——没有新输出绑回旧变量，旧读者被挂空。把新输出绑回旧变量（`create:false`）只是消除 `output-still-read` 的前提，仍须过上述作用域预览；变为子图私有且子图外仍有读者时仍报 `output-scope-split`。
+
 ## 检查实例与批量改值 / reset：embedded
 
 `VariAI.CLI.exe library embedded preview|apply --model PATH --library DIR --path A.B --name N --instance-id ID --embedded-values JSON`
@@ -73,7 +80,7 @@
 
 - **刷新**：仅新版原生窗口、页面上有「刷新」按钮时，才点「刷新」或按 F5；旧版或网页用户不要按 F5（重新加载页面会丢未保存内容）。刷新只重读自定义算子、图库与推断，不重载模型、不自动升级/解除，当前画布、布局、绑定和未保存编辑都保留；有未完成草稿/弹窗/未应用修改时先按提示处理。刷新只让新版本出现在库列表和升级提示里，仍须逐实例升级。
 - **选实例与目标版本**：双击绑定实例进只读视图，在版本面板点「升级」打开「升级组合模块」。目标版本**默认最新**，列出该模块高于当前版本的所有版本；先确认目标版本，可改选（如 Attention v3 实例选 v6、v4 实例选 v7，跳过 v8）。改目标版本会清空已填绑定和当前预览，并自动重新预览。
-- **绑定与校验**：同 `portId` 且同方向的端口保留绑定；新增/改向端口显示「新增」并提示需要绑定，须逐项填。可点「复用同名绑定」把**同方向、名称唯一、目标作用域可见、未占用（未被其它端口、保留绑定或已有草稿占用）**的旧变量填入草稿：输入填变量名；输出填已有可见变量名即沿用原变量，只有确实要新建输出时才填新变量名。它只补未填的新端口、不覆盖手工草稿，不回传已「移除」的旧 portId，也不会自动应用。看差异、读者影响与内嵌变量变化，核对端口绑定和错误提示；有改动就重新预览（点「重新预览」或等自动触发），直到错误提示清空、预览通过。旧输出仍被外部读取时，须把新输出填回旧变量，否则会提示仍被读取并阻止确认。
+- **绑定与校验**：同 `portId` 且同方向的端口保留绑定；新增/改向端口显示「新增」并提示需要绑定，须逐项填。可点「复用同名绑定」把**同方向、名称唯一、目标作用域可见、未占用（未被其它端口、保留绑定或已有草稿占用）**的旧变量填入草稿：输入填变量名；输出填已有可见变量名即沿用原变量，只有确实要新建输出时才填新变量名。它只补未填的新端口、不覆盖手工草稿，不回传已「移除」的旧 portId，也不会自动应用。看差异、读者影响与内嵌变量变化，核对端口绑定和错误提示；有改动就重新预览（点「重新预览」或等自动触发），直到错误提示清空、预览通过。旧输出仍被外部读取时，须把新输出填回旧变量，否则会提示仍被读取并阻止确认；填回后仍须通过作用域预览，不能只看 `output-still-read` 是否消失。
 - **确认升级与保存**：改目标版本或任一绑定后旧预览失效；只有重新预览通过、无错误提示且没有未预览改动时「确认升级」才可点。它只替换这一个实例（仍绑定同一实例，实例上的说明/参数保留，其它实例仍钉原版），并清空撤销栈。确认只改窗口内存，**由用户 Ctrl+S/「保存」**才写模型+索引。失败/取消不改模型/绑定；保存失败按错误提示处理，不手改索引。
 
 `live` 中如需升级，请用户在原生窗口对话框操作，或停用并保存后按用户授权走下面的离线 CLI；不得静默回落离线写回。
@@ -87,7 +94,7 @@
 - 预览返回 `fromVersion`/`toVersion`、`ports`（`status`/`needsBinding`/`keptBinding`）、`diff`、`outputImpacts`、`embeddedChanges`、`embeddedVariables`、`embeddedNames`、`shapes`、`scope_shapes`、`canApply`、`errors`、`token`。逐项读 `errors` 和 `embeddedChanges` 再决定 apply。
 - **portId 全换时的绑定**（如 Attention v3→6、v4→7 的接口每版重发 portId）：预览里目标端口全为 `status:"new"`，旧端口只在 `ports` 中以 `status:"removed"` 出现（`needsBinding:false`、无 `binding`）。**removed 不回传**——`status:"removed"` 的旧 portId 不回传给 `--bindings`：传了报 `binding-invalid`（`bindings.<旧portId>`，消息说明旧端口已移除，写 `status=removed`）；也不要 detach/insert。
 - 目标端口中 `new`（含新增/改向）需显式给 `--bindings`；`kept` 且原绑定有效时通常无需再传（省略即沿用原绑定）；`removed` 绝不能传，目标接口没有它。键必须是**目标版本**的 `portId`，不能沿用旧 id，否则报 `rebind-required` 或 `binding-invalid`。**按方向和唯一名称**映射旧变量：取旧绑定 `portOrder` 的 `(direction,name)` 对应变量，仅当目标端口同方向且同名唯一、该变量在父作用域可见、且未被其它端口、保留绑定或已有草稿占用时沿用——输入 `{"name":"q_in"}`；输出沿用可见原变量必须 `{"name":"attn_00_out","create":false}`；确实新建输出才 `{"name":"new_out","create":true}`（变量已存在仍 `create:true` 报 `output-name-exists`）。同一变量不能绑两个端口。
-- **避免下游 `output-still-read`**：旧输出仍被外部读取时（如 `post` 读 `attn_00_out`），新输出必须绑回该旧变量（`create:false`）；若绑到新变量（`create:true`）或其它变量，旧输出被移除/改绑而仍有读者，会报 `output-still-read`（`bindings.<旧portId>`）。要真换新变量，先显式改接/移除所有外部读者再重新预览。
+- **避免下游 `output-still-read`**：旧输出仍被外部读取时（如 `post` 读 `attn_00_out`），新输出必须绑回该旧变量（`create:false`）；若绑到新变量（`create:true`）或其它变量，旧输出被移除/改绑而仍有读者，会报 `output-still-read`（`path` 为 `bindings.<portId>`，指被移除/改绑的旧输出端口）。要真换新变量，先显式改接/移除所有外部读者再重新预览。绑回旧变量仍须过作用域预览：复用输出变为子图私有且子图外仍有读者时见「复用输出与作用域」。
 - 改好绑定后**重新预览**取得**新 token**；`canApply:true`、`errors:[]` 才 apply。**逐实例**做：预览→绑定→再预览→apply，一实例一 token，不能用一个 token 批量升多个。成功后仅该实例到 `toVersion`，其余实例仍钉原版。
 - **内嵌覆盖判定**：拿实例当前值与**旧版本默认**比较；不同才是真实覆盖。仍兼容且是真实覆盖 → 保留（`status:"override-kept"`、`overridden:true`）；与旧默认相同（未覆盖）→ 跟随新默认（`default-changed`/`unchanged`/`added`）；被删除且是真实覆盖 → 明确失败 `embedded-incompatible`（路径指到实例变量 `.embedded`，`canApply:false`），须先 `embedded ... null` 恢复旧默认可升级、改成兼容值或改版后再试，不能静默丢覆盖；被删且未覆盖 → `status:"removed"`、`overridden:false`，在差异中明示。新出现/变化的 key 采用新版默认。
 - 外部端口照旧按 `portId`：同 id 同方向保留绑定（不按顺序硬接）；新增/改向端口须用 `--bindings` 绑定，否则 `rebind-required`；被移除/改绑的输出若仍被外部读取报 `output-still-read`；目标版本不高于当前报 `upgrade-target`；参数覆盖不兼容报 `params-invalid` 并阻止升级。
@@ -109,7 +116,8 @@
 | `module-not-found` / `version-not-found` | 从 `library list`/`show` 取正确 `moduleId`/版本。 |
 | `rebind-required` | 升级目标是新增/改向端口（portId 全换时全是；`kept` 且原绑定有效时通常无需传），不是改用旧 id 或 detach 的理由；按 `preview.ports` 的 `new` 端口，用同方向+唯一名称的旧变量填 `--bindings[新portId]`（窗口用「复用同名绑定」或手填），再重新预览。 |
 | `binding-invalid` | 升级时多因 `--bindings` 带了 `status:"removed"` 的旧 portId、目标版本没有的 portId，或绑定字段不合法（`bindings.<id>`）；改用目标 `new`/`kept` 端口重做绑定并重新预览，别回传 removed。 |
-| `output-still-read` | 旧输出仍被外部读取而新输出没绑回旧变量：把新输出绑回该可见原变量并 `create:false`；或先显式改接/移除读者再重新预览。 |
+| `output-scope-split` | 复用的输出变量将成为子作用域（消息点名）的局部变量，但仍存在按词法解析到旧声明的子图外读者（消息列出读者路径）；`path` 为 `bindings.<portId>`（`<portId>` 是本次复用输出的目标端口）。preview 失败、apply 写盘前整体拒绝；按读者路径确认：要共享就插入到共同父作用域（升级不能靠改 `--path` 搬迁已有实例，须显式改接/移除读者），只有确需独立输出才用 `create:true` 新名（不自动改接）。调整后重新 preview 取新 token。 |
+| `output-still-read` | 旧输出仍被外部读取而新输出没绑回旧变量：把新输出绑回该可见原变量并 `create:false`；或先显式改接/移除读者再重新预览。绑回旧变量后仍须过作用域预览，若变为子图私有且外部仍有读者，还会报 `output-scope-split`。 |
 | `binding-missing` | insert 缺绑定；按 `preview.ports` 补 `--bindings`，再 preview。 |
 | `upgrade-target` | 目标版本不高于当前；先确认并给出更高的目标版本（`--version N`），不要原地重试。退出码 3。 |
 | `stopped-required` / `token-required` / `token-invalid` | apply 缺 `--stopped` 或有效 token（退出码 2）；先预览并保存整份输出给 `--token-file`。 |

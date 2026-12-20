@@ -84,3 +84,13 @@
 3. **正弦位置编码**：`sinusoidal(p_safe/o_safe, num_freq=8)` → [B,N_o,H,32]/[B,H,32]（每坐标 8 频段 sin/cos）→ concat mask → [..,33] → Linear `w [33,128]`。
 4. team/vehicle embedding **相加**到 other_init（加性）；保留 `event` 分支（与 kill 掩码双路并存），`eventType` 为后续 event 类型预留。
 5. 迁移用 Linear / Embedding / Attention 库模块；内嵌变量 `w [d_in,d_out]`、`e [类别数,128]` 按实例给 shape；内部用 matmul / transpose / where / expand_dims（可用性见开头）；固定端口 + `paramDefs`（如 `order`）+ description；完成后按 A.6 删旧算子并核对 `bindings` 数。
+
+## 四、组合模块命名与版本
+
+> 命名与 Attention 约定仅**本项目约定**，不是引擎通则；库版本号必须从 1 起、按 1..N 连续（引擎校验）。换模型/图库时以用户要求与实际 `show` 为准。
+
+- **模块名 = 功能的身份**：只有实现**相同功能**的模块才能同名（同名下的多个 version = 同一功能的不同实现/修 bug）。**不同功能必须不同名字**，不能塞进同一名字的版本链——`Attention` 与 `CrossAttention` 要分开，不能共用一个名字做版本管理。
+- 同一名字的版本间，接口（端口）可以新旧不同（保留旧版本兼容），但**语义/公式必须是同一个功能**；若语义/公式变了（如加/去 bias、改成 score-mask、换成另一种 attention），应另起名字，或**统一成一个设计**后只保留那一个，不得混成同功能的多版本。
+- **本项目约定：所有 Attention 统一带 `bias` 端口**（score bias）——只保留带 bias 的 Attention 模块，不再设「无 bias 版」的 Attention 变体；所有 attention 实例都走同一个带 bias 的模块。
+- **引擎规则（非项目特例）**：库版本号从 1 起、按 1..N 连续递增，不能挖空。
+- **重建/重编号只是需用户单独授权的迁移规划**：版本太多或功能混名时，可提出重建 library（各模块只留当前有效定义，重编号从 1 起）并同步调整 bindings 的 moduleId/version/moduleName 的迁移计划；须先说明计划、确认可行性并取得用户单独授权，**不承诺 library 有改编号或批量换绑定命令**。**禁止自动改库、自动删旧版本、手改绑定或索引**；实际写回只走经确认可用的 `library` 受控入口（预览→授权→apply）。
