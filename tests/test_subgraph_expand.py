@@ -514,6 +514,10 @@ class PlanInsertTests(unittest.TestCase):
         plan = sx.plan_insert(parent, [], "blk", v1, unknown, module_name="Block")
         self.assertIn("binding-invalid", _codes(plan))
         self.assertEqual(_issue(plan, "binding-invalid")["path"], "bindings.p_ffffffffffff")
+        self.assertEqual(
+            _issue(plan, "binding-invalid")["message"],
+            "模块 Block v1 没有端口 'p_ffffffffffff'",
+        )
 
         bad_input = dict(good)
         bad_input["x"] = {"name": "not an identifier"}
@@ -882,6 +886,19 @@ class PlanUpgradeTests(unittest.TestCase):
         del without_sib["modules"]["sib"]
         doc_quiet = _canonical(without_sib)
         self.assertEqual(sx.external_readers(doc_quiet, [], "blk", "y_out"), [])
+        stale = sx.plan_upgrade(
+            doc_quiet, [], "blk", binding, v1, v2_no_y,
+            {pids["y"]: {"name": "y_out", "create": True}},
+        )
+        self.assertFalse(stale["ok"])
+        self.assertIsNone(stale["doc"])
+        self.assertEqual(_codes(stale), ["binding-invalid"])
+        stale_issue = _issue(stale, "binding-invalid")
+        self.assertEqual(stale_issue["path"], f"bindings.{pids['y']}")
+        self.assertIn("旧版本已移除的输出端口 y", stale_issue["message"])
+        self.assertIn("status=removed", stale_issue["message"])
+        self.assertIn("目标版本没有同名端口", stale_issue["message"])
+        self.assertIn("重新绑定", stale_issue["message"])
         plan = sx.plan_upgrade(doc_quiet, [], "blk", binding, v1, v2_no_y, {})
         self.assertTrue(plan["ok"], plan["issues"])
         impacts = plan["changes"]["outputImpacts"]
@@ -953,11 +970,40 @@ class PlanUpgradeTests(unittest.TestCase):
         stale = sx.plan_upgrade(
             doc1, [], "blk", binding, v1, v2, {pids["a"]: {"name": "a_in"}}
         )
+        self.assertFalse(stale["ok"])
+        self.assertIsNone(stale["doc"])
         self.assertIn("binding-invalid", _codes(stale))
-        self.assertEqual(
-            _issue(stale, "binding-invalid")["path"], f"bindings.{pids['a']}"
-        )
+        stale_issue = _issue(stale, "binding-invalid")
+        self.assertEqual(stale_issue["path"], f"bindings.{pids['a']}")
+        self.assertIn("旧版本已移除的输入端口 a", stale_issue["message"])
+        self.assertIn("status=removed", stale_issue["message"])
+        self.assertIn("重新绑定", stale_issue["message"])
+        self.assertIn(pids2["a"], stale_issue["message"])
+        self.assertIn("改向", stale_issue["message"])
         self.assertIn("rebind-required", _codes(stale))
+
+        unknown = sx.plan_upgrade(
+            doc1, [], "blk", binding, v1, v2,
+            {pids2["a"]: {"name": "a_new", "create": True},
+             "p_ffffffffffff": {"name": "x"}},
+        )
+        self.assertEqual(_codes(unknown), ["binding-invalid"])
+        unknown_issue = _issue(unknown, "binding-invalid")
+        self.assertEqual(unknown_issue["path"], "bindings.p_ffffffffffff")
+        self.assertEqual(
+            unknown_issue["message"], "模块 Block v2 没有端口 'p_ffffffffffff'"
+        )
+
+        v2_all, pids_all = _version(BLOCK, version=2)
+        self.assertTrue(set(pids_all.values()).isdisjoint(pids.values()))
+        moved = sx.plan_upgrade(
+            doc1, [], "blk", binding, v1, v2_all, {pids["a"]: {"name": "a_in"}}
+        )
+        moved_issue = _issue(moved, "binding-invalid")
+        self.assertEqual(moved_issue["path"], f"bindings.{pids['a']}")
+        self.assertIn(f"输入端口 a（{pids_all['a']}）", moved_issue["message"])
+        self.assertIn("status=removed", moved_issue["message"])
+        self.assertNotIn("改向", moved_issue["message"])
 
         plan = sx.plan_upgrade(
             doc1, [], "blk", binding, v1, v2,

@@ -549,6 +549,25 @@ def _normalize_binding(spec, direction, port, path, issues, label, version):
     return {"name": name, "create": create, "declareShape": declare}
 
 
+def _removed_port_binding_message(label, version, key, direction, old_port, target_ports):
+    """Explain an old removed portId without echoing removed ids as targets."""
+    old_direction = "输入" if direction == INPUT else "输出"
+    old_name = old_port.get("name")
+    text = (
+        f"模块 {label} v{version} 没有端口 {key!r}：这是旧版本已移除的{old_direction}端口 {old_name}；"
+        "请按目标版本 portId 重新绑定，不要回传 preview.ports 中 status=removed 的旧 portId"
+    )
+    same_name = [(d, p) for d, p in target_ports if p.get("name") == old_name]
+    if not same_name:
+        return text + "（目标版本没有同名端口，请从 ports 中 status 为 kept/new 的端口选择）"
+    targets = "、".join(
+        f"{'输入' if d == INPUT else '输出'}端口 {old_name}（{p['portId']}）" for d, p in same_name
+    )
+    if all(d != direction for d, _port in same_name):
+        return text + f"（目标版本端口：{targets}，已改向）"
+    return text + f"（目标版本端口：{targets}）"
+
+
 # --- planning ---------------------------------------------------------------
 
 
@@ -861,10 +880,6 @@ def _plan(doc, scope_path, name, version_record, bindings, *, upgrade, current_b
     if not isinstance(bindings, Mapping):
         issues.append(sp.issue("bindings", "type", "bindings 必须是映射"))
         bindings = {}
-    for key in bindings:
-        if not isinstance(key, str) or key not in target_by_id:
-            issues.append(sp.issue(f"bindings.{key}", "binding-invalid", f"模块 {label} v{version} 没有端口 {key!r}"))
-
     old_ports_by_id: dict[str, tuple[str, Mapping[str, Any]]] = {}
     old_order: list[tuple[str, Mapping[str, Any]]] = []
     old_binding_ports: Mapping[str, Any] = {}
@@ -877,6 +892,15 @@ def _plan(doc, scope_path, name, version_record, bindings, *, upgrade, current_b
                     old_order.append((direction, port))
         if isinstance(current_binding.get("ports"), Mapping):
             old_binding_ports = current_binding["ports"]
+
+    for key in bindings:
+        if not isinstance(key, str) or key not in target_by_id:
+            old = old_ports_by_id.get(key)
+            message = (
+                f"模块 {label} v{version} 没有端口 {key!r}" if old is None
+                else _removed_port_binding_message(label, version, key, old[0], old[1], target_ports)
+            )
+            issues.append(sp.issue(f"bindings.{key}", "binding-invalid", message))
 
     for direction, port in target_ports:
         port_id, explicit = port["portId"], port["portId"] in bindings
