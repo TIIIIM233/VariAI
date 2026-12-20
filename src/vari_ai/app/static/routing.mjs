@@ -57,6 +57,15 @@ const PORT_INSET = 16;
 const DETOUR_BUDGET = 2;
 const PARALLEL_TOLERANCE = 0.75;
 const PARALLEL_RUN_LIMIT = 8;
+// An edge whose chosen bus/loop is longer than this multiple (plus the same
+// 45px pad the QA uses for its long-route metric) of its own endpoint distance
+// is treated as an extreme graph-wide detour. Only those bad edges spend one
+// bounded local grid rescue; ordinary routes never enter this path.
+const EXTREME_DETOUR_RATIO = 1.8;
+const EXTREME_DETOUR_PAD = 45;
+// Shortest final arrow lead that still keeps tip (9px) and wings (15px) on
+// the horizontal segment; 16-18px yields the 2px corner allowance in tight gaps.
+const COMPACT_PORT_APPROACH = 17;
 
 // --- port geometry --------------------------------------------------------
 
@@ -302,6 +311,290 @@ function edgeSpecs(layout, nodes) {
 }
 
 /**
+ * Second-pass lane separation for long collinear bus runs. Mutates
+ * route.segments in place at the end of exact routing; preserves route
+ * count/order/endpoints and the 8/10/24 port leads. Short shared-endpoint
+ * leads are exempt; a conflicting straight run is nudged to a nearby free
+ * independent lane (+/-6,12,18) with a short staircase. Lane choice minimizes
+ * added crossings as well as overlap. No imports; module-scope helpers only.
+ */
+function separateRouteLanes(routes, obstacles) {
+  if (!Array.isArray(routes) || routes.length < 2 || !obstacles) return;
+
+  const TRACK_TOL = 0.75;
+  const SEVERE_LEN = 26;
+  const INSET = 8;
+  const MIN_MIDDLE = 12;
+  const MAX_ADDED = 42;
+  const LEAD_RADIUS = 2;
+  const LANES = [6, -6, 12, -12, 18, -18, 3, -3];
+  // Bounded work for very large graphs. These cap iterations/candidate tries;
+  // they are NOT an edge-count skip: the pass stays active on every graph.
+  const MAX_RECORDS = 32;
+  const MAX_MOVES = 32;
+  const MAX_TRIES = 80;
+
+  const leadStart = (route) => (route.fromVariable ? VARIABLE_LEAD : MODULE_OUTPUT_LEAD);
+  const leadEnd = (route) => (route.fromVariable ? PORT_APPROACH : VARIABLE_LEAD);
+
+  function blockersFor(route) {
+    const ownMod = route.module && route.module.name;
+    const ownVar = route.variable && route.variable.name;
+    const ownSide = route.side;
+    const ownIndex = route.index;
+    return {
+      texts: obstacles.texts || [],
+      modules: (obstacles.modules || []).filter((m) => m && m.name !== ownMod),
+      variables: (obstacles.variables || []).filter((c) => c && c.name !== ownVar),
+      ports: (obstacles.ports || []).filter((c) =>
+        c && !(c.module === ownMod && c.kind === ownSide && c.index === ownIndex && !c.append)),
+    };
+  }
+
+  function runsOfSegments(segs) {
+    const out = [];
+    if (!segs) return out;
+    for (let idx = 0; idx < segs.length; idx += 1) {
+      const s = segs[idx];
+      if (!s || s.type !== "line" || !s.p0 || !s.p1) continue;
+      const h = Math.abs(s.p0.y - s.p1.y) < 1e-6;
+      const v = Math.abs(s.p0.x - s.p1.x) < 1e-6;
+      if (!h && !v) continue;
+      const axis = h ? "h" : "v";
+      const fixed = h ? s.p0.y : s.p0.x;
+      const lo = h ? Math.min(s.p0.x, s.p1.x) : Math.min(s.p0.y, s.p1.y);
+      const hi = h ? Math.max(s.p0.x, s.p1.x) : Math.max(s.p0.y, s.p1.y);
+      if (hi - lo > 1e-6) out.push({ axis, fixed, lo, hi, idx });
+    }
+    return out;
+  }
+
+  const runsOfRoute = (route) => runsOfSegments(route && route.segments);
+
+  function overlapLen(a, b) {
+    if (!a || !b || a.axis !== b.axis) return 0;
+    if (Math.abs(a.fixed - b.fixed) > TRACK_TOL) return 0;
+    const lo = Math.max(a.lo, b.lo);
+    const hi = Math.min(a.hi, b.hi);
+    return hi > lo ? hi - lo : 0;
+  }
+
+  // Sorted/sliding-window detection: group runs by axis, sort by fixed track,
+  // compare only runs on the same/adjacent track. Avoids all-pairs scanning.
+  function detectOverlaps(rs) {
+    const perAxis = { h: [], v: [] };
+    rs.forEach((route, ri) => {
+      for (const run of runsOfRoute(route)) perAxis[run.axis].push({ ...run, ri });
+    });
+    const out = [];
+    let coaxChecks = 0;
+    const MAX_COAX_CHECKS = 30000;
+    const MAX_ACCUM_RECORDS = 2048;
+    scan: for (const axis of ["h", "v"]) {
+      const arr = perAxis[axis].sort((p, q) => p.fixed - q.fixed);
+      for (let a = 0; a < arr.length; a += 1) {
+        for (let b = a + 1; b < arr.length; b += 1) {
+          if (arr[b].fixed - arr[a].fixed > TRACK_TOL) break;
+          coaxChecks += 1;
+          if (coaxChecks > MAX_COAX_CHECKS) break scan;
+          const ra = arr[a], rb = arr[b];
+          if (ra.ri === rb.ri) continue;
+          const len = overlapLen(ra, rb);
+          if (len <= SEVERE_LEN) continue;
+          let i, j, ai, bi;
+          if (ra.ri < rb.ri) { i = ra.ri; ai = ra.idx; j = rb.ri; bi = rb.idx; }
+          else { j = ra.ri; bi = ra.idx; i = rb.ri; ai = rb.idx; }
+          out.push({ i, j, len, ai, bi });
+          if (out.length >= MAX_ACCUM_RECORDS) break scan;
+        }
+      }
+    }
+    out.sort((p, q) => q.len - p.len);
+    return out;
+  }
+
+  function totalOverlapAgainst(rs, moverIdx, candidateSegs) {
+    const mine = runsOfSegments(candidateSegs);
+    let total = 0;
+    for (let k = 0; k < rs.length; k += 1) {
+      if (k === moverIdx) continue;
+      const other = runsOfRoute(rs[k]);
+      for (let a = 0; a < mine.length; a += 1) {
+        for (let b = 0; b < other.length; b += 1) total += overlapLen(mine[a], other[b]);
+      }
+    }
+    return total;
+  }
+
+  function selfOverlap(segs) {
+    const runs = runsOfSegments(segs);
+    let total = 0;
+    for (let i = 0; i < runs.length; i += 1) {
+      for (let j = i + 1; j < runs.length; j += 1) {
+        if (Math.abs(runs[i].idx - runs[j].idx) <= 1) continue;
+        total += overlapLen(runs[i], runs[j]);
+      }
+    }
+    return total;
+  }
+
+  const samePoint = (a, b) =>
+    a && b && Math.abs(a.x - b.x) <= 0.01 && Math.abs(a.y - b.y) <= 0.01;
+
+  // Proper interior H/V crossings of one segment against other route lines.
+  // Shared endpoints and rounded-cubic corners are excluded by the inset margin.
+  function hvCrossings(seg, otherLines) {
+    if (!seg || seg.type !== "line" || !seg.p0 || !seg.p1) return 0;
+    const isH = Math.abs(seg.p0.y - seg.p1.y) < 1e-6;
+    const isV = Math.abs(seg.p0.x - seg.p1.x) < 1e-6;
+    if (!isH && !isV) return 0;
+    let count = 0;
+    for (const o of otherLines) {
+      if (!o || o.type !== "line" || !o.p0 || !o.p1) continue;
+      const oh = Math.abs(o.p0.y - o.p1.y) < 1e-6;
+      const ov = Math.abs(o.p0.x - o.p1.x) < 1e-6;
+      if (isH && ov) {
+        const hy = seg.p0.y;
+        const hx0 = Math.min(seg.p0.x, seg.p1.x), hx1 = Math.max(seg.p0.x, seg.p1.x);
+        const vx = o.p0.x;
+        const vy0 = Math.min(o.p0.y, o.p1.y), vy1 = Math.max(o.p0.y, o.p1.y);
+        if (vx > hx0 + 0.5 && vx < hx1 - 0.5 && hy > vy0 + 0.5 && hy < vy1 - 0.5) count += 1;
+      } else if (isV && oh) {
+        const vx = seg.p0.x;
+        const vy0 = Math.min(seg.p0.y, seg.p1.y), vy1 = Math.max(seg.p0.y, seg.p1.y);
+        const hy = o.p0.y;
+        const hx0 = Math.min(o.p0.x, o.p1.x), hx1 = Math.max(o.p0.x, o.p1.x);
+        if (hy > vy0 + 0.5 && hy < vy1 - 0.5 && vx > hx0 + 0.5 && vx < hx1 - 0.5) count += 1;
+      }
+    }
+    return count;
+  }
+
+  function countAddedCrossings(detour, originalSeg, rs, moverIdx) {
+    const otherLines = [];
+    for (let k = 0; k < rs.length; k += 1) {
+      if (k === moverIdx) continue;
+      const segs = rs[k] && rs[k].segments;
+      if (!segs) continue;
+      for (const s of segs) if (s && s.type === "line") otherLines.push(s);
+    }
+    let detourCross = 0;
+    for (const s of detour) detourCross += hvCrossings(s, otherLines);
+    const originalCross = hvCrossings(originalSeg, otherLines);
+    return detourCross - originalCross;
+  }
+
+  // Try to shift moverIdx's segment segIdx away from its overlap with otherIdx.
+  // Evaluates all independent lanes and picks the valid one minimizing added
+  // crossings, then added length. Returns true only after an in-place splice.
+  function tryShift(rs, moverIdx, segIdx, otherIdx, oldPairLen, budget) {
+    const route = rs[moverIdx];
+    if (!route || !Array.isArray(route.segments)) return false;
+    const segs = route.segments;
+    const seg = segs[segIdx];
+    if (!seg || seg.type !== "line" || !seg.p0 || !seg.p1) return false;
+
+    const p0 = seg.p0, p1 = seg.p1;
+    const dx = p1.x - p0.x, dy = p1.y - p0.y;
+    const L = Math.hypot(dx, dy);
+    if (!(L > SEVERE_LEN)) return false;
+
+    const ux = dx / L, uy = dy / L;
+    const nx = -uy, ny = ux;
+    const isFirst = segIdx === 0;
+    const isLast = segIdx === segs.length - 1;
+    // Preserve the 8/10/24 leads: the rounded jog corner consumes LEAD_RADIUS
+    // from the straight, so place the jog inset at lead + radius.
+    const j0 = isFirst ? leadStart(route) + LEAD_RADIUS : INSET;
+    const j1 = isLast ? leadEnd(route) + LEAD_RADIUS : INSET;
+    if (L < j0 + j1 + MIN_MIDDLE) return false;
+
+    const blockers = blockersFor(route);
+    const beforeTotal = totalOverlapAgainst(rs, moverIdx, segs);
+    const otherRuns = runsOfRoute(rs[otherIdx]);
+
+    let best = null;
+    for (let li = 0; li < LANES.length; li += 1) {
+      const d = LANES[li];
+      budget.tries += 1;
+      if (budget.tries > MAX_TRIES) break;
+
+      const A = { x: p0.x + ux * j0, y: p0.y + uy * j0 };
+      const B = { x: p1.x - ux * j1, y: p1.y - uy * j1 };
+      const ox = nx * d, oy = ny * d;
+      const A2 = { x: A.x + ox, y: A.y + oy };
+      const B2 = { x: B.x + ox, y: B.y + oy };
+      const detour = orthoRoute([p0, A, A2, B2, B, p1], LEAD_RADIUS);
+      if (!detour || detour.length < 3) continue;
+      const dStart = detour[0], dEnd = detour[detour.length - 1];
+      if (!samePoint(dStart.p0, p0) || !samePoint(dEnd.p1, p1)) continue;
+
+      const candidate = segs.slice(0, segIdx).concat(detour, segs.slice(segIdx + 1));
+      if (!candidate.length) continue;
+      if (!samePoint(candidate[0].p0, segs[0].p0)) continue;
+      if (!samePoint(candidate[candidate.length - 1].p1, segs[segs.length - 1].p1)) continue;
+
+      const added = routeLength(detour) - L;
+      if (added < -3 || added > MAX_ADDED) continue;
+      if (routeHitsOwn(candidate, route)) continue;
+      if (selfOverlap(candidate) > 1) continue;
+
+      // Strict margin/port clearance. Tight edge-hugging bus runs are rejected
+      // by ROUTE_MARGIN/ports even when a small parallel nudge clears every box
+      // interior; mirror the relaxed grid rescue: interior-only routeEntersBoxes
+      // re-check accepts when the offset does not enter any text/module/variable.
+      if (orthoBlocked(candidate, blockers) && routeEntersBoxes(candidate, blockers)) continue;
+
+      const detourRuns = runsOfSegments(detour);
+      let pairAfter = 0;
+      for (const a of detourRuns) for (const b of otherRuns) pairAfter += overlapLen(a, b);
+      if (pairAfter > oldPairLen * 0.5 + 1) continue;
+
+      const afterTotal = totalOverlapAgainst(rs, moverIdx, candidate);
+      if (!(afterTotal < beforeTotal - 10)) continue;
+
+      const crossDelta = countAddedCrossings(detour, seg, rs, moverIdx);
+      const score = { detour, candidate, added, crossDelta, d };
+      if (!best
+        || crossDelta < best.crossDelta
+        || (crossDelta === best.crossDelta && added < best.added)
+        || (crossDelta === best.crossDelta && added === best.added && Math.abs(d) < Math.abs(best.d))) {
+        best = score;
+      }
+      // No added crossings and valid: cannot improve on that, stop early.
+      if (best && best.crossDelta <= 0) break;
+    }
+
+    if (!best) return false;
+    const segs2 = best.candidate;
+    segs.splice(0, segs.length);
+    for (let ci = 0; ci < segs2.length; ci += 1) segs.push(segs2[ci]);
+    return true;
+  }
+
+  // Iterative worst-first bounded local moves. No route-level moved lock: when
+  // several edges share a bus, the other edge (and different segments of one
+  // line) may still shift. Exact failed records are deduped; work is bounded.
+  const budget = { moves: 0, tries: 0 };
+  const tried = new Set();
+  for (let iter = 0; iter < MAX_MOVES + 8; iter += 1) {
+    if (budget.moves >= MAX_MOVES || budget.tries >= MAX_TRIES) break;
+    const overlaps = detectOverlaps(routes).slice(0, MAX_RECORDS);
+    if (!overlaps.length) break;
+    let acted = false;
+    for (const rec of overlaps) {
+      if (budget.moves >= MAX_MOVES || budget.tries >= MAX_TRIES) break;
+      const key = rec.i + ":" + rec.j + ":" + rec.ai + ":" + rec.bi;
+      if (tried.has(key)) continue;
+      tried.add(key);
+      if (tryShift(routes, rec.i, rec.ai, rec.j, rec.len, budget)) { budget.moves += 1; acted = true; break; }
+      if (tryShift(routes, rec.j, rec.bi, rec.i, rec.len, budget)) { budget.moves += 1; acted = true; break; }
+    }
+    if (!acted) break;
+  }
+}
+
+/**
  * Route every edge of one scope. Returns one entry per drawable edge with its
  * port (`index`, `total`, `port` point) and `segments`; the shell paints the
  * segments as one `<path class="edge">`.
@@ -325,6 +618,7 @@ function planExactRoutesFromSpecs(layout, nodes, textBoxes, specs) {
     routes.push(route);
     planned.push(route);
   }
+  separateRouteLanes(routes, obstacles);
   return routes;
 }
 
@@ -1441,6 +1735,24 @@ function sharesLongParallelRun(segments, planned) {
   return false;
 }
 
+/**
+ * Last-resort short local grid for an extremely tight arrow port. A compact
+ * 16-18px final lead keeps tip (9) and wings (15) on the segment with endpoints
+ * fixed and the 2px corner yielded, so a hard 24/26px lead that would enter a
+ * neighbouring box can thread the gap. The relaxed grid already rejects box
+ * entry; also keep own-box and the graph-wide detour bound. The fallback caller
+ * accepts an occasional crossing (painted as a bridge) rather than a box-crossing
+ * thousand-px loop. Global lane separation is a separate pass integrated later.
+ */
+function compactArrowGrid(start, end, leads, startDistance, blockers, spec, endpointDistance) {
+  if (spec.fromVariable !== true) return null;
+  const compactLeads = { ...leads, startDistance, endDistance: COMPACT_PORT_APPROACH };
+  const grid = gridRouteFor(start, end, compactLeads, blockers, [spec.module, spec.variable], true);
+  if (grid === null || routeHitsOwn(grid, spec) || routeEntersBoxes(grid, blockers)) return null;
+  if (routeLength(grid) > endpointDistance * EXTREME_DETOUR_RATIO + EXTREME_DETOUR_PAD) return null;
+  return grid;
+}
+
 /** Route one edge: straight or soft S first, then bounded channel routes. */
 function routeForEdge(spec, obstacles, channels, planned = [], routeProfiles) {
   const { variable, port, fromVariable } = spec;
@@ -1525,6 +1837,41 @@ function routeForEdge(spec, obstacles, channels, planned = [], routeProfiles) {
       && !sharesLongParallelRun(smoothBest, planned)) {
       return smoothBest;
     }
+    // Bounded local rescue for an extreme graph-wide bus. With no clean local
+    // S (smoothBest === null) the detour budget above is open-ended, so a
+    // zero-clash top/bottom bus can return before the bounded local grid and
+    // replace a short clear rail with a graph-spanning loop. Spend one local
+    // grid search only on this bad edge; keep the bus unless the rescue is
+    // clear of boxes/own-port and is itself inside the same non-detour length
+    // bound. Ordinary edges and the clash-free-bus beats a cheap crossing
+    // contract are unchanged.
+    if (smoothBest === null) {
+      const busLength = routeLength(safeBus);
+      const endpointDistance = Math.hypot(end.x - start.x, end.y - start.y);
+      const extremeLimit = endpointDistance * EXTREME_DETOUR_RATIO + EXTREME_DETOUR_PAD;
+      if (busLength > extremeLimit) {
+        // Strict local grid. Geometric clearance (no box/own/port hit) is
+        // enough: an occasional crossing (clash>0) is drawn as a bridge and
+        // must not preserve a graph-wide bus.
+        const rescueGrid = gridRouteFor(start, end, leads, blockers, [spec.module, spec.variable], false);
+        if (rescueGrid !== null
+          && !orthoBlocked(rescueGrid, blockers)
+          && !routeHitsOwn(rescueGrid, spec)
+          && routeLength(rescueGrid) <= extremeLimit) {
+          return rescueGrid;
+        }
+        // Strict infeasible (null/blocked/own/over-long): zero-pad relaxed
+        // grid; accept when it enters no node or own box even with a small
+        // clash.
+        const relaxedRescue = gridRouteFor(start, end, leads, blockers, [spec.module, spec.variable], true);
+        if (relaxedRescue !== null
+          && !routeHitsOwn(relaxedRescue, spec)
+          && !routeEntersBoxes(relaxedRescue, blockers)
+          && routeLength(relaxedRescue) <= extremeLimit) {
+          return relaxedRescue;
+        }
+      }
+    }
     return safeBus;
   }
   if (smoothBest !== null && (best === null || smoothBestScore < bestScore - 1e-9)) {
@@ -1578,6 +1925,14 @@ function routeForEdge(spec, obstacles, channels, planned = [], routeProfiles) {
   const shortenedGrid = gridRouteFor(start, end, shortenedLeads, blockers, [spec.module, spec.variable], true);
   if (shortenedGrid !== null && !routeHitsOwn(shortenedGrid, spec)) {
     return shortenedGrid;
+  }
+  // All regular avoidance (straight/S, bus, strict/relaxed/shortened grids)
+  // failed. Last short-local attempt before the graph-wide widened fallback:
+  // a compact 16-18px arrow lead threads an extremely tight port gap without
+  // entering the neighbouring box; an occasional crossing is left as a bridge.
+  if (fromVariable === true) {
+    const compactFallback = compactArrowGrid(start, end, leads, startLead, blockers, spec, Math.hypot(end.x - start.x, end.y - start.y));
+    if (compactFallback !== null) return compactFallback;
   }
   const widened = busCandidates(spec, start, end, fromVariable, channels, 8, leads);
   let fallback = null;

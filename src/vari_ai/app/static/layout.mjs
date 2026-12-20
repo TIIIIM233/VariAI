@@ -363,6 +363,18 @@ export function layoutScope(doc, path, shapes = {}, portHints = {}) {
     moduleColumns.set(depth, names);
   }
 
+  // Stable row-aware re-sort of the source column now that reader module rows
+  // exist. The bootstrap order above only knew reader depth + input port index;
+  // the row-aware sourceKey inserts the real sorted reader row. Equal keys keep
+  // bootstrap order via stable Array.sort; sourceOrder is not rebuilt because
+  // moduleArrivalHint, its only reader, has already finished the row loop.
+  if (sourceColumn) {
+    const rowKeys = new Map(
+      sourceColumn.names.map((name) => [name, sourceKey(name, readersOf, depths, moduleRows)]),
+    );
+    sourceColumn.names.sort((left, right) => compareTuples(rowKeys.get(left), rowKeys.get(right)));
+  }
+
   // --- chip orders inside their columns ------------------------------------
   const chipOrder = new Map();
   for (const name of variableNames) {
@@ -792,19 +804,22 @@ function uniqueInputs(inputs) {
  * Source-column order: by the earliest reader's column and declared port,
  * so a source feeding the first input of an early module sits at the top.
  */
-function sourceKey(name, readersOf, depths) {
+function sourceKey(name, readersOf, depths, moduleRows = null) {
   const readers = readersOf.get(name) ?? [];
   if (readers.length === 0) {
-    return [1, 0, 0];
+    return moduleRows ? [1, 0, 0, 0] : [1, 0, 0];
   }
   let best = null;
   for (const reader of readers) {
-    const key = [depths.get(reader.module), reader.index];
+    const depth = depths.get(reader.module);
+    const key = moduleRows
+      ? [depth, moduleRows.get(reader.module), reader.index]
+      : [depth, reader.index];
     if (best === null || compareTuples(key, best) < 0) {
       best = key;
     }
   }
-  return [0, best[0], best[1]];
+  return moduleRows ? [0, best[0], best[1], best[2]] : [0, best[0], best[1]];
 }
 
 /**

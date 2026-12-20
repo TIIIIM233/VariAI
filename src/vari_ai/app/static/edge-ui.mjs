@@ -8,6 +8,7 @@
 import { styledRoute, edgeAnchors, insertWaypoint } from './edge-path.mjs';
 import { edgeKey } from './edge-edit.mjs';
 import { edgePathData } from './routing.mjs';
+import { planBridges } from './edge-bridges.mjs';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const HANDLE_INSET = 15; // 端点拖柄沿路径内缩，避开 r=10 的端口命中圆与变量手柄
@@ -430,10 +431,90 @@ export function createEdgeEditor(deps, hintsArg) {
   }
 
   // ============ 绘制（app 用 editor.draw 代替原 edge 循环）============
-  function draw(routes, anchor) {
+  // 跨线桥按整组当次可见路径计算；segments 签名相同的重绘复用结果，避免反复重绘重复检测。
+  let bridgeCacheSig = null;
+  let bridgeCachePlans = [];
+
+  function removeBridges() {
+    const g = svg.querySelector('.edge-bridges');
+    if (g) g.remove();
+  }
+
+  // 纯附加 overlay：只新增 .edge-bridges 组，绝不修改 pathEl 的 d、route 数据或命中路径。
+  // 边色/底色直接用主题 CSS 变量（与 .graph .edge 一致），不读 getComputedStyle，避免选中色污染与强制布局。
+  const BRIDGE_EDGE_W = 1.5; // 匹配 .graph .edge 线宽
+  const BRIDGE_MASK_W = 4.5;  // 底色遮罩局部盖断底线/过线的宽度
+  function renderBridges(anchor) {
+    const items = [];
+    for (const entry of registry.values()) {
+      if (!entry || !entry.pathEl) continue;
+      const styled = entry.styled;
+      if (!styled || !Array.isArray(styled.segments) || styled.segments.length === 0) continue;
+      // 轻量几何/身份数据；共享 obstacles 盒不按边复制到 item（盒位置在下方 Set 去重后单独进缓存键）。
+      items.push({
+        key: entry.key,
+        segments: styled.segments,
+        fromVariable: styled.fromVariable,
+        variableName: entry.edge ? entry.edge.variable : undefined,
+        moduleName: entry.edge ? entry.edge.module : undefined,
+      });
+    }
+    if (items.length < 2) { bridgeCacheSig = JSON.stringify(items); bridgeCachePlans = []; return; }
+    const geomSig = JSON.stringify(items);
+
+    // 共享盒按引用 Set 去重：own 端点 + 每个唯一 obstacles 容器的 modules/variables。
+    // 不按边克隆整张盒表（那是 O(E*V)）；容器通常整图同一个，唯一盒只展开/签名一次。
+    const boxSet = new Set();
+    const obsContainers = new Set();
+    for (const entry of registry.values()) {
+      const st = entry && entry.styled;
+      if (!st) continue;
+      if (st.module) boxSet.add(st.module);
+      if (st.variable) boxSet.add(st.variable);
+      if (st.obstacles) obsContainers.add(st.obstacles);
+    }
+    for (const obs of obsContainers) {
+      if (Array.isArray(obs.modules)) for (const b of obs.modules) if (b) boxSet.add(b);
+      if (Array.isArray(obs.variables)) for (const b of obs.variables) if (b) boxSet.add(b);
+    }
+    // 盒位置进缓存键：只移动无连线的障碍物盒也必须使旧桥失效；每个唯一盒的 x,y,w,h 仅拼一次。
+    let boxSig = "";
+    for (const b of boxSet) {
+      if (b && Number.isFinite(b.x) && Number.isFinite(b.y) && Number.isFinite(b.w) && Number.isFinite(b.h)) {
+        boxSig += b.x + "," + b.y + "," + b.w + "," + b.h + ";";
+      }
+    }
+    const sig = geomSig + "#boxes#" + boxSig;
+
+    let plans;
+    if (sig === bridgeCacheSig && Array.isArray(bridgeCachePlans)) {
+      plans = bridgeCachePlans; // 几何与盒位置都未变：复用，不再检测
+    } else {
+      plans = planBridges(items, { boxes: boxSet, strokeWidth: BRIDGE_EDGE_W });
+      bridgeCacheSig = sig;
+      bridgeCachePlans = plans;
+    }
+    if (!plans || plans.length === 0) return;
+
+    const group = svgEl('g', { class: 'edge-bridges' });
+    group.style.pointerEvents = 'none';
+    for (const p of plans) {
+      const gap = svgEl('path', { class: 'edge-bridge-gap', d: p.gapD, fill: 'none', stroke: 'var(--canvas-bg)', 'stroke-width': BRIDGE_MASK_W, 'stroke-linecap': 'round', 'pointer-events': 'none' });
+      const erase = svgEl('path', { class: 'edge-bridge-erase', d: p.eraseD, fill: 'none', stroke: 'var(--canvas-bg)', 'stroke-width': BRIDGE_MASK_W, 'stroke-linecap': 'butt', 'pointer-events': 'none' });
+      const arch = svgEl('path', { class: 'edge-bridge-arch', d: p.archD, fill: 'none', stroke: 'var(--edge)', 'stroke-width': BRIDGE_EDGE_W, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'pointer-events': 'none' });
+      group.appendChild(gap);
+      group.appendChild(erase);
+      group.appendChild(arch);
+    }
+    try { svg.insertBefore(group, anchor); } catch { try { svg.appendChild(group); } catch { /* noop */ } }
+  }
+
+  function draw(routes, anchor, options) {
     lastAnchor = anchor || null;
     registry = new Map();
     removeHandles();
+    removeBridges();
+    const skipBridges = !!(options && (options.quick === true || options.skipBridges === true));
     const list = Array.isArray(routes) ? routes : [];
     const st = styleMap();
     const path = pathArr();
@@ -484,6 +565,14 @@ export function createEdgeEditor(deps, hintsArg) {
       hideToolbar();
       closeMenu();
     }
+
+    if (skipBridges) {
+      // 大图 worker 精算前的廉价快速预览不跑桥接；精算回填与静态小图正常绘制。
+      bridgeCacheSig = null;
+      bridgeCachePlans = [];
+      return;
+    }
+    try { renderBridges(anchor); } catch { /* 桥接为渐进增强，异常不得影响绘制/命中/拖动 */ }
   }
 
   // app 在普通选中、导航、撤销时调用；不能每次 redrawGraph 都调用。
@@ -520,6 +609,7 @@ export function createEdgeEditor(deps, hintsArg) {
   function releaseGestureVisual(g) {
     try { if (hints && typeof hints.clear === 'function') hints.clear(); } catch { /* noop */ }
     if (!g) return;
+    setBridgesHidden(g, false); // 放手/取消：恢复桥接组；成功提交后 draw 会移除旧组并重建
     if (g.handleEl) {
       try { if (g.handleEl.hasPointerCapture && g.handleEl.hasPointerCapture(g.pointerId)) g.handleEl.releasePointerCapture(g.pointerId); } catch { /* 捕获已释放 */ }
       g.handleEl.style.pointerEvents = '';
@@ -536,6 +626,7 @@ export function createEdgeEditor(deps, hintsArg) {
     if (g.entry && g.entry.pathEl && g.originalD != null) g.entry.pathEl.setAttribute('d', g.originalD);
     if (g.handleEl) g.handleEl.removeAttribute('transform');
     if (g.dropTarget) { g.dropTarget.classList.remove('edge-drop-hot'); g.dropTarget = null; }
+    setBridgesHidden(g, false); // 还原路径后恢复临时隐藏的桥接组
   }
 
   function startGesture(event, handleEl, kind, entry) {
@@ -678,6 +769,18 @@ export function createEdgeEditor(deps, hintsArg) {
     }
   }
 
+  function setBridgesHidden(g, hidden) {
+    try {
+      if (!g) return;
+      if (hidden) {
+        if (!g.bridgeGroup || !g.bridgeGroup.isConnected) g.bridgeGroup = svg.querySelector('.edge-bridges');
+        if (g.bridgeGroup) g.bridgeGroup.style.display = 'none';
+      } else if (g.bridgeGroup) {
+        g.bridgeGroup.style.display = '';
+      }
+    } catch { /* 桥接组隐藏/恢复是纯视觉，失败不影响拖折点 */ }
+  }
+
   function previewWaypoint(g) {
     const base = g.entry.baseRoute;
     let pr = null;
@@ -685,6 +788,8 @@ export function createEdgeEditor(deps, hintsArg) {
     if (pr && Array.isArray(pr.segments) && g.entry.pathEl) {
       try { g.entry.pathEl.setAttribute('d', edgePathData(pr.segments)); } catch { /* noop */ }
     }
+    // 旧遮罩/拱桥停在原几何会悬空：拖折点期间临时隐藏，不逐帧重算；取消/放手恢复，提交则整组重绘。
+    setBridgesHidden(g, true);
   }
 
   function onGestureMove(event) {

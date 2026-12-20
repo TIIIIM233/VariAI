@@ -498,7 +498,7 @@ test("test_app_wires_background_routing_and_pending_state", () => {
   assert.ok(draw.includes("const routes = planned.routes"));
   assert.ok(draw.indexOf("routeSettlement.start(") < draw.indexOf("const routes = planned.routes"),
     "the large-graph branch returns before the exact paint");
-  assert.ok(draw.includes("edgeEditor.draw(planned.routes, anchor)"));
+  assert.ok(draw.includes("edgeEditor.draw(planned.routes, anchor, { quick: true })"));
   assert.ok(!draw.includes("edgeEl("), "edge paint stays inside the editor callback");
   assert.ok(!draw.includes(".clear("));
 

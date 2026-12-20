@@ -18,7 +18,7 @@ import {
   emptyDoc, getScope, addVariable, addModule,
 } from "../../src/vari_ai/app/static/doc.mjs";
 import { layoutScope } from "../../src/vari_ai/app/static/layout.mjs";
-import { planEdgeRoutes, sampleRoute } from "../../src/vari_ai/app/static/routing.mjs";
+import * as routingReal from "../../src/vari_ai/app/static/routing.mjs";
 
 const ROUTING_URL = new URL("../../src/vari_ai/app/static/routing.mjs", import.meta.url);
 const ROUTING_SOURCE = readFileSync(ROUTING_URL, "utf8");
@@ -35,6 +35,34 @@ const PROBE_SOURCE = ROUTING_SOURCE + [
 ].join("\n");
 await import(`data:text/javascript;base64,${Buffer.from(PROBE_SOURCE, "utf8").toString("base64")}`);
 const probe = globalThis.__variRoutingGridProbe;
+
+// Pre-laning golden twin. The frozen route digests below pin the router before
+// the second-pass separateRouteLanes call. The product file is never edited:
+// load an in-memory copy of routing.mjs with that one standalone call removed
+// (exactly one occurrence is asserted) and run the original grid goldens against
+// it. The real public planEdgeRoutes stays on routingReal for the post-laning
+// invariant checks appended at the end of this file.
+const LANE_CALL_LINE = "separateRouteLanes(routes, obstacles);";
+const preLaneLines = ROUTING_SOURCE.split("\n");
+let laneCallRemovals = 0;
+const preLaneSource = preLaneLines.filter((line) => {
+  if (line.trim() === LANE_CALL_LINE) { laneCallRemovals += 1; return false; }
+  return true;
+}).join("\n");
+const preLaneUrl = "data:text/javascript;base64," + Buffer.from(preLaneSource, "utf8").toString("base64");
+const { planEdgeRoutes: planBeforeLane } = await import(preLaneUrl);
+// Bind the public names used by the original tests back to the real routed
+// module: idx30, nudge, 133 and the scorer budget must run on the live path.
+// planBeforeLane is the pre-laning twin, used only for the four frozen SHAs
+// and the before/after comparison baseline.
+const { planEdgeRoutes, sampleRoute, arrowForRoute } = routingReal;
+
+test("pre-laning golden twin strips exactly one standalone separateRouteLanes call", () => {
+  assert.equal(laneCallRemovals, 1, "expected exactly one separateRouteLanes(routes, obstacles); call to remove for the pre-laning twin");
+  assert.equal(typeof planBeforeLane, "function");
+  assert.equal(typeof planEdgeRoutes, "function");
+  assert.equal(typeof sampleRoute, "function");
+});
 
 // --- original scan, kept verbatim as the differential oracle ---------------
 
@@ -327,7 +355,8 @@ test("dense synthetic planEdgeRoutes output stays byte-for-byte identical", () =
   const boxes = [...layout.modules, ...layout.variables];
   assert.ok(points.every((p) => boxes.every((b) => p.x <= b.x + 1e-6 || p.x >= b.x + b.w - 1e-6
     || p.y <= b.y + 1e-6 || p.y >= b.y + b.h - 1e-6)), "idx30 enters a box");
-  assert.equal(sha(JSON.stringify(routes)), "a5b92083fa3da7ee5ab23cb724d6e978805cde47db35d94da6d1e256cf1e016e");
+  const beforeRoutes = planBeforeLane(layout, nodes, textBoxes);
+  assert.equal(sha(JSON.stringify(beforeRoutes)), "a5b92083fa3da7ee5ab23cb724d6e978805cde47db35d94da6d1e256cf1e016e");
 });
 
 test("1px nudge routes stay byte-for-byte identical on the dense fixture", () => {
@@ -336,6 +365,98 @@ test("1px nudge routes stay byte-for-byte identical on the dense fixture", () =>
   const movedY = planEdgeRoutes(movedLayout(layout, "m2_3", 0, 1), nodes, textBoxes);
   assert.equal(movedX.length, 133);
   assert.equal(movedY.length, 133);
-  assert.equal(sha(JSON.stringify(movedX)), "2da6f6216646ed91c630dd6227341f5f4e8145034ba9f2fe4173a31de27bbdd6");
-  assert.equal(sha(JSON.stringify(movedY)), "09ad0e4300958314932dd7e0b04399efc3a52c5d293ea00a7bd849024726d2f9");
+  const beforeX = planBeforeLane(movedLayout(layout, "m2_3", 1, 0), nodes, textBoxes);
+  const beforeY = planBeforeLane(movedLayout(layout, "m2_3", 0, 1), nodes, textBoxes);
+  assert.equal(sha(JSON.stringify(beforeX)), "2da6f6216646ed91c630dd6227341f5f4e8145034ba9f2fe4173a31de27bbdd6");
+  assert.equal(sha(JSON.stringify(beforeY)), "09ad0e4300958314932dd7e0b04399efc3a52c5d293ea00a7bd849024726d2f9");
+});
+
+// --- post-laning public-path invariants on the real routed module -----------
+
+function routeEndpointSignature(routes, arrowForRoute) {
+  return routes.map((route) => ({
+    variable: route.variable && route.variable.name,
+    module: route.module && route.module.name,
+    side: route.side,
+    index: route.index,
+    total: route.total,
+    start: route.segments[0].p0,
+    end: route.segments.at(-1).p3 ?? route.segments.at(-1).p1,
+    arrow: arrowForRoute(route),
+  }));
+}
+
+// Total length of long axis-aligned collinear overlap between distinct routes.
+// Short shared endpoint leads (<=24px) are exempt, matching the lead exemption
+// of the lane pass. Test-only relative measure; no post-laning digest is pinned.
+function longCollinearOverlap(routes) {
+  const LONG = 24;
+  const groups = new Map();
+  for (const route of routes) {
+    for (const segment of route.segments || []) {
+      if (!segment || segment.type !== "line" || !segment.p0 || !segment.p1) continue;
+      const p0 = segment.p0;
+      const p1 = segment.p1;
+      let orient = null;
+      let fixed = null;
+      let lo = null;
+      let hi = null;
+      if (Math.abs(p0.y - p1.y) < 1e-9 && Math.abs(p1.x - p0.x) > 1e-6) {
+        orient = "h";
+        fixed = (p0.y + p1.y) / 2;
+        lo = Math.min(p0.x, p1.x);
+        hi = Math.max(p0.x, p1.x);
+      } else if (Math.abs(p0.x - p1.x) < 1e-9 && Math.abs(p1.y - p0.y) > 1e-6) {
+        orient = "v";
+        fixed = (p0.x + p1.x) / 2;
+        lo = Math.min(p0.y, p1.y);
+        hi = Math.max(p0.y, p1.y);
+      } else {
+        continue;
+      }
+      const key = orient + ":" + fixed.toFixed(1);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push({ route, lo, hi });
+    }
+  }
+  let total = 0;
+  for (const intervals of groups.values()) {
+    for (let i = 0; i < intervals.length; i += 1) {
+      for (let j = i + 1; j < intervals.length; j += 1) {
+        const a = intervals[i];
+        const b = intervals[j];
+        if (a.route === b.route) continue;
+        const overlap = Math.min(a.hi, b.hi) - Math.max(a.lo, b.lo);
+        if (overlap > LONG) total += overlap;
+      }
+    }
+  }
+  return total;
+}
+
+test("public planEdgeRoutes preserves every edge endpoint, order and arrow after laning", () => {
+  const preFixture = denseFixture();
+  const postFixture = denseFixture();
+  const preRoutes = planBeforeLane(preFixture.layout, preFixture.nodes, preFixture.textBoxes);
+  const postRoutes = planEdgeRoutes(postFixture.layout, postFixture.nodes, postFixture.textBoxes);
+  assert.equal(postRoutes.length, 133, "public dense route count");
+  assert.equal(postRoutes.length, preRoutes.length, "route count unchanged by laning");
+  assert.deepEqual(
+    routeEndpointSignature(postRoutes, arrowForRoute),
+    routeEndpointSignature(preRoutes, arrowForRoute),
+    "laning must not change route order, endpoints or arrows",
+  );
+});
+
+test("post-laning output materially reduces long collinear overlap on the dense fixture", () => {
+  const preFixture = denseFixture();
+  const postFixture = denseFixture();
+  const preRoutes = planBeforeLane(preFixture.layout, preFixture.nodes, preFixture.textBoxes);
+  const postRoutes = planEdgeRoutes(postFixture.layout, postFixture.nodes, postFixture.textBoxes);
+  const preOverlap = longCollinearOverlap(preRoutes);
+  const postOverlap = longCollinearOverlap(postRoutes);
+  assert.ok(
+    postOverlap < preOverlap,
+    "expected laning to cut long collinear overlap: pre=" + preOverlap + "px post=" + postOverlap + "px",
+  );
 });

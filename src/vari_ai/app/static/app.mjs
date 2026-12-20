@@ -4695,7 +4695,7 @@ function drawGraph(layout) {
   const previousRoutes = pathKey === lastExactPathKey ? lastExactRoutes : [];
   const planned = planCanvasRoutes(layout, nodes, textBoxes, previousRoutes, Boolean(routeSettlement));
   if (planned.background) {
-    edgeEditor.draw(planned.routes, anchor);
+    edgeEditor.draw(planned.routes, anchor, { quick: true });
     frameGraph(layout);
     orderGraphLayers();
     routeSettlement.start({ layout, nodes, textBoxes, pathKey });
