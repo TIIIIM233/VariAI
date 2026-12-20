@@ -292,6 +292,13 @@ const state = {
   // True only while the AI live controller owns the serialized mutation chain:
   // included in documentBusy so human edits cannot race an in-flight AI apply.
   aiApplying: false,
+  // True only while POST /api/desktop/refresh owns the mutation gate. Not part
+  // of dirty/isDirty: a catalog refresh never changes the document.
+  catalogRefreshing: false,
+  // Last catalog-refresh feedback, shown in the shared #busy slot when idle.
+  refreshNotice: "",
+  refreshNoticeKind: "",
+  refreshNoticeTitle: "",
   // True only while an AI insert history restore holds that same chain; unlike
   // an apply this must read busy to the controller too (it is not its own work).
   aiRestoring: false,
@@ -418,6 +425,7 @@ const els = {
   dirty: document.getElementById("dirty"),
   layoutStatus: document.getElementById("layout-status"),
   save: document.getElementById("save"),
+  refreshCatalog: document.getElementById("refresh-catalog"),
   undo: document.getElementById("undo"),
   redo: document.getElementById("redo"),
   traceToggle: document.getElementById("trace-toggle"),
@@ -1335,6 +1343,166 @@ async function loadInitialLayout() {
   renderLayoutStatus();
 }
 
+
+// --- catalog refresh (toolbar / native AI idle hint) ----------------------
+
+/** Whether this native page may offer refresh (old HTML lacks the button). */
+function catalogRefreshAvailable() {
+  return Boolean(els.refreshCatalog)
+    && Boolean(document.getElementById("vai-ai-live"));
+}
+
+/** True while the selected bound instance has unapplied embedded-variable edits. */
+function embeddedRefreshPending() {
+  const ctx = embeddedUI && embeddedUI.ctx;
+  if (!ctx) return false;
+  if (embeddedUI.busy || ctx.inFlight) return true;
+  return embeddedPreviewTimer !== null || ctx.dirty === true || embeddedHasPending(ctx);
+}
+
+/** Why a catalog refresh must wait right now, or "" when it may start. */
+function refreshBlockReason() {
+  if (state.catalogRefreshing) return "正在刷新算子与组合模块…";
+  if (documentBusy()) return busyMessage();
+  const pending = aiPendingState();
+  if (pending) {
+    if (pending.reasons.includes("drafts")) return "当前有未完成的草稿，请先完成或连线后再刷新";
+    if (pending.reasons.includes("dialog")) return "请先关闭当前弹窗，再刷新算子与组合模块";
+    if (pending.reasons.includes("input")) return "还有未提交的输入或属性，请先应用或清空后再刷新";
+    if (pending.reasons.includes("loading")) return "模型尚未加载";
+    return "画布上有未完成的编辑或操作，请先完成或取消后再刷新";
+  }
+  if (embeddedRefreshPending()) return "实例内嵌变量还有未应用的修改，请先应用或还原后再刷新";
+  return "";
+}
+
+/** Store neutral refresh feedback in the shared #busy slot; only errors are red. */
+function setRefreshStatus(text, kind = "ok") {
+  state.refreshNotice = text;
+  state.refreshNoticeKind = kind;
+  state.refreshNoticeTitle = text;
+  renderBusy();
+}
+
+/**
+ * Validate one refresh reply and derive the complete next catalog before any
+ * state is written, so a partial or malformed reply can never pollute the page.
+ */
+function planCatalogRefresh(payload) {
+  if (!payload || payload.ok !== true) {
+    return { ok: false, errors: payloadErrors(payload, "无法刷新算子与组合模块") };
+  }
+  if (!Array.isArray(payload.ops)) {
+    return { ok: false, errors: [issue("", "刷新回包缺少算子目录")] };
+  }
+  if (!isPlainObject(payload.shapes) || !isPlainObject(payload.scope_shapes)) {
+    return { ok: false, errors: [issue("", "刷新回包缺少形状推断")] };
+  }
+  const ops = payload.ops.filter((entry) => entry && typeof entry.op === "string");
+  const library = payload.library;
+  let nextLibrary = null;
+  let libraryWarning = "";
+  if (library && library.ok === true && library.available !== false && Array.isArray(library.modules)) {
+    nextLibrary = { available: true, modules: library.modules, warning: library.warning || null };
+  } else {
+    const raw = library && library.warning;
+    const detail = typeof raw === "string" ? raw
+      : raw && typeof raw.message === "string" ? raw.message : "";
+    libraryWarning = "图库保留原有" + (detail ? "（" + detail + "）" : "");
+  }
+  return {
+    ok: true,
+    ops,
+    shapes: payload.shapes,
+    scopeShapes: payload.scope_shapes,
+    library: nextLibrary,
+    libraryWarning,
+  };
+}
+
+/**
+ * Reload the model-owned operator catalog, shared library and inference from
+ * the native route and repaint the panels. Never reloads or writes the model,
+ * never adopts bindings/layout/undo, and leaves dirty/saved state untouched.
+ */
+async function refreshCatalog(automatic = false) {
+  if (state.catalogRefreshing) return false;
+  const blocked = refreshBlockReason();
+  if (blocked) {
+    if (!automatic) setRefreshStatus(blocked, "busy");
+    return false;
+  }
+  state.catalogRefreshing = true;
+  state.refreshNotice = "";
+  state.refreshNoticeKind = "";
+  state.refreshNoticeTitle = "";
+  renderBusy();
+  let failure = null;
+  let plan = null;
+  try {
+    let payload;
+    try {
+      payload = await fetchJson("/api/desktop/refresh", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-VariAI-Request": "1" },
+        body: "{}",
+      });
+    } catch (error) {
+      failure = [issue("", `无法刷新算子与组合模块: ${messageOf(error)}`)];
+    }
+    if (!failure) {
+      plan = planCatalogRefresh(payload);
+      if (!plan.ok) {
+        failure = plan.errors.length > 0 ? plan.errors : [issue("", "无法刷新算子与组合模块")];
+      }
+    }
+  } finally {
+    state.catalogRefreshing = false;
+    renderBusy();
+  }
+  if (failure) {
+    const first = failure.find((entry) => entry && typeof entry.message === "string" && entry.message);
+    setRefreshStatus("刷新失败：" + (first ? first.message : "无法刷新算子与图库"), "error");
+    return false;
+  }
+  rememberKnownShapeOps(plan.ops);
+  state.ops = annotateOpOrigins(plan.ops);
+  state.opsRevision += 1;
+  state.shapes = shapeTable(plan.shapes);
+  state.scopeShapes = scopeTable(plan.scopeShapes);
+  if (plan.library) state.library = plan.library;
+  if (!state.ops.some((entry) => entry.op === state.pendingOp)) state.pendingOp = "";
+  // Derived-only invalidation: the document, bindings, layout, history and
+  // selection are deliberately untouched (never clone the graph for undo).
+  graphCache.signature = null;
+  state.fieldRenderKey = null;
+  state.metaRenderKey = null;
+  lastExactRoutes = [];
+  lastExactPathKey = null;
+  embeddedUI.ctx = null;
+  renderOpPicker();
+  renderPalette();
+  render();
+  setRefreshStatus(
+    plan.libraryWarning ? "算子与推断已刷新；" + plan.libraryWarning : "算子与图库已刷新",
+    "ok",
+  );
+  return true;
+}
+
+function onRefreshClick() {
+  if (!catalogRefreshAvailable()) return;
+  refreshCatalog(false);
+}
+
+/** Native F5 refreshes the catalog instead of dropping unsaved canvas work. */
+function handleRefreshKey(event) {
+  if (!event || event.defaultPrevented || event.key !== "F5" || !catalogRefreshAvailable()) return false;
+  if (typeof event.preventDefault === "function") event.preventDefault();
+  if (!event.repeat) refreshCatalog(false);
+  return true;
+}
+
 /** One JSON request; a non-JSON body (or a bare non-JSON error) is a failure. */
 async function fetchJson(url, options) {
   const method = options && typeof options.method === "string"
@@ -2189,6 +2357,10 @@ async function saveModel() {
     renderErrors([issue("", "AI 正在应用修改，请稍候再保存")]);
     return;
   }
+  if (state.catalogRefreshing === true) {
+    renderErrors([issue("", "正在刷新算子与组合模块，请稍候再保存")]);
+    return;
+  }
   if (state.saving) {
     renderErrors([issue("", "正在保存模型，请稍候…")]);
     return;
@@ -2662,7 +2834,10 @@ function formatSavedAt(date) {
 
 /** Paint the unsaved/saved marker and enable #save from the current state. */
 function renderHeader() {
-  els.save.disabled = !state.doc || state.saving || state.aiApplying;
+  els.save.disabled = !state.doc || state.saving || state.aiApplying || state.catalogRefreshing === true;
+  if (els.refreshCatalog) {
+    els.refreshCatalog.disabled = !state.doc || state.catalogRefreshing === true;
+  }
   if (state.saving) {
     els.dirty.hidden = false;
     els.dirty.dataset.state = "saving";
@@ -2702,6 +2877,7 @@ function renderHeader() {
 function documentBusy() {
   return state.putInFlight > 0
     || state.aiApplying
+    || state.catalogRefreshing === true
     || state.fieldTimer !== null
     || state.editBase !== null
     || state.varSaving
@@ -2756,6 +2932,9 @@ function markerSignature() {
 }
 
 function busyMessage() {
+  if (state.catalogRefreshing === true) {
+    return "正在刷新算子与组合模块…";
+  }
   if (state.aiRestoring) {
     return "AI 正在恢复插入历史…";
   }
@@ -2821,11 +3000,32 @@ function renderBusy() {
   // text surface not disabled by the field/name controls: make it inert so a
   // keystroke cannot create local text that the adoption repaint would wipe.
   if (els.metaEditorSlot) {
-    els.metaEditorSlot.inert = state.aiApplying === true;
+    els.metaEditorSlot.inert = state.aiApplying === true || state.catalogRefreshing === true;
   }
-  els.busy.hidden = !busy;
+  // The shared #busy slot also shows the last refresh feedback once idle; a
+  // non-refresh busy state takes precedence and clears that stale notice.
+  if (busy && state.catalogRefreshing !== true) {
+    state.refreshNotice = "";
+    state.refreshNoticeKind = "";
+    state.refreshNoticeTitle = "";
+  }
+  const notice = typeof state.refreshNotice === "string" ? state.refreshNotice : "";
+  els.busy.hidden = !busy && notice === "";
   if (busy) {
     els.busy.textContent = busyMessage();
+    els.busy.dataset.state = "";
+    els.busy.title = "";
+    els.busy.style.color = "";
+  } else if (notice !== "") {
+    els.busy.textContent = notice.length > 28 ? notice.slice(0, 27) + "…" : notice;
+    els.busy.title = state.refreshNoticeTitle || notice;
+    els.busy.dataset.state = typeof state.refreshNoticeKind === "string" ? state.refreshNoticeKind : "";
+    els.busy.style.color = state.refreshNoticeKind === "error" ? "var(--danger)" : "";
+  } else {
+    els.busy.textContent = "";
+    els.busy.dataset.state = "";
+    els.busy.title = "";
+    els.busy.style.color = "";
   }
   // A busy chain cannot honour a jump yet; the pointer says "wait" instead of
   // pretending the error entry is inert.
@@ -2838,6 +3038,8 @@ function renderBusy() {
   );
   const blockFields = state.saving
     || state.varSaving
+    || state.aiApplying === true
+    || state.catalogRefreshing === true
     || (state.putKind !== null && state.putKind !== "field")
     || (state.editBase !== null && !sameTarget)
     || Boolean(isLockedView());
@@ -3102,6 +3304,9 @@ function onGlobalKeydown(event) {
   if ((undoChord || gestureRedoChord) && gestureActive && !isFormControl(event.target)
       && !event.isComposing && event.keyCode !== 229) {
     event.preventDefault();
+    return;
+  }
+  if (handleRefreshKey(event)) {
     return;
   }
   if (event.defaultPrevented || state.wireDrag) {
@@ -7050,6 +7255,9 @@ function accepted(payload) {
  * current at send time, never from a body snapshot taken earlier.
  */
 function putModel(makeBody, kind) {
+  if (state.catalogRefreshing === true) {
+    return Promise.resolve({ ok: false, errors: [issue("", "正在刷新算子与组合模块，请稍候")] });
+  }
   if (state.portStage && !(kind === "port-stage" && state.portStageSubmitting)) {
     return Promise.resolve({ ok: false, errors: [issue("", portStageBlockedMessage())] });
   }
@@ -7085,6 +7293,9 @@ function putModel(makeBody, kind) {
  * cross, and always sends the bounded JSON body plus the request header.
  */
 function postAction(url, body, kind) {
+  if (state.catalogRefreshing === true) {
+    return Promise.resolve({ ok: false, errors: [issue("", "正在刷新算子与组合模块，请稍候")] });
+  }
   if (state.portStage) {
     return Promise.resolve({ ok: false, errors: [issue("", portStageBlockedMessage())] });
   }
@@ -7395,6 +7606,11 @@ function aiUncommittedInput() {
   // A valid pending metadata edit enables the meta editor's apply button.
   const metaApply = document.getElementById("meta-editor-apply");
   if (metaApply && metaApply.disabled === false && aiControlVisible(metaApply)) return true;
+  // An invalid metadata draft disables Apply while still owning typed text;
+  // its visible warn status must block AI/refresh from adopting over the draft.
+  const metaStatus = document.getElementById("meta-editor-status");
+  if (metaStatus && metaStatus.hidden !== true
+      && metaStatus.dataset && metaStatus.dataset.tone === "warn") return true;
   return false;
 }
 
@@ -7411,6 +7627,7 @@ function aiPendingState() {
   if (state.releasePending) reasons.push("release");
   if (state.nudge || state.arrowHold || (nudgeScheduler && nudgeScheduler.isActive())) reasons.push("nudge");
   if (state.putInFlight > 0 || state.varSaving || state.metaSaving || state.saving) reasons.push("saving");
+  if (state.catalogRefreshing === true) reasons.push("refreshing");
   if (aiUncommittedInput()) reasons.push("input");
   return reasons.length > 0 ? { reasons } : null;
 }
@@ -7470,6 +7687,11 @@ function aiExclusive(work) {
       ok: false, status: "busy", errors: [issue("", "AI 正在应用修改，请稍候")],
     });
   }
+  if (state.catalogRefreshing === true) {
+    return Promise.resolve({
+      ok: false, status: "busy", errors: [issue("", "正在刷新算子与组合模块，请稍候")],
+    });
+  }
   state.aiApplying = true;
   renderBusy();
   const run = state.putChain.then(async () => {
@@ -7503,6 +7725,7 @@ function aiAdoptPayload(payload, layout) {
   // fields from the newly adopted document instead of keeping stale inputs.
   graphCache.signature = null;
   state.fieldRenderKey = null;
+  state.metaRenderKey = null;
   state.docVersion += 1;
   markServerChanged();
 }
@@ -8509,6 +8732,8 @@ function metaEditorSignature(target) {
       Boolean(isLockedView()),
       Boolean(metaBindingFor(target)),
       pick(node.description),
+      target.kind === "variable" ? pick(node.dtype) : null,
+      target.kind === "variable" ? pick(node.shape) : null,
       pick(node.params),
       pick(node.paramDefs),
       pick(node.axis),
@@ -14065,6 +14290,10 @@ els.fieldList.addEventListener("click", (event) => {
   }
 });
 els.save.addEventListener("click", saveModel);
+if (catalogRefreshAvailable()) {
+  els.refreshCatalog.hidden = false;
+  els.refreshCatalog.addEventListener("click", onRefreshClick);
+}
 els.undo.addEventListener("click", undoHistory);
 if (els.redo) {
   els.redo.addEventListener("click", redoHistory);
@@ -14317,6 +14546,9 @@ const aiLive = createAiLive({
   // Cheap readiness probe for the 400ms empty poll: no snapshot copies, no
   // layout/probe/DOM reads. aiApplying also covers an in-flight restore.
   ready: () => Boolean(state.doc) && !state.aiApplying,
+  // An idle /api/ai/next refreshNeeded hint reloads only the catalog and
+  // inference; the controller awaits this callback inside its single flight.
+  refreshCatalog: () => refreshCatalog(true),
 });
 
 window.addEventListener("pagehide", () => {

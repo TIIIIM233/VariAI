@@ -717,7 +717,8 @@ function validateCandidate(op, args, oldSnapshot, payload, applied) {
 /**
  * Create the live-canvas controller. api is supplied by app.mjs:
  *   snapshot(), canWrite(), exclusive(async (tx) => ...), applyEdit(input),
- *   applyInsert(input), plus optional fetch/document/window/timers/hasNativeMenu.
+ *   applyInsert(input), plus optional fetch/document/window/timers/hasNativeMenu/
+ *   ready/refreshCatalog.
  * Returns {start, stop, restore, pollNow, getState}.
  */
 export function createAiLive(api) {
@@ -1430,7 +1431,15 @@ export function createAiLive(api) {
           return;
         }
         const req = data.request;
-        if (isPlainObject(req)) await handleRequest(req, gen, boot);
+        if (isPlainObject(req)) {
+          await handleRequest(req, gen, boot);
+        } else if (req === null && data.refreshNeeded === true
+            && typeof deps.refreshCatalog === 'function') {
+          // The guard above proved this poll is alive (started, enabled, same
+          // boot); only a strict idle reply may refresh. Awaiting it keeps the
+          // single flight, and a throw stays contained in the catch below.
+          await deps.refreshCatalog();
+        }
       } catch (error) {
         lastError = error;
       }

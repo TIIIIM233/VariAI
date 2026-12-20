@@ -396,6 +396,12 @@ function appendChildren(node, children) {
   }
 }
 
+function variableSummaryText(node) {
+  const dtype = typeof node.dtype === "string" ? node.dtype : "未知 dtype";
+  const shape = Array.isArray(node.shape) ? node.shape.join(" × ") : "未固定形状";
+  return `${dtype} · ${shape}（由原有属性表单编辑）`;
+}
+
 function selectEl(props, options, value) {
   const select = h("select", props || {});
   for (const option of options) {
@@ -680,6 +686,7 @@ export function createMetaEditor({ onApply } = {}) {
   let metaServerError = "";
   let metaValidationNote = "";
   let metaActive = false;
+  let metaVarInfoEl = null;
   let metaDescInput = null;
   let metaDescCounter = null;
   let metaDescErrorEl = null;
@@ -1080,6 +1087,7 @@ export function createMetaEditor({ onApply } = {}) {
     const ctx = metaCtx || {};
     const kind = state.kind;
     const root = h("section", { class: "meta-editor", "aria-label": "属性与参数编辑" });
+    metaVarInfoEl = null;
     const kicker = h("div", { class: "meta-context" });
     kicker.append(
       h("span", { class: "meta-kind-badge", text: KIND_LABELS[kind] || kind }),
@@ -1099,10 +1107,8 @@ export function createMetaEditor({ onApply } = {}) {
         root.append(h("p", { class: "meta-hint", text: `未知算子 ${opName || "（空）"}：没有可读取的参数定义。` }));
       }
     } else if (kind === "variable") {
-      const node = state.node;
-      const dtype = typeof node.dtype === "string" ? node.dtype : "未知 dtype";
-      const shape = Array.isArray(node.shape) ? node.shape.join(" × ") : "未固定形状";
-      root.append(h("p", { class: "meta-var-info", text: `${dtype} · ${shape}（由原有属性表单编辑）` }));
+      metaVarInfoEl = h("p", { class: "meta-var-info", text: variableSummaryText(state.node) });
+      root.append(metaVarInfoEl);
     } else if (kind === "subgraph") {
       root.append(h("p", { class: "meta-hint", text: state.instanceOnly ? "实例绑定：只能修改本次实例的说明与实例参数；内部定义只读。" : "修改说明、子图参数定义，以及父级传入的实例参数。参数引用只取直接父作用域，嵌套需逐层显式传递。" }));
     }
@@ -1354,6 +1360,7 @@ export function createMetaEditor({ onApply } = {}) {
         try { container.replaceChildren(); } catch { /* ignore */ }
       }
       metaRoot = null;
+      metaVarInfoEl = null;
       metaHost = metaHost === container ? null : metaHost;
       currentMetaKey = "none";
       metaState = null;
@@ -1381,6 +1388,9 @@ export function createMetaEditor({ onApply } = {}) {
     if (metaHost === container && metaRoot && metaRoot.parentNode === container && currentMetaKey === key && metaState) {
       metaCtx = { ...ctx, path };
       metaActive = true;
+      if (kind === "variable" && metaVarInfoEl) {
+        metaVarInfoEl.textContent = variableSummaryText(node);
+      }
       return metaRoot;
     }
     metaState = createMetaState({

@@ -1297,3 +1297,87 @@ test('reply transport 413 whose fallback also ends as N terminal too-large cache
   assert.equal(shortCalls, 1, 'no resend after the terminal rejection');
   assert.equal(transport.byUrl('/api/ai/reply').length, 2);
 });
+
+// ---- idle catalog refresh hints -----------------------------------------------
+
+const hint = (refreshNeeded) => ({ ok: true, request: null, refreshNeeded });
+
+function refreshLive(responses, onRefresh) {
+  const world = makeWorld({ doc: baseDoc(), layout: baseLayout(), epoch: 1 });
+  const timers = makeTimers(); const document = makeDocument();
+  const s = { world, timers, document, nextCalls: 0, refreshCalls: 0, bootIds: [] };
+  s.transport = makeTransport(({ url, body }) => {
+    if (url === '/api/ai/status') return { ok: true, bootId: 'b1', enabled: true };
+    if (url === '/api/ai/next') {
+      s.nextCalls += 1; s.bootIds.push(body.bootId);
+      const out = responses[s.nextCalls - 1];
+      return (typeof out === 'function' ? out() : out) || hint(null);
+    }
+    if (url === '/api/ai/reply') return { ok: true };
+    throw new Error('unexpected ' + url);
+  });
+  s.live = createAiLive({ ...world.api, ready: () => true, fetch: s.transport.fetch, document, window: makeWindow(), timers,
+    ...(onRefresh === null ? {} : { refreshCatalog: () => { s.refreshCalls += 1; return onRefresh ? onRefresh(s.refreshCalls) : undefined; } }) });
+  return s;
+}
+
+function fireTimer(timers) { const entry = timers.entries()[0]; timers.clearTimeout(entry.id); entry.fn(); }
+
+test('pollOnce: idle refreshNeeded awaits refreshCatalog; malformed, non-true hints and requests do not', async () => {
+  const request = { reqId: 'prio-1', op: 'snapshot', args: {}, ifRevision: null, expiresAt: 1060000 };
+  const s = refreshLive([{ ok: true, refreshNeeded: true }, { ok: true, request: undefined, refreshNeeded: true },
+    hint(true), hint(false), hint('true'), hint(true), { ok: true, request, refreshNeeded: true }, hint(true)]);
+  await s.live.start(); await s.live.pollNow(); await s.live.pollNow();
+  assert.equal(s.refreshCalls, 0, 'a missing or undefined request is not idle');
+  await s.live.pollNow(); assert.equal(s.refreshCalls, 1);
+  assert.deepEqual(s.transport.urls(), ['/api/ai/status', '/api/ai/next', '/api/ai/next', '/api/ai/next']);
+  assert.equal(s.world.calls.snapshot, 0); assert.equal(s.timers.entries()[0].ms, 400);
+  await s.live.pollNow(); await s.live.pollNow();
+  assert.equal(s.refreshCalls, 1, 'only the boolean true hint refreshes');
+  await s.live.pollNow(); assert.equal(s.refreshCalls, 2, 'a later hint triggers again: the backend owns retry gating');
+  await s.live.pollNow(); assert.equal(s.transport.byUrl('/api/ai/reply')[0].body.reqId, 'prio-1');
+  assert.equal(s.refreshCalls, 2, 'an active request wins over refreshNeeded');
+  await s.live.pollNow();
+  assert.equal(s.refreshCalls, 3, 'the next idle poll refreshes');
+  const legacy = refreshLive([hint(true)], null);
+  await legacy.live.start(); await legacy.live.pollNow();
+  assert.equal(legacy.refreshCalls, 0); assert.equal(legacy.timers.entries()[0].ms, 400);
+});
+
+test('pollOnce: a disabled controller or a superseded boot suppresses the idle refresh', async () => {
+  const stale = refreshLive([() => { stale.document.dispatch('variai-ai-status', { detail: { ok: true, bootId: 'b2', enabled: true } }); return hint(true); }, hint(true)]);
+  await stale.live.start(); await stale.live.pollNow();
+  assert.equal(stale.refreshCalls, 0, 'a reply for a superseded boot does not refresh');
+  await stale.live.pollNow();
+  assert.deepEqual(stale.bootIds, ['b1', 'b2']); assert.equal(stale.refreshCalls, 1);
+  const off = refreshLive([() => { off.document.dispatch('variai-ai-status', { detail: { ok: true, bootId: 'b1', enabled: false } }); return hint(true); }]);
+  await off.live.start(); await off.live.pollNow();
+  assert.equal(off.refreshCalls, 0, 'a disabled controller does not refresh');
+  assert.equal(off.timers.entries().length, 0, 'a disabled controller schedules no poll');
+});
+
+test('pollOnce: a failed refreshCatalog is contained and later polls continue', async () => {
+  const s = refreshLive([hint(true), hint(false), hint(true)], (n) => { if (n === 1) throw new Error('bad catalog'); });
+  await s.live.start(); await s.live.pollNow();
+  assert.equal(s.refreshCalls, 1); assert.equal(s.live.getState().lastError, 'bad catalog');
+  assert.equal(s.timers.entries().length, 1); assert.equal(s.timers.entries()[0].ms, 400);
+  fireTimer(s.timers); await settle(12);
+  assert.equal(s.nextCalls, 2); assert.equal(s.refreshCalls, 1);
+  await s.live.pollNow(); assert.equal(s.refreshCalls, 2, 'a later hint is attempted again after a failure');
+});
+
+test('pollOnce: a poll during refresh shares the single flight and wakes once on the new boot', async () => {
+  const gate = deferred();
+  const s = refreshLive([hint(true), hint(false)], (n) => (n === 1 ? gate.promise : undefined));
+  await s.live.start();
+  const first = s.live.pollNow(); await settle(4); const second = s.live.pollNow(); await settle(4);
+  assert.equal(s.nextCalls, 1, 'no overlapping next while refresh is in flight');
+  assert.equal(s.refreshCalls, 1, 'no overlapping refresh'); assert.equal(s.live.getState().polling, true);
+  s.document.dispatch('variai-ai-status', { detail: { ok: true, bootId: 'b2', enabled: true } });
+  gate.resolve(); await Promise.all([first, second]);
+  assert.equal(s.nextCalls, 1, 'the queued poll waits for the refresh');
+  assert.equal(s.timers.entries().length, 1); assert.equal(s.timers.entries()[0].ms, 0);
+  fireTimer(s.timers); await settle(12);
+  assert.equal(s.nextCalls, 2); assert.deepEqual(s.bootIds, ['b1', 'b2']);
+  assert.equal(s.refreshCalls, 1); assert.equal(s.timers.entries()[0].ms, 400);
+});

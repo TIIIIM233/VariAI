@@ -611,3 +611,151 @@ test("validation rules used by the app match the shared schema contract", () => 
   assert.equal(validateAxisControl({ mode: "ref", ref: "hidden" }, { hidden: { type: "int" } }).value.$param, "hidden");
   assert.equal(validateAxisControl({ mode: "ref", ref: "label" }, { label: { type: "string" } }).ok, false);
 });
+
+// --- tiny DOM shim for the metadata inspector -------------------------------
+
+function createMetaDom() {
+  class Elem {
+    constructor(tag) {
+      this.tagName = String(tag || "").toUpperCase();
+      this.children = [];
+      this.parentNode = null;
+      this.listeners = {};
+      this.attrs = {};
+      this.dataset = {};
+      this.className = "";
+      this.id = "";
+      this.value = "";
+      this.disabled = false;
+      this.hidden = false;
+      this.isConnected = false;
+      this._text = "";
+    }
+    get textContent() { return this._text + this.children.map((child) => child.textContent).join(""); }
+    set textContent(value) { this._text = String(value); this.children = []; }
+    markConnected(connected) {
+      this.isConnected = connected;
+      for (const child of this.children) child.markConnected(connected);
+    }
+    append(...nodes) {
+      for (const node of nodes) {
+        if (node === null || node === undefined) continue;
+        if (node.parentNode) node.parentNode.children = node.parentNode.children.filter((child) => child !== node);
+        node.parentNode = this;
+        this.children.push(node);
+        node.markConnected(this.isConnected);
+      }
+    }
+    replaceChildren(...nodes) {
+      for (const child of this.children) { child.parentNode = null; child.markConnected(false); }
+      this.children = [];
+      this.append(...nodes);
+    }
+    remove() {
+      if (!this.parentNode) return;
+      this.parentNode.children = this.parentNode.children.filter((child) => child !== this);
+      this.parentNode = null;
+      this.markConnected(false);
+    }
+    addEventListener(name, fn) { (this.listeners[name] ||= []).push(fn); }
+    dispatch(name) { for (const fn of this.listeners[name] || []) fn({ target: this, preventDefault() {}, stopPropagation() {} }); }
+    setAttribute(name, value) { this.attrs[name] = String(value); }
+    getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; }
+    get classList() {
+      const self = this;
+      const names = () => self.className.split(/\s+/).filter(Boolean);
+      return {
+        toggle(name, force) {
+          const list = names();
+          const has = list.includes(name);
+          const on = force === undefined ? !has : Boolean(force);
+          if (on && !has) list.push(name);
+          if (!on && has) list.splice(list.indexOf(name), 1);
+          self.className = list.join(" ");
+          return on;
+        },
+        add(name) { if (!names().includes(name)) self.className = [...names(), name].join(" "); },
+        remove(name) { self.className = names().filter((n) => n !== name).join(" "); },
+        contains(name) { return names().includes(name); },
+      };
+    }
+    focus() { document.activeElement = this; }
+    getClientRects() { return this.isConnected ? [{}] : []; }
+    closest() { return null; }
+    matches(selector) {
+      if (selector.startsWith("#")) return this.id === selector.slice(1);
+      if (selector.startsWith(".")) return this.className.split(/\s+/).includes(selector.slice(1));
+      return false;
+    }
+    querySelector(selector) {
+      for (const child of this.children) {
+        if (!child.tagName) continue;
+        if (child.matches(selector)) return child;
+        const found = child.querySelector(selector);
+        if (found) return found;
+      }
+      return null;
+    }
+    querySelectorAll() { return []; }
+  }
+  const document = {
+    activeElement: null,
+    createElement: (tag) => new Elem(tag),
+    createTextNode: (text) => ({ textContent: String(text), children: [], parentNode: null, markConnected() {} }),
+  };
+  const container = document.createElement("div");
+  container.isConnected = true;
+  return { document, container };
+}
+
+test("same-key variable render refreshes dtype/shape summary and preserves the unsaved description", async () => {
+  const { document, container } = createMetaDom();
+  globalThis.document = document;
+  try {
+    const applied = [];
+    const editor = createMetaEditor({ onApply: async (patch) => { applied.push(patch); } });
+    let variable = { dtype: "float32", shape: ["B", "N"], description: "原说明" };
+    const ctx = { container, doc: { version: 2, variables: { x: variable }, modules: {} }, path: [], kind: "variable", name: "x", node: variable, ops: [], locked: false, instanceOnly: false };
+    editor.render(ctx);
+    const info = () => container.querySelector(".meta-var-info").textContent;
+    assert.equal(info(), "float32 · B × N（由原有属性表单编辑）");
+
+    const desc = container.querySelector("#meta-description-input");
+    desc.value = "未提交的说明";
+    desc.dispatch("input");
+    desc.focus();
+    assert.equal(container.querySelector("#meta-editor-apply").disabled, false);
+
+    // Same variable and same committed description: only the shape changed.
+    variable = { dtype: "float32", shape: ["B", "2 * N"], description: "原说明" };
+    ctx.doc.variables.x = variable;
+    editor.render({ ...ctx, node: variable });
+    assert.equal(container.querySelector("#meta-description-input"), desc, "draft textarea must not be rebuilt");
+    assert.equal(desc.value, "未提交的说明");
+    assert.equal(info(), "float32 · B × 2 * N（由原有属性表单编辑）");
+    assert.equal(document.activeElement, desc);
+    assert.equal(container.querySelector("#meta-editor-apply").disabled, false);
+
+    // dtype-only changes and missing shape/dtype fallbacks refresh in place too.
+    variable = { dtype: "int32", description: "原说明" };
+    ctx.doc.variables.x = variable;
+    editor.render({ ...ctx, node: variable });
+    assert.equal(container.querySelector("#meta-description-input"), desc);
+    assert.equal(desc.value, "未提交的说明");
+    assert.equal(info(), "int32 · 未固定形状（由原有属性表单编辑）");
+    assert.equal(document.activeElement, desc);
+
+    variable = { shape: [], description: "原说明" };
+    ctx.doc.variables.x = variable;
+    editor.render({ ...ctx, node: variable });
+    assert.equal(info(), "未知 dtype · （由原有属性表单编辑）");
+    assert.equal(desc.value, "未提交的说明");
+
+    // Applying after the shape-only refresh still saves only the draft description.
+    container.querySelector("#meta-editor-apply").dispatch("click");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(applied, [{ description: "未提交的说明" }]);
+  } finally {
+    delete globalThis.document;
+  }
+});
