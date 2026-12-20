@@ -50,6 +50,13 @@ const CLASH_STEP = 4;
 const CLASH_OVERLAP = 2.2;
 const CLASH_CROSS = 110;
 const PORT_INSET = 16;
+// A clash-free detour may cost at most twice the score of a clean local
+// straight/S route; beyond that budget a short local crossing beats looping
+// around the graph. Long collinear runs beyond the natural shared endpoint
+// lead are never introduced by this guard.
+const DETOUR_BUDGET = 2;
+const PARALLEL_TOLERANCE = 0.75;
+const PARALLEL_RUN_LIMIT = 8;
 
 // --- port geometry --------------------------------------------------------
 
@@ -1407,6 +1414,40 @@ function candidateBaseScore(segments) {
 }
 
 
+/**
+ * Whether a planned wire shares a collinear straight run longer than the
+ * natural 8px lead at a shared endpoint. A short shared lead is ordinary
+ * fan-out; anything longer would stack wires on the same line.
+ */
+function sharesLongParallelRun(segments, planned) {
+  for (const other of planned) {
+    if (!other || !Array.isArray(other.segments) || other.segments.length === 0) continue;
+    for (const a of segments) {
+      if (a.type !== "line") continue;
+      const horizontal = Math.abs(a.p1.y - a.p0.y) <= 1e-6;
+      const vertical = Math.abs(a.p1.x - a.p0.x) <= 1e-6;
+      if (!horizontal && !vertical) continue;
+      for (const b of other.segments) {
+        if (b.type !== "line") continue;
+        let overlap;
+        if (horizontal) {
+          if (Math.abs(b.p1.y - b.p0.y) > 1e-6
+            || Math.abs(a.p0.y - b.p0.y) > PARALLEL_TOLERANCE) continue;
+          overlap = Math.min(Math.max(a.p0.x, a.p1.x), Math.max(b.p0.x, b.p1.x))
+            - Math.max(Math.min(a.p0.x, a.p1.x), Math.min(b.p0.x, b.p1.x));
+        } else {
+          if (Math.abs(b.p1.x - b.p0.x) > 1e-6
+            || Math.abs(a.p0.x - b.p0.x) > PARALLEL_TOLERANCE) continue;
+          overlap = Math.min(Math.max(a.p0.y, a.p1.y), Math.max(b.p0.y, b.p1.y))
+            - Math.max(Math.min(a.p0.y, a.p1.y), Math.min(b.p0.y, b.p1.y));
+        }
+        if (overlap > PARALLEL_RUN_LIMIT + 1e-6) return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** Route one edge: straight or soft S first, then bounded channel routes. */
 function routeForEdge(spec, obstacles, channels, planned = [], routeProfiles) {
   const { variable, port, fromVariable } = spec;
@@ -1475,15 +1516,27 @@ function routeForEdge(spec, obstacles, channels, planned = [], routeProfiles) {
       safeBusScore = score;
     }
   }
-  if (safeBus !== null) {
-    return safeBus;
-  }
+  // Score clean local routes first: their full clash score is what a
+  // clash-free detour is compared against before its return below.
+  let smoothBest = null;
+  let smoothBestScore = Infinity;
   for (const segments of cleanSmooth) {
     const score = candidateBaseScore(segments) + clashOf(segments);
-    if (best === null || score < bestScore - 1e-9) {
-      best = segments;
-      bestScore = score;
+    if (score < smoothBestScore - 1e-9) {
+      smoothBest = segments;
+      smoothBestScore = score;
     }
+  }
+  if (safeBus !== null) {
+    if (smoothBest !== null && safeBusScore > DETOUR_BUDGET * smoothBestScore
+      && !sharesLongParallelRun(smoothBest, planned)) {
+      return smoothBest;
+    }
+    return safeBus;
+  }
+  if (smoothBest !== null && (best === null || smoothBestScore < bestScore - 1e-9)) {
+    best = smoothBest;
+    bestScore = smoothBestScore;
   }
   const grid = gridRouteFor(start, end, leads, blockers, [spec.module, spec.variable]);
   if (grid !== null) {
@@ -1491,7 +1544,9 @@ function routeForEdge(spec, obstacles, channels, planned = [], routeProfiles) {
     if (!orthoBlocked(grid, blockers) && !routeHitsOwn(grid, spec)) {
       const clash = clashOf(grid);
       const score = candidateBaseScore(grid) + clash;
-      if (clash <= 0) {
+      if (clash <= 0 && (smoothBest === null
+        || score <= DETOUR_BUDGET * smoothBestScore + 1e-9
+        || sharesLongParallelRun(smoothBest, planned))) {
         return grid;
       }
       if (best === null || score < bestScore - 1e-9) {
