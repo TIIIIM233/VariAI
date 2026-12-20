@@ -509,15 +509,21 @@
         <button id="upgrade-close" type="button" class="op-close" aria-label="关闭对话框">×</button>
       </header>
       <div class="op-dialog-body">
-        <p class="op-dialog-lead">预览新版本的内部变化与端口绑定：同 ID 同方向的端口保留绑定，新增或改向的端口需手工绑定，确认后才会升级这一个实例。</p>
+        <p class="op-dialog-lead">选择目标版本并预览内部变化与端口绑定：同 ID 同方向的端口保留绑定，新增或改向的端口需手工绑定，确认后才会升级这一个实例。</p>
+        <label class="field" for="upgrade-target">
+          <span class="field-label">目标版本</span>
+          <select id="upgrade-target"></select>
+        </label>
         <div id="upgrade-diff" class="subgraph-diff upgrade-diff" aria-live="polite" hidden></div>
         <div id="upgrade-impacts" class="subgraph-impacts" aria-live="polite" hidden></div>
         <div id="upgrade-bindings" class="subgraph-map">
           <div class="subgraph-map-head">
             <span class="field-label">端口绑定</span>
+            <button id="upgrade-reuse" type="button">复用同名绑定</button>
             <button id="upgrade-preview" type="button">重新预览</button>
           </div>
           <div id="upgrade-rows" class="subgraph-rows"></div>
+          <p class="field-hint">「复用同名绑定」只把同方向且名称唯一的旧变量填入草稿，不会自动应用；仍需重新预览并确认。</p>
         </div>
         <ul id="upgrade-errors" class="errors op-errors" role="alert"></ul>
         <div class="op-actions form-actions">

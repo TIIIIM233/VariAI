@@ -566,6 +566,8 @@ const els = {
   upgradeImpacts: document.getElementById("upgrade-impacts"),
   upgradeBindings: document.getElementById("upgrade-bindings"),
   upgradeRows: document.getElementById("upgrade-rows"),
+  upgradeTarget: document.getElementById("upgrade-target"),
+  upgradeReuse: document.getElementById("upgrade-reuse"),
   upgradePreview: document.getElementById("upgrade-preview"),
   upgradeSubmit: document.getElementById("upgrade-submit"),
   upgradeCancel: document.getElementById("upgrade-cancel"),
@@ -12394,6 +12396,94 @@ async function submitInsert(event) {
 const upgradeUI = { busy: false, ctx: null };
 let upgradePreviewTimer = null;
 
+function cancelUpgradePreview() {
+  if (upgradePreviewTimer !== null) {
+    clearTimeout(upgradePreviewTimer);
+    upgradePreviewTimer = null;
+  }
+}
+
+/** Higher versions of this binding's own module, oldest first (latest last). */
+function upgradeTargetVersions(binding, modules) {
+  if (!binding) return [];
+  const module = (modules || []).find((entry) => entry && entry.moduleId === binding.moduleId);
+  const versions = module && Array.isArray(module.versions) ? module.versions : [];
+  const current = Number.isInteger(binding.version) ? binding.version : -Infinity;
+  return versions
+    .filter((record) => record && Number.isInteger(record.version) && record.version > current)
+    .slice()
+    .sort((left, right) => left.version - right.version);
+}
+
+/** Diff the pinned snapshot against the preview target, never against latest. */
+function upgradeStructureDiff(preview, binding, modules) {
+  if (!binding) return null;
+  const version = preview && preview.toVersion;
+  const module = (modules || []).find((entry) => entry && entry.moduleId === binding.moduleId);
+  const versions = module && Array.isArray(module.versions) ? module.versions : [];
+  const target = Number.isInteger(version)
+    ? versions.find((record) => record && record.version === version)
+    : null;
+  const resolved = resolveBinding(binding, modules);
+  if (!resolved.pinned || !target || !resolved.pinned.snapshot || !target.snapshot) return null;
+  return structureDiff(resolved.pinned.snapshot, target.snapshot);
+}
+
+/** Existing visible output names are reused; only a new name is created. */
+function upgradeOutputBinding(name, visibleNames) {
+  const value = typeof name === "string" ? name.trim() : "";
+  if (!value) return null;
+  const visible = visibleNames && typeof visibleNames === "object" ? visibleNames : {};
+  return { name: value, create: !Object.prototype.hasOwnProperty.call(visible, value) };
+}
+
+/**
+ * Explicit draft for matching old variables: same direction and unique name,
+ * visible and not already occupied by another port draft or kept binding.
+ * It never copies removed port ids and never mutates the input draft.
+ */
+function upgradeReuseBindings(binding, preview, visibleNames, currentBindings) {
+  const bindings = Object.assign({}, currentBindings || {});
+  const visible = visibleNames && typeof visibleNames === "object" ? visibleNames : {};
+  const used = new Set();
+  const ports = Array.isArray(preview && preview.ports) ? preview.ports : [];
+  for (const port of ports) {
+    if (port && port.binding && typeof port.binding.name === "string") used.add(port.binding.name);
+  }
+  for (const spec of Object.values(bindings)) {
+    if (spec && typeof spec.name === "string") used.add(spec.name);
+  }
+  const oldOrder = binding && Array.isArray(binding.portOrder) ? binding.portOrder : [];
+  const oldPorts = binding && binding.ports && typeof binding.ports === "object" ? binding.ports : {};
+  const byName = new Map();
+  for (const old of oldOrder) {
+    if (!old || (old.direction !== "input" && old.direction !== "output")) continue;
+    if (typeof old.name !== "string" || !old.name) continue;
+    const variable = oldPorts[old.portId];
+    if (typeof variable !== "string" || !variable) continue;
+    const key = old.direction + "\u0000" + old.name;
+    if (!byName.has(key)) byName.set(key, []);
+    byName.get(key).push(variable);
+  }
+  let added = 0;
+  for (const port of ports) {
+    if (!port || port.status !== "new" || port.needsBinding !== true) continue;
+    if (port.direction !== "input" && port.direction !== "output") continue;
+    if (Object.prototype.hasOwnProperty.call(bindings, port.portId)) continue;
+    if (typeof port.name !== "string" || !port.name) continue;
+    const matches = byName.get(port.direction + "\u0000" + port.name);
+    if (!matches || matches.length !== 1) continue;
+    const variable = matches[0];
+    if (!Object.prototype.hasOwnProperty.call(visible, variable) || used.has(variable)) continue;
+    bindings[port.portId] = port.direction === "output"
+      ? { name: variable, create: false }
+      : { name: variable };
+    used.add(variable);
+    added += 1;
+  }
+  return { bindings, added };
+}
+
 function currentVersionBinding() {
   const lock = isLockedView();
   const selected = selectedSubgraph();
@@ -12525,14 +12615,18 @@ function showUpgradeErrors(errors) { showDialogErrors(els.upgradeErrors, errors)
 
 function setUpgradeBusy(busy) {
   upgradeUI.busy = busy;
-  for (const el of [els.upgradePreview, els.upgradeCancel, els.upgradeClose]) {
+  for (const el of [els.upgradePreview, els.upgradeCancel, els.upgradeClose, els.upgradeTarget, els.upgradeReuse]) {
     if (el) el.disabled = busy;
   }
-  for (const control of els.upgradeRows.querySelectorAll("input,select,button")) {
+  for (const control of els.upgradeRows ? els.upgradeRows.querySelectorAll("input,select,button") : []) {
     control.disabled = busy;
   }
-  if (busy) els.upgradeSubmit.disabled = true;
-  else syncUpgradeSubmit();
+  if (busy) {
+    els.upgradeSubmit.disabled = true;
+    if (els.upgradeReuse) els.upgradeReuse.disabled = true;
+  } else {
+    syncUpgradeSubmit();
+  }
 }
 
 function markUpgradeDirty() {
@@ -12540,6 +12634,7 @@ function markUpgradeDirty() {
   if (!ctx) return;
   ctx.dirty = true;
   ctx.token = null;
+  ctx.preview = null;
   syncUpgradeSubmit();
 }
 
@@ -12547,12 +12642,28 @@ function syncUpgradeSubmit() {
   const ctx = upgradeUI.ctx;
   const can = !upgradeUI.busy && Boolean(ctx && ctx.token && ctx.canApply === true && !ctx.dirty);
   els.upgradeSubmit.disabled = !can;
+  if (els.upgradeReuse) {
+    let canReuse = false;
+    if (!upgradeUI.busy && ctx && ctx.preview && ctx.preview.toVersion === ctx.targetVersion) {
+      const visible = state.doc ? visibleVariables(state.doc, ctx.path) : {};
+      canReuse = upgradeReuseBindings(ctx.binding, ctx.preview, visible, ctx.bindings).added > 0;
+    }
+    els.upgradeReuse.disabled = !canReuse;
+    els.upgradeReuse.title = canReuse
+      ? "把同方向且名称唯一的旧变量填入草稿；仍需重新预览并确认"
+      : "没有可复用的同名绑定：需同方向、唯一名称、可见且未被其它端口占用";
+  }
 }
 
 function scheduleUpgradePreview() {
-  if (upgradePreviewTimer !== null) clearTimeout(upgradePreviewTimer);
+  cancelUpgradePreview();
   upgradePreviewTimer = setTimeout(() => {
     upgradePreviewTimer = null;
+    if (!upgradeDialogOpen() || !upgradeUI.ctx) return;
+    if (upgradeUI.busy) {
+      scheduleUpgradePreview();
+      return;
+    }
     requestUpgradePreview();
   }, 350);
 }
@@ -12560,21 +12671,86 @@ function scheduleUpgradePreview() {
 function closeUpgradeDialog(force) {
   if (!upgradeDialogOpen()) return;
   if (!force && upgradeUI.busy) return;
-  if (upgradePreviewTimer !== null) {
-    clearTimeout(upgradePreviewTimer);
-    upgradePreviewTimer = null;
-  }
+  cancelUpgradePreview();
   els.upgradeDialog.close();
+}
+
+function renderUpgradeTargets(binding, selected) {
+  const target = els.upgradeTarget;
+  if (!target) return;
+  const options = upgradeTargetVersions(binding, libraryModules());
+  const latest = options.length ? options[options.length - 1].version : null;
+  target.replaceChildren(...options.map((record) => {
+    const option = document.createElement("option");
+    option.value = String(record.version);
+    option.textContent = "v" + record.version + (record.version === latest ? "（最新）" : "");
+    return option;
+  }));
+  target.value = selected === null || selected === undefined ? "" : String(selected);
+  target.disabled = false;
+}
+
+function onUpgradeTargetChange() {
+  const ctx = upgradeUI.ctx;
+  const select = els.upgradeTarget;
+  if (!ctx || !select) return;
+  const currentText = ctx.targetVersion === null || ctx.targetVersion === undefined ? "" : String(ctx.targetVersion);
+  if (upgradeUI.busy) {
+    select.value = currentText;
+    return;
+  }
+  const next = Number(select.value);
+  if (!Number.isInteger(next) || next === ctx.targetVersion) return;
+  const allowed = upgradeTargetVersions(ctx.binding, libraryModules());
+  if (!allowed.some((record) => record.version === next)) {
+    select.value = currentText;
+    return;
+  }
+  ctx.targetVersion = next;
+  ctx.bindings = {};
+  ctx.token = null;
+  ctx.canApply = false;
+  ctx.dirty = false;
+  ctx.ports = [];
+  ctx.body = null;
+  ctx.preview = null;
+  ctx.seq += 1;
+  cancelUpgradePreview();
+  clearUpgradeErrors();
+  els.upgradeDiff.hidden = true;
+  els.upgradeDiff.textContent = "";
+  els.upgradeImpacts.hidden = true;
+  els.upgradeImpacts.textContent = "";
+  els.upgradeRows.replaceChildren();
+  select.value = String(next);
+  syncUpgradeSubmit();
+  requestUpgradePreview();
+}
+
+function applyUpgradeReuse() {
+  const ctx = upgradeUI.ctx;
+  if (!ctx || upgradeUI.busy || !upgradeDialogOpen() || !ctx.preview) return false;
+  if (ctx.preview.toVersion !== ctx.targetVersion) return false;
+  const visible = state.doc ? visibleVariables(state.doc, ctx.path) : {};
+  const result = upgradeReuseBindings(ctx.binding, ctx.preview, visible, ctx.bindings);
+  if (result.added === 0) return false;
+  ctx.bindings = result.bindings;
+  markUpgradeDirty();
+  requestUpgradePreview();
+  return true;
 }
 
 function openUpgradeDialog(binding) {
   if (anyDialogOpen() || state.releasePending) return;
   const b = binding || currentVersionBinding();
   if (!b) return;
+  cancelUpgradePreview();
+  const options = upgradeTargetVersions(b, libraryModules());
+  const targetVersion = options.length ? options[options.length - 1].version : null;
   upgradeUI.ctx = {
-    binding: b, path: [...(b.path || [])], name: b.name,
+    binding: b, path: [...(b.path || [])], name: b.name, targetVersion,
     token: null, canApply: false, dirty: false, seq: 0,
-    ports: [], bindings: {}, body: null,
+    ports: [], bindings: {}, body: null, preview: null,
   };
   clearUpgradeErrors();
   els.upgradeDiff.hidden = true;
@@ -12583,6 +12759,8 @@ function openUpgradeDialog(binding) {
   els.upgradeImpacts.textContent = "";
   els.upgradeRows.replaceChildren();
   els.upgradeSubmit.disabled = true;
+  if (els.upgradeReuse) els.upgradeReuse.disabled = true;
+  renderUpgradeTargets(b, targetVersion);
   els.upgradeDialog.showModal();
   requestUpgradePreview();
 }
@@ -12652,10 +12830,7 @@ function renderUpgradeDiff(preview, binding) {
   if (reordered) parts.push("端口显示次序有调整");
   let struct = null;
   try {
-    const resolved = resolveBinding(binding, libraryModules());
-    if (resolved.pinned && resolved.latest) {
-      struct = structureDiff(resolved.pinned.snapshot, resolved.latest.snapshot);
-    }
+    struct = upgradeStructureDiff(preview, binding, libraryModules());
   } catch { struct = null; }
   if (struct) {
     if (struct.added.length) parts.push("内部新增节点：" + struct.added.join("；"));
@@ -12736,7 +12911,7 @@ function renderUpgradeRows(preview, names) {
         sel.value = boundName;
         sel.addEventListener("change", () => {
           const ctx = upgradeUI.ctx;
-          if (!ctx) return;
+          if (!ctx || upgradeUI.busy) return;
           if (sel.value) ctx.bindings[p.portId] = { name: sel.value };
           else delete ctx.bindings[p.portId];
           markUpgradeDirty();
@@ -12751,9 +12926,10 @@ function renderUpgradeRows(preview, names) {
       inp.placeholder = "新输出变量名或已有变量";
       inp.addEventListener("input", () => {
         const ctx = upgradeUI.ctx;
-        if (!ctx) return;
-        const v = inp.value.trim();
-        if (v) ctx.bindings[p.portId] = { name: v, create: true };
+        if (!ctx || upgradeUI.busy) return;
+        const visible = state.doc ? visibleVariables(state.doc, ctx.path) : {};
+        const spec = upgradeOutputBinding(inp.value, visible);
+        if (spec) ctx.bindings[p.portId] = spec;
         else delete ctx.bindings[p.portId];
         markUpgradeDirty();
         scheduleUpgradePreview();
@@ -12772,10 +12948,12 @@ function renderUpgradeRows(preview, names) {
 async function requestUpgradePreview() {
   const ctx = upgradeUI.ctx;
   if (!ctx || !upgradeDialogOpen() || upgradeUI.busy) return;
+  cancelUpgradePreview();
   const seq = ++ctx.seq;
+  const targetVersion = ctx.targetVersion;
   setUpgradeBusy(true);
   clearUpgradeErrors();
-  const body = { path: ctx.path, name: ctx.name, bindings: ctx.bindings || {} };
+  const body = { path: ctx.path, name: ctx.name, version: targetVersion, bindings: ctx.bindings || {} };
   let payload = null;
   let failure = null;
   try {
@@ -12783,20 +12961,26 @@ async function requestUpgradePreview() {
   } catch (error) {
     failure = [issue("", "无法预览升级: " + messageOf(error))];
   }
+  if (seq !== ctx.seq || upgradeUI.ctx !== ctx || !upgradeDialogOpen() || ctx.targetVersion !== targetVersion) return;
   setUpgradeBusy(false);
-  if (seq !== ctx.seq || !upgradeDialogOpen()) return;
   if (failure) {
     showUpgradeErrors(failure);
-    ctx.token = null; ctx.canApply = false; syncUpgradeSubmit();
+    ctx.token = null; ctx.canApply = false; ctx.preview = null; syncUpgradeSubmit();
     return;
   }
   if (!payload || payload.ok !== true) {
     showUpgradeErrors(payloadErrors(payload, "无法预览升级"));
-    ctx.token = null; ctx.canApply = false; syncUpgradeSubmit();
+    ctx.token = null; ctx.canApply = false; ctx.preview = null; syncUpgradeSubmit();
     return;
   }
   const preview = payload.preview || {};
+  if (preview.toVersion !== undefined && preview.toVersion !== targetVersion) {
+    showUpgradeErrors([issue("", "预览目标版本与所选版本不一致，请重新预览")]);
+    ctx.token = null; ctx.canApply = false; ctx.preview = null; syncUpgradeSubmit();
+    return;
+  }
   ctx.body = body;
+  ctx.preview = preview;
   ctx.token = preview.token || null;
   ctx.canApply = preview.canApply === true;
   ctx.dirty = false;
@@ -12820,7 +13004,7 @@ async function submitUpgrade() {
   upgradeUI.busy = true;
   setUpgradeBusy(true);
   clearUpgradeErrors();
-  const base = ctx.body || { path: ctx.path, name: ctx.name, bindings: ctx.bindings || {} };
+  const base = ctx.body || { path: ctx.path, name: ctx.name, version: ctx.targetVersion, bindings: ctx.bindings || {} };
   const body = Object.assign({}, base, { expected: ctx.token });
   let payload = null;
   let failure = null;
@@ -12835,6 +13019,7 @@ async function submitUpgrade() {
   if (!payload || payload.ok !== true) {
     showUpgradeErrors(payloadErrors(payload, "升级失败"));
     ctx.token = null;
+    ctx.preview = null;
     ctx.dirty = true;
     syncUpgradeSubmit();
     return;
@@ -14236,12 +14421,14 @@ canvasMenu = createCanvasMenu(api);
 els.versionCopy.addEventListener("click", editCopy);
 els.versionDetach.addEventListener("click", detachBinding);
 els.versionUpgrade.addEventListener("click", () => openUpgradeDialog(currentVersionBinding()));
+if (els.upgradeTarget) els.upgradeTarget.addEventListener("change", onUpgradeTargetChange);
+if (els.upgradeReuse) els.upgradeReuse.addEventListener("click", applyUpgradeReuse);
 els.upgradePreview.addEventListener("click", requestUpgradePreview);
 els.upgradeSubmit.addEventListener("click", submitUpgrade);
 els.upgradeCancel.addEventListener("click", () => closeUpgradeDialog());
 els.upgradeClose.addEventListener("click", () => closeUpgradeDialog(true));
 els.upgradeDialog.addEventListener("cancel", (event) => { if (upgradeUI.busy) event.preventDefault(); });
-els.upgradeDialog.addEventListener("close", () => { upgradeUI.ctx = null; setUpgradeBusy(false); });
+els.upgradeDialog.addEventListener("close", () => { cancelUpgradePreview(); upgradeUI.ctx = null; setUpgradeBusy(false); });
 els.outerVariable.addEventListener("change", onOuterVariableChange);
 
 els.variableForm.addEventListener("submit", applyVariableEdit);
