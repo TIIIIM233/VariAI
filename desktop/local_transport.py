@@ -23,10 +23,14 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import os
 from http import HTTPStatus
+from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from vari_ai import subgraph_store as store
 from vari_ai.app.server import _Handler
+from vari_ai.errors import DocumentError
 from desktop.bridge import attach_desktop
 from desktop.ai_live import (
     AI_BODY_LIMIT,
@@ -50,6 +54,10 @@ _VIRTUAL_ORIGIN = "https://variai.invalid"
 _HOME_TARGETS = frozenset({"/", "/index.html"})
 _API_PREFIX = "/api/"
 _ALLOWED_METHODS = frozenset({"GET", "PUT", "POST"})
+_DESKTOP_REFRESH_PATH = "/api/desktop/refresh"
+_REFRESH_BODY_LIMIT = 4 * 1024
+_AI_NEXT_PATH = "/api/ai/next"
+_ABSENT = object()
 
 # Native-window copy adaptations applied ONLY to the home page served through
 # this pipe transport.  desktop/bridge.py and the old explicit serve path keep
@@ -68,6 +76,27 @@ class _TransportServer:
         self.state = state
         self.RequestHandlerClass = _Handler
         self._variai_desktop_dispatch = dispatch
+
+
+def _file_signature(path):
+    """(mtime_ns, size, ino) for one fixed file, or None when unstatable."""
+    if path is None:
+        return None
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return (info.st_mtime_ns, info.st_size, info.st_ino)
+
+
+def _catalog_signature(state):
+    """Metadata of the two fixed catalog files; missing attrs mean absent."""
+    ops_path = getattr(state, "ops_path", None)
+    library_dir = getattr(state, "library_dir", None)
+    library_path = (
+        Path(library_dir) / store.LIBRARY_FILE if library_dir is not None else None
+    )
+    return (_file_signature(ops_path), _file_signature(library_path))
 
 
 def _pipe_reject_forbidden(handler, *, drain=False):
@@ -117,6 +146,7 @@ def _build_pipe_handler_class(server, dispatch, live):
     """Attach the desktop bridge once, then adapt the transport-level gate."""
     attach_desktop(server, dispatch, native=True)
     desktop_cls = server.RequestHandlerClass
+    seen = _catalog_signature(server.state)
 
     class _PipeHandler(desktop_cls):
         def log_message(self, *args, **kwargs):
@@ -138,6 +168,16 @@ def _build_pipe_handler_class(server, dispatch, live):
                     return
                 self._respond_json(HTTPStatus.OK, live.handle("GET", target, None))
                 return
+            if target == _DESKTOP_REFRESH_PATH:
+                if self._reject_forbidden():
+                    return
+                self._respond_json(
+                    HTTPStatus.METHOD_NOT_ALLOWED,
+                    {"ok": False, "errors": [{"path": "", "code": "method",
+                                              "message": "刷新接口只接受 POST 请求"}]},
+                    {"Allow": "POST"},
+                )
+                return
             super().do_GET()
 
         def do_POST(self):
@@ -147,27 +187,100 @@ def _build_pipe_handler_class(server, dispatch, live):
                     return
                 self._handle_ai_post(target)
                 return
+            if target == _DESKTOP_REFRESH_PATH:
+                self._handle_refresh()
+                return
             super().do_POST()
+
+        def _read_gated_body(self, limit):
+            """Shared Host/Origin/body/JSON-type/marker gate for native POSTs."""
+            if self._reject_forbidden(drain=True):
+                return None
+            body = self._read_body(limit=limit)
+            if body is None:
+                return None
+            if not self._is_json_request():
+                self._respond_failure(
+                    HTTPStatus.BAD_REQUEST, "", "content-type",
+                    "请求必须使用 Content-Type: application/json",
+                )
+                return None
+            if self.headers.get("X-VariAI-Request") != "1":
+                self._respond_failure(
+                    HTTPStatus.FORBIDDEN, "", "forbidden",
+                    "缺少或错误的 X-VariAI-Request 请求头",
+                )
+                return None
+            return body
+
+        def _parse_json_object(self, body, label):
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+                self._respond_failure(
+                    HTTPStatus.BAD_REQUEST, "", "json",
+                    f"{label}不是合法 JSON: {exc}",
+                )
+                return None
+            if not isinstance(payload, dict):
+                self._respond_failure(
+                    HTTPStatus.BAD_REQUEST, "", "request",
+                    f"{label}体必须是 JSON 对象",
+                )
+                return None
+            return payload
+
+        def _handle_refresh(self):
+            """Reload only the in-memory catalog on the fixed native route."""
+            nonlocal seen
+            body = self._read_gated_body(_REFRESH_BODY_LIMIT)
+            if body is None:
+                return
+            payload = self._parse_json_object(body, "刷新请求")
+            if payload is None:
+                return
+            if payload:
+                self._respond_failure(
+                    HTTPStatus.BAD_REQUEST, "", "request",
+                    "刷新请求体必须严格是空的 JSON 对象 {}，不接受路径或额外字段",
+                )
+                return
+            if getattr(live, "_current", None) is not None:
+                self._respond_failure(
+                    HTTPStatus.CONFLICT, "", "busy",
+                    "AI 实时协作正在处理请求，请在它完成后再刷新",
+                )
+                return
+            # Remember before loading so a write racing the load still prompts.
+            seen = _catalog_signature(server.state)
+            try:
+                from desktop.catalog_refresh import refresh_catalog
+                result = refresh_catalog(server.state)
+            except DocumentError as exc:
+                self._respond_json(
+                    HTTPStatus.BAD_REQUEST, {"ok": False, "errors": exc.issues})
+                return
+            except Exception as exc:
+                self._respond_failure(
+                    HTTPStatus.INTERNAL_SERVER_ERROR, "", "internal",
+                    "无法刷新算子与图库: " + str(exc),
+                )
+                return
+            if not isinstance(result, dict):
+                self._respond_failure(
+                    HTTPStatus.INTERNAL_SERVER_ERROR, "", "internal",
+                    "刷新算子与图库没有返回有效结果",
+                )
+                return
+            self._respond_json(HTTPStatus.OK, result)
 
         def _handle_ai_post(self, target):
             # Only /reply can carry a full snapshot; every other AI POST keeps
             # the small 4 MiB limit.  A reply may be up to 20 MiB so a >16 MiB
             # snapshot reaches the explicit rejected/too-large receipt path.
             limit = AI_REPLY_BODY_LIMIT if target == AI_REPLY_PATH else AI_BODY_LIMIT
-            body = self._read_body(limit=limit)
+            body = self._read_gated_body(limit)
             if body is None:
-                return
-            if not self._is_json_request():
-                self._respond_failure(
-                    HTTPStatus.BAD_REQUEST, "", "content-type",
-                    "请求必须使用 Content-Type: application/json",
-                )
-                return
-            if self.headers.get("X-VariAI-Request") != "1":
-                self._respond_failure(
-                    HTTPStatus.FORBIDDEN, "", "forbidden",
-                    "缺少或错误的 X-VariAI-Request 请求头",
-                )
                 return
             if target == AI_STATUS_PATH:
                 self._respond_json(HTTPStatus.METHOD_NOT_ALLOWED, {
@@ -179,19 +292,8 @@ def _build_pipe_handler_class(server, dispatch, live):
             if target not in AI_POST_PATHS:
                 self._respond_missing(target)
                 return
-            try:
-                payload = json.loads(body.decode("utf-8"))
-            except (ValueError, UnicodeDecodeError, RecursionError) as exc:
-                self._respond_failure(
-                    HTTPStatus.BAD_REQUEST, "", "json",
-                    f"AI 实时协作请求不是合法 JSON: {exc}",
-                )
-                return
-            if not isinstance(payload, dict):
-                self._respond_failure(
-                    HTTPStatus.BAD_REQUEST, "", "request",
-                    "AI 实时协作请求体必须是 JSON 对象",
-                )
+            payload = self._parse_json_object(body, "AI 实时协作请求")
+            if payload is None:
                 return
             try:
                 result = live.handle("POST", target, payload)
@@ -201,6 +303,12 @@ def _build_pipe_handler_class(server, dispatch, live):
                     "AI 实时协作请求处理失败: " + str(exc),
                 )
                 return
+            if (target == _AI_NEXT_PATH and isinstance(result, dict)
+                    and result.get("ok") is True
+                    and result.get("request", _ABSENT) is None
+                    and _catalog_signature(server.state) != seen):
+                result = dict(result)
+                result["refreshNeeded"] = True
             self._respond_json(HTTPStatus.OK, result)
 
     server.RequestHandlerClass = _PipeHandler
@@ -217,7 +325,8 @@ class LocalTransport:
         self.dispatch = dispatch
         self.live = live if live is not None else LiveSession(state)
         self._server = _TransportServer(state, dispatch)
-        self._handler_cls = _build_pipe_handler_class(self._server, dispatch, self.live)
+        self._handler_cls = _build_pipe_handler_class(
+            self._server, dispatch, self.live)
 
     def request(self, message):
         mid = message.get("id") if isinstance(message, dict) else None
