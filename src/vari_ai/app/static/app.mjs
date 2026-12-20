@@ -376,6 +376,8 @@ const state = {
   // Collapse decisions made while a search query is active; kept apart so the
   // pre-search paletteCollapsed flags are restored untouched when the query clears.
   paletteSearchCollapsed: { builtin: false, shape: false, subgraphs: false, library: false },
+  // Module ids whose older library versions are expanded; search leaves it alone.
+  paletteVersionExpanded: new Set(),
   paletteDrag: null,
   paletteSuppressClick: false,
   // The one pending drop waiting to be confirmed by its dialog (or cancelled).
@@ -10298,6 +10300,15 @@ function paletteFocusTargetOf(element) {
   if (!(element instanceof Element) || !els.palette || !els.palette.contains(element)) {
     return null;
   }
+  const versionsToggle = element.closest(".palette-versions-toggle");
+  if (versionsToggle instanceof HTMLElement) {
+    const section = versionsToggle.closest("[data-palette-group]");
+    return {
+      key: null,
+      group: section instanceof HTMLElement ? section.dataset.paletteGroup : null,
+      versionToggle: versionsToggle.dataset.moduleId || null,
+    };
+  }
   const item = element.closest(".palette-item");
   if (item instanceof HTMLElement) {
     const section = item.closest("[data-palette-group]");
@@ -10320,6 +10331,13 @@ function paletteFocusTargetOf(element) {
 function paletteFocusElement(target) {
   if (!target || !els.palette) {
     return null;
+  }
+  if (target.versionToggle) {
+    const toggle = [...els.palette.querySelectorAll(".palette-versions-toggle")]
+      .find((entry) => entry instanceof HTMLElement && entry.dataset.moduleId === target.versionToggle);
+    if (toggle instanceof HTMLElement) {
+      return toggle;
+    }
   }
   if (target.key !== null) {
     const item = [...els.palette.querySelectorAll(".palette-item")].find((entry) => (
@@ -10813,6 +10831,73 @@ function paletteItemElement(item) {
   return button;
 }
 
+/** Group flat library items by moduleId; paletteView already sorts versions descending. */
+function paletteLibraryEntries(items) {
+  const groups = new Map();
+  for (const item of items) {
+    let group = groups.get(item.moduleId);
+    if (!group) {
+      group = { moduleId: item.moduleId, main: item, history: [] };
+      groups.set(item.moduleId, group);
+    } else {
+      group.history.push(item);
+    }
+  }
+  return [...groups.values()];
+}
+
+/** Fold or unfold one module's older versions (expansion is per moduleId). */
+function togglePaletteVersions(moduleId) {
+  if (state.paletteVersionExpanded.has(moduleId)) {
+    state.paletteVersionExpanded.delete(moduleId);
+  } else {
+    state.paletteVersionExpanded.add(moduleId);
+  }
+  renderPaletteResults();
+}
+
+/** Sibling button that expands history without inserting or starting a drag. */
+function paletteVersionToggleElement(entry, expanded) {
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.className = "palette-versions-toggle";
+  toggle.dataset.moduleId = entry.moduleId;
+  const label = (expanded ? "收起 " : "展开 ") + entry.main.moduleName + " 的历史版本（" + entry.history.length + " 个）";
+  toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+  toggle.setAttribute("aria-label", label);
+  toggle.title = label;
+  toggle.addEventListener("click", (event) => onPaletteVersionsToggle(event, entry.moduleId));
+  return toggle;
+}
+
+/** Toggle a version group; the click never inserts and never starts a drag. */
+function onPaletteVersionsToggle(event, moduleId) {
+  event.preventDefault();
+  event.stopPropagation();
+  togglePaletteVersions(moduleId);
+}
+
+/** Non-search library rows: latest-only main rows plus expanded history rows. */
+function paletteLibraryRowElements(items) {
+  return paletteLibraryEntries(items).flatMap((entry) => {
+    if (entry.history.length === 0) {
+      return [paletteItemElement(entry.main)];
+    }
+    const expanded = state.paletteVersionExpanded.has(entry.moduleId);
+    const wrapper = document.createElement("div");
+    wrapper.className = "palette-version-main";
+    wrapper.append(paletteItemElement(entry.main), paletteVersionToggleElement(entry, expanded));
+    if (!expanded) {
+      return [wrapper];
+    }
+    return [wrapper, ...entry.history.map((item) => {
+      const row = paletteItemElement(item);
+      row.classList.add("palette-version-history");
+      return row;
+    })];
+  });
+}
+
 /** Repaint only the four lists/empty states; never the search input or focus. */
 function renderPaletteResults() {
   if (!els.palette) {
@@ -10857,7 +10942,10 @@ function renderPaletteResults() {
       entry.list.replaceChildren(empty);
       continue;
     }
-    entry.list.replaceChildren(...group.items.map(paletteItemElement));
+    const rows = group.id === "library" && !searching
+      ? paletteLibraryRowElements(group.items)
+      : group.items.map(paletteItemElement);
+    entry.list.replaceChildren(...rows);
   }
   const query = state.paletteQuery.trim();
   els.paletteEmpty.hidden = !view.empty;

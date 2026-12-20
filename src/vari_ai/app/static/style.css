@@ -2236,6 +2236,81 @@ select:disabled {
   overflow-wrap: anywhere;
 }
 
+/* Multi-version library rows: the main entry and its arrow share one line;
+   history rows sit indented underneath. Single-version and search rows stay bare. */
+.palette-version-main {
+  display: flex;
+  align-items: stretch;
+  gap: 3px;
+  min-width: 0;
+}
+
+.palette-version-main .palette-item {
+  flex: 1 1 0;
+  width: auto;
+  min-width: 0;
+}
+
+.palette-versions-toggle {
+  flex: none;
+  width: 28px;
+  min-height: 36px;
+  height: auto;
+  padding: 0;
+  color: var(--muted);
+  background: transparent;
+  border-color: transparent;
+  border-radius: 8px;
+}
+
+.palette-versions-toggle::after {
+  content: "▾";
+  font-size: 11px;
+  line-height: 1;
+  transition: transform 0.12s ease;
+}
+
+.palette-versions-toggle[aria-expanded="false"]::after { transform: rotate(-90deg); }
+.palette-versions-toggle[aria-expanded="true"]::after { transform: rotate(0deg); }
+
+.palette-versions-toggle[aria-expanded="true"] {
+  color: var(--text);
+  background: var(--control-bg);
+  border-color: var(--control-border);
+}
+
+.palette-version-main .palette-versions-toggle:hover {
+  color: var(--text);
+  background: var(--control-bg);
+  border-color: var(--border);
+}
+
+.palette-versions-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+
+.palette-item.palette-version-history {
+  width: calc(100% - 14px);
+  min-width: 0;
+  margin-left: 14px;
+}
+
+/* Long names keep their original wrapping (and version suffix); only the
+   category tag may wrap when a narrow palette leaves it no room. */
+.palette-version-main .palette-item-meta {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.palette-item.palette-version-history .palette-item-meta {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .palette-group-empty {
   margin: 0;
   padding: 2px 6px 5px;
