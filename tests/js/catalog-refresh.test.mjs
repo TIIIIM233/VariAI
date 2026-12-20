@@ -7,6 +7,7 @@ import { readFileSync } from "node:fs";
 import * as docNS from "../../src/vari_ai/app/static/doc.mjs";
 import { isPlainObject } from "../../src/vari_ai/app/static/param-schema.mjs";
 import { embeddedRequestValues } from "../../src/vari_ai/app/static/embedded-variables.mjs";
+import { soleSelection } from "../../src/vari_ai/app/static/selection.mjs";
 
 const APP = readFileSync(new URL("../../src/vari_ai/app/static/app.mjs", import.meta.url), "utf8");
 const HTML = readFileSync(new URL("../../src/vari_ai/app/static/index.html", import.meta.url), "utf8");
@@ -31,7 +32,8 @@ const FUNCTIONS = [
   "aiPendingState", "aiWriteBlockReason", "aiCanWrite", "embeddedPendingValues",
   "embeddedHasPending", "embeddedRefreshPending", "refreshBlockReason", "setRefreshStatus",
   "planCatalogRefresh", "catalogRefreshAvailable", "refreshCatalog", "onRefreshClick",
-  "handleRefreshKey", "metaEditorSignature", "aiAdoptPayload",
+  "handleRefreshKey", "metaEditorSignature", "aiAdoptPayload", "renderBusy",
+  "metaSelectedTarget", "metaDraftPending", "nodeRenamePending",
 ];
 
 function makeState() {
@@ -59,7 +61,7 @@ function makeState() {
     arrowHold: null, nudge: null, pendingDrop: null, detailsOpen: true, groupDetailsOpen: false,
     fieldRenderKey: "field-key", metaSaving: false, metaRevision: 2, metaRenderKey: "meta-key",
     portStage: null, portStageSubmitting: false,
-    refreshNotice: "", refreshNoticeKind: "", refreshNoticeTitle: "",
+    refreshNotice: "", refreshNoticeKind: "",
   };
 }
 
@@ -76,7 +78,7 @@ function success(extra = {}) {
 
 /** Bundle the real app functions against explicit fake shell dependencies. */
 function harness(options = {}) {
-  const calls = { fetch: [], render: 0, renderBusy: 0, renderOpPicker: 0, renderPalette: 0,
+  const calls = { fetch: [], render: 0, renderOpPicker: 0, renderPalette: 0, paletteDuringRender: 0,
     renderErrors: [], adoptShapes: 0, withDrafts: 0, aiPlainToMap: 0, markServerChanged: 0, renderRefreshing: [] };
   const ctl = { dialog: false, edgeActive: false, locked: false, elements: null,
     native: options.native !== false, hasButton: options.button !== false, handler: options.handler || (() => success()) };
@@ -87,9 +89,28 @@ function harness(options = {}) {
   const knownShapeOps = new Set();
   const embeddedUI = { busy: false, ctx: null };
   const els = { refreshCatalog: ctl.hasButton ? { hidden: true, disabled: false } : null,
-    busy: { textContent: "", hidden: true, dataset: {}, style: {}, title: "" } };
+    busy: { textContent: "", hidden: true, dataset: {}, style: {}, title: "" },
+    embeddedPanel: { hidden: true, inert: false }, errorList: { dataset: {} },
+    fieldList: { querySelectorAll: () => [] } };
   const document = { body: { tagName: "BODY" }, activeElement: null,
     getElementById(id) { return id === "vai-ai-live" ? (ctl.native ? { id } : null) : (ctl.elements ? ctl.elements[id] || null : null); } };
+  const selectedModule = () => {
+    const item = soleSelection(state.selection, "module");
+    if (!item || !state.doc || JSON.stringify(item.path || []) !== JSON.stringify(state.path)) return null;
+    let scope = null;
+    try { scope = docNS.getScope(state.doc, state.path); } catch { return null; }
+    const node = scope && scope.modules ? scope.modules[item.name] : null;
+    return node && !docNS.isSubgraph(node) ? { name: item.name, node } : null;
+  };
+  const selectedVariable = () => {
+    const item = soleSelection(state.selection, "variable");
+    if (!item || !state.doc || JSON.stringify(item.path || []) !== JSON.stringify(state.path)) return null;
+    let vars = null;
+    try { vars = docNS.visibleVariables(state.doc, state.path); } catch { return null; }
+    const body = vars ? vars[item.name] : undefined;
+    return body === undefined ? null : { name: item.name, body };
+  };
+  let api;
   async function fetchJson(url, init = {}) {
     const entry = { url, method: init.method || "GET", headers: init.headers || {}, body: init.body };
     calls.fetch.push(entry);
@@ -101,35 +122,25 @@ function harness(options = {}) {
     embeddedRequestValues, isPlainObject, catalogEntry: (op) => state.ops.find((entry) => entry.op === op) || null,
     metaBindingFor: () => null, isLockedView: () => ctl.locked, anyDialogOpen: () => ctl.dialog,
     edgeActive: () => ctl.edgeActive, nudgeScheduler: null, paletteBodyPress: null,
-    selectedModule: () => null, selectedVariable: () => null, nextSubgraphName: () => "group_1",
-    render: () => { calls.render += 1; calls.renderRefreshing.push(state.catalogRefreshing); },
-    renderBusy: () => {
-      calls.renderBusy += 1;
-      const notice = state.refreshNotice || "";
-      if (state.catalogRefreshing) {
-        Object.assign(els.busy, { hidden: false, textContent: "正在刷新算子与组合模块…", title: "" });
-        els.busy.dataset.state = "";
-        els.busy.style.color = "";
-      } else if (notice) {
-        Object.assign(els.busy, { hidden: false, title: state.refreshNoticeTitle || notice,
-          textContent: notice.length > 28 ? notice.slice(0, 27) + "…" : notice });
-        els.busy.dataset.state = state.refreshNoticeKind || "";
-        els.busy.style.color = state.refreshNoticeKind === "error" ? "var(--danger)" : "";
-      } else {
-        Object.assign(els.busy, { hidden: true, textContent: "", title: "" });
-        els.busy.dataset.state = "";
-        els.busy.style.color = "";
-      }
-    }, renderOpPicker: () => { calls.renderOpPicker += 1; },
+    selectedModule, selectedVariable, selectedSubgraph: () => null, soleSelection,
+    samePath: (left, right) => Array.isArray(left) && Array.isArray(right)
+      && left.length === right.length && left.every((segment, index) => segment === right[index]),
+    nextSubgraphName: () => "group_1",
+    render: () => { calls.render += 1; calls.renderRefreshing.push(state.catalogRefreshing); const before = calls.renderPalette; api.renderBusy(); calls.paletteDuringRender += calls.renderPalette - before; },
+    renderOpPicker: () => { calls.renderOpPicker += 1; },
     renderPalette: () => { calls.renderPalette += 1; }, renderErrors: (errors) => { calls.renderErrors.push(errors); },
     adoptShapes: (payload) => { calls.adoptShapes += 1; state.shapes = payload.shapes || {}; state.scopeShapes = payload.scope_shapes || {}; if (payload.subgraphs) state.bindings = payload.subgraphs.bindings || []; },
     withDrafts: (doc) => { calls.withDrafts += 1; return doc; },
     aiPlainToMap: (value) => { calls.aiPlainToMap += 1; return new Map(Object.entries(value || {}).map(([k, v]) => [k, clone(v)])); },
     markServerChanged: () => { calls.markServerChanged += 1; state.serverVersion += 1; state.dirty = true; state.savedAt = null; },
+    renderModuleControls: () => {}, renderVariableControls: () => {}, renderHeader: () => {},
+    renderUndo: () => {}, renderSolveToggle: () => {}, renderArrangeButton: () => {},
+    renderSubgraphActions: () => {}, renderZoomControls: () => {}, renderPortStageHint: () => {},
+    canvasMenu: null,
   };
   const names = Object.keys(env);
   const extra = "\nfunction __route() { return [lastExactRoutes, lastExactPathKey]; }";
-  const api = new Function(...names, FUNCTIONS.map(fn).join("\n") + extra
+  api = new Function(...names, FUNCTIONS.map(fn).join("\n") + extra
     + "\nreturn {" + [...FUNCTIONS, "__route"].join(", ") + "};")(...names.map((name) => env[name]));
   return { api, state, ctl, calls, graphCache, els, document, embeddedUI, knownShapeOps, route: () => api.__route() };
 }
@@ -216,7 +227,8 @@ test("refreshCatalog: one gated POST updates only catalog/library/shapes and der
   assert.deepEqual(h.route(), [[], null]);
   for (const kind of ["adoptShapes", "withDrafts", "aiPlainToMap", "markServerChanged"]) assert.equal(h.calls[kind], 0, kind);
   assert.equal(h.calls.renderErrors.length, 0, "existing error list is not cleared");
-  assert.deepEqual([h.calls.render, h.calls.renderOpPicker, h.calls.renderPalette], [1, 1, 1]);
+  assert.deepEqual([h.calls.render, h.calls.renderOpPicker, h.calls.paletteDuringRender], [1, 1, 1]);
+  assert.ok(!fn("refreshCatalog").includes("renderPalette("), "renderBusy already paints the palette once");
   assert.deepEqual(h.calls.renderRefreshing, [false]);
   for (const key of ["doc", "bindings", "positions", "edgeStyles", "view", "frame", "path", "selection", "clipboard", "history", "originHints", "savedAt"]) assert.equal(h.state[key], refs[key], key + " keeps its reference");
   const after = snap(h);
@@ -309,7 +321,7 @@ test("refreshCatalog failures are readable, change nothing, preserve errors and 
     assert.equal(h.state.catalogRefreshing, false);
     assert.equal(h.api.documentBusy(), false);
     assert.equal(h.calls.fetch.length, 1);
-    assert.deepEqual([h.calls.render, h.calls.renderOpPicker, h.calls.renderPalette, h.calls.renderErrors.length], [0, 0, 0, 0]);
+    assert.deepEqual([h.calls.render, h.calls.renderOpPicker, h.calls.paletteDuringRender, h.calls.renderErrors.length], [0, 0, 0, 0]);
     assert.deepEqual(snap(h), before, "failed refresh changes no state or errors");
     const status = h.els.busy;
     assert.equal(status.hidden, false);
@@ -380,4 +392,173 @@ test("AI adoption refreshes same-selection inspector caches; variable meta key t
   for (const key of Object.keys(refs)) assert.equal(h.state[key], refs[key], key + " untouched");
   const keyAfter = h.api.metaEditorSignature({ kind: "variable", name: "x", path: [], node: h.state.doc.variables.x });
   assert.notEqual(keyAfter, key0, "same-selection variable gets a fresh metadata key");
+});
+function rootModule(h, name = "m") {
+  h.state.path = [];
+  h.state.selection = [{ kind: "module", path: [], name }];
+  h.state.detailsOpen = false;
+  return h.state.doc.modules[name];
+}
+
+function collapsedMeta(h, { apply = false, warn = false } = {}) {
+  rootModule(h);
+  h.els.metaEditorSlot = { hidden: false, inert: false };
+  h.ctl.elements = {
+    "meta-editor-apply": { disabled: !apply, offsetParent: null },
+    "meta-editor-status": { hidden: !warn, dataset: { tone: warn ? "warn" : "" }, offsetParent: null },
+  };
+  h.state.metaRenderKey = h.api.metaEditorSignature({
+    kind: "module", name: "m", path: [], node: h.state.doc.modules.m,
+  });
+}
+
+test("refresh freezes the embedded instance editor with inert until the reply settles", async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const h = harness({ handler: async () => { await gate; return success(); } });
+  h.embeddedUI.ctx = { rows: [{ key: "W", dtype: "float32", shapeText: "" }],
+    current: { W: { dtype: "float32" } }, defaults: { W: { dtype: "float32" } }, dirty: false, inFlight: 0 };
+  h.els.embeddedPanel.hidden = false;
+  assert.equal(h.els.embeddedPanel.inert, false);
+  const started = h.api.refreshCatalog(false);
+  assert.equal(h.state.catalogRefreshing, true);
+  assert.equal(h.els.embeddedPanel.inert, true, "embedded inputs are inert while refresh is in flight");
+  assert.notEqual(h.embeddedUI.ctx, null, "the clean editor context stays alive until the reply");
+  release();
+  assert.equal(await started, true);
+  assert.equal(h.embeddedUI.ctx, null);
+  assert.equal(h.els.embeddedPanel.inert, false, "inert is released after the refresh succeeds");
+  let failRelease;
+  const failGate = new Promise((resolve) => { failRelease = resolve; });
+  const f = harness({ handler: async () => { await failGate; throw new Error("boom"); } });
+  f.els.embeddedPanel.hidden = false;
+  const failing = f.api.refreshCatalog(false);
+  assert.equal(f.els.embeddedPanel.inert, true);
+  failRelease();
+  assert.equal(await failing, false);
+  assert.equal(f.els.embeddedPanel.inert, false, "inert is released after a failed refresh");
+});
+
+test("refresh may pass a focused palette search or readonly field, while AI writes and real drafts keep their gate", async () => {
+  const search = harness();
+  search.state.paletteQuery = "Soft";
+  search.document.activeElement = { id: "palette-search", tagName: "INPUT", type: "search", value: "Soft" };
+  assert.equal(search.api.aiCanWrite().ok, false, "AI writes still treat a focused search as input");
+  assert.match(search.api.aiWriteBlockReason(), /输入/);
+  assert.equal(search.api.refreshBlockReason(), "");
+  assert.equal(await search.api.refreshCatalog(true), true);
+  assert.equal(search.calls.fetch.length, 1);
+  assert.deepEqual(search.state.ops.map((entry) => entry.op), ["Scale", "Softmax"]);
+  assert.equal(search.state.paletteQuery, "Soft", "the search query survives refresh");
+  const readonly = harness();
+  readonly.document.activeElement = { tagName: "INPUT", type: "text", readOnly: true, value: "ref" };
+  assert.equal(readonly.api.aiCanWrite().ok, false, "AI writes are not relaxed by readonly");
+  assert.equal(await readonly.api.refreshCatalog(false), true);
+  assert.equal(readonly.calls.fetch.length, 1);
+  for (const active of [
+    { tagName: "INPUT", type: "text", readOnly: false, value: "draft" },
+    { tagName: "TEXTAREA", readOnly: false, value: "draft" },
+  ]) {
+    const typed = harness();
+    typed.document.activeElement = active;
+    assert.match(typed.api.refreshBlockReason(), /未提交/);
+    assert.equal(await typed.api.refreshCatalog(false), false);
+    assert.equal(typed.calls.fetch.length, 0);
+  }
+});
+
+test("collapsed details keeps a pending metadata draft, but ignores hidden or previous-selection forms", async () => {
+  for (const [label, form] of [["valid", { apply: true }], ["invalid", { warn: true }]]) {
+    const h = harness();
+    collapsedMeta(h, form);
+    assert.match(h.api.refreshBlockReason(), /打开详情/, label + " metadata draft asks to open details");
+    assert.equal(await h.api.refreshCatalog(false), false, label + " metadata draft blocks refresh");
+    assert.equal(h.calls.fetch.length, 0, label + " metadata draft sends no request");
+  }
+  const staleControls = {
+    "meta-editor-apply": { disabled: false, offsetParent: null },
+    "meta-editor-status": { hidden: false, dataset: { tone: "warn" }, offsetParent: null },
+  };
+  const emptyDoc = harness();
+  emptyDoc.state.doc = null;
+  emptyDoc.state.selection = [];
+  emptyDoc.state.metaRenderKey = "old-key";
+  emptyDoc.els.metaEditorSlot = { hidden: false, inert: false };
+  emptyDoc.ctl.elements = staleControls;
+  assert.equal(emptyDoc.api.refreshBlockReason(), "模型尚未加载", "an empty document reports loading, not a metadata draft");
+  const hidden = harness();
+  hidden.state.path = [];
+  hidden.state.selection = [];
+  hidden.state.metaRenderKey = "old-key";
+  hidden.els.metaEditorSlot = { hidden: true, inert: false };
+  hidden.ctl.elements = staleControls;
+  assert.equal(await hidden.api.refreshCatalog(true), true, "a hidden stale metadata form does not block");
+  const noSelection = harness();
+  noSelection.state.path = [];
+  noSelection.state.selection = [];
+  noSelection.state.metaRenderKey = "old-key";
+  noSelection.els.metaEditorSlot = { hidden: false, inert: false };
+  noSelection.ctl.elements = staleControls;
+  assert.equal(await noSelection.api.refreshCatalog(true), true, "no selection ignores a leftover metadata form");
+  const stale = harness();
+  docNS.addModule(stale.state.doc, [], "n", "Scale", ["x"], ["y"], {});
+  stale.state.path = [];
+  stale.state.selection = [{ kind: "module", path: [], name: "n" }];
+  stale.state.metaRenderKey = stale.api.metaEditorSignature({
+    kind: "module", name: "m", path: [], node: stale.state.doc.modules.m,
+  });
+  stale.els.metaEditorSlot = { hidden: false, inert: false };
+  stale.ctl.elements = {
+    "meta-editor-apply": { disabled: false, offsetParent: null },
+    "meta-editor-status": { hidden: false, dataset: { tone: "warn" }, offsetParent: null },
+  };
+  assert.equal(await stale.api.refreshCatalog(true), true, "a previous selection's form does not block");
+});
+
+test("collapsed details blocks a pending module rename without catching stale fields", async () => {
+  const setup = (value, dataset, selectionName = "m") => {
+    const h = harness();
+    h.state.path = [];
+    h.state.selection = selectionName ? [{ kind: "module", path: [], name: selectionName }] : [];
+    h.state.detailsOpen = false;
+    h.ctl.elements = { "node-name": { value, dataset, disabled: false, offsetParent: null } };
+    return h;
+  };
+  for (const dataset of [{ scope: "[]", autoName: "m" }, { scope: "[]" }]) {
+    const h = setup("renamed", dataset);
+    assert.match(h.api.refreshBlockReason(), /打开详情/, "pending rename asks to open details");
+    assert.equal(await h.api.refreshCatalog(false), false);
+    assert.equal(h.calls.fetch.length, 0);
+    assert.equal(h.state.fieldRenderKey, "field-key", "refused refresh keeps the pending form key");
+  }
+  assert.equal(await setup("m", { scope: "[]", autoName: "m" }).api.refreshCatalog(true), true, "normal refresh stays allowed");
+  assert.equal(await setup("m", { scope: "[]" }).api.refreshCatalog(true), true, "restoring the committed name is not a draft");
+  assert.equal(await setup("renamed", { scope: "[]", autoName: "m" }, null).api.refreshCatalog(true), true, "empty selection ignores the old name");
+  assert.equal(await setup("renamed", { scope: "[\"elsewhere\"]", autoName: "m" }).api.refreshCatalog(true), true, "a field from another path is stale");
+  assert.equal(await setup("renamed", { scope: "[]", autoName: "old" }).api.refreshCatalog(true), true, "an autoName from an old module is stale");
+  const overview = setup("new-node", { scope: "[]" }, null);
+  overview.ctl.elements["node-name"].offsetParent = {};
+  assert.match(overview.api.refreshBlockReason(), /未提交/, "a visible new-node name still blocks refresh");
+  assert.equal(await overview.api.refreshCatalog(false), false);
+  assert.equal(overview.calls.fetch.length, 0);
+});
+
+test("AI ready waits for a catalog refresh and refresh feedback needs no separate title", () => {
+  assert.ok(APP.includes("ready: () => Boolean(state.doc) && !state.aiApplying && !state.catalogRefreshing"),
+    "the idle probe still carries the original prefix and waits for refresh");
+  const readyExpr = /ready:\s*\(\)\s*=>\s*([^,\n]+)/.exec(APP);
+  assert.ok(readyExpr, "ready probe exists");
+  const ready = new Function("state", "return " + readyExpr[1]);
+  assert.equal(ready({ doc: {}, aiApplying: false, catalogRefreshing: true }), false, "refresh in flight is not ready");
+  assert.equal(ready({ doc: {}, aiApplying: true, catalogRefreshing: false }), false);
+  assert.equal(ready({ doc: {}, aiApplying: false, catalogRefreshing: false }), true);
+  assert.equal(ready({ doc: null, aiApplying: false, catalogRefreshing: false }), false);
+  assert.ok(!APP.includes("refreshNoticeTitle"), "title mirrors the full notice text");
+  assert.ok(!fn("setRefreshStatus").includes("refreshNoticeTitle"));
+  assert.ok(!fn("renderBusy").includes("refreshNoticeTitle"));
+  const feedback = harness();
+  const full = "刷新失败：" + "很长的原因".repeat(8);
+  feedback.api.setRefreshStatus(full, "error");
+  assert.equal(feedback.els.busy.title, full, "title keeps the full notice text");
+  assert.equal(feedback.els.busy.textContent, full.slice(0, 27) + "…", "the visible slot stays compact");
 });

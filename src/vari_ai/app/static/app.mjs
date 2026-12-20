@@ -298,7 +298,6 @@ const state = {
   // Last catalog-refresh feedback, shown in the shared #busy slot when idle.
   refreshNotice: "",
   refreshNoticeKind: "",
-  refreshNoticeTitle: "",
   // True only while an AI insert history restore holds that same chain; unlike
   // an apply this must read busy to the controller too (it is not its own work).
   aiRestoring: false,
@@ -1366,11 +1365,15 @@ function embeddedRefreshPending() {
 function refreshBlockReason() {
   if (state.catalogRefreshing) return "正在刷新算子与组合模块…";
   if (documentBusy()) return busyMessage();
-  const pending = aiPendingState();
+  const pending = aiPendingState(true);
   if (pending) {
     if (pending.reasons.includes("drafts")) return "当前有未完成的草稿，请先完成或连线后再刷新";
     if (pending.reasons.includes("dialog")) return "请先关闭当前弹窗，再刷新算子与组合模块";
-    if (pending.reasons.includes("input")) return "还有未提交的输入或属性，请先应用或清空后再刷新";
+    if (pending.reasons.includes("input")) {
+      if (metaDraftPending()) return "详情里有未应用的属性修改，请先打开详情应用或清空后再刷新";
+      if (nodeRenamePending()) return "详情里有未提交的模块名称，请先打开详情应用或清空后再刷新";
+      return "还有未提交的输入或属性，请先应用或清空后再刷新";
+    }
     if (pending.reasons.includes("loading")) return "模型尚未加载";
     return "画布上有未完成的编辑或操作，请先完成或取消后再刷新";
   }
@@ -1382,7 +1385,6 @@ function refreshBlockReason() {
 function setRefreshStatus(text, kind = "ok") {
   state.refreshNotice = text;
   state.refreshNoticeKind = kind;
-  state.refreshNoticeTitle = text;
   renderBusy();
 }
 
@@ -1437,7 +1439,6 @@ async function refreshCatalog(automatic = false) {
   state.catalogRefreshing = true;
   state.refreshNotice = "";
   state.refreshNoticeKind = "";
-  state.refreshNoticeTitle = "";
   renderBusy();
   let failure = null;
   let plan = null;
@@ -1483,7 +1484,6 @@ async function refreshCatalog(automatic = false) {
   lastExactPathKey = null;
   embeddedUI.ctx = null;
   renderOpPicker();
-  renderPalette();
   render();
   setRefreshStatus(
     plan.libraryWarning ? "算子与推断已刷新；" + plan.libraryWarning : "算子与图库已刷新",
@@ -3004,12 +3004,16 @@ function renderBusy() {
   if (els.metaEditorSlot) {
     els.metaEditorSlot.inert = state.aiApplying === true || state.catalogRefreshing === true;
   }
+  // A refresh clears the embedded instance editor when it succeeds; freeze its
+  // clean inputs now so text typed in flight cannot be wiped by that adoption.
+  if (els.embeddedPanel) {
+    els.embeddedPanel.inert = state.catalogRefreshing === true;
+  }
   // The shared #busy slot also shows the last refresh feedback once idle; a
   // non-refresh busy state takes precedence and clears that stale notice.
   if (busy && state.catalogRefreshing !== true) {
     state.refreshNotice = "";
     state.refreshNoticeKind = "";
-    state.refreshNoticeTitle = "";
   }
   const notice = typeof state.refreshNotice === "string" ? state.refreshNotice : "";
   els.busy.hidden = !busy && notice === "";
@@ -3020,7 +3024,7 @@ function renderBusy() {
     els.busy.style.color = "";
   } else if (notice !== "") {
     els.busy.textContent = notice.length > 28 ? notice.slice(0, 27) + "…" : notice;
-    els.busy.title = state.refreshNoticeTitle || notice;
+    els.busy.title = notice;
     els.busy.dataset.state = typeof state.refreshNoticeKind === "string" ? state.refreshNoticeKind : "";
     els.busy.style.color = state.refreshNoticeKind === "error" ? "var(--danger)" : "";
   } else {
@@ -7572,18 +7576,66 @@ function aiControlVisible(control) {
 }
 
 /**
+ * The active metadata form owns an uncommitted valid or invalid draft. Unlike
+ * aiControlVisible this ignores offsetParent: collapsing the inspector hides
+ * the slot from layout while renderMetaEditor can still rebuild it. Only the
+ * form rendered for the current selection counts, so an empty or stale form
+ * never blocks.
+ */
+function metaDraftPending() {
+  const slot = els.metaEditorSlot;
+  if (!slot || slot.hidden === true) return false;
+  const target = metaSelectedTarget();
+  if (!target) return false;
+  const signature = metaEditorSignature(target);
+  if (signature === null || state.metaRenderKey !== signature) return false;
+  const metaApply = document.getElementById("meta-editor-apply");
+  if (metaApply && metaApply.disabled === false) return true;
+  const metaStatus = document.getElementById("meta-editor-status");
+  return Boolean(metaStatus && metaStatus.hidden !== true
+    && metaStatus.dataset && metaStatus.dataset.tone === "warn");
+}
+
+/**
+ * A module name typed into the selected module's field is a pending rename.
+ * Collapsing the details panel hides the field from aiControlVisible, while
+ * refresh clears fieldRenderKey and would rebuild it from the committed name.
+ * Scope, baseline auto name and the current module all have to agree, so an
+ * empty selection or a stale form from another module/path never blocks.
+ */
+function nodeRenamePending(field = document.getElementById("node-name")) {
+  if (!field || field.disabled === true || typeof field.value !== "string") return false;
+  const selected = selectedModule();
+  if (!selected || field.value === selected.name) return false;
+  if (state.fieldRenderKey === null) return false;
+  const data = field.dataset || {};
+  if (data.scope !== JSON.stringify(state.path)) return false;
+  return data.autoName === undefined || data.autoName === selected.name;
+}
+
+/**
  * Local text a render could wipe: a focused text entry (name, shape, search,
  * description...) or a visible inspector input not yet committed to the doc.
+ * Refresh passes refreshSafe: it repaints the palette without changing the
+ * search value and readonly fields hold no draft, while AI writes keep the
+ * strict rule and every other focused entry still blocks both.
  */
-function aiUncommittedInput() {
+function aiUncommittedInput(refreshSafe = false) {
   if (typeof document === "undefined" || !document) return false;
   const active = document.activeElement;
-  if (active && active !== document.body && aiTextEntryControl(active)) return true;
+  if (active && active !== document.body && aiTextEntryControl(active)) {
+    const safeForRefresh = refreshSafe
+      && (active.readOnly === true || active.id === "palette-search");
+    if (!safeForRefresh) return true;
+  }
   if (typeof document.getElementById !== "function") return false;
   const nodeName = document.getElementById("node-name");
-  if (nodeName && typeof nodeName.value === "string" && aiControlVisible(nodeName)) {
-    const selected = selectedModule();
-    if (nodeName.value !== (selected ? selected.name : "")) return true;
+  if (nodeName && typeof nodeName.value === "string") {
+    if (refreshSafe && nodeRenamePending(nodeName)) return true;
+    if (aiControlVisible(nodeName)) {
+      const selected = selectedModule();
+      if (nodeName.value !== (selected ? selected.name : "")) return true;
+    }
   }
   const dtype = document.getElementById("var-dtype");
   const shape = document.getElementById("var-shape");
@@ -7605,19 +7657,24 @@ function aiUncommittedInput() {
       && typeof subgraphName.value === "string"
       && subgraphName.value.trim() !== ""
       && subgraphName.value.trim() !== nextSubgraphName()) return true;
-  // A valid pending metadata edit enables the meta editor's apply button.
-  const metaApply = document.getElementById("meta-editor-apply");
-  if (metaApply && metaApply.disabled === false && aiControlVisible(metaApply)) return true;
-  // An invalid metadata draft disables Apply while still owning typed text;
-  // its visible warn status must block AI/refresh from adopting over the draft.
-  const metaStatus = document.getElementById("meta-editor-status");
-  if (metaStatus && metaStatus.hidden !== true
-      && metaStatus.dataset && metaStatus.dataset.tone === "warn") return true;
+  const slot = typeof els !== "undefined" ? els.metaEditorSlot : null;
+  if (slot) {
+    if (metaDraftPending()) return true;
+  } else {
+    // Minimal page shells without the slot keep the direct control checks.
+    const metaApply = document.getElementById("meta-editor-apply");
+    if (metaApply && metaApply.disabled === false && aiControlVisible(metaApply)) return true;
+    // An invalid metadata draft disables Apply while still owning typed text;
+    // its visible warn status must block adoption over the draft.
+    const metaStatus = document.getElementById("meta-editor-status");
+    if (metaStatus && metaStatus.hidden !== true
+        && metaStatus.dataset && metaStatus.dataset.tone === "warn") return true;
+  }
   return false;
 }
 
-/** Pending human work that must settle before an AI write may apply. */
-function aiPendingState() {
+/** Pending human work that must settle before an AI write or refresh may proceed. */
+function aiPendingState(refreshSafe = false) {
   const reasons = [];
   if (!state.doc) reasons.push("loading");
   if (state.drafts.size > 0) reasons.push("drafts");
@@ -7630,7 +7687,8 @@ function aiPendingState() {
   if (state.nudge || state.arrowHold || (nudgeScheduler && nudgeScheduler.isActive())) reasons.push("nudge");
   if (state.putInFlight > 0 || state.varSaving || state.metaSaving || state.saving) reasons.push("saving");
   if (state.catalogRefreshing === true) reasons.push("refreshing");
-  if (aiUncommittedInput()) reasons.push("input");
+  const uncommitted = refreshSafe ? aiUncommittedInput(true) : aiUncommittedInput();
+  if (uncommitted) reasons.push("input");
   return reasons.length > 0 ? { reasons } : null;
 }
 
@@ -14732,8 +14790,8 @@ const aiLive = createAiLive({
   hasNativeMenu: () => Boolean(document.getElementById("vai-ai-live")),
   // Cheap readiness probe for the 400ms empty poll: no snapshot copies, no
   // layout/probe/DOM reads. aiApplying also covers an in-flight restore.
-  ready: () => Boolean(state.doc) && !state.aiApplying,
-  // An idle /api/ai/next refreshNeeded hint reloads only the catalog and
+  ready: () => Boolean(state.doc) && !state.aiApplying && !state.catalogRefreshing,
+  // An idle AI-live next hint with refreshNeeded reloads only the catalog and
   // inference; the controller awaits this callback inside its single flight.
   refreshCatalog: () => refreshCatalog(true),
 });
