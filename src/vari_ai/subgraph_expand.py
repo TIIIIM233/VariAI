@@ -195,6 +195,43 @@ def _leaf_uses(raw, target_decl, excluded, *, outputs: bool):
     return found
 
 
+def _internalize_moved_outputs(raw, candidate, canonical, path, active):
+    """Drop reused-output declarations moved down by normalization, or block splits.
+
+    Readers resolving to the same old declaration outside its new owning scope
+    block the plan.  Otherwise only the old detached copy is dropped: the
+    normalized declaration already carries its metadata, and shadowing
+    declarations are separate identities that must stay untouched.
+    """
+    old_chain, new_chain = _chain(raw, path), _chain(canonical, path)
+    issues = []
+    for entry in active:
+        binding = entry.get("binding")
+        if entry.get("direction") != OUTPUT or binding is None or binding.get("create", False):
+            continue
+        variable = binding["name"]
+        old, new = _visible(old_chain, variable), _visible(new_chain, variable)
+        if old is None or new is None:
+            continue
+        old_path, new_path = old[0], new[0]
+        if new_path == old_path or new_path[: len(old_path)] != old_path:
+            continue
+        readers = _leaf_uses(candidate, old, new_path, outputs=False)
+        if readers:
+            reader_text = ", ".join(item["path"] for item in readers)
+            issues.append(sp.issue(
+                f"bindings.{entry['portId']}", "output-scope-split",
+                f"输出 {variable} 将成为 {_fmt_scope(new_path)} 的局部变量，"
+                f"{_fmt_scope(old_path)} 中的以下读取位置将无法读取该输出：{reader_text}。"
+                "请在共同父作用域插入，或为输出使用独立变量。",
+            ))
+        else:
+            variables = _locate(canonical, old_path).get("variables")
+            if isinstance(variables, dict):
+                variables.pop(variable, None)
+    return issues
+
+
 # --- operator fingerprints, ops and dependencies ----------------------------
 
 
@@ -1075,6 +1112,12 @@ def _plan(doc, scope_path, name, version_record, bindings, *, upgrade, current_b
             issues.extend(limit_issues)
             return result()
         loaded = Document.load(json.dumps(candidate, ensure_ascii=False))
+        canonical = json.loads(loaded.dump())
+        scope_issues = _internalize_moved_outputs(raw, candidate, canonical, path, active)
+        if scope_issues:
+            issues.extend(scope_issues)
+            return result()
+        return result(canonical)
     except sp.SubgraphError as exc:
         issues.extend(exc.issues)
         return result()
@@ -1088,7 +1131,6 @@ def _plan(doc, scope_path, name, version_record, bindings, *, upgrade, current_b
     except (TypeError, ValueError, RecursionError) as exc:
         issues.append(sp.issue("", "document", f"展开后的文档无法加载: {exc}"))
         return result()
-    return result(json.loads(loaded.dump()))
 
 
 __all__ = ["check_ops", "collect_dependencies", "collect_ops", "default_instance_name",

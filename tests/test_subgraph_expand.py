@@ -632,6 +632,211 @@ class PlanInsertTests(unittest.TestCase):
         self.assertEqual(parent, before)
 
 
+_X = {"dtype": "float32", "shape": [4]}
+_Y = {**_X, "description": "target y"}
+_READERS = {"root": "modules.use", "outer": "modules.outer.modules.use",
+            "sub": "modules.outer.modules.sub.modules.sink"}
+
+
+def _reader_paths(scope):
+    module = _READERS[scope]
+    return [f"{module}.inputs[0]", f"{module}.inputs[1]"]
+
+
+def _at(doc, *path):
+    for segment in path:
+        doc = doc["modules"][segment]
+    return doc
+
+
+def _add(inp, out):
+    return {"op": "add", "inputs": [inp, inp], "outputs": [out]}
+
+
+def _roundtrip(doc):
+    return json.loads(Document.load(json.dumps(doc, ensure_ascii=False)).dump())
+
+
+def _scope_doc(*, readers=(), shadow=False, idle=False, loose=False):
+    variables = {"x": _X, "y": _Y}
+    modules = {"outer": {"variables": {}, "modules": {"sub": {"variables": {}, "modules": {}}}}}
+    outer, sub = modules["outer"]["modules"], modules["outer"]["modules"]["sub"]["modules"]
+    for scope, parent, leaf in (("root", modules, "use"), ("outer", outer, "use"), ("sub", sub, "sink")):
+        if scope in readers:
+            variables[f"z_{scope}"] = _X
+            parent[leaf] = _add("y", f"z_{scope}")
+    if shadow:
+        modules["shadow"] = {
+            "variables": {"y": {**_Y, "description": "shadow y"}, "p": _X},
+            "modules": {"p0": _add("x", "y"), "r0": _add("y", "p")},
+        }
+    if idle:
+        modules["idle"] = {"variables": {"y": {**_Y, "description": "idle y"}}, "modules": {}}
+    if loose:
+        variables["loose"] = {**_X, "description": "keep me"}
+    return _canonical({"version": 2, "variables": variables, "modules": modules})
+
+
+class OutputScopeMigrationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.v1, cls.pids = _version(SMALL)
+
+    def _insert_y(self, doc, path=(), *, create=False, y_name="y"):
+        return sx.plan_insert(
+            doc, path, "inst", self.v1,
+            _specs(self.pids, {"x": {"name": "x"}, "y": {"name": y_name, "create": create}}),
+            module_name="Block",
+        )
+
+    def _assert_split(self, plan, port_id, scope, reader_scopes=(), absent=()):
+        self.assertFalse(plan["ok"])
+        self.assertIsNone(plan["doc"])
+        self.assertEqual(_codes(plan), ["output-scope-split"])
+        issue = _issue(plan, "output-scope-split")
+        self.assertEqual(issue["path"], f"bindings.{port_id}")
+        expected = ["y", scope, "共同父"] + [p for key in reader_scopes for p in _reader_paths(key)]
+        for text in expected:
+            self.assertIn(text, issue["message"])
+        for text in absent:
+            self.assertNotIn(text, issue["message"])
+
+    def _assert_migrated(self, out, path):
+        self.assertNotIn("y", out["variables"])
+        self.assertEqual(_at(out, *path)["variables"], {"y": _Y})
+        self.assertEqual(_roundtrip(out), out)
+
+    def test_output_migrates_for_raw_and_normalized_input(self):
+        raw = {"version": 2, "variables": {"x": _X, "z": _X},
+               "modules": {"sub": {"variables": {"y": _Y},
+                                   "modules": {"sink": _add("y", "z")}}}}
+        normalized = _canonical(raw)
+        self.assertEqual(normalized["variables"]["y"], _Y)
+        plans = {label: self._insert_y(doc, ["sub"])
+                 for label, doc in (("raw", raw), ("normalized", normalized))}
+        for plan in plans.values():
+            self.assertTrue(plan["ok"], plan["issues"])
+        self.assertEqual(plans["raw"]["doc"], plans["normalized"]["doc"])
+        for label in ("raw", "normalized"):
+            with self.subTest(input=label):
+                out = plans[label]["doc"]
+                self.assertEqual(out["variables"], {"x": _X, "z": _X})
+                self.assertEqual(_at(out, "sub")["variables"], {"y": _Y})
+                self.assertEqual(_at(out, "sub", "sink")["inputs"], ["y", "y"])
+                self.assertEqual(_at(out, "sub", "inst", "only")["outputs"], ["y"])
+                self.assertEqual(_roundtrip(out), out)
+
+    def test_outer_reader_blocks_split_without_counting_shadow_readers(self):
+        doc = _scope_doc(readers=("root", "sub"), shadow=True)
+        before = copy.deepcopy(doc)
+        plan = self._insert_y(doc, ["outer", "sub"])
+        self.assertEqual(doc, before)
+        self._assert_split(plan, self.pids["y"], "outer.sub", ("root",),
+                           absent=["modules.shadow.modules.r0"])
+
+    def test_deep_writer_scope_boundaries(self):
+        plan = self._insert_y(_scope_doc(readers=("outer",)), ["outer", "sub"])
+        self.assertTrue(plan["ok"], plan["issues"])
+        out = plan["doc"]
+        self.assertNotIn("y", out["variables"])
+        self.assertEqual(_at(out, "outer")["variables"], {"y": _Y})
+        self.assertEqual(_at(out, "outer", "sub")["variables"], {})
+        self.assertEqual(_at(out, "outer", "use")["inputs"], ["y", "y"])
+        self.assertEqual(_roundtrip(out), out)
+
+        self._assert_split(
+            self._insert_y(_scope_doc(readers=("outer", "sub")), ["outer", "sub"]),
+            self.pids["y"], "outer.sub", ("outer",),
+        )
+
+        plan = self._insert_y(_scope_doc(readers=("root",)), ["outer", "sub"])
+        self.assertTrue(plan["ok"], plan["issues"])
+        out = plan["doc"]
+        self.assertEqual(out["variables"]["y"], _Y)
+        self.assertEqual((_at(out, "outer")["variables"], _at(out, "outer", "sub")["variables"]), ({}, {}))
+        self.assertEqual([e["path"] for e in sx.external_readers(out, ["outer", "sub"], "inst", "y")],
+                         _reader_paths("root"))
+        self.assertEqual(_at(out, "outer", "sub", "inst", "only")["outputs"], ["y"])
+        self.assertEqual(_roundtrip(out), out)
+
+    def test_migration_keeps_shadow_and_unrelated_detached_declarations(self):
+        plan = self._insert_y(
+            _scope_doc(readers=("sub",), shadow=True, idle=True, loose=True), ["outer", "sub"]
+        )
+        self.assertTrue(plan["ok"], plan["issues"])
+        out = plan["doc"]
+        self._assert_migrated(out, ["outer", "sub"])
+        self.assertEqual(out["variables"]["loose"], {**_X, "description": "keep me"})
+        self.assertEqual(_at(out, "shadow")["variables"]["y"], {**_Y, "description": "shadow y"})
+        self.assertEqual(_at(out, "idle")["variables"]["y"], {**_Y, "description": "idle y"})
+
+    def test_boundary_outputs_and_root_insertion_stay_connected(self):
+        empty = _canonical({"version": 2, "variables": {"x": _X},
+                            "modules": {"sub": {"variables": {}, "modules": {}}}})
+        created = self._insert_y(empty, ["sub"], create=True, y_name="fresh")
+        self.assertTrue(created["ok"], created["issues"])
+        self.assertEqual((created["new_variables"], created["doc"]["variables"]["fresh"]),
+                         (["fresh"], {"dtype": "float32"}))
+        self.assertEqual(_at(created["doc"], "sub")["variables"], {})
+        self.assertEqual(_at(created["doc"], "sub", "inst", "only")["outputs"], ["fresh"])
+
+        doc = _scope_doc(readers=("root",))
+        for path in ((), ("outer",)):
+            with self.subTest(path=path):
+                plan = self._insert_y(doc, path)
+                self.assertTrue(plan["ok"], plan["issues"])
+                out = plan["doc"]
+                self.assertEqual(out["variables"]["y"], _Y)
+                self.assertEqual([e["path"] for e in sx.external_readers(out, path, "inst", "y")],
+                                 _reader_paths("root"))
+                self.assertEqual(_roundtrip(out), out)
+                if path:
+                    self.assertEqual(_at(out, "outer")["variables"], {})
+
+    def test_upgrade_reused_output_migrates_and_preserves_old_bindings(self):
+        v1, pids1 = _version(SMALL)
+        v2_source = copy.deepcopy(SMALL)
+        v2_source["variables"]["y2"] = _X
+        v2_source["modules"]["block"]["modules"]["emit"] = _add("x", "y2")
+        v2, pids2 = _version(v2_source, previous=(v1, pids1), version=2)
+        path = ["outer", "sub"]
+
+        def prepared(doc):
+            plan = sx.plan_insert(
+                doc, path, "inst", v1,
+                _specs(pids1, {"x": {"name": "x"}, "y": {"name": "w_out", "create": True}}),
+                module_name="Block",
+            )
+            self.assertTrue(plan["ok"], plan["issues"])
+            binding = _binding(path, "inst", "mod_0123456789ab", v1, plan["binding_ports"])
+            upgraded = sx.plan_upgrade(
+                plan["doc"], path, "inst", binding, v1, v2,
+                {pids2["y2"]: {"name": "y", "create": False}}, module_name="Block",
+            )
+            return plan["doc"], upgraded
+
+        doc1, plan = prepared(_scope_doc(readers=("sub",)))
+        self.assertTrue(plan["ok"], plan["issues"])
+        out = plan["doc"]
+        self._assert_migrated(out, ["outer", "sub"])
+        self.assertEqual(_at(out, "outer")["variables"], {})
+        inst = _at(out, "outer", "sub", "inst")
+        self.assertEqual(inst["modules"]["emit"]["outputs"], ["y"])
+        self.assertEqual(inst["modules"]["only"]["outputs"], ["w_out"])
+        self.assertEqual(
+            plan["binding_ports"], {pids1["x"]: "x", pids1["y"]: "w_out", pids2["y2"]: "y"}
+        )
+        self.assertEqual(plan["new_variables"], [])
+        self.assertEqual(
+            plan["changes"]["added"],
+            [{"portId": pids2["y2"], "direction": "output", "name": "y2"}],
+        )
+
+        _, blocked = prepared(_scope_doc(readers=("root", "sub")))
+        self._assert_split(blocked, pids2["y2"], "outer.sub", ("root",))
+        self.assertEqual(blocked["binding_ports"][pids1["y"]], "w_out")
+
+
 class PlanUpgradeTests(unittest.TestCase):
     def _inserted(self):
         v1, pids = _v1()
