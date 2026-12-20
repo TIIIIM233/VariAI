@@ -18,9 +18,7 @@ import {
   emptyDoc, getScope, addVariable, addModule,
 } from "../../src/vari_ai/app/static/doc.mjs";
 import { layoutScope } from "../../src/vari_ai/app/static/layout.mjs";
-import {
-  arrowForRoute, planEdgeRoutes, sampleRoute,
-} from "../../src/vari_ai/app/static/routing.mjs";
+import { planEdgeRoutes, sampleRoute } from "../../src/vari_ai/app/static/routing.mjs";
 
 const ROUTING_URL = new URL("../../src/vari_ai/app/static/routing.mjs", import.meta.url);
 const ROUTING_SOURCE = readFileSync(ROUTING_URL, "utf8");
@@ -310,90 +308,26 @@ function movedLayout(layout, name, dx, dy) {
 
 const sha = (text) => createHash("sha256").update(text).digest("hex");
 
-function polylineLength(points) {
-  let length = 0;
-  for (let index = 1; index < points.length; index += 1) {
-    length += Math.hypot(points[index].x - points[index - 1].x, points[index].y - points[index - 1].y);
-  }
-  return length;
-}
-
-test("dense idx30 v0_5 -> m1_2[1] takes the short local corridor clear of boxes", () => {
-  const { layout, nodes, textBoxes } = denseFixture();
-  const routes = planEdgeRoutes(layout, nodes, textBoxes);
-  const route = routes[30];
-  assert.equal(route.variable.name, "v0_5");
-  assert.equal(route.module.name, "m1_2");
-  assert.equal(route.side, "inputs");
-  assert.equal(route.index, 1);
-  assert.equal(route.total, 3);
-  assert.deepEqual(route.port, { x: 536, y: 456 });
-  const start = {
-    x: route.variable.x + route.variable.w,
-    y: route.variable.y + route.variable.h / 2,
-  };
-  assert.deepEqual(start, { x: 464, y: 315 });
-
-  const first = route.segments[0];
-  const last = route.segments[route.segments.length - 1];
-  assert.ok(first.type === "line" && last.type === "line");
-  assert.ok(Math.abs(first.p0.x - start.x) < 1e-6 && Math.abs(first.p0.y - start.y) < 1e-6);
-  assert.ok(Math.abs(last.p1.x - route.port.x) < 1e-6 && Math.abs(last.p1.y - route.port.y) < 1e-6);
-  // The input arrow keeps its full 24px horizontal approach; the variable end
-  // keeps its natural 8px lead.
-  assert.ok(Math.abs(last.p1.y - last.p0.y) < 1e-6);
-  assert.ok(Math.abs(last.p1.x - last.p0.x - 24) < 1e-6);
-  assert.ok(Math.abs(first.p1.y - first.p0.y) < 1e-6);
-  assert.ok(Math.abs(first.p1.x - first.p0.x - 8) < 1e-6);
-  const arrow = arrowForRoute(route);
-  assert.ok(arrow !== null);
-  assert.ok(Math.abs(arrow.tip.x - (route.port.x - 9)) < 1e-6);
-  assert.ok(Math.abs(arrow.tip.y - route.port.y) < 1e-6);
-
-  const points = sampleRoute(route.segments, 0.25);
-  const xs = points.map((point) => point.x);
-  const ys = points.map((point) => point.y);
-  // Local corridor only: from the chip edge (x=464, y=315) straight across
-  // the gap to the m1_2 input (x=536, y=456), never along the outer bus.
-  assert.ok(Math.min(...xs) >= start.x - 1e-6 && Math.max(...xs) <= route.port.x + 1e-6);
-  assert.ok(Math.min(...ys) >= start.y - 1e-6 && Math.max(...ys) <= route.port.y + 1e-6);
-  // Monotone in both axes, so the S cannot double back or loop.
-  for (let index = 1; index < points.length; index += 1) {
-    assert.ok(points[index].x >= points[index - 1].x - 1e-6);
-    assert.ok(points[index].y >= points[index - 1].y - 1e-6);
-  }
-  const length = polylineLength(points);
-  assert.ok(length > 180 && length < 190, `idx30 should be ~183px, got ${length.toFixed(1)}px`);
-  assert.ok(length < Math.hypot(route.port.x - start.x, route.port.y - start.y) * 1.25);
-
-  // Real obstacles are modules and variable chips; crossings with other wires
-  // are allowed, but no sampled point may land inside a box.
-  for (const box of [...layout.modules, ...layout.variables]) {
-    const hit = points.some((point) => point.x > box.x + 1e-6
-      && point.x < box.x + box.w - 1e-6
-      && point.y > box.y + 1e-6
-      && point.y < box.y + box.h - 1e-6);
-    assert.ok(!hit, `idx30 enters ${box.name}`);
-  }
-});
-
 test("dense synthetic planEdgeRoutes output stays byte-for-byte identical", () => {
   const { layout, nodes, textBoxes } = denseFixture();
   const routes = planEdgeRoutes(layout, nodes, textBoxes);
   assert.equal(routes.length, 133);
-  // Post-fix snapshot. Against fbc79b4 only four of the 133 routes change,
-  // in the original layout and in both 1px nudges: idx30, idx36, idx41 and
-  // idx42. idx30 (v0_5 -> m1_2[1]) is the direct detour-budget effect: the
-  // 1140.9px bus loop at x~706.5 becomes a ~182.9px local S between the v0_5
-  // chip and the m1_2 input. The other three are downstream re-rankings,
-  // because earlier planned wires contribute to later clash scores: idx36's
-  // x=708 grid no longer meets idx30's old loop, idx41's grid gains a crossing
-  // with the new S, and idx42's S loses one crossing with idx30. All other
-  // 129 routes stay byte-identical, and none of the four enters a real box.
-  // (Pre-fix hash: d09522f88c38f5eabab0389cbd0404f2f06bfcd9da690c7b5012c314bf8a679c.)
+  // Against fbc79b4 only idx30, idx36, idx41 and idx42 change: idx30
+  // (v0_5 -> m1_2[1]) takes a short local corridor once a clear crossing is
+  // allowed, and the other three are downstream clash-score re-rankings.
+  const edge = routes[30];
+  assert.deepEqual([edge.variable.name, edge.module.name, edge.side, edge.index, edge.total],
+    ["v0_5", "m1_2", "inputs", 1, 3]);
+  const start = { x: edge.variable.x + edge.variable.w, y: edge.variable.y + edge.variable.h / 2 };
+  const points = sampleRoute(edge.segments, 0.25);
+  assert.ok(points.every((p) => p.x >= start.x - 1e-6 && p.x <= edge.port.x + 1e-6
+    && p.y >= start.y - 1e-6 && p.y <= edge.port.y + 1e-6), "idx30 leaves the local corridor");
+  assert.ok(points.every((p, i) => i === 0 || (p.x >= points[i - 1].x - 1e-6
+    && p.y >= points[i - 1].y - 1e-6)), "idx30 doubles back");
+  const boxes = [...layout.modules, ...layout.variables];
+  assert.ok(points.every((p) => boxes.every((b) => p.x <= b.x + 1e-6 || p.x >= b.x + b.w - 1e-6
+    || p.y <= b.y + 1e-6 || p.y >= b.y + b.h - 1e-6)), "idx30 enters a box");
   assert.equal(sha(JSON.stringify(routes)), "a5b92083fa3da7ee5ab23cb724d6e978805cde47db35d94da6d1e256cf1e016e");
-  // The 1px X/Y nudge hashes below pin exact paths after a small move; both
-  // have the same four-route delta set (idx30, idx36, idx41, idx42).
 });
 
 test("1px nudge routes stay byte-for-byte identical on the dense fixture", () => {

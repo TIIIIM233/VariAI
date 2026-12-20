@@ -1358,8 +1358,9 @@ function clashPenalty(segments, planned, routeProfiles = null, candidateProfiles
     }
     ensureClashIndex(otherProfile);
     penalty += clashWithProfile(self, otherProfile, shared);
-    // Even an expensive clash-free bus beats every clashing route. Only
-    // after a positive penalty is the running score a safe rejection test.
+    // A zero-penalty candidate is never rejected on cost here, however
+    // expensive; the DETOUR_BUDGET trade-off belongs to the caller. Only after
+    // a positive penalty is base + penalty a safe early rejection test.
     if (penalty > 0 && base + penalty >= limit) return Infinity;
   }
   return penalty;
@@ -1415,32 +1416,24 @@ function candidateBaseScore(segments) {
 
 
 /**
- * Whether a planned wire shares a collinear straight run longer than the
- * natural 8px lead at a shared endpoint. A short shared lead is ordinary
- * fan-out; anything longer would stack wires on the same line.
+ * Whether a local straight/S candidate shares a horizontal collinear run
+ * longer than the natural 8px lead at a shared endpoint. Local candidates only
+ * have rightward horizontal leads (near-horizontal direct lines stay out of
+ * this check, as before); the other wire may run either direction. A short
+ * shared lead is ordinary fan-out; anything longer would stack wires on the
+ * same line.
  */
 function sharesLongParallelRun(segments, planned) {
   for (const other of planned) {
-    if (!other || !Array.isArray(other.segments) || other.segments.length === 0) continue;
+    if (!other || !Array.isArray(other.segments)) continue;
     for (const a of segments) {
-      if (a.type !== "line") continue;
-      const horizontal = Math.abs(a.p1.y - a.p0.y) <= 1e-6;
-      const vertical = Math.abs(a.p1.x - a.p0.x) <= 1e-6;
-      if (!horizontal && !vertical) continue;
+      if (a.type !== "line" || Math.abs(a.p1.y - a.p0.y) > 1e-6) continue;
       for (const b of other.segments) {
-        if (b.type !== "line") continue;
-        let overlap;
-        if (horizontal) {
-          if (Math.abs(b.p1.y - b.p0.y) > 1e-6
-            || Math.abs(a.p0.y - b.p0.y) > PARALLEL_TOLERANCE) continue;
-          overlap = Math.min(Math.max(a.p0.x, a.p1.x), Math.max(b.p0.x, b.p1.x))
-            - Math.max(Math.min(a.p0.x, a.p1.x), Math.min(b.p0.x, b.p1.x));
-        } else {
-          if (Math.abs(b.p1.x - b.p0.x) > 1e-6
-            || Math.abs(a.p0.x - b.p0.x) > PARALLEL_TOLERANCE) continue;
-          overlap = Math.min(Math.max(a.p0.y, a.p1.y), Math.max(b.p0.y, b.p1.y))
-            - Math.max(Math.min(a.p0.y, a.p1.y), Math.min(b.p0.y, b.p1.y));
-        }
+        if (b.type !== "line"
+          || Math.abs(b.p1.y - b.p0.y) > 1e-6
+          || Math.abs(a.p0.y - b.p0.y) > PARALLEL_TOLERANCE) continue;
+        const overlap = Math.min(Math.max(a.p0.x, a.p1.x), Math.max(b.p0.x, b.p1.x))
+          - Math.max(Math.min(a.p0.x, a.p1.x), Math.min(b.p0.x, b.p1.x));
         if (overlap > PARALLEL_RUN_LIMIT + 1e-6) return true;
       }
     }
@@ -1478,16 +1471,23 @@ function routeForEdge(spec, obstacles, channels, planned = [], routeProfiles) {
   const endLead = fromVariable ? PORT_APPROACH : VARIABLE_LEAD;
   const straightMin = fromVariable ? PORT_APPROACH : Math.max(startLead, endLead);
   const dx = end.x - start.x;
-  const smooth = [];
+  let smooth = null;
   if (Math.abs(end.y - start.y) < 0.6 && dx >= straightMin - 1e-6) {
-    smooth.push([lineSeg(start, end)]);
+    smooth = [lineSeg(start, end)];
   } else if (dx >= startLead + endLead + MIN_CURVE_SPAN) {
-    smooth.push(smoothRoute(start, end, startLead, endLead));
+    smooth = smoothRoute(start, end, startLead, endLead);
   }
-  const cleanSmooth = smooth.filter((segments) => cleanCurve(segments));
-  for (const segments of cleanSmooth) {
-    if (clashOf(segments) <= 0) {
-      return segments;
+  let smoothBest = null;
+  let smoothBestScore = Infinity;
+  if (smooth !== null && cleanCurve(smooth)) {
+    const smoothClash = clashOf(smooth);
+    if (smoothClash <= 0) {
+      return smooth;
+    }
+    const smoothScore = candidateBaseScore(smooth) + smoothClash;
+    if (smoothScore < smoothBestScore - 1e-9) {
+      smoothBest = smooth;
+      smoothBestScore = smoothScore;
     }
   }
 
@@ -1516,19 +1516,12 @@ function routeForEdge(spec, obstacles, channels, planned = [], routeProfiles) {
       safeBusScore = score;
     }
   }
-  // Score clean local routes first: their full clash score is what a
-  // clash-free detour is compared against before its return below.
-  let smoothBest = null;
-  let smoothBestScore = Infinity;
-  for (const segments of cleanSmooth) {
-    const score = candidateBaseScore(segments) + clashOf(segments);
-    if (score < smoothBestScore - 1e-9) {
-      smoothBest = segments;
-      smoothBestScore = score;
-    }
-  }
+  // Zero-clash bus and grid routes are measured against DETOUR_BUDGET times
+  // the clean local score; a missing local route keeps the old detour path.
+  // The grid keeps its inclusive 1e-9 tie window; the bus keeps the strict cut.
+  const detourBudget = (slack = 0) => DETOUR_BUDGET * smoothBestScore + slack;
   if (safeBus !== null) {
-    if (smoothBest !== null && safeBusScore > DETOUR_BUDGET * smoothBestScore
+    if (smoothBest !== null && safeBusScore > detourBudget()
       && !sharesLongParallelRun(smoothBest, planned)) {
       return smoothBest;
     }
@@ -1545,7 +1538,7 @@ function routeForEdge(spec, obstacles, channels, planned = [], routeProfiles) {
       const clash = clashOf(grid);
       const score = candidateBaseScore(grid) + clash;
       if (clash <= 0 && (smoothBest === null
-        || score <= DETOUR_BUDGET * smoothBestScore + 1e-9
+        || score <= detourBudget(1e-9)
         || sharesLongParallelRun(smoothBest, planned))) {
         return grid;
       }
@@ -1562,10 +1555,8 @@ function routeForEdge(spec, obstacles, channels, planned = [], routeProfiles) {
 
 
   // 3. A long, unblocked soft S (only reached when every channel failed).
-  for (const segments of smooth) {
-    if (!routeBlocked(segments, blockers) && !routeHitsOwn(segments, spec)) {
-      return segments;
-    }
+  if (smooth !== null && !routeBlocked(smooth, blockers) && !routeHitsOwn(smooth, spec)) {
+    return smooth;
   }
   // 4. No clean candidate. First try the relaxed grid: boxes (including our own)
   //    are hard with zero padding, while small port dots may be grazed; touching
