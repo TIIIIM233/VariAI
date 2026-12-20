@@ -381,6 +381,13 @@ class WindowHostSourceTest(unittest.TestCase):
         self.assertIn("MessageBoxButtons.YesNo", show)
         self.assertIn("MessageBoxIcon.Question", show)
         self.assertIn("MessageBoxDefaultButton.Button2", show, "the default answer stays No")
+        # Same-path reopen is selected by the host event kind and uses reopen wording.
+        self.assertIn("ShowOwnedSwitchConfirm(int generation, int dialogId, bool reopen)", self.cs)
+        self.assertIn("if (!reopen)", show)
+        self.assertIn("重新打开当前模型", show)
+        self.assertIn("从磁盘重新读取当前模型？未保存的画布与布局修改将丢失。要保留本地修改，请取消并先按 Ctrl+S 保存。", show)
+        self.assertIn("reopen", branch)
+        self.assertIn("kind", branch)
 
     def test_22_switch_confirmation_text_is_exactly_the_original_tk_message(self):
         expected = (

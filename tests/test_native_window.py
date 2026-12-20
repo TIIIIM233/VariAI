@@ -973,7 +973,10 @@ class OwnedOpenTests(NativeWindowTestBase):
             self.assertEqual(self._events(proc, "reload"), [])
             self.assertTrue(any("无法切换模型" in title for title, _ in services.errors), services.errors)
             self.assertIn(str(self.model_b), gui.release_log)
-            self.assertIn(str(self.model_a), calls, "old ops restored best-effort")
+            # Rollback restores the in-memory registry snapshot; it must not
+            # re-activate the old path from disk (a same-path reopen changed it).
+            self.assertNotIn(str(self.model_a), calls,
+                             "old_path ops are not disk-reactivated on rollback")
             old_t = factory.for_path(self.model_a)
             self.assertEqual([m["id"] for m in old_t.requests], [1, 2, 3])
             self.assertEqual([(p["generation"], p["dialogId"]) for p in self._events(proc, "pickOpen")],

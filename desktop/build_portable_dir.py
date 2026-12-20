@@ -129,6 +129,12 @@ def run_portable_build(argv=None, *, runner=None) -> int:
         include_z3 = bool(specs.get("z3"))
         if not include_z3:
             print("警告: 未检测到 z3；求解器可选功能不打入。", file=sys.stderr)
+        sympy_ok = bool(specs.get('sympy'))
+        mpmath_ok = bool(specs.get('mpmath'))
+        include_symbolic = sympy_ok and mpmath_ok
+        if not include_symbolic:
+            missing_sym = [n for n, ok in (('sympy', sympy_ok), ('mpmath', mpmath_ok)) if not ok]
+            print('提示: 未检测到 ' + '、'.join(missing_sym) + '；vari_ai.symbolic 模块本身仍随包包含，仅基于 SymPy 的可选数学增强在本离线包不可用；基础维度化简与 z3 打包不受影响。需要该增强时安装 symbolic extra 或经外部 PYTHONPATH 提供离线 sympy/mpmath。', file=sys.stderr)
         if not specs.get("tkinter"):
             print("警告: 未检测到 tkinter；GUI 可能无法运行。", file=sys.stderr)
         print(f"[P1/5] Python {probe.get('python')} | PyInstaller {versions.get('PyInstaller')} "
@@ -161,7 +167,7 @@ def run_portable_build(argv=None, *, runner=None) -> int:
         argv = br.build_pyinstaller_argv(
             python_exe=args.python, root=root, generated_dir=gen,
             distpath=tmp / "pydist", workpath=tmp / "pybuild", specpath=tmp,
-            icon=icon_arg, include_z3=include_z3, name=pyi_name, mode="onedir")
+            icon=icon_arg, include_z3=include_z3, include_symbolic=include_symbolic, name=pyi_name, mode="onedir")
         print("[P3/5] PyInstaller --onedir 构建（相同白名单/参数，--noupx）...")
         res = runner(argv)
         rc = getattr(res, "returncode", 0)

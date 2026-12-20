@@ -1507,6 +1507,48 @@ function handleRefreshKey(event) {
   return true;
 }
 
+import { initReopenCurrent, REOPEN_ACTION } from "./reopen-current.mjs";
+// Native File-menu reopen: guard unsaved work with the existing dirty/save
+// state and in-flight write flags. Local pending edits stay owned by isDirty
+// and the save flush; only real async work blocks the reload as busy.
+function reopenHasUnsavedLayout() {
+  try {
+    if (state.layoutWarning) return true;
+    if (!state.doc || !layoutStoreApi || typeof layoutStoreApi.layoutKey !== "function" || !state.layoutSavedKey) return false;
+    const key = layoutStoreApi.layoutKey(withoutDrafts(state.doc), state.positions, state.edgeStyles);
+    return key !== state.layoutSavedKey;
+  } catch (err) {
+    // Conservative: a failed layout-dirty check must not silently reopen over
+    // possibly unsaved canvas/layout work; prompt Save / Don't-save instead.
+    return true;
+  }
+}
+initReopenCurrent({
+  isDirty: () => isDirty() || reopenHasUnsavedLayout(),
+  isBusy: () => Boolean(state.saving || state.catalogRefreshing || state.aiApplying || state.putInFlight > 0 || state.varSaving === true || state.metaSaving === true),
+  saveModel: () => saveModel(),
+  postReopen: async () => {
+    let res;
+    try {
+      res = await fetch("/api/desktop/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-VariAI-Request": "1" },
+        body: JSON.stringify({ action: REOPEN_ACTION }),
+        credentials: "same-origin",
+      });
+    } catch (err) {
+      throw new Error("无法连接本地桌面服务");
+    }
+    let payload = null;
+    try { payload = await res.json(); } catch (err) { payload = null; }
+    if (!res.ok || !payload || payload.ok !== true) {
+      const msg = (payload && payload.errors && payload.errors[0] && payload.errors[0].message)
+        || ("桌面未确认重开动作（HTTP " + res.status + "）");
+      throw new Error(msg);
+    }
+  },
+});
+
 /** One JSON request; a non-JSON body (or a bare non-JSON error) is a failure. */
 async function fetchJson(url, options) {
   const method = options && typeof options.method === "string"
@@ -2396,6 +2438,7 @@ async function saveModel() {
   // documentBusy(), so nothing can start while the save is pending.
   state.saving = true;
   renderBusy();
+  let modelSaveWarnings = null;
   try {
     // A typed field edit is local-only until its debounce; flush it first.
     if (state.editBase !== null || state.fieldTimer !== null) {
@@ -2446,6 +2489,7 @@ async function saveModel() {
     state.dirty = false;
     state.savedAt = new Date();
     const warnings = [];
+    modelSaveWarnings = warnings;
     if (state.drafts.size > 0) {
       const count = state.drafts.size;
       warnings.push(issue("", `${count} 个草稿节点尚未保存：连线提升后才能写入文件`));
@@ -2478,6 +2522,9 @@ async function saveModel() {
       focusedField.focus({ preventScroll: true });
     }
   }
+  // Explicit clean-success signal for the native reopen guard; Ctrl+S ignores
+  // the returned boolean. Early failure `return;` paths resolve to undefined.
+  return Array.isArray(modelSaveWarnings) && modelSaveWarnings.length === 0;
 }
 
 async function saveLayoutAfterModelSave(warnings) {

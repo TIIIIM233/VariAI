@@ -531,7 +531,10 @@ namespace VariAI.Desktop.WebView
                 // so the waiting parent is never left without a reply.
                 int gen = ToInt(msg, "generation");
                 int dialogId = ToInt(msg, "dialogId");
-                if (dialogId > 0) Ui(() => ShowOwnedSwitchConfirm(gen, dialogId));
+                object kindValue;
+                bool reopen = msg.TryGetValue("kind", out kindValue)
+                    && kindValue is string && (string)kindValue == "reopen";
+                if (dialogId > 0) Ui(() => ShowOwnedSwitchConfirm(gen, dialogId, reopen));
             }
         }
 
@@ -727,7 +730,7 @@ namespace VariAI.Desktop.WebView
         /// answer false at once instead of leaving the parent waiting. The reply
         /// carries no path and no always-on-top or global focus call is used.
         /// </summary>
-        private void ShowOwnedSwitchConfirm(int generation, int dialogId)
+        private void ShowOwnedSwitchConfirm(int generation, int dialogId, bool reopen)
         {
             if (_switchConfirmActive) return; // one confirmation at a time; duplicates are ignored
             if (_pickOpenActive || _closeConfirmActive || _nativeDialogActive)
@@ -746,12 +749,23 @@ namespace VariAI.Desktop.WebView
                 if (!InvokeRequired && IsHandleCreated && !IsDisposed
                     && !_shuttingDown && !_allowClose && generation == _generation)
                 {
-                    DialogResult choice = MessageBox.Show(this,
-                        "切换前请先在当前编辑窗口按 Ctrl+S 保存。\n"
-                        + "若有尚未保存的修改，切换后将会丢失。\n\n"
-                        + "确定要切换模型吗？",
-                        "切换模型", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
-                        MessageBoxDefaultButton.Button2);
+                    DialogResult choice;
+                    if (!reopen)
+                    {
+                        choice = MessageBox.Show(this,
+                            "切换前请先在当前编辑窗口按 Ctrl+S 保存。\n"
+                            + "若有尚未保存的修改，切换后将会丢失。\n\n"
+                            + "确定要切换模型吗？",
+                            "切换模型", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+                            MessageBoxDefaultButton.Button2);
+                    }
+                    else
+                    {
+                        choice = MessageBox.Show(this,
+                            "从磁盘重新读取当前模型？未保存的画布与布局修改将丢失。要保留本地修改，请取消并先按 Ctrl+S 保存。",
+                            "重新打开当前模型", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+                            MessageBoxDefaultButton.Button2);
+                    }
                     // Re-check after the modal loop: a reload/close may have changed
                     // host state or generation while the user chose.
                     confirmed = choice == DialogResult.Yes

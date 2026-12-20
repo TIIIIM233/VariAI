@@ -17,6 +17,8 @@ VariAI v2 离线检查、新建与受控修改；中文讲解。`python -B "<技
 
 ## 路由
 
+- **重新打开当前模型 vs F5（原生窗口）**：文件菜单「重新打开当前模型」从磁盘全量重读主模型；确认时要保留本地修改才保存，若要重读外部编辑选“不保存”（保存会覆盖外部修改）；F5/「刷新」只重读 `.ops.json` 与图库目录、重推推断，不重载主模型；重载使 live 会话失效、需重新授权，见 `references/live.md`「目录刷新与升级边界」。
+
 - **刷新 / 版本 / 重绑（原生窗口）**：原生桌面新版可在保存旁点「刷新」或按 F5；AI 实时协作开启后空闲时也会自动检测。刷新只更新当前模型 `.ops.json`、当前库与推断，保留未保存画布/布局/绑定/会话，**不重载模型主件、不写盘、不升级**；旧版无入口时不要猜或按 F5 试。升级在窗口内逐实例**选择目标版本**（默认最新，可改），经预览**重绑端口**/显式复用同名绑定后确认（token 由窗口程序管理，用户只看预览确认）；**live 不能升级**，窗口内确认后仍由人 Ctrl+S。具体见 `references/live.md`「目录刷新与升级边界」与 `references/library.md`「原生窗口：用户显式升级（改内存，Ctrl+S 才保存）」「停用已保存后：离线 CLI upgrade（保留真实覆盖）」。
 - `references/live.md`：原生窗口「文件 → AI 实时协作（本模型）」的实时模式：`scripts/variai_live.py`（`snapshot` / `edit --revision --request` / `insert.preview|apply`）与用户私有信箱；**先 snapshot 读未保存画布/布局/绑定，再按 revision 提交**；状态 `applied|ok|stale|busy|expired|rejected`、超时/冲突/无会话即停、不写模型/伴随、**绝不回落离线**；无 live refresh/upgrade 子命令，也不手调内部接口。离线规则不变。
 - `references/experience.md`：**建模经验（用户经验总结）**：算子 / 子图 / 组合模块是什么、各起什么作用；形状推断+核验、受限 DSL 的 `broadcast(...)`、少建算子且新算子须先获用户同意、`flatten_pairs` 泛化案例、子图分块、组合模块复用+内嵌变量当参数、Q/K/V 三套独立 Linear、Embedding 与 Linear 的语义区别、类别 one-hot、正弦位置编码、event 分支，以及 `wt_causal_route` 的项目选择与数值示例（不是通用默认）。**建模 / 迁移 / 改算子前先读。**

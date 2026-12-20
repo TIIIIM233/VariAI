@@ -121,10 +121,6 @@ _BINARY_OPERATORS: dict[type, Callable[[Any, Any], Any]] = {
     ast.Add: lambda left, right: left + right,
     ast.Sub: lambda left, right: left - right,
     ast.Mult: lambda left, right: left * right,
-    # z3-solver 5.5.0 no longer re-exports the ``Div``/``Mod`` helpers; the
-    # overloaded operators are the same integer division and modulo.
-    ast.FloorDiv: lambda left, right: left / right,
-    ast.Mod: lambda left, right: left % right,
 }
 
 
@@ -135,11 +131,19 @@ def _translate_binary(
     constraints: list[Any],
 ) -> Any:
     """Translate one binary arithmetic operation."""
+    left = _translate(node.left, z3, symbols, constraints)
+    right = _translate(node.right, z3, symbols, constraints)
+    if isinstance(node.op, ast.FloorDiv):
+        # Python definedness: divisor != 0. z3 Div/Mod match Python for a positive
+        # divisor; for b < 0, a//b = (-a)//(-b), switched by sign If.
+        constraints.append(right != 0)
+        return z3.If(right < 0, (-left) / (-right), left / right)
+    if isinstance(node.op, ast.Mod):
+        constraints.append(right != 0)
+        return z3.If(right < 0, -((-left) % (-right)), left % right)
     operator = _BINARY_OPERATORS.get(type(node.op))
     if operator is None:
         raise ShapeError(f"方程不允许运算符 {type(node.op).__name__}")
-    left = _translate(node.left, z3, symbols, constraints)
-    right = _translate(node.right, z3, symbols, constraints)
     return operator(left, right)
 
 
@@ -200,10 +204,11 @@ def solve(
             _translate(left, z3, symbols, constraints)
             == _translate(right, z3, symbols, constraints)
         )
-    # Dimensions are non-negative, so a solution outside that domain is not a
-    # usable one; keep every symbol inside it.
+    # Free dimension symbols are positive base axes. Literal values, including
+    # concrete 0, are IntVals rather than symbols, so 0 = 0 is unaffected; a free
+    # symbol forced to 0 is outside the positive shape domain.
     for symbol in symbols.values():
-        solver.add(symbol >= 0)
+        solver.add(symbol >= 1)
     for constraint in constraints:
         solver.add(constraint)
     result = solver.check()
@@ -228,4 +233,165 @@ def solve(
     return values
 
 
-__all__ = ["SOLVER_AVAILABLE", "solve"]
+_PROVE_OPS = ("==", "!=", "<", "<=", ">", ">=")
+
+_PROVE_CACHE_MAX = 256
+_PROVE_MAX_SIDE = 512
+_PROVE_CACHE: dict[tuple[str, str, str], bool | None] = {}
+
+
+def _prove_compare_term(left: Any, op: str, right: Any) -> Any:
+    if op == "==":
+        return left == right
+    if op == "!=":
+        return left != right
+    if op == "<":
+        return left < right
+    if op == "<=":
+        return left <= right
+    if op == ">":
+        return left > right
+    return left >= right
+
+
+def _unguarded_division(node: ast.expr) -> bool:
+    # Safe only for a structurally positive divisor: positive int literal or a
+    # base Name (>= 1). Compound/zero/negative divisors are unguarded; callers
+    # return None rather than assuming nonzero to force a proof.
+    for child in ast.walk(node):
+        if isinstance(child, ast.BinOp) and isinstance(child.op, (ast.FloorDiv, ast.Mod)):
+            divisor = child.right
+            if isinstance(divisor, ast.Name):
+                continue
+            if (
+                isinstance(divisor, ast.Constant)
+                and type(divisor.value) is int
+                and not isinstance(divisor.value, bool)
+                and divisor.value > 0
+            ):
+                continue
+            return True
+    return False
+
+
+def _parse_proof_side(side: int | str) -> ast.expr:
+    if isinstance(side, bool):
+        raise ShapeError("证明表达式不允许布尔值")
+    if isinstance(side, int):
+        return _parse_expression(str(side))
+    if isinstance(side, str):
+        return _parse_expression(side)
+    raise ShapeError(f"证明表达式必须是 int 或 str，收到 {type(side).__name__}")
+
+
+def prove_condition(
+    left: int | str,
+    op: str,
+    right: int | str,
+    *,
+    limit_seconds: float = 0.05,
+) -> bool | None:
+    """Prove one comparison under the positive base dimension domain.
+
+    True if forced, False if impossible, else None (missing z3, timeout/unknown,
+    empty premise domain, unguarded // or % divisor, or contingency). A model is
+    not a proof; independent Names are not distinct; equal Names share a symbol.
+    """
+    if op not in _PROVE_OPS:
+        raise ShapeError(f"不支持的比较运算符: {op!r}")
+    if (isinstance(left, str) and len(left) > _PROVE_MAX_SIDE) or (
+        isinstance(right, str) and len(right) > _PROVE_MAX_SIDE
+    ):
+        return None
+
+    left_ast = _parse_proof_side(left)
+    right_ast = _parse_proof_side(right)
+    if _unguarded_division(left_ast) or _unguarded_division(right_ast):
+        return None
+
+    left_key = left if isinstance(left, str) else str(left)
+    right_key = right if isinstance(right, str) else str(right)
+    cache_key = (left_key, op, right_key)
+
+    try:
+        z3 = _load_z3()
+    except ImportError:
+        return None
+
+    if cache_key in _PROVE_CACHE:
+        return _PROVE_CACHE[cache_key]
+
+    try:
+        timeout_ms = _timeout_milliseconds(limit_seconds)
+    except Exception:
+        return None
+
+    symbols: dict[str, Any] = {}
+    constraints: list[Any] = []
+    try:
+        left_term = _translate(left_ast, z3, symbols, constraints)
+        right_term = _translate(right_ast, z3, symbols, constraints)
+    except ShapeError:
+        raise
+    except Exception:
+        return None
+
+    solver = z3.Solver()
+    solver.set("timeout", timeout_ms)
+
+    assumptions: list[Any] = []
+    # Base symbols are positive; derived terms and concrete literals (incl. 0)
+    # are not bounded, so derived/concrete zero is never forced positive.
+    for symbol in symbols.values():
+        assumptions.append(symbol >= 1)
+    # broadcast(...) premises become Or(...) constraints and must not be dropped.
+    assumptions.extend(constraints)
+
+    result: bool | None = None
+    try:
+        if assumptions:
+            solver.add(*assumptions)
+        base = solver.check()
+        if base != z3.sat:
+            # unknown/timeout, or an inconsistent/empty premise domain: never
+            # prove by vacuous unsat-of-negation over an empty assumption set.
+            return None
+
+        condition = _prove_compare_term(left_term, op, right_term)
+
+        solver.push()
+        solver.add(z3.Not(condition))
+        counterexample = solver.check()
+        solver.pop()
+        if counterexample == z3.unsat:
+            result = True
+        elif counterexample == z3.unknown:
+            return None
+        else:
+            # A satisfiable counterexample only blocks True; it is not proof of
+            # False. Prove False only if the condition itself is impossible.
+            solver.push()
+            solver.add(condition)
+            impossible = solver.check()
+            solver.pop()
+            if impossible == z3.unsat:
+                result = False
+            elif impossible == z3.unknown:
+                return None
+            else:
+                result = None
+    except ShapeError:
+        raise
+    except Exception:
+        return None
+
+    # Reaching here with result None means both the counterexample and the
+    # condition were satisfiable (a stable contingency); cache it. Timeout,
+    # unknown, missing z3 and unguarded divisors return early and are not cached.
+    if len(_PROVE_CACHE) >= _PROVE_CACHE_MAX:
+        _PROVE_CACHE.pop(next(iter(_PROVE_CACHE)), None)
+    _PROVE_CACHE[cache_key] = result
+    return result
+
+
+__all__ = ["SOLVER_AVAILABLE", "solve", "prove_condition"]

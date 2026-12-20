@@ -279,7 +279,7 @@ def generate_app_icon(path) -> pathlib.Path:
 
 
 def build_pyinstaller_argv(*, python_exe, root, generated_dir, distpath, workpath, specpath,
-                          icon=None, include_z3=False, name=APP_NAME, mode="onefile"):
+                          icon=None, include_z3=False, include_symbolic=False, name=APP_NAME, mode="onefile"):
     """构造 PyInstaller 命令行（不执行），便于单元测试与复现。
 
     mode="onefile"（默认，严格保持原单文件行为）或 "onedir"（免安装文件夹版：
@@ -324,6 +324,11 @@ def build_pyinstaller_argv(*, python_exe, root, generated_dir, distpath, workpat
     ]
     if include_z3:
         argv += ["--collect-all", "z3"]  # z3 可选求解器，含 z3.dll
+    if include_symbolic:
+        # 由 pyinstaller-hooks-contrib 现有 hook 收集 sympy 子模块/数据，显式 hidden-import 激活；
+        # 不对 sympy/mpmath 使用 --collect-all，避免打入测试与冗余数据。
+        argv += ["--hidden-import", "sympy"]
+        argv += ["--hidden-import", "mpmath"]
     if icon:
         argv += ["--icon", str(icon)]
     argv += [str(entry)]
@@ -338,13 +343,13 @@ out['executable'] = sys.executable
 out['base_prefix'] = sys.base_prefix
 out['platform'] = sys.platform
 specs = {}
-for mod in ['PyInstaller', 'markdown', 'z3', 'tkinter']:
+for mod in ['PyInstaller', 'markdown', 'z3', 'tkinter', 'sympy', 'mpmath']:
     try:
         specs[mod] = importlib.util.find_spec(mod) is not None
     except Exception:
         specs[mod] = False
 out['specs'] = specs
-names = ['PyInstaller', 'Markdown', 'z3-solver', 'pyinstaller-hooks-contrib',
+names = ['PyInstaller', 'Markdown', 'z3-solver', 'sympy', 'mpmath', 'pyinstaller-hooks-contrib',
          'altgraph', 'pefile', 'pywin32-ctypes', 'packaging', 'setuptools']
 versions = {}
 for dist in names:
@@ -717,6 +722,12 @@ def run_build(argv=None, *, runner=None) -> int:
         include_z3 = bool(specs.get("z3"))
         if not include_z3:
             print("警告: 目标解释器未检测到 z3；求解器可选功能不打入 EXE。", file=sys.stderr)
+        sympy_ok = bool(specs.get('sympy'))
+        mpmath_ok = bool(specs.get('mpmath'))
+        include_symbolic = sympy_ok and mpmath_ok
+        if not include_symbolic:
+            missing_sym = [n for n, ok in (('sympy', sympy_ok), ('mpmath', mpmath_ok)) if not ok]
+            print('提示: 未检测到 ' + '、'.join(missing_sym) + '；vari_ai.symbolic 模块本身仍随程序打包，仅基于 SymPy 的可选数学增强在本离线包不可用；基础维度化简与 z3 求解不受影响。需要该增强时安装 symbolic extra 或经外部 PYTHONPATH 提供离线 sympy/mpmath。', file=sys.stderr)
         if not specs.get("tkinter"):
             print("警告: 未检测到 tkinter；GUI 可能无法运行（Windows python.org 通常自带）。", file=sys.stderr)
         print(f"[1/6] 环境 Python {probe.get('python')} | PyInstaller {versions.get('PyInstaller')} "
@@ -748,7 +759,7 @@ def run_build(argv=None, *, runner=None) -> int:
         pyi_argv = build_pyinstaller_argv(
             python_exe=args.python, root=root, generated_dir=gen,
             distpath=tmp / "pydist", workpath=tmp / "pybuild", specpath=tmp,
-            icon=icon_arg, include_z3=include_z3, name=args.name)
+            icon=icon_arg, include_z3=include_z3, include_symbolic=include_symbolic, name=args.name)
         print("[3/6] 运行 PyInstaller onefile（--console --hide-console hide-early，不使用 UPX）...")
         res = runner(pyi_argv)
         rc = getattr(res, "returncode", 0)

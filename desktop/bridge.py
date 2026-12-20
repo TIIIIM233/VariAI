@@ -31,7 +31,7 @@ _MODEL_TOP_KEYS = frozenset({"version", "variables", "modules", "solve"})
 
 def _desktop_actions(native=False):
     """Menu actions allowed for this page; the AI toggle is native-only."""
-    return _DESKTOP_ACTIONS | ({"ai-live"} if native else set())
+    return _DESKTOP_ACTIONS | ({"ai-live", "reopen"} if native else set())
 
 
 def attach_desktop(server: Any, dispatch: Callable[..., Any], *, native: bool = False) -> Any:
@@ -238,7 +238,7 @@ def _inject_homepage(body: bytes, model_name: str, *, native: bool = False) -> b
         # Native-window only: the AI live toggle, header state badge and its
         # status polling bridge.  Older serve/GUI pages keep the original six
         # file-menu items and never receive an /api/ai surface.
-        fragment = fragment + _AI_LIVE_CSS + _AI_LIVE_HTML + _AI_LIVE_JS
+        fragment = fragment + _AI_LIVE_CSS + _AI_LIVE_HTML + _AI_LIVE_JS + _REOPEN_HTML + _REOPEN_JS
     fragment = fragment.encode("utf-8")
     lower = raw.lower()
     idx = lower.rfind(b"</body>")
@@ -525,6 +525,32 @@ _JS_C = r"""
     }
     handleDroppedFile(files[0]);
   }, true);
+})();
+</script>"""
+
+_REOPEN_HTML = r"""
+<button type="button" class="vai-dsk-item" role="menuitem" id="vai-reopen-current" data-reopen-request="1">重新打开当前模型</button>
+"""
+
+_REOPEN_JS = r"""<script>
+(function(){
+  "use strict";
+  if (window.__vaiReopenMenu) return;
+  window.__vaiReopenMenu = true;
+  var btn = document.getElementById("vai-reopen-current");
+  var panel = document.getElementById("vai-dsk-panel");
+  if (!btn) return;
+  var openBtn = panel ? panel.querySelector('[data-action="open"]') : null;
+  if (openBtn && openBtn.insertAdjacentElement) {
+    openBtn.insertAdjacentElement("afterend", btn);
+  } else if (panel) {
+    panel.appendChild(btn);
+  } else if (btn.parentNode) {
+    btn.parentNode.removeChild(btn);
+  }
+  btn.addEventListener("click", function(){
+    try { document.dispatchEvent(new CustomEvent("vai:reopen-request")); } catch (e) {}
+  });
 })();
 </script>"""
 

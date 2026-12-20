@@ -17,6 +17,7 @@ classifiers = [
 
 [project.optional-dependencies]
 solver = ["z3-solver>=5.5.0"]
+symbolic = ["sympy>=1.13", "mpmath>=1.3"]
 
 [tool.setuptools]
 package-dir = {"" = "src"}

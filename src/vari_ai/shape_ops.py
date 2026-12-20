@@ -11,14 +11,19 @@ and their static types, and then interprets the small AST as data: parameter
 names and locals stand for input shape tuples, dimension expressions or
 booleans, subscripts and slices select dimensions, tuples build shapes, + and
 += concatenate shape tuples, and bounded if/for/early-return control flow
-chooses between checked branches.  Source text is never run, compiled,
-imported or passed to any interpreter, and no third-party dependency is
-involved.
+chooses between checked branches.  Restricted user source is never run,
+compiled, imported or passed to an interpreter; the evaluator itself uses only
+the Python standard library, while the in-package symbolic/solver backends may
+use an installed positive-integer math library when available and otherwise
+keep legacy behavior.
 
-Conditions are only decided when they can be proven: both sides are concrete
-integers, or two canonical dimension expressions are structurally equal (for
-== / !=).  An unknown symbolic comparison raises a located "condition" error
-instead of comparing strings or picking a branch.  Loops, steps, locals,
+Conditions are only decided when they can be proven: concrete integer
+comparisons, structural reflexivity of identical canonical expressions, a
+common positive-integer symbolic comparator, and an optional bounded proof
+backend.  Symbolic dimensions are treated as positive integers; a possibly-zero
+derived divisor is never cancelled or assumed nonzero.  An undecidable symbolic
+comparison still raises the same located "condition" error instead of comparing
+strings or picking a branch.  Loops, steps, locals,
 integers and symbolic expression growth are bounded so a declaration stays a
 declaration.  Every rejection carries a stable code and, when the source
 itself is at fault, a 1-based line and column.
@@ -1348,6 +1353,9 @@ def _symbol_operands(text: str) -> int:
     return count
 
 
+_UNKNOWN_ORDER = object()
+
+
 class _Evaluator:
     """Interpret one already-validated shape function over shape tuples.
 
@@ -1392,6 +1400,7 @@ class _Evaluator:
             else:
                 self._env[name] = value
         self._steps = 0
+        self._minmax_z3 = 6  # bounded solver tries for undecided min/max per run
 
     def run(self) -> Shape:
         function = self._tree.body[0]
@@ -1624,15 +1633,30 @@ class _Evaluator:
                 return left > right
             if isinstance(op, ast.GtE):
                 return left >= right
-        if (
-            isinstance(op, (ast.Eq, ast.NotEq))
-            and isinstance(left, str)
-            and isinstance(right, str)
-            and left == right
-        ):
-            # Only structural equality is a proof; unequal symbols stay unknown.
-            return isinstance(op, ast.Eq)
-        symbol = self._COMPARE_SYMBOLS.get(type(op), "?")
+        reflexive = None
+        if isinstance(left, str) and isinstance(right, str) and left == right:
+            # Identical canonical expressions are structurally reflexive for
+            # every comparison, except quotient/remainder text: a divisor may be
+            # zero.  Checking the normalised string also catches a quotient
+            # assigned earlier (t = a // (b - 1)) or carried in from an input
+            # dim, which an AST walk over the compare operands would miss.
+            # Unequal symbols (N vs M) never get a structural result.
+            if "//" not in left and "%" not in left:
+                reflexive = {
+                    ast.Eq: True,
+                    ast.NotEq: False,
+                    ast.Lt: False,
+                    ast.LtE: True,
+                    ast.Gt: False,
+                    ast.GtE: True,
+                }.get(type(op))
+        if reflexive is not None:
+            return reflexive
+        op_text = self._COMPARE_SYMBOLS.get(type(op), "?")
+        decided = self._common_compare(left, op_text, right)
+        if decided is not None:
+            return decided
+        symbol = op_text
         raise _node_error(
             "condition",
             f"无法证明条件：{left} {symbol} {right}（符号维度不按字符串比较，也不任选分支）",
@@ -1657,14 +1681,62 @@ class _Evaluator:
                     raise _node_error(
                         "shape", f"{name} 的参数必须是维度或整数", node
                     )
-            if not all(type(value) is int for value in values):
+            if all(type(value) is int for value in values):
+                return min(values) if name == "min" else max(values)
+            normalised = []
+            for value in values:
+                if isinstance(value, str):
+                    value = self._normalise_symbol(value, node)
+                normalised.append(value)
+            winner = self._fold_minmax(name, normalised)
+            if winner is _UNKNOWN_ORDER:
                 raise _node_error(
                     "condition",
                     f"无法证明 {name} 的大小关系：参数含未知符号维度（不按字符串比较）",
                     node,
                 )
-            return min(values) if name == "min" else max(values)
+            return winner
         raise _node_error("unsupported", f"不支持的函数调用: {name}", node)
+
+    def _common_compare(self, left, op_text, right, *, bounded=False):
+        from .symbolic import compare_dims
+        decided = compare_dims(left, op_text, right)
+        if decided is not None:
+            return decided
+        if bounded:
+            if self._minmax_z3 <= 0:
+                return None
+            self._minmax_z3 -= 1
+        from .solver import prove_condition
+        decided = prove_condition(left, op_text, right)
+        if decided is not None:
+            return decided
+        return None
+
+    def _fold_minmax(self, name: str, values: list[object]) -> object:
+        # Dominator fold: a candidate must be provably >= / <= every other arg
+        # via the common comparator, with a small bounded solver opportunity
+        # for undecided min/max pairs.  An undecidable candidate yields
+        # _UNKNOWN_ORDER and the caller keeps the located condition error.
+        want_max = name == "max"
+        n = len(values)
+        for i in range(n):
+            cand = values[i]
+            dominates = True
+            for j in range(n):
+                if i == j:
+                    continue
+                other = values[j]
+                # No textual equality shortcut: identical quotient/remainder
+                # expressions still need domain proof, so every ordering goes
+                # through the common comparator; undecidable means no dominator.
+                decided = self._common_compare(cand, ">=" if want_max else "<=", other, bounded=True)
+                if decided is not True:
+                    dominates = False
+                    break
+            if dominates:
+                return cand
+        return _UNKNOWN_ORDER
 
     def _interpret_broadcast(self, node: ast.Call) -> tuple:
         """Call the one native broadcast algorithm over all shapes at once."""

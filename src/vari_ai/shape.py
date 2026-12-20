@@ -348,8 +348,13 @@ def _broadcast_dim(*dims: _Value) -> _Value:
 def _fold_name(node: ast.Name, symbols: Mapping[str, int] | None) -> _Value:
     if symbols is not None and node.id in symbols:
         value = symbols[node.id]
-        if not isinstance(value, int):
-            raise TypeError(f"符号 {node.id!r} 的值必须是整数")
+        # Bound dimension symbols are positive integers: bool is an int
+        # subclass (False == 0), and 0/negative substitutions would make
+        # N // N cancellation and modulo semantics unsound. Bare literal 0
+        # and derived zero (N - 1 with N == 1) do not pass through this Name
+        # binding and remain legal concrete zero axes.
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise TypeError(f"符号 {node.id!r} 的值必须是整数且为正（正整数，>= 1）")
         return value
     return _Name(node.id)
 
@@ -442,7 +447,22 @@ def _resolve_expression(text: str, symbols: Mapping[str, int] | None) -> Dim:
         if value < 0:
             raise ShapeError(f"维度不能为负数: {value}")
         return value
-    return _render(value)
+    rendered = _render(value)
+    # Bounded cached simplification of the already-whitelisted canonical text.
+    # Local import avoids an import cycle; simplify_dim never calls back into
+    # resolve_dim (no recursion). Iterate a few times so a nested cancellation
+    # (e.g. M // M inside a product divided by N) settles in one resolve_dim call.
+    from vari_ai.symbolic import simplify_dim
+    for _ in range(8):
+        simplified = simplify_dim(rendered)
+        if simplified is None or simplified == rendered:
+            return rendered
+        if isinstance(simplified, int):
+            if simplified < 0:
+                raise ShapeError(f"维度不能为负数: {simplified}")
+            return simplified
+        rendered = simplified
+    return rendered
 
 
 def resolve_shape(shape: Shape, symbols: Mapping[str, int] | None = None) -> Shape:

@@ -45,6 +45,7 @@ ACTION_DEMO = "demo"
 ACTION_MANAGE = "manage"
 ACTION_VISUAL = "visual"
 ACTION_AI = "ai"
+ACTION_REOPEN = "reopen"
 IMPORT_ACTION = "import"
 
 IMPORT_COPY_TITLE = "已创建独立副本"
@@ -266,6 +267,25 @@ def _real_activate_ops(path):
     """
     from vari_ai.app.op_store import load_ops
     load_ops(path)
+
+
+def _snapshot_live_registries():
+    """In-memory copy of the live op/shape registries before a commit reset."""
+    from vari_ai import module as _module
+    import vari_ai.shape_ops as _shape_ops
+    return (dict(getattr(_shape_ops, "_INSTALLED", {})),
+            dict(getattr(_module, "_REGISTRY", {})))
+
+
+def _restore_live_registries(snapshot):
+    """Restore registries from an in-memory snapshot without any disk read."""
+    from vari_ai import module as _module
+    import vari_ai.shape_ops as _shape_ops
+    installed, registry = snapshot
+    _shape_ops._INSTALLED.clear()
+    _shape_ops._INSTALLED.update(installed)
+    _module._REGISTRY.clear()
+    _module._REGISTRY.update(registry)
 
 
 def _real_transport_factory(dispatch, path, library_dir=None):
@@ -586,7 +606,7 @@ class NativeSession:
             return 1
         return self.run_loop(proc)
 
-    def _ask_owned_switch(self):
+    def _ask_owned_switch(self, *, reopen=False):
         """Owned confirmation at the _switch_model point: send and wait for one matching reply.
 
         Called after the target lock and preflight succeeded.  While waiting no
@@ -603,8 +623,11 @@ class NativeSession:
             return False
         generation = self.generation
         dialog_id = self._new_dialog_id()
-        if not self._write(stdin, {"event": "confirmSwitch",
-                                   "generation": generation, "dialogId": dialog_id}):
+        confirm_event = {"event": "confirmSwitch",
+                          "generation": generation, "dialogId": dialog_id}
+        if reopen:
+            confirm_event["kind"] = "reopen"
+        if not self._write(stdin, confirm_event):
             return False  # send/flush failed: cancel instead of waiting for a reply
         status, result = self._wait_pipe_result(
             "confirmedSwitch", dialog_id,
@@ -698,6 +721,8 @@ class NativeSession:
         if item == "ai-live":
             self._toggle_ai_live()
             return None
+        if item == ACTION_REOPEN:
+            return self._action_reopen()
         return None
 
     def _live_session(self):
@@ -767,6 +792,17 @@ class NativeSession:
         chosen = self.services.ask_open_model()
         return self._open_chosen(chosen)
 
+    def _action_reopen(self):
+        """Re-read the current model from disk for the host reopen action."""
+        if self.model_path is None or self.transport is None:
+            with contextlib.suppress(Exception):
+                self._show_native_info("没有可重新打开的模型", "请先打开一个模型。")
+            return None
+        # Share _open_chosen so the existence guard, reopen confirmation, lock
+        # reuse and reload event are identical; never build an empty AppState for
+        # a model that was moved or removed on disk.
+        return self._open_chosen(self.model_path)
+
     def _open_chosen(self, chosen, owned_switch=None):
         """Existence check + switch/reload shared by the Tk and owned-dialog paths."""
         if not chosen:
@@ -776,7 +812,8 @@ class NativeSession:
             with contextlib.suppress(Exception):
                 self._show_native_error("模型不存在", "请选择已有的 .json 模型文件：" + str(path))
             return None
-        if self._switch_model(path, owned_switch=owned_switch) == "switched":
+        is_reopen = self.model_path is not None and _same_path(path, self.model_path)
+        if self._switch_model(path, force=True, reopen=is_reopen, owned_switch=owned_switch) == "switched":
             return {"event": "reload", "title": self.model_path.name}
         return None
 
@@ -873,23 +910,31 @@ class NativeSession:
                 return True
         return False
 
-    def _switch_model(self, new_path, *, is_import=False, owned_switch=None):
+    def _switch_model(self, new_path, *, is_import=False, owned_switch=None,
+                      force=False, reopen=False):
         new_path = Path(new_path)
         # Explicit per-action capability (open carries it in pending_open; other
         # actions inherit the top-level field of the request being dispatched).
         use_owned_switch = (self._owned_switch_request if owned_switch is None
                             else bool(owned_switch))
-        if self.model_path is not None and _same_path(new_path, self.model_path):
+        same_path = self.model_path is not None and _same_path(new_path, self.model_path)
+        if same_path and not force:
             with contextlib.suppress(Exception):
                 self._show_native_info("已在当前模型", "当前已打开该模型：" + str(self.model_path))
             return "same"
-        # New cross-process lock first; failure leaves old model/lock/transport intact.
-        try:
-            new_lock = self.gui.acquire_path_lock(new_path)
-        except self.gui.ModelLockError as exc:
-            with contextlib.suppress(Exception):
-                self._show_native_error("模型已在其他进程打开", _readable(self.gui, exc))
-            return "locked"
+        # A same-path reopen already holds the per-model lock: reuse it and never
+        # release/re-acquire it. A different path takes a new cross-process lock;
+        # failure leaves the old model/lock/transport intact.
+        reused_lock = same_path and self.lock is not None
+        if reused_lock:
+            new_lock = self.lock
+        else:
+            try:
+                new_lock = self.gui.acquire_path_lock(new_path)
+            except self.gui.ModelLockError as exc:
+                with contextlib.suppress(Exception):
+                    self._show_native_error("模型已在其他进程打开", _readable(self.gui, exc))
+                return "locked"
         # Isolated preflight plus candidate transport/state; registries roll back on failure.
         new_transport = None
         try:
@@ -897,22 +942,36 @@ class NativeSession:
                 new_transport = self.transport_factory(
                     self.dispatch, new_path, library_dir=self.library_dir)
         except Exception as exc:
-            with contextlib.suppress(Exception):
-                new_lock.release()
+            if not reused_lock:
+                with contextlib.suppress(Exception):
+                    new_lock.release()
             with contextlib.suppress(Exception):
                 self._show_native_error(
                     "无法打开模型", _readable(self.gui, exc) + " 当前模型与未保存内容保持不变。")
             return "error"
+        if not new_path.is_file():
+            # The file vanished during the isolated load. AppState treats a missing
+            # path as an empty model; discard that transport and never swap, or the
+            # current canvas would be cleared. Old transport/lock/path stay intact.
+            new_transport = None
+            if not reused_lock:
+                with contextlib.suppress(Exception):
+                    new_lock.release()
+            with contextlib.suppress(Exception):
+                self._show_native_error(
+                    "模型已被移走", "重新打开前文件已不存在，当前模型与未保存内容保持不变：" + str(new_path))
+            return "missing"
         # Explicit unsaved-changes confirmation before the old model is swapped.
         if self.transport is not None and self.model_path is not None:
             if use_owned_switch:
                 # Host-owned confirm: wait on the private pipe (non-confirm
                 # messages are deferred FIFO).  No Tk dialog and, on No/EOF,
                 # no hidden-Tk "已取消切换" info; the target lock is released.
-                confirmed = self._ask_owned_switch()
+                confirmed = self._ask_owned_switch(reopen=reopen)
                 if not confirmed:
-                    with contextlib.suppress(Exception):
-                        new_lock.release()
+                    if not reused_lock:
+                        with contextlib.suppress(Exception):
+                            new_lock.release()
                     return "cancelled"
             else:
                 try:
@@ -920,14 +979,17 @@ class NativeSession:
                 except Exception:
                     confirmed = False
                 if not confirmed:
-                    with contextlib.suppress(Exception):
-                        new_lock.release()
+                    if not reused_lock:
+                        with contextlib.suppress(Exception):
+                            new_lock.release()
                     with contextlib.suppress(Exception):
                         self._show_native_info("已取消切换", "当前模型与未保存内容保持不变。")
                     return "cancelled"
         old_lock = self.lock
         old_path = self.model_path
         old_transport = self.transport
+        # In-memory snapshot of the live registries before the commit reset.
+        saved_registries = _snapshot_live_registries()
         try:
             self.gui.restore_baseline_registries()
             # Commit: the new model sidecar ops become the live registrations.
@@ -944,12 +1006,17 @@ class NativeSession:
         except Exception as exc:
             # Activation failed after the baseline reset: best-effort restore
             # the previous model registrations and keep the old transport/lock.
+            # Rollback restores the previous in-memory registry snapshot and keeps
+            # the old transport/path/lock. It must NOT re-activate old_path from disk:
+            # for a same-path reopen that file has already changed on disk.
             with contextlib.suppress(Exception):
-                self.gui.restore_baseline_registries()
-                if old_path is not None and callable(self.activate_ops):
-                    self.activate_ops(old_path)
-            with contextlib.suppress(Exception):
-                new_lock.release()
+                _restore_live_registries(saved_registries)
+            self.transport = old_transport
+            self.model_path = old_path
+            self.lock = old_lock
+            if new_lock is not None and new_lock is not old_lock:
+                with contextlib.suppress(Exception):
+                    new_lock.release()
             with contextlib.suppress(Exception):
                 self._show_native_error("无法切换模型", _readable(self.gui, exc))
             return "error"
