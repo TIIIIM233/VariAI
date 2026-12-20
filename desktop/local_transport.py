@@ -21,6 +21,7 @@ The pipe replaces the loopback TCP gate with a virtual-host gate:
 from __future__ import annotations
 
 import http.client
+import inspect
 import io
 import json
 import os
@@ -99,6 +100,16 @@ def _catalog_signature(state):
     return (_file_signature(ops_path), _file_signature(library_path))
 
 
+def _accepts_before_take(live):
+    """Whether ``live.handle`` accepts the optional per-call refresh hook."""
+    try:
+        parameter = inspect.signature(live.handle).parameters.get("before_take")
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return parameter is not None and parameter.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+
+
 def _pipe_reject_forbidden(handler, *, drain=False):
     """Virtual-host/Origin/Sec-Fetch gate for the private pipe.
 
@@ -147,6 +158,12 @@ def _build_pipe_handler_class(server, dispatch, live):
     attach_desktop(server, dispatch, native=True)
     desktop_cls = server.RequestHandlerClass
     seen = _catalog_signature(server.state)
+    # After one refresh hint withheld the queue, the next poll must let it
+    # through even without a refresh (the page may be busy), so hints never
+    # starve queued work or repeat back-to-back.
+    held = False
+    held_boot = None
+    with_probe = _accepts_before_take(live)
 
     class _PipeHandler(desktop_cls):
         def log_message(self, *args, **kwargs):
@@ -232,7 +249,7 @@ def _build_pipe_handler_class(server, dispatch, live):
 
         def _handle_refresh(self):
             """Reload only the in-memory catalog on the fixed native route."""
-            nonlocal seen
+            nonlocal seen, held
             body = self._read_gated_body(_REFRESH_BODY_LIMIT)
             if body is None:
                 return
@@ -253,6 +270,7 @@ def _build_pipe_handler_class(server, dispatch, live):
                 return
             # Remember before loading so a write racing the load still prompts.
             seen = _catalog_signature(server.state)
+            held = False
             try:
                 from desktop.catalog_refresh import refresh_catalog
                 result = refresh_catalog(server.state)
@@ -275,6 +293,7 @@ def _build_pipe_handler_class(server, dispatch, live):
             self._respond_json(HTTPStatus.OK, result)
 
         def _handle_ai_post(self, target):
+            nonlocal held
             # Only /reply can carry a full snapshot; every other AI POST keeps
             # the small 4 MiB limit.  A reply may be up to 20 MiB so a >16 MiB
             # snapshot reaches the explicit rejected/too-large receipt path.
@@ -295,8 +314,31 @@ def _build_pipe_handler_class(server, dispatch, live):
             payload = self._parse_json_object(body, "AI 实时协作请求")
             if payload is None:
                 return
+            probe = {"checked": False, "changed": False}
+            before_take = None
+            if target == _AI_NEXT_PATH and with_probe:
+                def before_take():
+                    nonlocal held, held_boot
+                    probe["checked"] = True
+                    probe["changed"] = _catalog_signature(server.state) != seen
+                    if not probe["changed"]:
+                        held = False
+                        return False
+                    boot = getattr(live, "boot_id", None)
+                    if held and boot == held_boot:
+                        # The page already got a hint and did not refresh;
+                        # never preempt twice in a row, let the queue through.
+                        held = False
+                        return False
+                    held = True
+                    held_boot = boot
+                    return True
             try:
-                result = live.handle("POST", target, payload)
+                if before_take is None:
+                    result = live.handle("POST", target, payload)
+                else:
+                    result = live.handle("POST", target, payload,
+                                         before_take=before_take)
             except Exception as exc:
                 self._respond_failure(
                     HTTPStatus.INTERNAL_SERVER_ERROR, target, "internal",
@@ -305,10 +347,15 @@ def _build_pipe_handler_class(server, dispatch, live):
                 return
             if (target == _AI_NEXT_PATH and isinstance(result, dict)
                     and result.get("ok") is True
-                    and result.get("request", _ABSENT) is None
-                    and _catalog_signature(server.state) != seen):
-                result = dict(result)
-                result["refreshNeeded"] = True
+                    and result.get("request", _ABSENT) is None):
+                if before_take is not None:
+                    # The per-call probe already read both files once.
+                    changed = probe["checked"] and probe["changed"]
+                else:
+                    changed = _catalog_signature(server.state) != seen
+                if changed:
+                    result = dict(result)
+                    result["refreshNeeded"] = True
             self._respond_json(HTTPStatus.OK, result)
 
     server.RequestHandlerClass = _PipeHandler

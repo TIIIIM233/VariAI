@@ -28,10 +28,13 @@ for _path in (str(_ROOT), str(_SRC), str(_SKILL_SCRIPTS)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+from vari_ai import module as module_module  # noqa: E402
+from vari_ai import shape_ops as shape_ops_module  # noqa: E402
 from vari_ai import subgraph_expand as sx  # noqa: E402
 from vari_ai import subgraph_ports as sp  # noqa: E402
 from vari_ai import subgraph_store as store  # noqa: E402
 from vari_ai.app.server import AppState  # noqa: E402
+from desktop import local_transport as transport_module  # noqa: E402
 from desktop.local_transport import LocalTransport  # noqa: E402
 import variai_live as live_client  # noqa: E402
 
@@ -184,6 +187,11 @@ class LiveIntegrationBase(unittest.TestCase):
 
     def post(self, suffix, payload):
         resp = self.raw("POST", "/api/ai/" + suffix, payload)
+        self.assertEqual(resp["status"], 200, resp["body"][:800])
+        return json.loads(resp["body"])
+
+    def refresh(self):
+        resp = self.raw("POST", "/api/desktop/refresh", {})
         self.assertEqual(resp["status"], 200, resp["body"][:800])
         return json.loads(resp["body"])
 
@@ -642,6 +650,9 @@ class InsertSnapshotIntegrationTests(LiveIntegrationBase):
 
     def test_insert_preview_apply_lock_and_trusted_restore_after_disable(self):
         self.seed_library()
+        # The newly written library sidecar is a catalog change after the
+        # transport baseline: refresh it before the queued snapshot is claimed.
+        self.assertEqual(self.refresh()["ok"], True)
         self.enable()
         layout0 = {"positions": {}, "edgeStyles": {}}
         self.snapshot_roundtrip("R1", layout0)
@@ -872,6 +883,276 @@ class LifecycleIntegrationTests(LiveIntegrationBase):
         self.assertNotIn("token", json.dumps(old_next, ensure_ascii=False))
         self.assertNotIn("token", json.dumps(new_next, ensure_ascii=False))
         self.assert_original_model_untouched()
+
+
+CATALOG_OP = "RfQueueResize"
+CATALOG_OP_SOURCE = "def RfQueueResize(x):\n    return (x[0], 4)\n"
+CATALOG_OP_MODEL = {
+    "version": 2,
+    "variables": {"x": {"dtype": "float32", "shape": ["B", 2]}},
+    "modules": {},
+}
+REFRESH_ROUTE = "/api/desktop/refresh"
+
+
+class NextBeforeTakeCallbackTests(LiveIntegrationBase):
+    """The optional per-call callback gates a new claim, never live state."""
+
+    def test_callback_holds_once_is_optional_and_skipped_for_current_and_bad_next(self):
+        self.enable()
+        request = self.publish("snapshot", {})
+        live = self.transport.live
+        calls = []
+
+        def hold():
+            calls.append("checked")
+            return True
+
+        def must_not_run():
+            raise AssertionError("callback ran outside a fresh claim")
+
+        rejected = live.handle(
+            "POST", "/api/ai/next", {"bootId": self.boot, "extra": 1},
+            before_take=must_not_run,
+        )
+        self.assertEqual((rejected["ok"], rejected["status"]), (False, "rejected"))
+        stale = live.handle(
+            "POST", "/api/ai/next", {"bootId": "wrong-boot"}, before_take=must_not_run,
+        )
+        self.assertEqual((stale["ok"], stale["status"]), (False, "stale"))
+
+        held = live.handle("POST", "/api/ai/next", {"bootId": self.boot}, before_take=hold)
+        self.assertEqual(held, {"ok": True, "request": None, "refreshNeeded": True})
+        self.assertEqual(calls, ["checked"])
+        self.assertIsNone(live._current)
+
+        taken = live.handle("POST", "/api/ai/next", {"bootId": self.boot})
+        self.assertEqual(taken["request"]["reqId"], request["reqId"])
+        again = live.handle(
+            "POST", "/api/ai/next", {"bootId": self.boot}, before_take=must_not_run,
+        )
+        self.assertEqual(again["request"]["reqId"], request["reqId"])
+        self.assertEqual(calls, ["checked"])
+
+        live.set_enabled(False)
+        disabled = live.handle(
+            "POST", "/api/ai/next", {"bootId": self.boot}, before_take=must_not_run,
+        )
+        self.assertEqual((disabled["ok"], disabled["status"]), (False, "stale"))
+
+    def test_fake_live_handles_with_and_without_the_optional_callback(self):
+        class OldFake:
+            def handle(self, method, target, payload=None):
+                return {"ok": True, "request": None}
+
+        class NewFake:
+            def __init__(self):
+                self.holds = 0
+                self.requests = [{"reqId": "r-fake", "op": "snapshot", "args": {}}]
+
+            def handle(self, method, target, payload=None, *, before_take=None):
+                if before_take is not None and before_take():
+                    self.holds += 1
+                    return {"ok": True, "request": None}
+                return {"ok": True,
+                        "request": self.requests.pop(0) if self.requests else None}
+
+        def next_on(transport):
+            response = transport.request({
+                "id": 1, "method": "POST", "path": "/api/ai/next",
+                "headers": {
+                    "Host": "variai.invalid", "Origin": "https://variai.invalid",
+                    "Content-Type": "application/json", "X-VariAI-Request": "1",
+                },
+                "body": json.dumps({"bootId": "b"}),
+            })
+            self.assertEqual(response["status"], 200, response["body"])
+            return json.loads(response["body"])
+
+        old = LocalTransport(self.state, self.dispatch_items.append, live=OldFake())
+        self.assertEqual(next_on(old), {"ok": True, "request": None})
+        fake = NewFake()
+        new = LocalTransport(self.state, self.dispatch_items.append, live=fake)
+        Path(self.state.ops_path).write_text("{}", encoding="utf-8")
+        self.assertEqual(next_on(new),
+                         {"ok": True, "request": None, "refreshNeeded": True})
+        self.assertEqual(next_on(new)["request"]["reqId"], "r-fake")
+        self.assertEqual(fake.holds, 1)
+
+
+class CatalogChangeBeforeNextIntegrationTests(LiveIntegrationBase):
+    """Real synthetic sidecar writes must reach the page before a queued request."""
+
+    MODEL = CATALOG_OP_MODEL
+
+    def setUp(self):
+        self._saved_catalog = (
+            dict(shape_ops_module._INSTALLED), dict(module_module._REGISTRY))
+        self.addCleanup(self._restore_catalog)
+        super().setUp()
+
+    def _restore_catalog(self):
+        installed, registry = self._saved_catalog
+        shape_ops_module._INSTALLED.clear()
+        shape_ops_module._INSTALLED.update(installed)
+        module_module._REGISTRY.clear()
+        module_module._REGISTRY.update(registry)
+
+    def write_new_op(self, source=CATALOG_OP_SOURCE):
+        path = Path(str(self.model_path) + ".ops.json")
+        path.write_text(json.dumps({
+            "version": 1,
+            "ops": [{"name": CATALOG_OP, "source": source}],
+        }, ensure_ascii=False), encoding="utf-8")
+        info = path.stat()
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 10_000_000))
+        return path
+
+    @staticmethod
+    def new_op_plan():
+        return [
+            {"op": "put", "scope": [], "kind": "variable", "name": "y",
+             "value": {"dtype": "float32"}},
+            {"op": "put", "scope": [], "kind": "module", "name": "resize",
+             "value": {"op": CATALOG_OP, "inputs": ["x"], "outputs": ["y"]}},
+        ]
+
+    def test_queued_edit_waits_for_refresh_then_uses_new_op_shape(self):
+        self.enable()
+        self.snapshot_roundtrip("R1", {"positions": {}, "edgeStyles": {}})
+        ops_path = self.write_new_op()
+        request = self.publish("edit", {"plan": self.new_op_plan()}, "R1")
+
+        real_stat, calls = os.stat, []
+
+        def spy(path, *args, **kwargs):
+            calls.append(os.fspath(path))
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch.object(transport_module.os, "stat", side_effect=spy):
+            held = self.post("next", {"bootId": self.boot})
+        self.assertEqual(held, {"ok": True, "request": None, "refreshNeeded": True})
+        self.assertEqual(calls, [str(ops_path), str(self.lib / "library.json")])
+        self.assertIsNone(self.transport.live._current)
+
+        refreshed = self.refresh()
+        self.assertIn(CATALOG_OP, {entry.get("op") for entry in refreshed["ops"]})
+        taken = self.next_request()
+        self.assertEqual((taken["reqId"], taken["op"]), (request["reqId"], "edit"))
+        prepared = self.post("plan/prepare", {
+            "bootId": self.boot, "reqId": request["reqId"], "epoch": self.epoch,
+        })
+        self.assertTrue(prepared["ok"], prepared)
+        self.assertEqual(prepared["payload"]["doc"]["modules"]["resize"]["op"], CATALOG_OP)
+        self.assertEqual(prepared["payload"]["shapes"]["y"], ["B", 4])
+        committed = self.post("plan/commit", {
+            "bootId": self.boot, "reqId": request["reqId"],
+            "prepareId": prepared["prepareId"], "revision": "R2",
+        })
+        self.assertTrue(committed["ok"], committed)
+        self.assertEqual(self.state.shapes["y"], ["B", 4])
+        result = {"status": "applied", "revision": "R2"}
+        if prepared["payload"].get("applied") is not None:
+            result["applied"] = prepared["payload"]["applied"]
+        self.assertTrue(self.post("reply", {
+            "bootId": self.boot, "reqId": request["reqId"], "result": result,
+        })["ok"])
+        self.assertEqual(self.state.shapes["y"], ["B", 4])
+        self.assert_original_model_untouched()
+
+        # Changing a definition the document already uses must also reach the
+        # first queued snapshot: refresh first, then the page reads the new shape.
+        self.write_new_op("def RfQueueResize(x):\n    return (x[0], 6)\n")
+        snapshot = self.publish("snapshot", {})
+        self.assertEqual(self.post("next", {"bootId": self.boot}),
+                         {"ok": True, "request": None, "refreshNeeded": True})
+        refreshed = self.refresh()
+        self.assertEqual(refreshed["shapes"]["y"], ["B", 6])
+        self.assertEqual(self.state.shapes["y"], ["B", 6])
+        taken = self.next_request()
+        self.assertEqual(taken["reqId"], snapshot["reqId"])
+        self.assertTrue(self.post("reply", {
+            "bootId": self.boot, "reqId": snapshot["reqId"],
+            "result": self.snapshot_result("R2", {"positions": {}, "edgeStyles": {}}),
+        })["ok"])
+        receipt = live_client.read_receipt(str(self.model_path), snapshot)
+        self.assertEqual(receipt["shapes"]["y"], ["B", 6])
+        self.assertEqual(receipt["doc"]["modules"]["resize"]["op"], CATALOG_OP)
+
+    def test_redelivered_current_request_skips_stat_and_refresh_hint(self):
+        self.enable()
+        first = self.publish("snapshot", {})
+        self.claim(first)
+        later = self.publish("snapshot", {})
+        self.write_new_op()
+
+        real_stat, calls = os.stat, []
+
+        def spy(path, *args, **kwargs):
+            calls.append(os.fspath(path))
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch.object(transport_module.os, "stat", side_effect=spy):
+            redelivered = self.post("next", {"bootId": self.boot})
+        self.assertEqual(redelivered["request"]["reqId"], first["reqId"])
+        self.assertNotIn("refreshNeeded", redelivered)
+        self.assertEqual(calls, [])
+        self.assertEqual(self.transport.live._current["reqId"], first["reqId"])
+
+        self.assertTrue(self.post("reply", {
+            "bootId": self.boot, "reqId": first["reqId"],
+            "result": self.snapshot_result("R1", {"positions": {}, "edgeStyles": {}}),
+        })["ok"])
+        # The still-unseen write holds the next queued request exactly once.
+        self.assertEqual(self.post("next", {"bootId": self.boot}),
+                         {"ok": True, "request": None, "refreshNeeded": True})
+        self.assertEqual(self.refresh()["ok"], True)
+        self.assertEqual(self.next_request()["reqId"], later["reqId"])
+
+    def test_busy_page_without_refresh_gets_queued_request_on_next_poll(self):
+        self.enable()
+        self.write_new_op()
+        request = self.publish("snapshot", {})
+        self.assertEqual(self.post("next", {"bootId": self.boot}),
+                         {"ok": True, "request": None, "refreshNeeded": True})
+        self.assertIsNone(self.transport.live._current)
+
+        delivered = self.post("next", {"bootId": self.boot})
+        self.assertEqual(delivered["request"]["reqId"], request["reqId"])
+        self.assertNotIn("refreshNeeded", delivered)
+        self.assertTrue(self.post("reply", {
+            "bootId": self.boot, "reqId": request["reqId"],
+            "result": self.snapshot_result("R1", {"positions": {}, "edgeStyles": {}}),
+        })["ok"])
+
+        # An empty queue keeps reminding on every idle poll.
+        for _ in range(3):
+            self.assertEqual(self.post("next", {"bootId": self.boot}),
+                             {"ok": True, "request": None, "refreshNeeded": True})
+
+        # A request queued after those idle hints is still delivered promptly.
+        later = self.publish("snapshot", {})
+        for _ in range(2):
+            reply = self.post("next", {"bootId": self.boot})
+            if reply.get("request") is not None:
+                break
+            self.assertIs(reply.get("refreshNeeded"), True)
+        self.assertEqual(reply["request"]["reqId"], later["reqId"])
+
+    def test_new_page_boot_gets_its_own_refresh_hint_after_an_old_preempt(self):
+        self.enable()
+        self.write_new_op()
+        self.assertEqual(self.post("next", {"bootId": self.boot}),
+                         {"ok": True, "request": None, "refreshNeeded": True})
+        # A trusted homepage reload rotates the boot before the old hint was
+        # answered: the new page must still be told to refresh first.
+        self.assertEqual(self.raw("GET", "/")["status"], 200)
+        self.boot = self.status()["bootId"]
+        self.enable()
+        request = self.publish("snapshot", {})
+        self.assertEqual(self.post("next", {"bootId": self.boot}),
+                         {"ok": True, "request": None, "refreshNeeded": True})
+        self.assertEqual(self.next_request()["reqId"], request["reqId"])
 
 
 if __name__ == "__main__":

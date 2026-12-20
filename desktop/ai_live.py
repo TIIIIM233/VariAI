@@ -183,11 +183,17 @@ class LiveSession:
 
     # -- route dispatch ----------------------------------------------------
 
-    def handle(self, method, target, payload=None):
+    def handle(self, method, target, payload=None, *, before_take=None):
         """Answer one already-gated /api/ai/* request with a JSON object.
 
         All business failures use HTTP 200 at the transport layer with
         {ok:false,status,errors}; no token or mailbox secret is ever returned.
+
+        ``before_take`` is an optional per-call hook for ``next`` only.  Once
+        fields, boot, enabled and any claimed-current redelivery have been
+        settled, and before ``mailbox.take``, a truthy return holds the queue
+        and answers the normal idle shape with ``refreshNeeded`` so the page
+        can refresh the catalog first.  It is never stored on the session.
         """
         path = str(target or "").split("?", 1)[0]
         method = str(method or "").upper()
@@ -201,7 +207,7 @@ class LiveSession:
             return _error("rejected", "unknown-route", "未知的 AI 实时协作路由")
         suffix = path[len(AI_PREFIX):]
         if suffix == "next":
-            return self._next(payload)
+            return self._next(payload, before_take=before_take)
         if suffix == "plan/prepare":
             return self._prepare(payload)
         if suffix == "plan/commit":
@@ -275,7 +281,7 @@ class LiveSession:
 
     # -- routes ------------------------------------------------------------
 
-    def _next(self, payload):
+    def _next(self, payload, *, before_take=None):
         invalid = self._fields(payload, ("bootId",))
         if invalid is not None:
             return invalid
@@ -294,6 +300,10 @@ class LiveSession:
             self._release_expired_current()
             if self._current is not None:
                 return {"ok": True, "request": None}
+        if before_take is not None and before_take():
+            # Per-call hold: refresh the catalog before this queued request is
+            # claimed.  Nothing is taken, claimed or prepared on this reply.
+            return {"ok": True, "request": None, "refreshNeeded": True}
         try:
             request = self.mailbox.take()
         except (ValueError, OSError) as exc:
