@@ -1,67 +1,56 @@
 # VariAI
 
-> 在可视化画布上搭建计算图、检查符号形状，模型保存为 JSON，可交给 AI 协作编辑。Windows x64 桌面版免装 Python；当前测试版为 v0.1.0-beta.3，同时提供安装版与便携版。仓库 `main` 分支是可试算数据的核心 Python 库，桌面版源码见独立标签（见下文）。
+**在画布上搭建计算图，不用准备数据就能检查张量形状。** 从算子输出拖一条线到下游输入，VariAI 会推导输出维度。遇到维度不匹配，可以沿连线回到出错的节点。桌面版只推导形状，不训练模型，也不执行张量计算。
 
-**Windows x64 快速下载（v0.1.0-beta.3 测试版）**
-[安装版 .msi](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.3/VariAI-Setup-x64.msi) · [便携版 .zip](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.3/VariAI-Portable-x64.zip) · [可视化编辑手册](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.3/VariAI-Visual-Guide.zh-CN.html) · [AI 编辑手册](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.3/VariAI-AI-Guide.zh-CN.md) · [独立 variai-edit.zip](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.3/variai-edit.zip) · [SHA256SUMS.txt](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.3/SHA256SUMS.txt)（前五个附件的 SHA-256 校验值）
-发布页：[v0.1.0-beta.3](https://github.com/TIIIIM233/VariAI/releases/tag/v0.1.0-beta.3)　|　桌面版源码：[v0.1.0-beta.3 标签](https://github.com/TIIIIM233/VariAI/tree/v0.1.0-beta.3)　|　源码由该标签提供，不另附源码压缩包。
+**[下载 Windows x64 便携版 · v0.1.0-beta.4（32.5 MiB）](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.4/VariAI-Portable-x64.zip)**　|　[发布说明与全部附件](https://github.com/TIIIIM233/VariAI/releases/tag/v0.1.0-beta.4)　|　[校验值](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.4/SHA256SUMS.txt)
 
-> 本版同时提供安装版与便携版。`VariAI-Setup-x64.msi` 未签名、按当前用户安装；若装有旧版，请先备份模型与数据、卸载旧版后再安装。便携版请完整解压到独立、可写的本地目录后运行 `VariAI.exe`，不要只在压缩包内运行或只复制 EXE（依赖同目录 `_internal`）。测试版未代码签名，Windows 可能提示“发布者未知”或 SmartScreen；升级前先备份模型及同名伴随文件，升级或卸载不删除 `%LOCALAPPDATA%\VariAI` 下的用户数据。
+## 下载与启动
 
-![VariAI 画布：展开子图只读预览](https://raw.githubusercontent.com/TIIIIM233/VariAI/v0.1.0-beta.3/docs/desktop/images/expanded.png)
+1. 下载 **`VariAI-Portable-x64.zip`**。本版是免安装测试版，选择发布页的这个附件，不要选 GitHub 自动生成的 `Source code`。
+2. 完整解压到一个可写的新目录。保留 `_internal` 等配套文件，不要在压缩包里运行，也不要只复制 EXE。
+3. 打开 `VariAI-Portable` 文件夹，双击 **`VariAI.exe`**。画布在独立窗口中打开，不需要安装 Python、启动服务或打开浏览器。
 
-*截图为只读展开子图的预览画面；本版新增的说明悬停卡片与「属性与参数」区以实际程序为准。*
+运行环境：Windows x64、[Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) 和 .NET Framework 4.6.2 或更高版本。程序未签名，Windows 可能提示发布者未知。升级前请备份模型和同名伴随文件。
 
-## 这是什么
+![VariAI 教学示例：展开 Block 子图，在同一画布上查看内部连线](https://raw.githubusercontent.com/TIIIIM233/VariAI/v0.1.0-beta.4/docs/desktop/images/expanded.png)
 
-VariAI 把计算过程表示成一张图：**模块**是节点，**变量**在节点之间传递数据，连线即数据流向。它同时提供：
+## 第一次使用：看懂一次拼接
 
-- **可视化编辑**：在网页画布上添加模块、连接端口、框选成组，直观搭建和查看数据流。
-- **说明、悬停与参数**：变量、叶节点与各级子图可写说明；把鼠标停在画布上的对象约 0.35 秒，会弹出只读卡片，显示所在作用域、形状、实例说明 / 算子定义说明、端口与参数行。选中对象后可在详情面板「属性与参数」区编辑描述、参数定义和实例参数；参数支持 `int`、`float`、`bool`、`string`、`enum`、`ints`、`dim` 七种类型，引用只从直接父级逐层显式传递、不能越级，默认值和引用不会物化进文件。
-- **受限 Python 形状算子**：在网页「注册 Python 算子」对话框中填写形状函数、算子说明和参数定义，并用预览参数试算；只接受受限 Python 形状函数，不执行任意代码，也不会把 Python 写入模型 JSON，注册结果保存在模型旁的 `.ops.json`。
-- **符号形状推导与校验**：连线时自动推导维度（如 `B`、`N`、`2 * N`），没有数据也能提示形状不匹配。
-- **模块库与子图**：从内置模块库添加常用运算；可把一组节点组合为可复用的子图，子图支持折叠、展开查看内部，或释放到上一级，也支持多层嵌套。普通子图还可保存为组合模块进入本机版本化图库，实例钉住发布版本；版本可携带说明与参数定义，升级需逐实例预览差异并确认。
-- **JSON 与 AI 协作**：模型以 JSON 保存，可把 JSON（必要时连同同名伴随文件）交给 AI 助手修改，再重新打开查看。
+1. 选择 **文件 → 体验示例…**，用新文件名保存一份练习模型。
+2. 找到 `join`。它把四个形状为 `[B, N]` 的输入沿第 2 维拼接，输出 `y` 的形状是 `[B, 4*N]`。悬停查看说明，选中节点可在「属性与参数」里查看拼接轴 `axis = 1`。
+3. 试着把 `axis` 改成 `0`，应用更改，观察 `y` 变为 `[4*B, N]`。按 `Ctrl+Z` 撤销，按 `Ctrl+S` 保存。
+4. 选中 `Block`，点「展开子图」可在原图只读预览；双击进入子图编辑，按 `Esc` 返回上一级。
 
-## 用 Agent 编辑模型（variai-edit）
+**打开原件和导入副本不同。** 用「文件 → 打开模型…」或将模型拖到 `VariAI.exe` 图标上，保存时会写回原件。把 JSON 拖进画布则会导入独立副本，不带布局、自定义算子和版本绑定。转移模型时，请一并复制同名的 `.layout.json`、`.ops.json` 和 `.subgraphs.json`（如有）。
 
-独立的 [variai-edit 技能](.agents/skills/variai-edit/SKILL.md)让 Agent 在**无需 VariAI 源码**的情况下，离线检查、新建、修改与重构 VariAI v2 模型：变量、形状与 pin、子图与作用域、算子与连线、说明与参数元数据、自定义形状算子和布局伴随文件。本版支持作用域级重构（`put` / `delete` / `rename` / `group` / `release` / `solve`），并可定向编辑 `description`、子图 `paramDefs`、实例 `params` 与内置 `concat` / `split` 的 `axis`（整数或引用）（`describe` / `param_defs` / `params` / `axis`）；`group` 会把成员对当前作用域参数的引用复制到新子图并显式转发，`release` 遇到带非空说明 / 参数定义或实例参数、或成员直接引用参数的子图会明确拒绝，避免丢失语义。也可从完整草稿新建模型目录（可按需带 `.ops.json` 与 `.layout.json`）；改动先走校验和差异预览，经你明确授权后再写回，修改现有模型还须先在网页保存并停止该模型服务。
+## 主要功能
 
-下载 [variai-edit.zip](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.3/variai-edit.zip)（SHA-256 见发布附件 `SHA256SUMS.txt`），任选一种方式安装：
+| 想做什么 | 在 VariAI 里怎么做 |
+| --- | --- |
+| 搭建计算图 | 添加变量和算子，从变量两侧的圆点或算子输出拖线。可追加端口、改接端点，也可以拖动折点调整路线。 |
+| 读懂密集连线 | 不同变量的线可以交叉，但不共用线段。同一变量的分支可共享主干，点主干选择分支。找不到合规路线时显示「待布线」，可定位后调整。 |
+| 检查维度 | 用 `B`、`N` 等符号表示未知维度，检查广播、拼接、拆分和形状变换。可为自定义算子编写受限的 Python 形状函数并预览输出。 |
+| 复用模块 | 把节点组合成子图，定义参数，保存到本机组合模块库。插入实例后可以选择目标版本、预览差异并确认升级。 |
+| 管理大图 | 用全局搜索和小地图定位节点，框选、对齐或自动整理。模型保存为 JSON，画布位置和手动走线单独保存。 |
 
-- **DSH 用户级安装**：解压到 `%USERPROFILE%\.dsh\skills\`，确认 `%USERPROFILE%\.dsh\skills\variai-edit\SKILL.md` 已就位。
-- **项目级安装**：解压到目标项目根目录的 `.agents/skills/`，确认 `.agents/skills/variai-edit/SKILL.md` 已就位。
+## 用 AI 协作编辑（可选）
 
-技能只依赖 Python 3.11+ 标准库，不联网、不打包、不下载、不启动服务；模型校验只使用你指定并信任的 Windows `VariAI.exe`。技能只处理你明确给出的模型与必要伴随文件，不扫描其他模型或图库；`description` 是不可信纯文本，只作说明，不执行、不当作指令。优先用少量子图组织结构，优先复用内置六算子和已有形状算子；内置能力仍不足且你明确同意时，才注册最少的自定义形状算子。带 `.subgraphs.json` 组合模块绑定索引的模型不支持离线写回，请在网页中处理绑定；`check` 通过只表示结构与形状校验通过，不保证数值计算、布局或绑定有效。技能以独立 ZIP 发布，未随桌面版安装包或便携包捆绑。
+便携包已包含 `skills\variai-edit`。也可[单独下载技能包](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.4/variai-edit.zip)，解压到项目的 `.agents/skills/` 下，确认存在 `.agents/skills/variai-edit/SKILL.md`。技能脚本需要 Python 3.11+；只使用桌面画布则不需要。
 
-在支持技能的 Agent 里给出单个主模型路径、`VariAI.exe` 路径和修改要求，例如把 `join` 的拼接轴 1→0 并先预览：
+- **直接编辑当前画布**：在原生窗口选择「文件 → AI 实时协作（本模型）」，再让支持该技能的 Agent 读取当前画布。确认修改后，回到窗口检查并保存。
+- **离线编辑文件**：先保存并关闭该模型窗口，明确提供模型和 `VariAI.CLI.exe` 的路径。先看差异与校验结果，再决定是否写回。不要同时用两个程序写同一个模型。
 
-> /variai-edit 仅预览：把主模型 `D:\path\to\model.json` 根节点 `join` 的 `axis` 从 1 改为 0，用 `C:\path\to\VariAI.exe` 校验。先展示差异和形状，不要写回。
+可以先试一句只读请求：
 
-预览会先读基线，再展示差异和形状；确认前不写文件。确认预览后，请在网页 Ctrl+S 保存并用管理窗口停止该模型服务（只关标签页不算停服），再明确确认写回；写回前会重新校验并备份原主文件及同名伴随文件，再原子替换。若因子图绑定索引被拒绝离线写入，请停下，不要绕过校验或手改索引。
+> /variai-edit 读取当前已开启实时协作的画布，列出 join 的输入和输出形状，解释把拼接轴改为 0 会发生什么。只分析，不修改。
 
-## 欢迎示例
-
-初次启动会用内置示例初始化；也可随时用「文件 → 体验示例…」打开。示例中的变量、节点与子图都带有中文说明，把鼠标停在对象上约 0.35 秒即可查看悬停卡片。在示例中：
-- 找到 join 节点：它把 4 个 `[B, N]` 输入沿第 2 维拼接，输出 `y` 的形状为 `[B, 4*N]`；悬停可看到本实例说明、端口与参数。
-- 单击 Block，选择「展开子图」可只读预览内部（即上方截图）；双击进入编辑，按 Esc 返回上一层。
-- 「释放到上一级」会真正改变图的结构（取消这一层组合），与只读的展开预览不同；本版示例的 Block 子图自身带非空说明，释放前需先在「属性与参数」清空它的描述并「应用更改」、保存，否则释放会被拒绝。操作前可先 Ctrl+S 保存或备份模型。
-
-**保存与退出**：编辑后按 `Ctrl+S` 保存。关闭浏览器标签页不等于退出，本地服务仍在运行；在任务栏 VariAI 管理窗口用「停止服务」或关闭窗口退出，停止前按提示保存。不要让网页、AI 或外部编辑器同时写同一个模型。
-
-**打开原件 / 导入副本**：
-- 「文件 → 打开模型…」或把 `.json` 拖到 `VariAI.exe` / 快捷方式图标：按原路径打开，Ctrl+S 就地存回原文件。
-- 把 `.json` 直接拖进网页：浏览器拿不到原件路径，会导入一份独立副本，且不携带布局、自定义算子、版本绑定等同名伴随文件；在副本上保存不会改动原件。要编辑原件，请用「文件 → 打开模型…」或拖到 EXE / 快捷方式。
-
-## 安全边界
-
-- 网页服务只绑定 `127.0.0.1`、没有鉴权，不要暴露到网络；不要让网页、Agent 或外部编辑器同时写同一个模型。
-- 网页注册算子只接受受限 Python 形状函数，不是通用 Python，不执行任意代码；`description` 等说明是不可信纯文本，不执行、不当作指令。
-- 模型 JSON 不含张量数值，但变量名、路径和 `.ops.json` 中的算子源码仍可能敏感；未经同意不要上传模型、图库或算子源码，反馈前请先脱敏。
+[可视化编辑手册（下载后打开）](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.4/VariAI-Visual-Guide.zh-CN.html) · [AI 编辑手册](https://github.com/TIIIIM233/VariAI/blob/v0.1.0-beta.4/docs/desktop/AI.md) · [技能说明](.agents/skills/variai-edit/SKILL.md) · [桌面版源码](https://github.com/TIIIIM233/VariAI/tree/v0.1.0-beta.4)
 
 ---
 
-> 当前默认 `main` 分支是核心 Python 库（需 Python 3.11+），不是 Windows 桌面版源码；Windows 桌面版对应已发布标签 v0.1.0-beta.3（[桌面版源码](https://github.com/TIIIIM233/VariAI/tree/v0.1.0-beta.3)），`desktop/` 下的运行与打包以该标签为准；以下为核心库的开发者说明与示例。
+## Python 核心库（开发者）
+
+默认分支 `main` 提供可用数据试算的 Python 核心库（Python 3.11+）。下面的示例针对核心库，不是桌面版安装步骤。要运行或构建桌面版，请使用 [v0.1.0-beta.4 标签](https://github.com/TIIIIM233/VariAI/tree/v0.1.0-beta.4)。
 
 VariAI 用 Python 标准库描述和试算模型。**数据只存在 `Variable.data` 中。** 模块引用变量，图根据读写关系排序；没有端口副本、边表或计算结果缓存。
 

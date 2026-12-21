@@ -7,6 +7,7 @@ description 永远只作不可信纯文本。本模块只有标准库依赖。
 '''
 from __future__ import annotations
 
+import ast
 import copy
 import keyword
 import math
@@ -19,10 +20,13 @@ MAX_TEXT_CHARS = 4096
 MAX_INTS_ITEMS = 64
 MAX_SYMBOL_CHARS = 64
 MAX_CHOICES = 64
+MAX_DIMS_ITEMS = 64
+MAX_DIM_EXPR_CHARS = 500
+MAX_DIM_EXPR_NODES = 200
 MAX_DESCRIPTION = MAX_TEXT_CHARS
 SAFE_INT = MAX_SAFE_INTEGER
 MAX_INTS = MAX_INTS_ITEMS
-PARAM_TYPES = ('int', 'float', 'bool', 'string', 'enum', 'ints', 'dim')
+PARAM_TYPES = ('int', 'float', 'bool', 'string', 'enum', 'ints', 'dim', 'dims')
 DEF_TYPES = PARAM_TYPES
 DEF_FIELDS = frozenset({'type', 'default', 'description', 'min', 'max', 'choices', 'required'})
 _DEF_FIELDS = DEF_FIELDS
@@ -31,6 +35,7 @@ _RESERVED_NAMES = RESERVED_NAMES
 PARAM_NAME_RE = re.compile(r'[A-Za-z][A-Za-z0-9_]{0,31}')
 _NAME_PATTERN = PARAM_NAME_RE
 _SYMBOL_PATTERN = re.compile(r'[A-Za-z][A-Za-z0-9_]{0,%d}' % (MAX_SYMBOL_CHARS - 1))
+_DIM_INT_LITERAL_RE = re.compile(r'(?:0|[1-9][0-9]*)')
 
 
 class ParamError(ValueError):
@@ -57,6 +62,362 @@ def valid_symbol(name):
     '''dim 符号：[A-Za-z][A-Za-z0-9_]{0,63}，非 Python 关键字/原型污染名。'''
     return (isinstance(name, str) and _SYMBOL_PATTERN.fullmatch(name) is not None
             and not keyword.iskeyword(name) and name not in _RESERVED_NAMES)
+
+
+_DIM_NODE_TYPES = frozenset({
+    ast.Expression, ast.BinOp, ast.UnaryOp, ast.Name, ast.Constant, ast.Load,
+    ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod, ast.USub,
+})
+
+
+class _DimFoldError(ValueError):
+    pass
+
+
+def _dim_order_key(value):
+    if type(value) is int:
+        return (0, value)
+    return (1, repr(value))
+
+
+def _dim_make_mul(coeff, factors):
+    factors = tuple(sorted(factors, key=_dim_order_key))
+    if coeff == 0 or not factors:
+        return coeff
+    if coeff == 1 and len(factors) == 1:
+        return factors[0]
+    return ('mul', coeff, factors)
+
+
+def _dim_product_parts(value):
+    if type(value) is int:
+        return value, ()
+    if isinstance(value, tuple) and value[0] == 'mul':
+        return value[1], value[2]
+    return 1, (value,)
+
+
+def _dim_term_of(value):
+    if isinstance(value, tuple) and value[0] == 'mul':
+        if len(value[2]) == 1:
+            return value[1], value[2][0]
+        return value[1], _dim_make_mul(1, value[2])
+    return 1, value
+
+
+def _dim_to_sum(value):
+    if type(value) is int:
+        return value, ()
+    if isinstance(value, tuple) and value[0] == 'sum':
+        return value[1], value[2]
+    return 0, (_dim_term_of(value),)
+
+
+def _dim_make_sum(const, terms):
+    terms = tuple(sorted(terms, key=lambda term: _dim_order_key(term[1])))
+    if not terms:
+        return const
+    if const == 0 and len(terms) == 1 and terms[0][0] == 1:
+        return terms[0][1]
+    return ('sum', const, terms)
+
+
+def _dim_add(left, right):
+    left_const, left_terms = _dim_to_sum(left)
+    right_const, right_terms = _dim_to_sum(right)
+    terms = list(left_terms)
+    for term in right_terms:
+        for index, existing in enumerate(terms):
+            if existing[1] == term[1]:
+                coeff = existing[0] + term[0]
+                if coeff == 0:
+                    terms.pop(index)
+                else:
+                    terms[index] = (coeff, existing[1])
+                break
+        else:
+            terms.append(term)
+    return _dim_make_sum(left_const + right_const, tuple(terms))
+
+
+def _dim_neg(value):
+    if type(value) is int:
+        return -value
+    if isinstance(value, tuple) and value[0] == 'mul':
+        return _dim_make_mul(-value[1], value[2])
+    if isinstance(value, tuple) and value[0] == 'sum':
+        return ('sum', -value[1], tuple((-coeff, body) for coeff, body in value[2]))
+    return _dim_make_mul(-1, (value,))
+
+
+def _dim_sub(left, right):
+    return _dim_add(left, _dim_neg(right))
+
+
+def _dim_div(left, right):
+    if type(right) is int and right == 0:
+        raise _DimFoldError('维度表达式除以零')
+    if type(left) is int and type(right) is int:
+        return left // right
+    if type(right) is int and right > 0:
+        if right == 1:
+            return left
+        if isinstance(left, tuple) and left[0] == 'mul' and left[1] % right == 0:
+            return _dim_make_mul(left[1] // right, left[2])
+        if isinstance(left, tuple) and left[0] == 'sum':
+            const, terms = left[1], left[2]
+            divisible = const % right == 0 and all(term[0] % right == 0 for term in terms)
+            if divisible:
+                return _dim_make_sum(
+                    const // right,
+                    tuple((coeff // right, body) for coeff, body in terms),
+                )
+    return ('div', left, right)
+
+
+def _dim_mod(left, right):
+    if type(right) is int:
+        if right == 0:
+            raise _DimFoldError('维度表达式对零取模')
+        if right == 1:
+            return 0
+    if type(left) is int and type(right) is int:
+        return left % right
+    return ('mod', left, right)
+
+
+def _fold_dim_expression(node):
+    kind = type(node)
+    if kind is ast.Name:
+        return ('name', node.id)
+    if kind is ast.Constant:
+        return node.value
+    if kind is ast.UnaryOp:
+        return _dim_neg(_fold_dim_expression(node.operand))
+    if kind is ast.BinOp:
+        operator = type(node.op)
+        left = _fold_dim_expression(node.left)
+        right = _fold_dim_expression(node.right)
+        if operator is ast.Add:
+            return _dim_add(left, right)
+        if operator is ast.Sub:
+            return _dim_sub(left, right)
+        if operator is ast.Mult:
+            left_coeff, left_factors = _dim_product_parts(left)
+            right_coeff, right_factors = _dim_product_parts(right)
+            return _dim_make_mul(left_coeff * right_coeff, left_factors + right_factors)
+        if operator is ast.FloorDiv:
+            return _dim_div(left, right)
+        if operator is ast.Mod:
+            return _dim_mod(left, right)
+    raise _DimFoldError('维度表达式包含不支持的节点')
+
+
+def _dim_factors(value):
+    coeff = 1
+    factors = []
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if type(current) is int:
+            coeff *= current
+        elif isinstance(current, tuple) and current[0] == 'mul':
+            coeff *= current[1]
+            stack.extend(current[2])
+        else:
+            factors.append(current)
+    return coeff, factors
+
+
+def _dim_is_positive(value):
+    if type(value) is int:
+        return value > 0
+    if isinstance(value, tuple):
+        if value[0] == 'name':
+            return True
+        if value[0] == 'mul':
+            return value[1] > 0 and all(_dim_is_positive(factor) for factor in value[2])
+        if value[0] == 'sum':
+            return value[1] >= 0 and all(
+                coeff > 0 and _dim_is_positive(body) for coeff, body in value[2])
+    return False
+
+
+def _dim_exact_quotient(left, right):
+    '''Mirror a bounded exact // cancellation over folded dim values.'''
+    if left == right:
+        return 1
+    if isinstance(left, tuple) and left[0] == 'sum':
+        quotients = []
+        if left[1] != 0:
+            quotient = _dim_exact_quotient(left[1], right)
+            if quotient is None:
+                return None
+            quotients.append(quotient)
+        for coeff, body in left[2]:
+            quotient = _dim_exact_quotient(_dim_make_mul(coeff, (body,)), right)
+            if quotient is None:
+                return None
+            quotients.append(quotient)
+        result = 0
+        for quotient in quotients:
+            result = _dim_add(result, quotient)
+        return result
+    left_coeff, left_factors = _dim_factors(left)
+    right_coeff, right_factors = _dim_factors(right)
+    if right_coeff <= 0:
+        return None
+    if left_coeff == 0:
+        return 0
+    remaining = list(left_factors)
+    keys = [repr(factor) for factor in remaining]
+    for factor in right_factors:
+        key = repr(factor)
+        try:
+            index = keys.index(key)
+        except ValueError:
+            return None
+        keys.pop(index)
+        remaining.pop(index)
+    if left_coeff % right_coeff != 0:
+        return None
+    return _dim_make_mul(left_coeff // right_coeff, tuple(remaining))
+
+
+def _dim_partial_fdiv_sum(left, right):
+    right_coeff, right_factors = _dim_factors(right)
+    if right_coeff <= 0:
+        return None
+    data = []
+    if left[1] != 0:
+        coeff, factors = _dim_factors(left[1])
+        data.append([coeff, list(factors), [repr(f) for f in factors]])
+    for coeff, body in left[2]:
+        t_coeff, t_factors = _dim_factors(_dim_make_mul(coeff, (body,)))
+        data.append([t_coeff, list(t_factors), [repr(f) for f in t_factors]])
+    if not data:
+        return 0
+    common_coeff = right_coeff
+    for coeff, _, _ in data:
+        common_coeff = math.gcd(common_coeff, abs(coeff))
+    changed = common_coeff != 1
+    kept_right = []
+    for factor in right_factors:
+        key = repr(factor)
+        positions = []
+        for _, _, keys in data:
+            try:
+                positions.append(keys.index(key))
+            except ValueError:
+                positions = None
+                break
+        if positions is None:
+            kept_right.append(factor)
+            continue
+        for entry, position in zip(data, positions):
+            entry[1].pop(position)
+            entry[2].pop(position)
+        changed = True
+    if not changed:
+        return None
+    new_left = 0
+    for coeff, factors, _ in data:
+        new_left = _dim_add(new_left, _dim_make_mul(coeff // common_coeff, tuple(factors)))
+    new_right = _dim_make_mul(right_coeff // common_coeff, tuple(kept_right))
+    if type(new_right) is int and new_right == 1:
+        return new_left
+    return ('div', new_left, new_right)
+
+
+def _dim_partial_fdiv(left, right):
+    if isinstance(left, tuple) and left[0] == 'sum':
+        return _dim_partial_fdiv_sum(left, right)
+    left_coeff, left_factors = _dim_factors(left)
+    right_coeff, right_factors = _dim_factors(right)
+    if right_coeff <= 0:
+        return None
+    if left_coeff == 0:
+        return 0
+    common_coeff = math.gcd(abs(left_coeff), right_coeff)
+    remaining = list(left_factors)
+    keys = [repr(factor) for factor in remaining]
+    kept_right = []
+    for factor in right_factors:
+        key = repr(factor)
+        try:
+            index = keys.index(key)
+        except ValueError:
+            kept_right.append(factor)
+            continue
+        keys.pop(index)
+        remaining.pop(index)
+    if common_coeff == 1 and len(kept_right) == len(right_factors):
+        return None
+    new_left = _dim_make_mul(left_coeff // common_coeff, tuple(remaining))
+    new_right = _dim_make_mul(right_coeff // common_coeff, tuple(kept_right))
+    if type(new_right) is int and new_right == 1:
+        return new_left
+    return ('div', new_left, new_right)
+
+
+def _check_dim_expression(value, name, what):
+    '''Validate one bounded dim expression and return the original text unchanged.'''
+    if len(value) > MAX_DIM_EXPR_CHARS:
+        raise ParamError('参数 ' + name + ': ' + what + ' 表达式最多 ' + str(MAX_DIM_EXPR_CHARS) + ' 个字符')
+    if '\\' in value:
+        raise ParamError('参数 ' + name + ': ' + what + ' 表达式不允许反斜杠续行')
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ParamError('参数 ' + name + ': ' + what + ' 表达式不能包含换行或控制字符')
+    if not value.isascii():
+        raise ParamError('参数 ' + name + ': ' + what + ' 表达式只允许 ASCII 符号、整数、空格和 + - * // % 等记号')
+    if value != value.strip():
+        raise ParamError('参数 ' + name + ': ' + what + ' 表达式首尾不能有空白')
+    if '#' in value:
+        raise ParamError('参数 ' + name + ': ' + what + ' 表达式不允许注释')
+    try:
+        tree = ast.parse(value, mode='eval')
+    except (SyntaxError, ValueError, RecursionError):
+        raise ParamError('参数 ' + name + ': ' + what + ' 非法维度表达式: ' + repr(value)) from None
+    nodes = list(ast.walk(tree))
+    if len(nodes) > MAX_DIM_EXPR_NODES:
+        raise ParamError('参数 ' + name + ': ' + what + ' 表达式节点过多（上限 ' + str(MAX_DIM_EXPR_NODES) + '）')
+    has_symbol = False
+    for node in nodes:
+        kind = type(node)
+        if kind not in _DIM_NODE_TYPES:
+            raise ParamError('参数 ' + name + ': ' + what
+                             + ' 表达式只允许 + - * // %、括号、一元负号和合法符号')
+        if kind is ast.Constant:
+            literal = node.value
+            if type(literal) is not int or abs(literal) > MAX_SAFE_INTEGER:
+                raise ParamError('参数 ' + name + ': ' + what
+                                 + ' 表达式只能包含绝对值不超过 ' + str(MAX_SAFE_INTEGER) + ' 的整数常量')
+            literal_text = value[node.col_offset:node.end_col_offset]
+            if _DIM_INT_LITERAL_RE.fullmatch(literal_text) is None:
+                raise ParamError('参数 ' + name + ': ' + what
+                                 + ' 表达式只允许无前导零的十进制整数字面量: ' + repr(literal_text))
+        elif kind is ast.Name:
+            if not valid_symbol(node.id):
+                raise ParamError('参数 ' + name + ': ' + what + ' 表达式含非法符号: ' + repr(node.id))
+            has_symbol = True
+    if not has_symbol:
+        raise ParamError('参数 ' + name + ': ' + what + ' 表达式必须包含至少一个符号')
+    try:
+        folded = _fold_dim_expression(tree.body)
+    except _DimFoldError as exc:
+        raise ParamError('参数 ' + name + ': ' + what + ' ' + str(exc)) from None
+    except RecursionError:
+        raise ParamError('参数 ' + name + ': ' + what + ' 表达式嵌套过深') from None
+    if type(folded) is int and folded < 0:
+        raise ParamError('参数 ' + name + ': ' + what + ' 维度表达式不能折叠为负整数: ' + str(folded))
+    if isinstance(folded, tuple) and folded[0] == 'div' and _dim_is_positive(folded[2]):
+        simplified = _dim_exact_quotient(folded[1], folded[2])
+        if simplified is None:
+            simplified = _dim_partial_fdiv(folded[1], folded[2])
+        if type(simplified) is int and simplified < 0:
+            raise ParamError('参数 ' + name + ': ' + what
+                             + ' 维度表达式不能折叠为负整数: ' + str(simplified))
+    return value
 
 
 def _check_text(value, what):
@@ -134,14 +495,33 @@ def _validate_value(name, typ, value, body, what):
     if typ == 'dim':
         if type(value) is int:
             if value < 1 or value > MAX_SAFE_INTEGER:
-                raise ParamError('参数 ' + name + ': ' + what + '必须是正整数或单个合法符号')
+                raise ParamError('参数 ' + name + ': ' + what
+                                 + '必须是正整数、单个合法符号或受限维度表达式')
             return value
         if isinstance(value, str):
-            if (_SYMBOL_PATTERN.fullmatch(value) is None or keyword.iskeyword(value)
-                    or value in _RESERVED_NAMES):
-                raise ParamError('参数 ' + name + ': ' + what + '必须是正整数或单个合法符号')
-            return value
-        raise ParamError('参数 ' + name + ': ' + what + '必须是正整数或单个合法符号')
+            return _check_dim_expression(value, name, what)
+        raise ParamError('参数 ' + name + ': ' + what
+                         + '必须是正整数、单个合法符号或受限维度表达式')
+    if typ == 'dims':
+        if not isinstance(value, list):
+            raise ParamError('参数 ' + name + ': ' + what + '必须是维度数组')
+        if len(value) > MAX_DIMS_ITEMS:
+            raise ParamError('参数 ' + name + ': ' + what + '最多 ' + str(MAX_DIMS_ITEMS) + ' 项')
+        result = []
+        for index, item in enumerate(value):
+            item_what = what + '[' + str(index) + ']'
+            if type(item) is int:
+                if item == -1 or 1 <= item <= MAX_SAFE_INTEGER:
+                    result.append(item)
+                    continue
+                raise ParamError('参数 ' + name + ': ' + item_what
+                                 + ' 必须是正整数、含符号维度表达式或 -1 占位')
+            if isinstance(item, str):
+                result.append(_check_dim_expression(item, name, item_what))
+                continue
+            raise ParamError('参数 ' + name + ': ' + item_what
+                             + ' 必须是正整数、含符号维度表达式或 -1 占位')
+        return result
     raise ParamError('参数 ' + name + ': 未知类型 ' + repr(typ))
 
 
@@ -331,7 +711,8 @@ def validate_param_values_shape(raw, *, label='params'):
 
 __all__ = [
     'MAX_DESCRIPTION', 'MAX_PARAMS', 'MAX_SAFE_INTEGER', 'MAX_TEXT_CHARS', 'MAX_INTS_ITEMS', 'MAX_CHOICES',
-    'MAX_SYMBOL_CHARS', 'SAFE_INT', 'MAX_INTS', 'DEF_TYPES', 'DEF_FIELDS', 'PARAM_TYPES',
+    'MAX_SYMBOL_CHARS', 'MAX_DIMS_ITEMS', 'MAX_DIM_EXPR_CHARS', 'MAX_DIM_EXPR_NODES',
+    'SAFE_INT', 'MAX_INTS', 'DEF_TYPES', 'DEF_FIELDS', 'PARAM_TYPES',
     'RESERVED_NAMES', 'PARAM_NAME_RE', 'ParamError', 'validate_description', 'valid_param_name',
     'valid_symbol', 'validate_param_values_shape', 'validate_defs', 'resolve_ref', 'resolve_params',
 ]
