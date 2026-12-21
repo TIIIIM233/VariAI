@@ -7,6 +7,7 @@ import {
   migrateLayout,
   applyLayoutPatch,
 } from '../../src/vari_ai/app/static/ai-live.mjs';
+import { validateEditCandidate } from '../../src/vari_ai/app/static/ai-binding.mjs';
 
 const clone = (value) => value === undefined ? undefined : JSON.parse(JSON.stringify(value));
 const pkey = (path, kind, name) => JSON.stringify([...path, kind, name]);
@@ -451,7 +452,7 @@ test('edit: unknown layout keys and no-op candidates are rejected before commit'
   const revision = computeRevision(world.state);
   const timers = makeTimers();
   const reqBad = { reqId: 'bad', op: 'edit', args: { layout: { positions: { [pkey([], 'module', 'ghost')]: { x: 1, y: 2 } } } }, ifRevision: revision, expiresAt: timers.now() + 60000 };
-  const reqNoop = { reqId: 'noop', op: 'edit', args: { plan: [{ op: 'solve', value: true }], layout: {} }, ifRevision: revision, expiresAt: timers.now() + 60000 };
+  const reqNoop = { reqId: 'noop', op: 'edit', args: { plan: [], layout: {} }, ifRevision: revision, expiresAt: timers.now() + 60000 };
   let gave = 0; let prepareCount = 0;
   const transport = makeTransport(({ url, body }) => {
     if (url === '/api/ai/status') return { ok: true, bootId: 'b1', enabled: true };
@@ -582,17 +583,19 @@ test('candidate validation: locked root mutation, extra edit binding, ancestor p
   let currentDoc = doc0; let currentBindings = [binding];
   const world = makeWorld({ doc: doc0, bindings: [binding], epoch: 1 });
   const revision0 = computeRevision(world.state);
-  function request(reqId) { return { reqId, op: 'edit', args: { plan: [{ op: 'solve', value: true }] }, ifRevision: revision0, expiresAt: timers.now() + 60000 }; }
+  function request(reqId, plan) {
+    return { reqId, op: 'edit', args: { plan: plan || [{ op: 'solve', value: true }] }, ifRevision: revision0, expiresAt: timers.now() + 60000 };
+  }
   const scenarios = [
-    { reqId: 'tamper', doc: (() => { const d = clone(doc0); d.modules.outer.modules.inst.modules.extra = { op: 'k', inputs: ['x'], outputs: ['y'] }; return d; })(), bindings: [binding], applied: [{ op: 'put', kind: 'module', scope: ['outer'], name: 'inst' }] },
-    { reqId: 'extra-bind', doc: clone(doc0), bindings: [binding, { ...binding, instanceId: 'inst_ba9876543210', name: 'other' }], applied: [] },
-    { reqId: 'ancestor', doc: (() => { const d = clone(doc0); d.modules.outer.modules.sib2 = { op: 'k', inputs: ['x'], outputs: ['y'] }; return d; })(), bindings: [binding], applied: [{ op: 'put', kind: 'module', scope: [], name: 'outer' }] },
-    { reqId: 'noop', doc: clone(doc0), bindings: [binding], applied: [] },
+    { reqId: 'tamper', doc: (() => { const d = clone(doc0); d.modules.outer.modules.inst.modules.extra = { op: 'k', inputs: ['x'], outputs: ['y'] }; return d; })(), bindings: [binding], applied: [{ op: 'put', kind: 'module', scope: ['outer'], name: 'inst' }], plan: [{ op: 'put', kind: 'module', scope: ['outer'], name: 'inst' }] },
+    { reqId: 'extra-bind', doc: clone(doc0), bindings: [binding, { ...binding, instanceId: 'inst_ba9876543210', name: 'other' }], applied: [], plan: [] },
+    { reqId: 'ancestor', doc: (() => { const d = clone(doc0); d.modules.outer.modules.sib2 = { op: 'k', inputs: ['x'], outputs: ['y'] }; return d; })(), bindings: [binding], applied: [{ op: 'put', kind: 'module', scope: [], name: 'outer' }], plan: [{ op: 'put', kind: 'module', scope: [], name: 'outer' }] },
+    { reqId: 'noop', doc: clone(doc0), bindings: [binding], applied: [], plan: [] },
   ];
   let index = 0;
   const transport = makeTransport(({ url }) => {
     if (url === '/api/ai/status') return { ok: true, bootId: 'b1', enabled: true };
-    if (url === '/api/ai/next') { const sc = scenarios[index]; return { ok: true, request: sc ? request(sc.reqId) : null }; }
+    if (url === '/api/ai/next') { const sc = scenarios[index]; return { ok: true, request: sc ? request(sc.reqId, sc.plan) : null }; }
     if (url === '/api/ai/plan/prepare') {
       const sc = scenarios[index]; index += 1;
       return { ok: true, prepareId: 'p-' + sc.reqId, payload: { ok: true, doc: sc.doc, shapes: {}, scope_shapes: {}, subgraphs: { bindings: sc.bindings }, applied: sc.applied }, layout: {} };
@@ -618,6 +621,482 @@ test('candidate validation: locked root mutation, extra edit binding, ancestor p
   assert.equal(world.calls.applyEdit.length, 0);
   assert.deepEqual(world.state.doc, doc0);
   assert.deepEqual(world.state.bindings, [binding]);
+});
+
+// ---- bound composite-module instances: parent-layer instance edits ----------
+
+const HEX_A = 'a'.repeat(64);
+
+function boundNode() {
+  return {
+    description: 'old',
+    params: { p: 1 },
+    paramDefs: { p: { type: 'int', default: 1 } },
+    variables: { t: { dtype: 'float32' } },
+    modules: {
+      leafA: { op: 'k', inputs: ['x'], outputs: ['t'] },
+      leafB: { op: 'k', inputs: ['t'], outputs: ['y'] },
+    },
+  };
+}
+
+function boundDoc0() {
+  return {
+    version: 2,
+    variables: { x: { dtype: 'float32' }, y: { dtype: 'float32' } },
+    modules: { inst: boundNode(), other: { op: 'k', inputs: ['x'], outputs: ['y'] } },
+  };
+}
+
+function boundBinding(overrides = {}) {
+  return {
+    instanceId: 'inst_0123456789ab', moduleId: 'mod_0123456789ab', version: 1,
+    definitionDigest: HEX_A, snapshotDigest: 'b'.repeat(64), path: [], name: 'inst',
+    ports: { p_x: 'x', p_y: 'y' },
+    portOrder: [
+      { portId: 'p_x', direction: 'input', name: 'X' },
+      { portId: 'p_y', direction: 'output', name: 'Y' },
+    ],
+    moduleName: 'Pack', category: 'tools',
+    ...overrides,
+  };
+}
+
+async function runEditScenarios(doc, bindings, scenarios) {
+  const world = makeWorld({ doc, bindings, epoch: 1 });
+  const timers = makeTimers();
+  const replies = new Map();
+  const states = [];
+  const prepares = [];
+  const commitBodies = [];
+  let nextIndex = 0;
+  let prepareIndex = 0;
+  const transport = makeTransport(({ url, body }) => {
+    if (url === '/api/ai/status') return { ok: true, bootId: 'b-bound', enabled: true };
+    if (url === '/api/ai/next') {
+      const sc = scenarios[nextIndex];
+      if (!sc) return { ok: true, request: null };
+      nextIndex += 1;
+      const args = {};
+      if (sc.plan !== undefined) args.plan = clone(sc.plan);
+      if (sc.layout !== undefined) args.layout = clone(sc.layout);
+      return {
+        ok: true,
+        request: { reqId: sc.id, op: 'edit', args, ifRevision: computeRevision(world.state), expiresAt: timers.now() + 60000 },
+      };
+    }
+    if (url === '/api/ai/plan/prepare') {
+      const sc = scenarios[prepareIndex];
+      prepareIndex += 1;
+      prepares.push(sc.id);
+      return {
+        ok: true, prepareId: 'p-' + sc.id,
+        payload: {
+          ok: true, doc: clone(sc.doc), shapes: {}, scope_shapes: {},
+          subgraphs: { bindings: clone(sc.bindings) }, applied: clone(sc.applied),
+        },
+        layout: clone(sc.layout || {}),
+      };
+    }
+    if (url === '/api/ai/plan/commit') {
+      const sc = scenarios[prepareIndex - 1];
+      commitBodies.push({ id: sc.id, body: clone(body) });
+      const payload = {
+        ok: true, doc: clone(sc.doc), shapes: {}, scope_shapes: {},
+        subgraphs: { bindings: clone(sc.bindings) }, applied: clone(sc.applied),
+      };
+      if (sc.commitHandle === null) return { ok: true, payload };
+      return { ok: true, payload, handle: sc.commitHandle === undefined ? 'h-' + sc.id : sc.commitHandle };
+    }
+    if (url === '/api/ai/reply') { replies.set(body.reqId, clone(body.result)); return { ok: true }; }
+    throw new Error('unexpected ' + url);
+  });
+  const live = createAiLive({ ...world.api, fetch: transport.fetch, document: makeDocument(), window: makeWindow(), timers });
+  await live.start();
+  for (let index = 0; index < scenarios.length; index += 1) {
+    await live.pollNow();
+    states.push({
+      doc: clone(world.state.doc), bindings: clone(world.state.bindings),
+      layout: clone(world.state.layout),
+    });
+  }
+  live.stop();
+  return {
+    world, replies, states, prepares, commitBodies,
+    commitCount: commitBodies.length, applyInputs: world.calls.applyEdit,
+  };
+}
+
+function replyCodes(reply) {
+  return (reply && Array.isArray(reply.errors) ? reply.errors : []).map((error) => error.code).join(',');
+}
+
+test('edit: top-level bound instance accepts parent describe/params/rename/delete plus external layout with a trusted handle', async () => {
+  const doc0 = boundDoc0();
+  const b0 = boundBinding();
+  const posKey = pkey([], 'subgraph', 'inst');
+  const d1 = clone(doc0); d1.modules.inst.description = 'new';
+  const b1 = { ...clone(b0), snapshotDigest: 'c'.repeat(64) };
+  const d2 = clone(d1); d2.modules.inst.params = { p: 2 };
+  const b2 = { ...clone(b1), snapshotDigest: 'd'.repeat(64) };
+  const d3 = clone(d2); d3.modules.inst2 = clone(d2.modules.inst); delete d3.modules.inst;
+  const b3 = { ...clone(b2), name: 'inst2' };
+  const d4 = clone(d3); delete d4.modules.inst2;
+  const scenarios = [
+    {
+      id: 'bound-describe', doc: d1, bindings: [b1],
+      layout: { positions: { [posKey]: { x: 7, y: 8 } } },
+      plan: [{ op: 'describe', kind: 'module', scope: [], name: 'inst', description: 'new' }],
+      applied: [{ op: 'describe', scope: [], kind: 'module', name: 'inst', set: true, deleted: false, changed: true }],
+      commitHandle: 'h-bound-describe',
+    },
+    {
+      id: 'bound-params-scope', doc: d2, bindings: [b2], layout: {},
+      plan: [{ op: 'params', kind: 'scope', scope: ['inst'], value: { p: 2 } }],
+      applied: [{ op: 'params', kind: 'scope', scope: ['inst'], removed: false, keys: ['p'] }],
+      commitHandle: 'h-bound-params-scope',
+    },
+    {
+      id: 'bound-rename', doc: d3, bindings: [b3], layout: {},
+      plan: [{ op: 'rename', kind: 'module', scope: [], name: 'inst', to: 'inst2' }],
+      applied: [{ op: 'rename', kind: 'module', scope: [], name: 'inst', to: 'inst2' }],
+      commitHandle: 'h-bound-rename',
+    },
+    {
+      id: 'bound-delete', doc: d4, bindings: [], layout: {},
+      plan: [{ op: 'delete_selection', scope: [], items: [{ kind: 'subgraph', name: 'inst2' }] }],
+      applied: [{ op: 'delete_selection', scope: [], items: [{ kind: 'subgraph', name: 'inst2' }] }],
+      commitHandle: 'h-bound-delete',
+    },
+  ];
+  const result = await runEditScenarios(doc0, [b0], scenarios);
+  for (const sc of scenarios) {
+    const reply = result.replies.get(sc.id);
+    assert.equal(reply.status, 'applied', sc.id + ': ' + replyCodes(reply));
+    assert.deepEqual(reply.applied, sc.applied);
+    assert.equal(Object.hasOwn(reply, 'handle'), false);
+  }
+  assert.equal(result.commitCount, 4);
+  assert.equal(result.applyInputs.length, 4);
+  assert.equal(result.applyInputs[0].handle, 'h-bound-describe');
+  assert.deepEqual(result.applyInputs[0].layout.positions[posKey], { x: 7, y: 8 });
+  assert.deepEqual(result.applyInputs[1].handle, 'h-bound-params-scope');
+  assert.deepEqual(result.applyInputs[2].handle, 'h-bound-rename');
+  assert.deepEqual(result.applyInputs[2].renames.paths, [{ from: ['inst'], to: ['inst2'] }]);
+  assert.deepEqual(result.applyInputs[3].handle, 'h-bound-delete');
+  assert.equal(result.states[0].doc.modules.inst.description, 'new');
+  assert.deepEqual(result.states[1].doc.modules.inst.params, { p: 2 });
+  assert.equal(result.states[2].doc.modules.inst, undefined);
+  assert.equal(result.states[2].bindings[0].name, 'inst2');
+  assert.deepEqual(result.states[2].layout.positions[pkey([], 'subgraph', 'inst2')], { x: 7, y: 8 });
+  assert.deepEqual(result.states[3].doc, d4);
+  assert.deepEqual(result.states[3].bindings, []);
+  assert.deepEqual(result.states[3].layout.positions, {});
+});
+
+test('edit: internal/ancestor/definition/paramDefs/whole-put edits and same-plan reuse of a moved root stay rejected', async () => {
+  const doc0 = boundDoc0();
+  const b0 = boundBinding();
+  const d1 = clone(doc0); d1.modules.inst.description = 'new';
+  const b1 = { ...clone(b0), snapshotDigest: 'c'.repeat(64) };
+  const dInternal = clone(doc0); dInternal.modules.inst.modules.leafA.description = 'inner';
+  const dParamDefs = clone(doc0); dParamDefs.modules.inst.paramDefs = { p: { type: 'int', default: 2 } };
+  const dPut = clone(doc0); dPut.modules.inst = { op: 'k', inputs: ['x'], outputs: ['y'] };
+  const dRenameReuse = clone(doc0);
+  dRenameReuse.modules.inst2 = clone(doc0.modules.inst);
+  dRenameReuse.modules.inst2.description = 'again';
+  delete dRenameReuse.modules.inst;
+  const bRenameReuse = { ...clone(b0), name: 'inst2', snapshotDigest: 'e'.repeat(64) };
+  const describePlan = [{ op: 'describe', kind: 'module', scope: [], name: 'inst', description: 'new' }];
+  const describeApplied = [{ op: 'describe', scope: [], kind: 'module', name: 'inst', set: true }];
+  const nestedLayout = { positions: { [pkey(['inst'], 'module', 'leafA')]: { x: 1, y: 2 } } };
+  const scenarios = [
+    {
+      id: 'internal-describe', doc: dInternal, bindings: [b0],
+      plan: [{ op: 'describe', kind: 'module', scope: ['inst'], name: 'leafA', description: 'inner' }],
+      applied: [{ op: 'describe', kind: 'module', scope: ['inst'], name: 'leafA', description: 'inner' }],
+      expect: /binding-locked/,
+    },
+    {
+      id: 'root-param-defs', doc: dParamDefs, bindings: [b0],
+      plan: [{ op: 'param_defs', scope: ['inst'], value: { p: { type: 'int', default: 2 } } }],
+      applied: [{ op: 'param_defs', scope: ['inst'], value: { p: { type: 'int', default: 2 } } }],
+      expect: /binding-locked/,
+    },
+    {
+      id: 'root-put', doc: dPut, bindings: [b0],
+      plan: [{ op: 'put', kind: 'module', scope: [], name: 'inst', value: { op: 'k', inputs: ['x'], outputs: ['y'] } }],
+      applied: [{ op: 'put', kind: 'module', scope: [], name: 'inst', value: { op: 'k', inputs: ['x'], outputs: ['y'] } }],
+      expect: /binding-locked/,
+    },
+    {
+      id: 'root-group', doc: dPut, bindings: [b0],
+      plan: [{ op: 'group', scope: [], name: 'inst', members: [], private: [] }],
+      applied: [{ op: 'group', scope: [], name: 'inst', members: [], private: [] }],
+      expect: /binding-locked/,
+    },
+    {
+      id: 'rename-over-root', doc: doc0, bindings: [b0],
+      plan: [{ op: 'rename', kind: 'module', name: 'sibling', to: 'inst' }],
+      applied: [{ op: 'rename', kind: 'module', name: 'sibling', to: 'inst', scope: [] }],
+      expect: /binding-locked/,
+    },
+    {
+      id: 'rename-reuse', doc: dRenameReuse, bindings: [bRenameReuse],
+      plan: [
+        { op: 'rename', kind: 'module', scope: [], name: 'inst', to: 'inst2' },
+        { op: 'describe', kind: 'module', scope: [], name: 'inst2', description: 'again' },
+      ],
+      applied: [
+        { op: 'rename', kind: 'module', scope: [], name: 'inst', to: 'inst2' },
+        { op: 'describe', scope: [], kind: 'module', name: 'inst2', description: 'again' },
+      ],
+      expect: /binding-locked/,
+    },
+    {
+      id: 'delete-reuse', doc: doc0, bindings: [b0],
+      plan: [
+        { op: 'delete_selection', scope: [], items: [{ kind: 'subgraph', name: 'inst' }] },
+        { op: 'describe', kind: 'module', scope: [], name: 'inst', description: 'again' },
+      ],
+      applied: [
+        { op: 'delete_selection', scope: [], items: [{ kind: 'subgraph', name: 'inst' }] },
+        { op: 'describe', scope: [], kind: 'module', name: 'inst', description: 'again' },
+      ],
+      expect: /binding-locked/,
+    },
+    {
+      id: 'forged-binding', doc: d1, bindings: [{ ...clone(b0), name: 'evil' }],
+      plan: describePlan, applied: describeApplied,
+      expect: /bindings-changed/,
+    },
+    {
+      id: 'applied-mismatch', doc: clone(d1), bindings: [b1],
+      plan: describePlan,
+      applied: [{ op: 'params', kind: 'scope', scope: ['inst'], removed: false, keys: ['p'] }],
+      expect: /applied-mismatch/,
+    },
+    {
+      id: 'planless-applied', doc: clone(d1), bindings: [b1],
+      applied: [{ op: 'describe', scope: [], kind: 'module', name: 'inst', set: true }],
+      expect: /applied-mismatch/,
+    },
+    {
+      id: 'metadata-value-forged', doc: (() => { const d = clone(doc0); d.modules.inst.description = 'other'; return d; })(),
+      bindings: [b1], plan: describePlan, applied: describeApplied,
+      expect: /binding-locked/,
+    },
+    {
+      id: 'layout-inside-root', doc: d1, bindings: [b1],
+      plan: describePlan, applied: describeApplied, layout: nestedLayout,
+      expect: /binding-locked/,
+    },
+  ];
+  const result = await runEditScenarios(doc0, [b0], scenarios);
+  for (const sc of scenarios) {
+    const reply = result.replies.get(sc.id);
+    assert.equal(reply.status, 'rejected', sc.id + ' must be rejected');
+    assert.match(replyCodes(reply), sc.expect, sc.id + ' codes: ' + replyCodes(reply));
+  }
+  assert.equal(result.commitCount, 0);
+  assert.equal(result.applyInputs.length, 0);
+  assert.deepEqual(result.world.state.doc, doc0);
+  assert.deepEqual(result.world.state.bindings, [b0]);
+});
+
+test('edit: a binding root nested inside another locked root stays fully frozen', async () => {
+  const inner = { variables: {}, modules: { leaf: { op: 'k', inputs: ['x'], outputs: ['y'] } } };
+  const doc0 = {
+    version: 2,
+    variables: { x: { dtype: 'float32' }, y: { dtype: 'float32' } },
+    modules: { outer: { variables: {}, modules: { innerInst: clone(inner), sib: { op: 'k', inputs: ['x'], outputs: ['y'] } } } },
+  };
+  const outerBinding = boundBinding({ instanceId: 'inst_111111111111', name: 'outer', path: [], ports: {}, portOrder: [] });
+  const innerBinding = boundBinding({ instanceId: 'inst_222222222222', name: 'innerInst', path: ['outer'], ports: {}, portOrder: [] });
+  const dParams = clone(doc0); dParams.modules.outer.modules.innerInst.params = { p: 1 };
+  const scenarios = [
+    {
+      id: 'nested-params', doc: dParams, bindings: [outerBinding, innerBinding],
+      plan: [{ op: 'params', kind: 'scope', scope: ['outer', 'innerInst'], value: { p: 1 } }],
+      applied: [{ op: 'params', kind: 'scope', scope: ['outer', 'innerInst'], value: { p: 1 } }],
+    },
+    {
+      id: 'nested-rename', doc: clone(doc0), bindings: [outerBinding, innerBinding],
+      plan: [{ op: 'rename', kind: 'module', scope: ['outer'], name: 'innerInst', to: 'renamed' }],
+      applied: [{ op: 'rename', kind: 'module', scope: ['outer'], name: 'innerInst', to: 'renamed' }],
+    },
+    {
+      id: 'nested-rebind', doc: clone(doc0), bindings: [outerBinding, innerBinding],
+      plan: [{ op: 'rebind', scope: ['outer'], name: 'innerInst', ports: {} }],
+      applied: [{ op: 'rebind', scope: ['outer'], name: 'innerInst', ports: {} }],
+    },
+  ];
+  const result = await runEditScenarios(doc0, [outerBinding, innerBinding], scenarios);
+  for (const sc of scenarios) {
+    const reply = result.replies.get(sc.id);
+    assert.equal(reply.status, 'rejected', sc.id + ' must be rejected');
+    assert.match(replyCodes(reply), /binding-locked/, sc.id + ' codes: ' + replyCodes(reply));
+  }
+  assert.equal(result.commitCount, 0);
+  assert.deepEqual(result.world.state.bindings, [outerBinding, innerBinding]);
+});
+
+test('edit: single-step rebind rewrites external leaf uses and ports only; forged or partial rewrites are rejected', async () => {
+  const makeDoc = () => ({
+    version: 2,
+    variables: { x: { dtype: 'float32' }, y: { dtype: 'float32' }, z: { dtype: 'float32' } },
+    modules: {
+      inst: {
+        variables: { t: { dtype: 'float32' } },
+        modules: {
+          a: { op: 'k', inputs: ['x'], outputs: ['t'] },
+          b: { op: 'k', inputs: ['x'], outputs: ['y'] },
+        },
+      },
+      other: { op: 'k', inputs: ['x'], outputs: ['y'] },
+    },
+  });
+  const doc0 = makeDoc();
+  const b0 = boundBinding({ snapshotDigest: 'b'.repeat(64), ports: { p_x: 'x', p_y: 'y' } });
+  const rewritten = clone(doc0);
+  rewritten.modules.inst.modules.a.inputs = ['z'];
+  rewritten.modules.inst.modules.b.inputs = ['z'];
+  const reboundBinding = { ...clone(b0), ports: { p_x: 'z', p_y: 'y' }, snapshotDigest: 'f'.repeat(64) };
+  const step = { op: 'rebind', scope: [], name: 'inst', ports: { p_x: 'z' } };
+  const partial = clone(doc0);
+  partial.modules.inst.modules.a.inputs = ['z'];
+  const shadowDoc = clone(rewritten);
+  shadowDoc.modules.inst.variables.z = { dtype: 'float32' };
+  const scenarios = [
+    {
+      id: 'rebind-ok', doc: rewritten, bindings: [reboundBinding], plan: [clone(step)], applied: [clone(step)],
+      commitHandle: 'h-rebind-ok',
+    },
+    {
+      id: 'rebind-combined', doc: rewritten, bindings: [reboundBinding],
+      plan: [clone(step), { op: 'describe', kind: 'module', scope: ['inst'], name: 'a', description: 'x' }],
+      applied: [clone(step), { op: 'describe', kind: 'module', scope: ['inst'], name: 'a', description: 'x' }],
+      expect: /invalid-rebind/,
+    },
+    {
+      id: 'rebind-unknown-port', doc: rewritten, bindings: [reboundBinding],
+      plan: [{ op: 'rebind', scope: [], name: 'inst', ports: { p_q: 'z' } }],
+      applied: [{ op: 'rebind', scope: [], name: 'inst', ports: { p_q: 'z' } }],
+      expect: /invalid-rebind/,
+    },
+    {
+      id: 'rebind-invisible', doc: rewritten, bindings: [reboundBinding],
+      plan: [{ op: 'rebind', scope: [], name: 'inst', ports: { p_x: 'w' } }],
+      applied: [{ op: 'rebind', scope: [], name: 'inst', ports: { p_x: 'w' } }],
+      expect: /invalid-rebind/,
+    },
+    {
+      id: 'rebind-shadowed', doc: shadowDoc, bindings: [reboundBinding],
+      plan: [clone(step)], applied: [clone(step)],
+      expect: /invalid-rebind/,
+    },
+    {
+      id: 'rebind-partial', doc: partial, bindings: [reboundBinding],
+      plan: [clone(step)], applied: [clone(step)],
+      expect: /invalid-rebind/,
+    },
+    {
+      id: 'rebind-stale-ports', doc: rewritten, bindings: [b0],
+      plan: [clone(step)], applied: [clone(step)],
+      expect: /bindings-changed/,
+    },
+    {
+      id: 'rebind-noop', doc: clone(doc0), bindings: [b0],
+      plan: [{ op: 'rebind', scope: [], name: 'inst', ports: { p_x: 'x' } }],
+      applied: [{ op: 'rebind', scope: [], name: 'inst', ports: { p_x: 'x' } }],
+      expect: /invalid-rebind/,
+    },
+    {
+      id: 'rebind-empty', doc: clone(doc0), bindings: [b0],
+      plan: [{ op: 'rebind', scope: [], name: 'inst', ports: {} }],
+      applied: [{ op: 'rebind', scope: [], name: 'inst', ports: {} }],
+      expect: /invalid-rebind/,
+    },
+    {
+      id: 'rebind-applied-mismatch', doc: rewritten, bindings: [reboundBinding],
+      plan: [clone(step)],
+      applied: [{ op: 'rebind', scope: [], name: 'inst', ports: { p_x: 'y' } }],
+      expect: /applied-mismatch/,
+    },
+  ];
+  const valid = await runEditScenarios(doc0, [b0], [scenarios[0]]);
+  const result = await runEditScenarios(doc0, [b0], scenarios.slice(1));
+  const ok = valid.replies.get('rebind-ok');
+  assert.equal(ok.status, 'applied', replyCodes(ok));
+  assert.deepEqual(ok.applied, [clone(step)]);
+  assert.equal(valid.applyInputs[0].handle, 'h-rebind-ok');
+  assert.deepEqual(valid.states[0].bindings[0].ports, { p_x: 'z', p_y: 'y' });
+  assert.deepEqual(valid.states[0].doc.modules.inst.modules.a.inputs, ['z']);
+  assert.deepEqual(valid.states[0].doc.modules.inst.modules.b.inputs, ['z']);
+  assert.equal(valid.commitCount, 1);
+  for (const sc of scenarios.slice(1)) {
+    const reply = result.replies.get(sc.id);
+    assert.equal(reply.status, 'rejected', sc.id + ' must be rejected');
+    assert.match(replyCodes(reply), sc.expect, sc.id + ' codes: ' + replyCodes(reply));
+  }
+  assert.equal(result.commitCount, 0);
+  assert.equal(result.applyInputs.length, 0);
+});
+
+test('edit: a binding-changing commit without a trusted handle is not adopted', async () => {
+  const doc0 = boundDoc0();
+  const b0 = boundBinding();
+  const d1 = clone(doc0); d1.modules.inst.description = 'new';
+  const b1 = { ...clone(b0), snapshotDigest: 'c'.repeat(64) };
+  const scenario = {
+    id: 'missing-handle', doc: d1, bindings: [b1], commitHandle: null,
+    plan: [{ op: 'describe', kind: 'module', scope: [], name: 'inst', description: 'new' }],
+    applied: [{ op: 'describe', scope: [], kind: 'module', name: 'inst', set: true }],
+  };
+  const result = await runEditScenarios(doc0, [b0], [scenario]);
+  const reply = result.replies.get('missing-handle');
+  assert.equal(reply.status, 'rejected');
+  assert.match(replyCodes(reply), /commit-failed/);
+  assert.equal(result.commitCount, 1);
+  assert.equal(result.applyInputs.length, 0);
+  assert.deepEqual(result.world.state.doc, doc0);
+  assert.deepEqual(result.world.state.bindings, [b0]);
+});
+
+test('rebind: unicode and prototype-like variable names are safe mapping keys', () => {
+  const base = {
+    version: 2,
+    variables: { x: { dtype: 'float32' }, y: { dtype: 'float32' } },
+    modules: { inst: { variables: {}, modules: { a: { op: 'k', inputs: ['x'], outputs: ['y'] } } } },
+  };
+  const binding = boundBinding({ snapshotDigest: 'b'.repeat(64), ports: { p_x: 'x', p_y: 'y' } });
+  const unicodeDoc = clone(base);
+  unicodeDoc.variables['新变量'] = { dtype: 'float32' };
+  unicodeDoc.modules.inst.modules.a.inputs = ['新变量'];
+  const unicodeBinding = { ...clone(binding), ports: { p_x: '新变量', p_y: 'y' }, snapshotDigest: 'c'.repeat(64) };
+  const unicodeStep = { op: 'rebind', scope: [], name: 'inst', ports: { p_x: '新变量' } };
+  assert.deepEqual(validateEditCandidate({
+    oldSnapshot: { doc: base, bindings: [binding] },
+    payload: { doc: unicodeDoc, subgraphs: { bindings: [unicodeBinding] } },
+    plan: [clone(unicodeStep)], applied: [clone(unicodeStep)], layoutPatches: [{}],
+  }), []);
+
+  // JSON.parse creates a real own "__proto__" variable declaration; a plain
+  // object mapping would silently drop that old -> new rewrite.
+  const protoDoc = {
+    version: 2,
+    variables: JSON.parse('{"x":{"dtype":"float32"},"y":{"dtype":"float32"},"__proto__":{"dtype":"float32"}}'),
+    modules: { inst: clone(base.modules.inst) },
+  };
+  const protoAfter = clone(protoDoc);
+  protoAfter.modules.inst.modules.a.inputs = ['__proto__'];
+  const protoBinding = { ...clone(binding), ports: { p_x: '__proto__', p_y: 'y' }, snapshotDigest: 'd'.repeat(64) };
+  const protoStep = { op: 'rebind', scope: [], name: 'inst', ports: { p_x: '__proto__' } };
+  assert.deepEqual(validateEditCandidate({
+    oldSnapshot: { doc: protoDoc, bindings: [binding] },
+    payload: { doc: protoAfter, subgraphs: { bindings: [protoBinding] } },
+    plan: [clone(protoStep)], applied: [clone(protoStep)], layoutPatches: [{}],
+  }), []);
 });
 
 // ---- loss recovery, expiry, auth and timing --------------------------------------

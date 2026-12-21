@@ -114,7 +114,7 @@ const APP_FUNCTIONS = [
   "aiRenamedVariableName", "aiSameSelection", "aiTextEntryControl", "aiControlVisible",
   "aiUncommittedInput", "aiPendingState", "aiCanvasSnapshot",
   "aiWriteBlockReason", "aiCanWrite", "aiExclusive", "aiAdoptPayload", "aiConvergeAfterAi",
-  "aiApplyEdit", "aiApplyInsert", "aiRestoreErrorMessage", "restoreAiInsert",
+  "aiApplyEdit", "aiApplyTrusted", "aiApplyInsert", "aiRestoreErrorMessage", "restoreAiInsert",
   "documentBusy", "isDirty", "busyMessage", "canvasGestureActive",
   "adoptShapes", "adoptSubgraphs", "shapeTable", "scopeTable",
   "draftRefsFrom", "withoutDrafts", "withDrafts", "markServerChanged",
@@ -778,6 +778,253 @@ test("integration: locked-root ancestor metadata is rejected while unrelated sib
   assert.equal(outer.modules.sib.paramDefs.p.default, 1);
   assert.deepEqual(h.state.bindings, [binding]);
   assert.equal(h.state.history.entries.length, 1);
+  assert.equal(h.state.history.entries[0].label, "AI 编辑");
+  assert.equal(h.calls.putKinds.length, 0);
+  assert.equal(h.calls.errors.flat().length, 0);
+  live.stop();
+});
+
+// --- bound instance rename/delete/rebind through the trusted native handle ----
+
+function boundIntegrationDoc() {
+  return {
+    version: 2,
+    variables: {
+      x: { dtype: "float32" }, y: { dtype: "float32" }, z: { dtype: "float32" },
+    },
+    modules: {
+      inst: {
+        description: "old",
+        variables: { t: { dtype: "float32" } },
+        modules: {
+          a: { op: "Scale", inputs: ["x"], outputs: ["t"] },
+          b: { op: "Scale", inputs: ["t"], outputs: ["y"] },
+        },
+      },
+      other: { op: "Scale", inputs: ["x"], outputs: ["y"] },
+    },
+  };
+}
+
+function boundIntegrationBinding(overrides = {}) {
+  return {
+    instanceId: "inst_0123456789ab", moduleId: "mod_0123456789ab", version: 1,
+    definitionDigest: "a".repeat(64), snapshotDigest: "b".repeat(64),
+    path: [], name: "inst", ports: { p_x: "x", p_y: "y" },
+    portOrder: [
+      { portId: "p_x", direction: "input", name: "X" },
+      { portId: "p_y", direction: "output", name: "Y" },
+    ],
+    moduleName: "Pack", category: "tools",
+    ...overrides,
+  };
+}
+
+function makeBoundTransport(options) {
+  const { doc0, binding, payload, beforePayload, editedReqId, handle, bootId } = options;
+  const timers = options.timers;
+  const snapshotReq = {
+    reqId: "int-bs-" + editedReqId, op: "snapshot", args: {},
+    ifRevision: null, expiresAt: timers.now() + 60000,
+  };
+  const editReq = {
+    reqId: editedReqId, op: "edit", args: clone(options.args),
+    ifRevision: null, expiresAt: timers.now() + 60000,
+  };
+  let current = snapshotReq;
+  const replyById = new Map();
+  const prepareBodies = [];
+  const commitBodies = [];
+  const restoreBodies = [];
+  const transport = makeTransport(({ url, method, body }) => {
+    if (url === "/api/ai/status" && method === "GET") {
+      return { ok: true, bootId, enabled: true };
+    }
+    if (url === "/api/ai/next" && method === "POST") {
+      return { ok: true, request: current };
+    }
+    if (url === "/api/ai/plan/prepare") {
+      prepareBodies.push(clone(body));
+      return { ok: true, prepareId: "p-" + editedReqId, payload: clone(payload), layout: {} };
+    }
+    if (url === "/api/ai/plan/commit") {
+      commitBodies.push(clone(body));
+      return { ok: true, payload: clone(payload), handle };
+    }
+    if (url === "/api/ai/reply") {
+      assert.deepEqual(Object.keys(body).sort(), ["bootId", "reqId", "result"]);
+      replyById.set(body.reqId, clone(body.result));
+      if (body.reqId === snapshotReq.reqId) {
+        editReq.ifRevision = body.result.revision;
+        current = editReq;
+      } else if (body.reqId === editedReqId) {
+        current = null;
+      }
+      return { ok: true };
+    }
+    if (url === "/api/ai/history/restore") {
+      restoreBodies.push(clone(body));
+      return { ok: true, payload: clone(body.direction === "undo" ? beforePayload : payload) };
+    }
+    throw new Error("unexpected " + method + " " + url);
+  });
+  return { transport, snapshotReq, editReq, replyById, prepareBodies, commitBodies, restoreBodies, doc0, binding };
+}
+
+test("integration: bound instance rename commits with the trusted handle, migrates layout and enters real history", async () => {
+  const doc0 = boundIntegrationDoc();
+  const binding = boundIntegrationBinding();
+  const h = makeHarness(doc0);
+  h.state.bindings = [binding];
+  const pInst = pkey([], "subgraph", "inst");
+  h.state.positions.set(pInst, { x: 11, y: 22 });
+  const renamedDoc = clone(doc0);
+  renamedDoc.modules.inst2 = clone(doc0.modules.inst);
+  delete renamedDoc.modules.inst;
+  const renamedBinding = { ...clone(binding), name: "inst2" };
+  const appliedEntry = { op: "rename", kind: "module", scope: [], name: "inst", to: "inst2" };
+  const payload = payloadOf(renamedDoc, [renamedBinding], {});
+  payload.applied = [appliedEntry];
+  const beforePayload = payloadOf(clone(doc0), [binding], {});
+  const timers = makeTimers();
+  const document = makeDocument();
+  const window = makeWindow();
+  const built = makeBoundTransport({
+    doc0, binding, payload, beforePayload, editedReqId: "int-rename",
+    handle: "h-int-rename", bootId: "boot-int-bound", timers,
+    args: { plan: [clone(appliedEntry)] },
+  });
+  const live = createAiLive({
+    snapshot: h.api.aiCanvasSnapshot, canWrite: h.api.aiCanWrite,
+    exclusive: h.api.aiExclusive, applyEdit: h.api.aiApplyEdit,
+    applyInsert: h.api.aiApplyInsert,
+    ready: () => Boolean(h.state.doc) && !h.state.aiApplying,
+    fetch: built.transport.fetch, document, window, timers,
+  });
+  h.aiLive.restore = async (handle, direction, epoch) => {
+    h.calls.restores.push({ handle, direction, epoch });
+    return live.restore(handle, direction, epoch);
+  };
+  await live.start();
+  await live.pollNow();
+  await live.pollNow();
+  const reply = built.replyById.get("int-rename");
+  assert.equal(reply.status, "applied");
+  assert.equal(Object.hasOwn(reply, "handle"), false, "trusted handle stays page/native-only");
+  assert.deepEqual(reply.applied, [appliedEntry]);
+  assert.equal(built.commitBodies.length, 1);
+  assert.equal(h.state.doc.modules.inst, undefined);
+  assert.equal(h.state.doc.modules.inst2.modules.a.inputs[0], "x");
+  assert.deepEqual(h.state.bindings, [renamedBinding]);
+  assert.deepEqual(h.state.positions.get(pkey([], "subgraph", "inst2")), { x: 11, y: 22 });
+  assert.equal(h.state.positions.has(pInst), false);
+  assert.equal(h.state.history.entries.length, 1);
+  const entry = h.state.history.entries[0];
+  assert.equal(entry.kind, "ai-insert");
+  assert.equal(entry.label, "AI 编辑");
+  assert.equal(entry.handle, "h-int-rename");
+  assert.equal(JSON.stringify(entry).includes("inst_0123456789ab"), false, "no binding snapshot on the page");
+  assert.equal(h.calls.putKinds.length, 0);
+  assert.equal(h.state.dirty, true);
+
+  await h.api.undoHistory();
+  assert.deepEqual(h.calls.restores, [{ handle: "h-int-rename", direction: "undo", epoch: 0 }]);
+  assert.equal(built.restoreBodies.length, 1);
+  assert.deepEqual(built.restoreBodies[0], {
+    bootId: "boot-int-bound", handle: "h-int-rename", direction: "undo", epoch: 0,
+  });
+  assert.equal(h.state.doc.modules.inst2, undefined);
+  assert.deepEqual(h.state.doc.modules.inst, doc0.modules.inst);
+  assert.deepEqual(h.state.bindings, [binding]);
+  assert.equal(h.state.history.entries.length, 0);
+  assert.equal(h.calls.putKinds.length, 0, "trusted binding edit undo never PUTs");
+  assert.equal(h.calls.errors.flat().length, 0);
+  live.stop();
+});
+
+test("integration: bound instance deletion commits with the trusted handle and drops the binding immediately", async () => {
+  const doc0 = boundIntegrationDoc();
+  const binding = boundIntegrationBinding();
+  const h = makeHarness(doc0);
+  h.state.bindings = [binding];
+  const pInst = pkey([], "subgraph", "inst");
+  h.state.positions.set(pInst, { x: 5, y: 6 });
+  const afterDoc = clone(doc0);
+  delete afterDoc.modules.inst;
+  const appliedEntry = { op: "delete_selection", scope: [], items: [{ kind: "subgraph", name: "inst" }] };
+  const payload = payloadOf(afterDoc, [], {});
+  payload.applied = [appliedEntry];
+  const timers = makeTimers();
+  const document = makeDocument();
+  const window = makeWindow();
+  const built = makeBoundTransport({
+    doc0, binding, payload, beforePayload: payloadOf(clone(doc0), [binding], {}),
+    editedReqId: "int-delete", handle: "h-int-delete", bootId: "boot-int-bound", timers,
+    args: { plan: [clone(appliedEntry)] },
+  });
+  const live = createAiLive({
+    snapshot: h.api.aiCanvasSnapshot, canWrite: h.api.aiCanWrite,
+    exclusive: h.api.aiExclusive, applyEdit: h.api.aiApplyEdit,
+    applyInsert: h.api.aiApplyInsert,
+    ready: () => Boolean(h.state.doc) && !h.state.aiApplying,
+    fetch: built.transport.fetch, document, window, timers,
+  });
+  await live.start();
+  await live.pollNow();
+  await live.pollNow();
+  assert.equal(built.replyById.get("int-delete").status, "applied");
+  assert.equal(h.state.doc.modules.inst, undefined);
+  assert.deepEqual(h.state.bindings, []);
+  assert.equal(h.state.positions.has(pInst), false);
+  assert.equal(h.state.history.entries.length, 1);
+  assert.equal(h.state.history.entries[0].handle, "h-int-delete");
+  assert.equal(h.state.history.entries[0].label, "AI 编辑");
+  assert.equal(h.calls.putKinds.length, 0);
+  assert.equal(h.calls.errors.flat().length, 0);
+  live.stop();
+});
+
+test("integration: explicit rebind adopts the rewritten leaves and updated ports through the trusted handle", async () => {
+  const doc0 = boundIntegrationDoc();
+  doc0.modules.inst.modules.b.inputs = ["x"];
+  const binding = boundIntegrationBinding({ snapshotDigest: "b".repeat(64) });
+  const h = makeHarness(doc0);
+  h.state.bindings = [binding];
+  const afterDoc = clone(doc0);
+  afterDoc.modules.inst.modules.a.inputs = ["z"];
+  afterDoc.modules.inst.modules.b.inputs = ["z"];
+  const reboundBinding = {
+    ...clone(binding), ports: { p_x: "z", p_y: "y" }, snapshotDigest: "f".repeat(64),
+  };
+  const appliedEntry = { op: "rebind", scope: [], name: "inst", ports: { p_x: "z" } };
+  const payload = payloadOf(afterDoc, [reboundBinding], {});
+  payload.applied = [appliedEntry];
+  const timers = makeTimers();
+  const document = makeDocument();
+  const window = makeWindow();
+  const built = makeBoundTransport({
+    doc0, binding, payload, beforePayload: payloadOf(clone(doc0), [binding], {}),
+    editedReqId: "int-rebind", handle: "h-int-rebind", bootId: "boot-int-bound", timers,
+    args: { plan: [clone(appliedEntry)] },
+  });
+  const live = createAiLive({
+    snapshot: h.api.aiCanvasSnapshot, canWrite: h.api.aiCanWrite,
+    exclusive: h.api.aiExclusive, applyEdit: h.api.aiApplyEdit,
+    applyInsert: h.api.aiApplyInsert,
+    ready: () => Boolean(h.state.doc) && !h.state.aiApplying,
+    fetch: built.transport.fetch, document, window, timers,
+  });
+  await live.start();
+  await live.pollNow();
+  await live.pollNow();
+  const reply = built.replyById.get("int-rebind");
+  assert.equal(reply.status, "applied");
+  assert.deepEqual(reply.applied, [appliedEntry]);
+  assert.deepEqual(h.state.doc.modules.inst.modules.a.inputs, ["z"]);
+  assert.deepEqual(h.state.doc.modules.inst.modules.b.inputs, ["z"]);
+  assert.deepEqual(h.state.bindings[0].ports, { p_x: "z", p_y: "y" });
+  assert.equal(h.state.history.entries.length, 1);
+  assert.equal(h.state.history.entries[0].handle, "h-int-rebind");
   assert.equal(h.state.history.entries[0].label, "AI 编辑");
   assert.equal(h.calls.putKinds.length, 0);
   assert.equal(h.calls.errors.flat().length, 0);

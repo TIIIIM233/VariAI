@@ -376,7 +376,10 @@ test("AI adoption refreshes same-selection inspector caches; variable meta key t
   node.dtype = "float32";
   node.shape = ["B", "N"];
   assert.notEqual(h.api.metaEditorSignature(target), key0, "shape is in the meta key");
-  for (const name of ["aiApplyEdit", "aiApplyInsert", "restoreAiInsert"]) {
+  for (const name of ["aiApplyEdit", "aiApplyInsert"]) {
+    assert.ok(fn(name).includes("aiApplyTrusted("), name + " routes native handles through trusted adoption");
+  }
+  for (const name of ["aiApplyEdit", "aiApplyTrusted", "restoreAiInsert"]) {
     assert.ok(fn(name).includes("aiAdoptPayload("), name + " adopts through aiAdoptPayload");
   }
   const refs = { selection: h.state.selection, path: h.state.path, view: h.state.view, history: h.state.history };

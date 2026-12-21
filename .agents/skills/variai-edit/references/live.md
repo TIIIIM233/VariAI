@@ -56,12 +56,14 @@
 
 ## 2. 能改什么，不能改什么
 
-- **文档 `edit` 的 `plan`**（与离线 `edit` 同一操作语义、同一白名单；`scope` 可选，默认根 `[]`）：变量/形状、节点、普通子图、连线、`rename`、`group`/`release`、`describe`/`param_defs`/`params`/`axis`/`solve`、单删/批删——删除**只开放严格 `delete_selection`**，旧 `delete` 不接受。一次 `plan` 可含多个相互依赖的步骤，整体原子、只占一条撤销；独立步骤分次提交。
+- **文档 `edit` 的 `plan`**（普通步骤与离线 `edit` 同一操作语义；`scope` 可选，默认根 `[]`）：变量/形状、节点、普通子图、连线、`rename`、`group`/`release`、`describe`/`param_defs`/`params`/`axis`/`solve`、单删/批删——删除**只开放严格 `delete_selection`**，旧 `delete` 不接受。一次 `plan` 可含多个相互依赖的步骤，整体原子、只占一条撤销；独立步骤分次提交。**例外：live 另有专用 `rebind` 单步（离线不支持，见下）**，它只能单独成一个计划。
 - **布局**：`args={plan?, layout?}`；`layout={positions?:{key:{x,y}}, edgeStyles?:{key:style}}`，`null` 删除该项；`key` 用画布现有 key（从 `layout` 与当前 doc 取），未提项保留。布局仅由前端校验并应用；**不要**调 `/api/layout`，不要要求保存。
 - **插入**：只可插入**已有**组合模块库版本（`insert.preview → insert.apply`，沿用 preview 与 `expected`）。请求字段与现有 `/api/subgraphs/insert` 同形（`path/moduleId/version/name/bindings`，可选 `params`/`description`/`embeddedValues`/`layout`；apply 另加 `expected`）。`preview.canApply` 不为 true 或有 `errors` 时不要 apply；token 过期/冲突须重预览，不要修改或重放旧 token。
-复用已有输出（`create:false`）与离线同规则，见 `references/library.md`「复用输出与作用域」：若变量将变为子图私有而子图外仍有读者，`insert.preview` 的 `errors` 会以 `output-scope-split` 整份拒绝（不要 apply）；按错误读者路径改到共同父作用域插入，或确认要独立输出后改用 `create:true` 新名并重新预览。**对图库操作，live 只支持插入，不能升级。**
-- **不能**：发布/升级/解除绑定/编辑副本/改内嵌值/注册或注销算子/改库或伴随文件；不能改锁定视图、锁定根（绑定实例）或内部的任何东西（含根/内部元数据 `description`/`params`、删除、移动）；锁定根的**祖先节点本身**（含其 `description`/`params`/`paramDefs`）也不能改，替换/删除/改名/释放/分组等绕道一律拒绝；但同一祖先作用域里与锁定实例不相干的**兄弟节点/变量仍可正常改**；不自动改接/补线；不自动保存。
-- **绑定**：`edit` 前后既有 `bindings` 必须逐项完全不变（含端口映射）；只有 AI insert 能新增绑定。带锁模型仍可改**锁定根/内部之外**的普通部分（同一祖先作用域里与锁定实例不相干的兄弟节点/变量仍可改）；但锁定根、内部及**祖先节点自身的元数据/参数/paramDefs** 也拒绝（含替换/改名/释放/分组等绕道）。遇到 `rejected` 不要换一种写法绕过，按 `errors`/`error` 报告用户。
+复用已有输出（`create:false`）与离线同规则，见 `references/library.md`「复用输出与作用域」：若变量将变为子图私有而子图外仍有读者，`insert.preview` 的 `errors` 会以 `output-scope-split` 整份拒绝（不要 apply）；按错误读者路径改到共同父作用域插入，或确认要独立输出后改用 `create:true` 新名并重新预览。**对图库版本，live 只支持插入，不能升级/发布/解除关联**；父层实例操作与单步 `rebind` 见下。
+- **不能**：发布/升级/解除关联/编辑副本/改内嵌值/注册或注销算子/改库或伴随文件；不能进入锁定视图或绑定实例**内部**改任何东西（含内部节点、变量、嵌套、内部连线与内部布局）；不能改锁定实例的**祖先节点**（替换/删除/改名/释放/分组等绕道一律拒绝）；不能 `put` 整体重写绑定根、不能对绑定根 `group`/`release`、不能改实例的 `paramDefs`/定义说明/内嵌值；不能 rename 外层变量来间接改端口映射；不能伪造、手写或新增绑定记录（新增绑定只属于 AI insert 的本次实例）。同一祖先作用域里与锁定实例不相干的**兄弟节点/变量仍可正常改**；不自动改接/补线；不自动保存。
+- **绑定根自身可改（父层，仅未被其他绑定记录包含的根）**：从父层允许 ① `describe` `kind:"module"` 指向实例（只改本实例说明；定义说明来自图库版本，不能改）；② `params` `kind:"module"` 指向实例，或 `params` `kind:"scope"` 且 `scope` 以该实例名结尾（只改实例参数；`paramDefs`/定义不能改）；③ `rename` `kind:"module"` 改名实例（绑定跟随新名、仍是同一实例与版本，不是解除关联）；④ `delete_selection` 的 items 含 `{"kind":"subgraph","name":"实例名"}` 删掉整个实例（同时移除其绑定记录；不等于解除关联）；⑤ 布局补丁只动实例节点在**父画布**的位置/相关边样式，实例**内部**的布局不可改。这些步骤会改变绑定记录（实例摘要/名字/存在性或端口映射），因此原生提交会在内部生成 `handle` 交给页面记可信历史（**信箱/客户端回执不含 `handle`**），按第 4 节的可信撤销处理。**同计划里改名或删除某个绑定根后，后续步骤不得再指向该根（旧名或新名）**；需要后续操作就分次提交。嵌套在另一绑定实例内部的绑定根属于外层锁内部，不享受这些父层操作，也不可直接编辑。
+- **`rebind`（仅 live 的单步；部分更新端口映射）**：`{"plan":[{"op":"rebind","scope":[],"name":"inst","ports":{"p_…":"已有可见变量名"}}]}`。`scope` 是实例所在的父作用域（根 `[]`），`name` 是父层实例名，`ports` 是 `portId -> 父作用域按词法可见的现有变量名`；一次给一个或多个端口，未列端口保持不变。`portId` 取本次 `snapshot` 的 `bindings[].ports`/`portOrder`（或 `library inspect` 的当前版本端口），不能拿别的版本或别的实例的 id。它只改端口映射与实例内对应引用：**不新建变量、不改变量声明（dtype/shape）、不改内嵌值与定义、不升级、不解除关联**；同一变量不能绑两个端口，输入/输出方向、可见性、dtype/shape 兼容、唯一写者以及“输出改绑后原输出仍有可见读者”等仍按原生规则校验，`errors` 拒绝时按错误报告，不换写法绕过。计划里只能有这一个 `rebind` 步；`applied` 与请求同形（`{op,scope,name,ports}`），原生内部另生成 `handle` 交给页面（AI 回执不含）。
+- **回执 `applied`**：普通步骤沿用 `graph.apply_plan` 的条目格式（如 `rename` 带 `name`/`to`，`delete_selection` 带 `items`，`describe` 只带 `set`/`deleted`/`changed`、**不回显** `description` 正文；`params`/`param_defs` 等同理按实际字段）；`rebind` 按上面的同形条目。绑定变化的 edit（上述父层实例操作与 `rebind`）由原生内部 `handle` 交给页面记可信历史，**信箱/客户端回执不含 `handle`**；AI 不依赖、不打印、不保存、不重放它，撤销由页面原生可信快照处理（第 4 节）。普通 edit 没有 `handle`。遇到 `rejected` 不要换一种写法绕过，按 `errors`/`error` 报告用户。
 - 有定向 op 就优先用：如改拼接轴用 `{"op":"axis","name":"join","value":0}`，不要用 `put` 整体重写；`put` 会整体替换并可能丢 `description`/`params`。删除用 `delete_selection`，仍被读/写的所选变量会使整步拒绝；不自动删未选变量、读者或接线。
 - 重命名/删除由前端负责让 `state.path`、布局 key、选择跟随或回最近存活祖先；AI 不需要也不应手改页面状态。
 
@@ -86,14 +88,14 @@
 - `expiresAt`（TTL）到期后，**尚未提交的请求**不再执行（prepare/commit 回 `expired`）；已提交的以回执/`lastApplied` 为准。**客户端等待超时（`--timeout`）不等于未生效**；超时/丢回执先按原 reqId 回执/`lastApplied` 核实，**不重放新请求“补”**，绝不改走离线写文件。
 - 页面重载/切换模型/关窗：旧会话、旧 revision、旧请求全失效；请用户打开模型并重新点「AI 实时协作（本模型）」。到此就停，不回落。
 - 关闭 AI 开关：AI 不再取新请求，但页面已有撤销/重做历史仍可用（含 AI 插入句柄）；重新开启须用户再点菜单，不恢复旧信箱。
-- **AI 插入的撤销/重做**：插入成功后用户可 Ctrl+Z / Ctrl+Shift+Z；由原生可信快照恢复（保留原 `instanceId`），**不是重放 insert**；若其后有普通编辑，用户先逐个撤销它们；撤销后若分叉新编辑，redo 清空。插入前的历史保留；换模型/重载清空。人工对话框插入仍是旧行为（重置撤销栈）。AI 不得注入 bindings 或重放旧 token。
+- **AI 插入与绑定变化编辑的撤销/重做**：插入成功，或上述会改绑定的父层实例操作/`rebind` 成功后，页面按原生内部 `handle` 记一步可信历史（**AI 信箱回执不含 `handle`**），用户可 Ctrl+Z / Ctrl+Shift+Z；由原生可信快照恢复（插入保留原 `instanceId`，改名/删除/重绑恢复原名字、绑定与端口映射），**不是重放 insert/plan 或再次 rebind**；若其后有普通编辑，用户先逐个撤销它们；撤销后若分叉新编辑，redo 清空。插入/实例操作前的历史保留；换模型/重载清空。人工对话框插入仍是旧行为（重置撤销栈）。AI 不得注入 bindings、不得重放旧 token 或旧 `handle`。
 - **保存**：只有用户 Ctrl+S 才写模型、`.subgraphs.json` 绑定索引与 `.layout.json`；AI 不写任何模型/伴随，不改库，不调 `/api/layout`，不调 `/api/model/save`，不自动保存。
 
 ## 5. 状态与边界速查
 
 | status | 含义 / 处理 |
 | --- | --- |
-| applied | 编辑/插入已落地生效（一条撤销）；用回执 revision 继续 |
+| applied | 编辑/插入已落地生效（一条撤销）；绑定变化的 edit 由原生内部 `handle` 走可信快照（AI 回执不含）；用回执 revision 继续 |
 | ok | 只读请求成功（snapshot/insert.preview）；不改画布 |
 | stale | 状态/修订已变（可能附新快照）；重读、重计划、不覆盖 |
 | busy | 人工忙/锁视图/未提交输入；零变更、不排队；等待后重试 |
@@ -112,3 +114,8 @@
 2. 用户：“把 join 的拼接轴改为沿行”。写 `ARGS.json` 为上面的 `axis` 计划，`edit ... --revision R --request ARGS.json` → `applied`；画布就地重推 `y=["2 * B","N"]`，不重载、不清选择/视角；用户 Ctrl+Z 一步回 `axis=1`，Ctrl+S 才写盘。
 3. 用户：“删掉 join 和它的输出 y”。`{"plan":[{"op":"delete_selection","items":[{"kind":"module","name":"join"},{"kind":"variable","name":"y"}]}]}` → 同批成功（join 移除后 y 无读写）；若只选 y，会被整步拒绝并回引用，不自动改接。
 4. 用户要插入已有库模块：先 `insert.preview`（必要时先看 snapshot 的 `library` 与 `bindings`），按 preview token 写 `expected` 再 `insert.apply`；成功后请用户核对，可 Ctrl+Z，Ctrl+S 保存。
+5. 用户要改绑定实例本身：允许在父作用域改它的说明/实例参数、改名或删除整个实例，以及用单步 `rebind` 把某端口绑到父层已有变量。例：父层已声明 `q2`，把 `inst` 的输入端口从 `q_in` 改绑到 `q2`：
+   ```json
+   {"plan":[{"op":"rebind","scope":[],"name":"inst","ports":{"p_ab12cd34ef56":"q2"}}]}
+   ```
+   `edit ...` 得 `applied`（同形）；原生内部另生成 `handle` 交给页面记可信历史（AI 回执不含），Ctrl+Z 一步恢复原端口绑定；进实例内部、改定义/内嵌值、解除关联仍不允许（解除关联由用户在版本面板操作）。

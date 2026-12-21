@@ -1,6 +1,6 @@
 # 组合模块图库与内嵌变量（原生窗口与 `VariAI.CLI.exe library`）
 
-本文件 `references/library.md`，配合 `SKILL.md`、`references/model-v2.md` 与 `references/assets.md`。原生桌面窗口里由用户显式刷新、升级与确认；停用已保存后的离线操作只走 **`VariAI.CLI.exe library`** 这个**原生无服务**入口。`live` 只改当前画布，不能升级。旧脚本 `variai_edit.py preview/apply`、`variai_graph.py edit`、`variai_build.py --from` 对带 `.subgraphs.json` 的模型仍一律拒绝，不要为了用旧脚本去删索引、手改图库/模型或绕过绑定保护。
+本文件 `references/library.md`，配合 `SKILL.md`、`references/model-v2.md` 与 `references/assets.md`。原生桌面窗口里由用户显式刷新、升级与确认；停用已保存后的离线操作只走 **`VariAI.CLI.exe library`** 这个**原生无服务**入口。`live` 只改当前画布，不能升级；父层可改实例说明/实例参数、改名/删除实例并单步重绑端口（见 `references/live.md`）。旧脚本 `variai_edit.py preview/apply`、`variai_graph.py edit`、`variai_build.py --from` 对带 `.subgraphs.json` 的模型仍一律拒绝，不要为了用旧脚本去删索引、手改图库/模型或绕过绑定保护。
 
 ## 入口、只读与授权
 
@@ -65,6 +65,19 @@
 - `output-scope-split`：`path` 为 `bindings.<portId>`（`<portId>` 是本次复用输出的目标端口 id，取本次 preview 的 `ports`/`--bindings`）；消息列出新局部作用域与仍解析旧声明的读者路径（如 `modules.use.inputs[0]`）。preview 得 `canApply:false`，apply 在写盘前整体拒绝，不改模型/绑定/文件。按读者路径逐条核对：要共享这个输出，插入选在这些读者的共同父作用域；**升级不能靠改 `--path` 迁移已有实例**，须先显式改接/移除读者或调整结构。只有确认要独立输出才用 `create:true` 新名，它不会自动改接旧读者；任何路径/绑定调整后重新 preview 取**新 token**。旧版校验/旧预览成功只证明旧图，不证明升级后的输出仍连着原读者；以本次 preview 的绑定、`scope_shapes` 和读者路径为准。
 - 与 `output-still-read` 的区别：后者 `path` 同样是 `bindings.<portId>`，但指升级中**被移除/改绑的旧输出端口**——没有新输出绑回旧变量，旧读者被挂空。把新输出绑回旧变量（`create:false`）只是消除 `output-still-read` 的前提，仍须过上述作用域预览；变为子图私有且子图外仍有读者时仍报 `output-scope-split`。
 
+## live：父层实例操作与单步 rebind
+
+AI 实时协作（`references/live.md`）在父作用域对绑定根只开放以下受控操作：`describe`/`params kind:"module"`/`params kind:"scope"` 改实例说明与实例参数、`rename kind:"module"` 改名、`delete_selection` 的 `kind:"subgraph"` 删除实例，以及**单步 `rebind`**：
+
+```json
+{"plan":[{"op":"rebind","scope":[],"name":"inst","ports":{"p_ab12cd34ef56":"q2"}}]}
+```
+
+- `scope` 是实例所在父作用域（根 `[]`），`name` 是实例名；`ports` 是 `portId -> 父作用域按词法可见的现有变量名`，可只给一个或部分端口，未列端口不变。`portId` 从 `snapshot` 的 `bindings[].ports`/`portOrder` 或 `library inspect` 的当前版本取，不能用旧版本/别的实例的 id。
+- 只改端口映射（及实例内对应引用）：**不新建变量**、不改 `dtype`/`shape` 声明、不改内嵌值/定义、不升级、不解除关联；同一变量不能绑两个端口。原生校验照旧：端口存在、变量可见（避开遮蔽/捕获）、方向与 dtype/shape 兼容、唯一写者、输出改绑后原输出仍有可见读者会被拒绝；读 `errors` 报告，不换写法绕过。
+- 计划里只能有这一条 `rebind` 步，不能与其他步骤同计划；`applied` 与请求同形，原生内部另生成 `handle` 交给页面（AI 信箱回执不含），撤销/重做由原生可信快照恢复（不重放 `rebind`）。改名/删除/改说明/改参数等绑定根操作同样由原生内部可信 `handle` 交给页面（AI 回执不含）；同计划里改名或删除某根后，后续步骤不得再指向该根（旧名或新名）。
+- 这不等同于升级或解除关联：升级仍需用户在图库版本面板逐实例确认；解除关联仍是用户在版本面板的独占操作，AI 不得自授权，也不能用删除/改名/重绑冒充解除关联。
+
 ## 检查实例与批量改值 / reset：embedded
 
 `VariAI.CLI.exe library embedded preview|apply --model PATH --library DIR --path A.B --name N --instance-id ID --embedded-values JSON`
@@ -76,7 +89,7 @@
 
 ## 原生窗口：用户显式升级（改内存，Ctrl+S 才保存）
 
-原生窗口的升级在**用户确认后逐个**进行；`live` 不能升级、发布、解除绑定或改内嵌值，也不写模型/索引。不要用 detach/reinsert 绕过（解除关联再插入不是升级）。
+原生窗口的升级在**用户确认后逐个**进行；`live` 不能升级、发布、解除绑定或改内嵌值，也不写模型/索引（父层可改实例说明/参数、改名/删除实例并单步重绑端口，见上节）。不要用 detach/reinsert 绕过（解除关联再插入不是升级）。
 
 - **刷新**：仅新版原生窗口、页面上有「刷新」按钮时，才点「刷新」或按 F5；旧版或网页用户不要按 F5（重新加载页面会丢未保存内容）。刷新只重读自定义算子、图库与推断，不重载模型、不自动升级/解除，当前画布、布局、绑定和未保存编辑都保留；有未完成草稿/弹窗/未应用修改时先按提示处理。刷新只让新版本出现在库列表和升级提示里，仍须逐实例升级。
 - **选实例与目标版本**：双击绑定实例进只读视图，在版本面板点「升级」打开「升级组合模块」。目标版本**默认最新**，列出该模块高于当前版本的所有版本；先确认目标版本，可改选（如 Attention v3 实例选 v6、v4 实例选 v7，跳过 v8）。改目标版本会清空已填绑定和当前预览，并自动重新预览。

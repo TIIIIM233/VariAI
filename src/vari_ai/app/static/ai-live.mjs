@@ -11,6 +11,7 @@
 
 import { isSubgraph } from './doc.mjs';
 import { pruneEdgeStyles } from './edge-edit.mjs';
+import { bindingsOfPayload, stableStringify, validateEditCandidate } from './ai-binding.mjs';
 
 const AI_BASE = '/api/ai/';
 const VISIBLE_POLL_MS = 400;
@@ -44,18 +45,6 @@ function entriesOf(value) {
 function sortedObjectFromEntries(entries) {
   const sorted = [...entries].sort((left, right) => (left[0] < right[0] ? -1 : (left[0] > right[0] ? 1 : 0)));
   return Object.fromEntries(sorted);
-}
-
-function stableStringify(value) {
-  if (Array.isArray(value)) {
-    return '[' + value.map((item) => stableStringify(item)).join(',') + ']';
-  }
-  if (value && typeof value === 'object') {
-    return '{' + Object.keys(value).sort()
-      .map((key) => JSON.stringify(key) + ':' + stableStringify(value[key])).join(',') + '}';
-  }
-  if (value === undefined) return 'null';
-  return JSON.stringify(value);
 }
 
 function fnv1a64(text) {
@@ -532,14 +521,6 @@ function snapshotFields(snapshot) {
 
 // ---- candidate validation and rename reports -------------------------------
 
-function bindingsOfPayload(payload) {
-  if (isPlainObject(payload) && isPlainObject(payload.subgraphs) && Array.isArray(payload.subgraphs.bindings)) {
-    return payload.subgraphs.bindings;
-  }
-  if (isPlainObject(payload) && Array.isArray(payload.bindings)) return payload.bindings;
-  return [];
-}
-
 function bindingKey(binding) {
   if (!isPlainObject(binding)) return null;
   const path = Array.isArray(binding.path) ? binding.path : null;
@@ -626,19 +607,38 @@ function appliedLockedViolation(applied, roots) {
 }
 
 /**
- * Defense-in-depth candidate validation independent of the native engine:
- * accepted bindings are immutable (insert.apply may only append its own), every
- * existing bound root's whole locked subtree must be byte-equivalent, and no
- * applied target may sit inside/at a locked root or replace/rename an ancestor.
+ * Insert may append its own binding but cannot touch existing instances.
+ * Edits may change individual instances as authorized by the plan.
  */
-function validateCandidate(op, args, oldSnapshot, payload, applied) {
+function validateCandidate(op, args, oldSnapshot, payload, applied, layoutPatches) {
+  const docErrors = validateCandidateDoc(payload);
+  if (docErrors.length > 0) return docErrors;
+  if (op === 'edit') {
+    const plan = isPlainObject(args) && Array.isArray(args.plan) ? args.plan : null;
+    return validateEditCandidate({
+      oldSnapshot,
+      payload,
+      plan,
+      applied,
+      layoutPatches: Array.isArray(layoutPatches) ? layoutPatches : [],
+    });
+  }
+  return validateInsertCandidate(args, oldSnapshot, payload, applied);
+}
+
+function validateCandidateDoc(payload) {
   const errors = [];
-  const oldDoc = isPlainObject(oldSnapshot) ? oldSnapshot.doc : null;
-  const oldBindings = isPlainObject(oldSnapshot) && Array.isArray(oldSnapshot.bindings) ? oldSnapshot.bindings : [];
   if (!isPlainObject(payload) || !isPlainObject(payload.doc)
       || !isPlainObject(payload.doc.variables) || !isPlainObject(payload.doc.modules)) {
     return [{ path: '', code: 'candidate-doc', message: '候选缺少有效文档' }];
   }
+  return errors;
+}
+
+function validateInsertCandidate(args, oldSnapshot, payload, applied) {
+  const errors = [];
+  const oldDoc = isPlainObject(oldSnapshot) ? oldSnapshot.doc : null;
+  const oldBindings = isPlainObject(oldSnapshot) && Array.isArray(oldSnapshot.bindings) ? oldSnapshot.bindings : [];
   const newDoc = payload.doc;
   const newBindings = bindingsOfPayload(payload);
   const oldByKey = new Map();
@@ -651,44 +651,38 @@ function validateCandidate(op, args, oldSnapshot, payload, applied) {
     const key = bindingKey(binding);
     if (key !== null) newByKey.set(key, binding);
   }
-  if (op === 'edit') {
-    if (stableStringify(oldBindings) !== stableStringify(newBindings)) {
-      errors.push({ path: 'subgraphs.bindings', code: 'bindings-changed', message: '编辑不得改动或新增绑定记录' });
+  const allowed = new Set();
+  const addAllowed = (path, name) => {
+    if (Array.isArray(path) && typeof name === 'string' && name !== '') allowed.add(JSON.stringify([path, name]));
+  };
+  if (isPlainObject(args)) {
+    addAllowed(Array.isArray(args.path) ? args.path : [], args.name);
+  }
+  if (isPlainObject(payload.applied)) {
+    addAllowed(Array.isArray(payload.applied.path) ? payload.applied.path : [], payload.applied.name);
+  } else if (Array.isArray(payload.applied)) {
+    for (const entry of payload.applied) {
+      if (isPlainObject(entry)) addAllowed(Array.isArray(entry.path) ? entry.path : [], entry.name);
     }
-  } else if (op === 'insert.apply') {
-    const allowed = new Set();
-    const addAllowed = (path, name) => {
-      if (Array.isArray(path) && typeof name === 'string' && name !== '') allowed.add(JSON.stringify([path, name]));
-    };
-    if (isPlainObject(args)) {
-      addAllowed(Array.isArray(args.path) ? args.path : [], args.name);
-    }
-    if (isPlainObject(payload.applied)) {
-      addAllowed(Array.isArray(payload.applied.path) ? payload.applied.path : [], payload.applied.name);
-    } else if (Array.isArray(payload.applied)) {
-      for (const entry of payload.applied) {
-        if (isPlainObject(entry)) addAllowed(Array.isArray(entry.path) ? entry.path : [], entry.name);
+  }
+  let extras = 0;
+  for (const [key, binding] of newByKey) {
+    if (!oldByKey.has(key)) {
+      extras += 1;
+      if (!allowed.has(key)) {
+        errors.push({ path: 'subgraphs.bindings', code: 'bindings-changed', message: 'insert 只允许新增本次插入实例的绑定: ' + String(binding && binding.name) });
       }
+    } else if (stableStringify(oldByKey.get(key)) !== stableStringify(binding)) {
+      errors.push({ path: 'subgraphs.bindings', code: 'bindings-changed', message: '既有绑定记录必须原样保留: ' + String(binding && binding.name) });
     }
-    let extras = 0;
-    for (const [key, binding] of newByKey) {
-      if (!oldByKey.has(key)) {
-        extras += 1;
-        if (!allowed.has(key)) {
-          errors.push({ path: 'subgraphs.bindings', code: 'bindings-changed', message: 'insert 只允许新增本次插入实例的绑定: ' + String(binding && binding.name) });
-        }
-      } else if (stableStringify(oldByKey.get(key)) !== stableStringify(binding)) {
-        errors.push({ path: 'subgraphs.bindings', code: 'bindings-changed', message: '既有绑定记录必须原样保留: ' + String(binding && binding.name) });
-      }
+  }
+  for (const key of oldByKey.keys()) {
+    if (!newByKey.has(key)) {
+      errors.push({ path: 'subgraphs.bindings', code: 'bindings-changed', message: '既有绑定记录不得被移除' });
     }
-    for (const key of oldByKey.keys()) {
-      if (!newByKey.has(key)) {
-        errors.push({ path: 'subgraphs.bindings', code: 'bindings-changed', message: '既有绑定记录不得被移除' });
-      }
-    }
-    if (extras > allowed.size) {
-      errors.push({ path: 'subgraphs.bindings', code: 'bindings-changed', message: 'insert 新增的绑定记录数量超过本次插入实例' });
-    }
+  }
+  if (extras > allowed.size) {
+    errors.push({ path: 'subgraphs.bindings', code: 'bindings-changed', message: 'insert 新增的绑定记录数量超过本次插入实例' });
   }
   const roots = [];
   for (const binding of oldBindings) {
@@ -1099,14 +1093,20 @@ export function createAiLive(api) {
       return { outcome: 'reply', result: failedResult({ ok: false, status: 'rejected', errors: [errorItem('commit-failed', '提交回包缺少候选文档', '')] }, null) };
     }
     const handle = isPlainObject(data) && typeof data.handle === 'string' ? data.handle : '';
-    if (op === 'insert.apply' && !handle) {
-      return { outcome: 'reply', result: failedResult({ ok: false, status: 'rejected', errors: [errorItem('commit-failed', 'AI 插入回包缺少可信句柄', '')] }, null) };
+    const needsHandle = op === 'insert.apply' || (op === 'edit' && stored.bindingChanged === true);
+    if (needsHandle && !handle) {
+      const label = op === 'edit' ? 'AI 编辑' : 'AI 插入';
+      return { outcome: 'reply', result: failedResult({ ok: false, status: 'rejected', errors: [errorItem('commit-failed', label + '回包缺少可信句柄', '')] }, null) };
     }
     const revision = stored.revision;
     let applyResult = null;
     try {
       if (op === 'edit') {
-        applyResult = deps.applyEdit({ payload, layout: stored.layout, undo: stored.undo, renames: stored.renames });
+        const input = { payload, layout: stored.layout, undo: stored.undo, renames: stored.renames };
+        // A binding-changing commit carries the same trusted native handle as an
+        // insert: the page keeps only the opaque handle plus both layout halves.
+        if (stored.bindingChanged === true) input.handle = handle;
+        applyResult = deps.applyEdit(input);
       } else {
         applyResult = deps.applyInsert({ payload, layout: stored.layout, undo: stored.undo, handle, renames: stored.renames });
       }
@@ -1178,12 +1178,19 @@ export function createAiLive(api) {
     const payload = res.payload;
     const applied = appliedFor(op, req, payload);
     const args = isPlainObject(req.args) ? req.args : {};
-    const validationErrors = validateCandidate(op, args, snapshot, payload, applied);
+    const replyLayout = res.layout;
+    const requestLayout = args.layout;
+    const layoutPatches = [];
+    if (replyLayout !== undefined) layoutPatches.push(replyLayout);
+    if (requestLayout !== undefined && stableStringify(requestLayout) !== stableStringify(replyLayout)) {
+      layoutPatches.push(requestLayout);
+    }
+    const validationErrors = validateCandidate(op, args, snapshot, payload, applied, layoutPatches);
     const migrated = migrateLayout({
       oldDoc: snapshot.doc, newDoc: isPlainObject(payload) ? payload.doc : null,
       layout: snapshot.layout, applied,
     });
-    const patch = res.layout !== undefined ? res.layout : args.layout;
+    const patch = replyLayout !== undefined ? replyLayout : requestLayout;
     const patched = validationErrors.length === 0
       ? applyLayoutPatch(migrated, patch === undefined ? {} : patch, payload.doc)
       : { ok: false, errors: [] };
@@ -1199,6 +1206,8 @@ export function createAiLive(api) {
         errors.push({ path: '', code: 'noop', message: 'AI 修改没有产生任何变化' });
       } else {
         const newRevision = computeRevision({ doc: payload.doc, bindings: newBindings, layout: newLayout, drafts: [] });
+        const oldBindings = Array.isArray(snapshot.bindings) ? snapshot.bindings : [];
+        const bindingChanged = stableStringify(oldBindings) !== stableStringify(newBindings);
         if (isExpired(req)) {
           return { outcome: 'reply', result: { status: 'expired', revision: revisionNow, errors: [errorItem('expired', '请求已过期，未执行', 'reqId')] } };
         }
@@ -1208,6 +1217,7 @@ export function createAiLive(api) {
           undo: isPlainObject(tx) ? tx.undo : null,
           layout: newLayout,
           renames: collectRenames(applied),
+          bindingChanged,
           boot,
           oldRevision: revisionNow,
           epoch,

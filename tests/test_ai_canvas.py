@@ -115,14 +115,16 @@ class AiCanvasStaticTests(unittest.TestCase):
         self.assertIn("state.edgeStyles = aiPlainToMap(layout.edgeStyles)", adopt)
         self.assertIn("markServerChanged()", adopt)
         self.assertIn("graphCache.signature = null", adopt)
-        for name in ("aiAdoptPayload", "aiApplyEdit", "aiApplyInsert", "restoreAiInsert"):
+        for name in ("aiAdoptPayload", "aiApplyEdit", "aiApplyInsert", "aiApplyTrusted", "restoreAiInsert"):
             text = function_body(self.app, name)
             for forbidden in ("putModel", "fetchJson", "/api/model", "/api/layout",
                               "saveModel", "saveLayoutAfterModelSave", "layoutSavedKey ="):
                 self.assertNotIn(forbidden, text, name + " must not implicitly save: " + forbidden)
 
-    def test_07_ai_insert_entry_is_handle_plus_two_layouts_only(self):
-        body = function_body(self.app, "aiApplyInsert")
+    def test_07_binding_change_history_uses_native_handle_and_layouts(self):
+        for caller in ("aiApplyInsert", "aiApplyEdit"):
+            self.assertIn("aiApplyTrusted(", function_body(self.app, caller))
+        body = function_body(self.app, "aiApplyTrusted")
         for fragment in ('kind: "ai-insert"', "handle,", "beforeLayout,",
                          "afterLayout,", "captureLayoutSnapshot(state)",
                          "state.history = pushUndo(state.history, entry)"):

@@ -24,6 +24,7 @@ if str(ROOT / "src") not in sys.path:
 from vari_ai import subgraph_expand as sx  # noqa: E402
 from vari_ai import subgraph_ports as sp  # noqa: E402
 from vari_ai import subgraph_store as store  # noqa: E402
+from vari_ai import subgraph_index as sidx  # noqa: E402
 from vari_ai.app import subgraph_service  # noqa: E402
 from vari_ai.app.server import AppState  # noqa: E402
 from desktop import ai_commands  # noqa: E402
@@ -222,6 +223,86 @@ class LiveCommandsCase(unittest.TestCase):
         committed = engine.commit(prepared["prepareId"])
         self.assertIs(committed.get("ok"), True, committed)
         return state, engine, committed
+
+    # -- binding helpers for instance-level live operations -----------------
+
+    @staticmethod
+    def _binding(bindings, *, path, name):
+        for item in bindings:
+            if item.get("path") == list(path) and item.get("name") == name:
+                return item
+        raise AssertionError("missing binding " + repr((list(path), name)))
+
+    @staticmethod
+    def _port(binding, direction, name):
+        for item in binding["portOrder"]:
+            if item["direction"] == direction and item["name"] == name:
+                return item["portId"]
+        raise AssertionError("missing " + direction + " port " + repr(name))
+
+    @staticmethod
+    def _locate_bound_node(doc, binding):
+        node = doc
+        for segment in binding["path"]:
+            node = node["modules"][segment]
+        return node["modules"][binding["name"]]
+
+    @staticmethod
+    def _leaf_names(node):
+        names = set()
+
+        def walk(scope):
+            for module in scope.get("modules", {}).values():
+                if not isinstance(module, dict):
+                    continue
+                if "op" in module:
+                    names.update(x for x in module.get("inputs", ())
+                                 if isinstance(x, str))
+                    names.update(x for x in module.get("outputs", ())
+                                 if isinstance(x, str))
+                else:
+                    walk(module)
+
+        walk(node)
+        return names
+
+    def _assert_binding_valid(self, binding, doc):
+        node = self._locate_bound_node(doc, binding)
+        self.assertEqual(binding["snapshotDigest"], sidx.binding_digest(node))
+        checked = sidx._validate_binding(binding, doc, "bindings[0]")
+        self.assertEqual(checked["instanceId"], binding["instanceId"])
+        self.assertEqual(checked["ports"], binding["ports"])
+        return checked
+
+    def _nested_bound_state(self):
+        """A real inserted instance wrapped in a second, outer binding root."""
+        state0, _engine0, _committed0 = self._make_bound(name="inst")
+        inner_node = copy.deepcopy(state0.payload()["doc"]["modules"]["inst"])
+        wrapped = {
+            "version": 2,
+            "variables": copy.deepcopy(state0.payload()["doc"]["variables"]),
+            "modules": {"outer": {"variables": {}, "modules": {
+                "inst": inner_node,
+            }}},
+        }
+        self._write_doc(wrapped)
+        state = AppState(self.model_path, library_dir=self.lib)
+        doc = state.payload()["doc"]
+        version1 = self.defs[0]
+        record = {"version": 1,
+                  "definitionDigest": version1["definitionDigest"],
+                  "interface": version1["interface"]}
+        ports = copy.deepcopy(state0.bindings[0]["ports"])
+        outer_binding = sidx.make_binding(
+            record, module_id=self.mid, module_name="Block", category="cat",
+            path=[], name="outer", ports=ports, doc=doc)
+        inner_binding = sidx.make_binding(
+            record, module_id=self.mid, module_name="Block", category="cat",
+            path=["outer"], name="inst", ports=ports, doc=doc)
+        sidx.write_index(self.model_path, state.text, [outer_binding, inner_binding])
+        state = AppState(self.model_path, library_dir=self.lib)
+        self.assertEqual(len(state.bindings), 2)
+        return state, LiveCommands(state)
 
     # -- basic edit prepare/commit ----------------------------------------
 
@@ -712,70 +793,144 @@ class LiveCommandsCase(unittest.TestCase):
         self.assertEqual(state.text, before_text)
         self.assertEqual(engine.restore(handle, "undo", 0)["status"], "stale")
 
-    # -- locked bound instances --------------------------------------------
+    # -- bound instances: forbidden edits stay locked -----------------------
 
-    def test_locked_bound_instance_cannot_be_touched_or_bypassed(self):
+    def test_bound_instance_forbidden_edits_stay_locked(self):
         state, engine, _ = self._make_bound(name="inst")
         snap = self._snap(state)
         inst_node = copy.deepcopy(state.payload()["doc"]["modules"]["inst"])
+        binding = copy.deepcopy(state.bindings[0])
         cases = [
-            ("put variable inside root", {"plan": [
+            ("put variable inside instance", {"plan": [
                 {"op": "put", "scope": ["inst"], "kind": "variable", "name": "v",
                  "value": {"dtype": "float32"}}]}),
-            ("describe root module", {"plan": [
-                {"op": "describe", "kind": "module", "name": "inst",
+            ("describe inner variable", {"plan": [
+                {"op": "describe", "scope": ["inst"], "kind": "variable", "name": "y",
                  "description": "changed"}]}),
-            ("describe root variable", {"plan": [
-                {"op": "describe", "scope": ["inst"], "kind": "variable", "name": "x",
-                 "description": "changed"}]}),
-            ("put root module same content", {"plan": [
+            ("put whole instance same node", {"plan": [
                 {"op": "put", "kind": "module", "name": "inst", "value": inst_node}]}),
-            ("put root module changed", {"plan": [
+            ("put whole instance changed", {"plan": [
                 {"op": "put", "kind": "module", "name": "inst",
                  "value": {"variables": {}, "modules": {}}}]}),
-            ("params root module", {"plan": [
-                {"op": "params", "kind": "module", "name": "inst", "value": {}}]}),
-            ("rename root module", {"plan": [
-                {"op": "rename", "kind": "module", "name": "inst", "to": "renamed"}]}),
-            ("release root module", {"plan": [{"op": "release", "name": "inst"}]}),
-            ("group root module", {"plan": [
+            ("group instance", {"plan": [
                 {"op": "group", "name": "G", "members": ["inst"]}]}),
-            ("delete_selection root module", {"plan": [
-                {"op": "delete_selection", "items": [{"kind": "subgraph", "name": "inst"}]}]}),
-            ("delete_selection inside root", {"plan": [
-                {"op": "delete_selection", "scope": ["inst"],
-                 "items": [{"kind": "variable", "name": "x"}]}]}),
-            ("rename root variable read inside root", {"plan": [
+            ("release instance", {"plan": [{"op": "release", "name": "inst"}]}),
+            ("delete selection inside instance", {"plan": [
+                {"op": "delete_selection", "scope": ["inst"], "items": [
+                    {"kind": "variable", "name": "y"}]}]}),
+            ("rename variable bound to a port", {"plan": [
                 {"op": "rename", "kind": "variable", "name": "x", "to": "x2"}]}),
+            ("axis on the instance", {"plan": [
+                {"op": "axis", "name": "inst", "value": 0}]}),
         ]
         for label, args in cases:
             with self.subTest(case=label):
                 result = engine.prepare("edit", args, 0)
                 self.assertIs(result.get("ok"), False, (label, result))
                 self.assertEqual(result["status"], "rejected", (label, result))
-                self.assertIn("locked", json.dumps(result, ensure_ascii=False), (label, result))
+                self.assertIn("locked", json.dumps(result, ensure_ascii=False),
+                              (label, result))
                 self._assert_unchanged(state, snap, label)
-        # A sibling edit outside the locked root is allowed and keeps the binding/subtree.
+                self.assertIsNone(engine._candidate)
+        # Same-plan ordering: once the root is renamed or deleted no later step
+        # may touch it again under the old or the new name.  Every plan below is
+        # graph-valid, so only the lock rule can refuse it.
+        ordering = [
+            ("rename then describe new name", [
+                {"op": "rename", "kind": "module", "name": "inst", "to": "inst2"},
+                {"op": "describe", "kind": "module", "name": "inst2",
+                 "description": "x"}]),
+            ("rename then write inside new name", [
+                {"op": "rename", "kind": "module", "name": "inst", "to": "inst2"},
+                {"op": "put", "scope": ["inst2"], "kind": "variable", "name": "v",
+                 "value": {"dtype": "float32"}}]),
+            ("rename then group new name", [
+                {"op": "rename", "kind": "module", "name": "inst", "to": "inst2"},
+                {"op": "group", "name": "G", "members": ["inst2"]}]),
+            ("rename then release new name", [
+                {"op": "rename", "kind": "module", "name": "inst", "to": "inst2"},
+                {"op": "release", "name": "inst2"}]),
+            ("delete then recreate original name", [
+                {"op": "delete_selection", "items": [
+                    {"kind": "subgraph", "name": "inst"}]},
+                {"op": "put", "kind": "module", "name": "inst", "value": inst_node}]),
+        ]
+        for label, plan in ordering:
+            with self.subTest(case=label):
+                result = engine.prepare("edit", {"plan": plan}, 0)
+                self.assertIs(result.get("ok"), False, (label, result))
+                self.assertEqual(result["status"], "rejected", (label, result))
+                self.assertTrue(result.get("errors"), label)
+                self._assert_unchanged(state, snap, label)
+        # Forged binding targets are refused: only existing visible variables
+        # may be named, and only for real ports of this binding.
+        input_x = self._port(binding, sp.INPUT, "x")
+        output_y = self._port(binding, sp.OUTPUT, "y")
+        forged = [
+            ("rebind unknown port id", {"plan": [
+                {"op": "rebind", "scope": [], "name": "inst",
+                 "ports": {"p_" + "0" * 12: "x"}}]}),
+            ("rebind invisible variable", {"plan": [
+                {"op": "rebind", "scope": [], "name": "inst",
+                 "ports": {input_x: "ghost"}}]}),
+            ("rebind non identifier", {"plan": [
+                {"op": "rebind", "scope": [], "name": "inst",
+                 "ports": {input_x: "not a name"}}]}),
+            ("rebind empty ports", {"plan": [
+                {"op": "rebind", "scope": [], "name": "inst", "ports": {}}]}),
+            ("rebind output onto a bound input variable", {"plan": [
+                {"op": "rebind", "scope": [], "name": "inst",
+                 "ports": {output_y: "x"}}]}),
+            ("rebind combined with another step", {"plan": [
+                {"op": "rebind", "scope": [], "name": "inst",
+                 "ports": {input_x: "a"}},
+                {"op": "describe", "kind": "module", "name": "inst",
+                 "description": "x"}]}),
+            ("edit args forge bindings", {"plan": [
+                {"op": "describe", "kind": "module", "name": "inst",
+                 "description": "x"}], "bindings": [binding]}),
+        ]
+        for label, args in forged:
+            with self.subTest(case=label):
+                result = engine.prepare("edit", args, 0)
+                self.assertIs(result.get("ok"), False, (label, result))
+                self.assertEqual(result["status"], "rejected", (label, result))
+                self._assert_unchanged(state, snap, label)
+                self.assertIsNone(engine._candidate)
+        # Unbinding stays a manual version-panel action: no live plan op exists
+        # for it, and deleting the instance as kind=module cannot strip it.
+        self.assertFalse({"detach", "unbind", "binding"}
+                         & set(ai_commands.ALLOWED_PLAN_OPS))
+        wrong_kind = engine.prepare("edit", {"plan": [
+            {"op": "delete_selection", "items": [
+                {"kind": "module", "name": "inst"}]}]}, 0)
+        self.assertIs(wrong_kind.get("ok"), False, wrong_kind)
+        self.assertEqual(state.bindings, [binding])
+        # A sibling edit outside the locked root keeps the binding and subtree.
         ok = engine.prepare("edit", {"plan": [
             {"op": "put", "kind": "variable", "name": "sibling",
              "value": {"dtype": "float32"}}]}, 0)
         self.assertIs(ok.get("ok"), True, ok)
-        self.assertIs(engine.commit(ok["prepareId"]).get("ok"), True)
+        ok_commit = engine.commit(ok["prepareId"])
+        self.assertIs(ok_commit.get("ok"), True, ok_commit)
+        self.assertNotIn("handle", ok_commit)
         self.assertEqual(state.payload()["doc"]["modules"]["inst"], inst_node)
-        self.assertEqual(state.bindings, snap["bindings"])
+        self.assertEqual(state.bindings, [binding])
         self.assertIn("sibling", state.payload()["doc"]["variables"])
-        # Previewing an insert inside the locked instance is refused too.
+        after_sibling = self._snap(state)
         bad_preview = engine.prepare("insert.preview", {
             "path": ["inst"], "moduleId": self.mid, "version": 1, "name": "inner",
             "bindings": {}}, 0)
         self.assertIs(bad_preview.get("ok"), False, bad_preview)
         self.assertIn("locked", json.dumps(bad_preview, ensure_ascii=False))
+        self._assert_unchanged(state, after_sibling, "insert preview inside instance")
 
-    def test_nested_locked_instance_rejects_ancestor_replacement_and_rename(self):
+    def test_nested_bound_root_allows_only_instance_level_edits(self):
         state, engine, _ = self._make_bound(doc=OUTER, path=["outer"], name="inst")
         snap = self._snap(state)
         doc = state.payload()["doc"]
         outer = copy.deepcopy(doc["modules"]["outer"])
+        binding = copy.deepcopy(state.bindings[0])
         cases = [
             ("replace ancestor same tree", {"plan": [
                 {"op": "put", "kind": "module", "name": "outer", "value": outer}]}),
@@ -786,9 +941,6 @@ class LiveCommandsCase(unittest.TestCase):
                 {"op": "group", "name": "G", "members": ["outer"]}]}),
             ("delete ancestor", {"plan": [
                 {"op": "delete_selection", "items": [{"kind": "subgraph", "name": "outer"}]}]}),
-            ("modify nested root", {"plan": [
-                {"op": "describe", "scope": ["outer"], "kind": "module", "name": "inst",
-                 "description": "x"}]}),
             ("modify inside nested root", {"plan": [
                 {"op": "put", "scope": ["outer", "inst"], "kind": "variable", "name": "v",
                  "value": {"dtype": "float32"}}]}),
@@ -802,12 +954,7 @@ class LiveCommandsCase(unittest.TestCase):
             ("param_defs on ancestor", {"plan": [
                 {"op": "param_defs", "scope": ["outer"],
                  "value": {"width": {"type": "int", "default": 2}}}]}),
-            ("params module on root", {"plan": [
-                {"op": "params", "scope": ["outer"], "kind": "module", "name": "inst",
-                 "value": {}}]}),
-            ("params scope on root", {"plan": [
-                {"op": "params", "scope": ["outer", "inst"], "kind": "scope", "value": {}}]}),
-            ("param_defs on root", {"plan": [
+            ("param_defs on nested root", {"plan": [
                 {"op": "param_defs", "scope": ["outer", "inst"],
                  "value": {"width": {"type": "int", "default": 2}}}]}),
         ]
@@ -818,14 +965,357 @@ class LiveCommandsCase(unittest.TestCase):
                 self.assertEqual(result["status"], "rejected", (label, result))
                 self.assertIn("locked", json.dumps(result, ensure_ascii=False), (label, result))
                 self._assert_unchanged(state, snap, label)
+        # Metadata from the direct parent layer, a rename and a whole-subgraph
+        # delete of the locked root itself are allowed, each on a fresh state.
+        allowed = [
+            ("describe nested root", {"plan": [
+                {"op": "describe", "scope": ["outer"], "kind": "module",
+                 "name": "inst", "description": "实例说明"}]}),
+            ("params module nested root", {"plan": [
+                {"op": "params", "scope": ["outer"], "kind": "module",
+                 "name": "inst", "value": {}}]}),
+            ("params scope nested root", {"plan": [
+                {"op": "params", "scope": ["outer", "inst"], "kind": "scope",
+                 "value": {}}]}),
+            ("rename nested root", {"plan": [
+                {"op": "rename", "scope": ["outer"], "kind": "module",
+                 "name": "inst", "to": "inst2"}]}),
+            ("delete nested root", {"plan": [
+                {"op": "delete_selection", "scope": ["outer"], "items": [
+                    {"kind": "subgraph", "name": "inst"}]}]}),
+        ]
+        for label, args in allowed:
+            with self.subTest(case=label):
+                state_x, engine_x, _ = self._make_bound(
+                    doc=OUTER, path=["outer"], name="inst")
+                prepared = engine_x.prepare("edit", args, 0)
+                self.assertIs(prepared.get("ok"), True, (label, prepared))
+                payload = prepared["payload"]
+                if label.startswith("delete"):
+                    self.assertEqual(payload["subgraphs"]["bindings"], [])
+                else:
+                    check = payload["subgraphs"]["bindings"][0]
+                    if label.startswith("rename"):
+                        self.assertEqual(check["name"], "inst2")
+                        self.assertEqual(check["path"], ["outer"])
+                    self._assert_binding_valid(check, payload["doc"])
+                commit = engine_x.commit(prepared["prepareId"])
+                self.assertIs(commit.get("ok"), True, (label, commit))
+                self.assertIsInstance(commit.get("handle"), str, label)
         # A root variable outside the nested locked root is still editable.
         ok = engine.prepare("edit", {"plan": [
             {"op": "put", "kind": "variable", "name": "top",
              "value": {"dtype": "float32"}}]}, 0)
         self.assertIs(ok.get("ok"), True, ok)
         self.assertIs(engine.commit(ok["prepareId"]).get("ok"), True)
-        self.assertEqual(state.bindings, snap["bindings"])
+        self.assertEqual(state.bindings, [binding])
         self.assertEqual(state.payload()["doc"]["modules"]["outer"], outer)
+
+    def test_bound_instance_metadata_edits_resign_binding_and_commit_handle(self):
+        state, engine, _ = self._make_bound(name="inst")
+        original_binding = copy.deepcopy(state.bindings[0])
+        original_node = copy.deepcopy(state.payload()["doc"]["modules"]["inst"])
+        snap = self._snap(state)
+
+        prepared = engine.prepare("edit", {"plan": [
+            {"op": "describe", "kind": "module", "name": "inst",
+             "description": "组合模块实例说明"},
+        ]}, 0)
+        self.assertIs(prepared.get("ok"), True, prepared)
+        payload = prepared["payload"]
+        self.assertEqual(payload["doc"]["modules"]["inst"]["description"],
+                         "组合模块实例说明")
+        self.assertEqual(payload["applied"], [
+            {"op": "describe", "scope": [], "kind": "module", "name": "inst",
+             "set": True, "deleted": False, "changed": True}])
+        binding = payload["subgraphs"]["bindings"][0]
+        self.assertEqual(binding["instanceId"], original_binding["instanceId"])
+        self.assertEqual(binding["ports"], original_binding["ports"])
+        self.assertNotEqual(binding["snapshotDigest"], original_binding["snapshotDigest"])
+        self._assert_binding_valid(binding, payload["doc"])
+        self._assert_unchanged(state, snap, "describe prepare")
+
+        committed = engine.commit(prepared["prepareId"])
+        self.assertIs(committed.get("ok"), True, committed)
+        self.assertIsInstance(committed.get("handle"), str,
+                              "binding-changing edit commit returns a trusted handle")
+        self.assertEqual(state.bindings, committed["payload"]["subgraphs"]["bindings"])
+        self._assert_binding_valid(state.bindings[0], state.payload()["doc"])
+
+        undo = engine.restore(committed["handle"], "undo", 0)
+        self.assertIs(undo.get("ok"), True, undo)
+        self.assertEqual(state.payload()["doc"]["modules"]["inst"], original_node)
+        self.assertEqual(state.bindings, [original_binding])
+        redo = engine.restore(committed["handle"], "redo", 0)
+        self.assertIs(redo.get("ok"), True, redo)
+        self.assertEqual(state.payload()["doc"]["modules"]["inst"]["description"],
+                         "组合模块实例说明")
+        self._assert_binding_valid(state.bindings[0], state.payload()["doc"])
+
+        for label, plan in (
+            ("params module", [{"op": "params", "kind": "module", "name": "inst",
+                                "value": {}}]),
+            ("params scope", [{"op": "params", "scope": ["inst"], "kind": "scope",
+                               "value": {}}]),
+        ):
+            with self.subTest(case=label):
+                state_x, engine_x, _ = self._make_bound(name="inst")
+                before = copy.deepcopy(state_x.bindings[0])
+                prepared = engine_x.prepare("edit", {"plan": plan}, 0)
+                self.assertIs(prepared.get("ok"), True, (label, prepared))
+                entry = prepared["payload"]["applied"][0]
+                self.assertEqual((entry["op"], entry["removed"]), ("params", False))
+                binding = prepared["payload"]["subgraphs"]["bindings"][0]
+                self.assertNotEqual(binding["snapshotDigest"],
+                                    before["snapshotDigest"], label)
+                self._assert_binding_valid(binding, prepared["payload"]["doc"])
+                commit = engine_x.commit(prepared["prepareId"])
+                self.assertIs(commit.get("ok"), True, (label, commit))
+                self.assertIsInstance(commit.get("handle"), str, label)
+                self._assert_binding_valid(state_x.bindings[0],
+                                           state_x.payload()["doc"])
+
+    def test_bound_instance_rename_moves_binding_and_restores(self):
+        state, engine, _ = self._make_bound(name="inst")
+        original_binding = copy.deepcopy(state.bindings[0])
+        original_node = copy.deepcopy(state.payload()["doc"]["modules"]["inst"])
+        prepared = engine.prepare("edit", {"plan": [
+            {"op": "rename", "kind": "module", "name": "inst", "to": "inst2"},
+        ]}, 0)
+        self.assertIs(prepared.get("ok"), True, prepared)
+        payload = prepared["payload"]
+        self.assertNotIn("inst", payload["doc"]["modules"])
+        self.assertEqual(payload["doc"]["modules"]["inst2"], original_node)
+        self.assertEqual(payload["applied"], [
+            {"op": "rename", "kind": "module", "scope": [], "name": "inst",
+             "to": "inst2"}])
+        binding = payload["subgraphs"]["bindings"][0]
+        self.assertEqual(binding["instanceId"], original_binding["instanceId"])
+        self.assertEqual(binding["path"], [])
+        self.assertEqual(binding["name"], "inst2")
+        self._assert_binding_valid(binding, payload["doc"])
+        committed = engine.commit(prepared["prepareId"])
+        self.assertIs(committed.get("ok"), True, committed)
+        self.assertIsInstance(committed.get("handle"), str)
+        self.assertEqual(state.bindings[0]["name"], "inst2")
+        self._assert_binding_valid(state.bindings[0], state.payload()["doc"])
+        undo = engine.restore(committed["handle"], "undo", 0)
+        self.assertIs(undo.get("ok"), True, undo)
+        self.assertIn("inst", state.payload()["doc"]["modules"])
+        self.assertEqual(state.bindings, [original_binding])
+        redo = engine.restore(committed["handle"], "redo", 0)
+        self.assertIs(redo.get("ok"), True, redo)
+        self.assertEqual(state.bindings[0]["name"], "inst2")
+        self._assert_binding_valid(state.bindings[0], state.payload()["doc"])
+
+    def test_bound_instance_delete_removes_binding_and_restores(self):
+        state, engine, _ = self._make_bound(name="inst")
+        original_binding = copy.deepcopy(state.bindings[0])
+        original_node = copy.deepcopy(state.payload()["doc"]["modules"]["inst"])
+        prepared = engine.prepare("edit", {"plan": [
+            {"op": "delete_selection", "items": [
+                {"kind": "subgraph", "name": "inst"}]},
+        ]}, 0)
+        self.assertIs(prepared.get("ok"), True, prepared)
+        payload = prepared["payload"]
+        self.assertNotIn("inst", payload["doc"]["modules"])
+        self.assertEqual(payload["subgraphs"]["bindings"], [])
+        self.assertEqual(payload["applied"], [
+            {"op": "delete_selection", "scope": [], "items": [
+                {"kind": "subgraph", "name": "inst"}]}])
+        committed = engine.commit(prepared["prepareId"])
+        self.assertIs(committed.get("ok"), True, committed)
+        self.assertIsInstance(committed.get("handle"), str)
+        self.assertEqual(state.bindings, [])
+        undo = engine.restore(committed["handle"], "undo", 0)
+        self.assertIs(undo.get("ok"), True, undo)
+        self.assertEqual(state.payload()["doc"]["modules"]["inst"], original_node)
+        self.assertEqual(state.bindings, [original_binding])
+        self._assert_binding_valid(state.bindings[0], state.payload()["doc"])
+        redo = engine.restore(committed["handle"], "redo", 0)
+        self.assertIs(redo.get("ok"), True, redo)
+        self.assertEqual(state.bindings, [])
+        self.assertNotIn("inst", state.payload()["doc"]["modules"])
+
+    def test_bound_instance_rebind_updates_selected_ports_only(self):
+        state, engine, _ = self._make_bound(name="inst")
+        binding = copy.deepcopy(state.bindings[0])
+        input_x = self._port(binding, sp.INPUT, "x")
+        input_a = self._port(binding, sp.INPUT, "a")
+        # The rebind step is a dedicated single step: target variables must
+        # already exist and be visible in the instance's parent scope.
+        add = engine.prepare("edit", {"plan": [
+            {"op": "put", "kind": "variable", "name": "alt1",
+             "value": {"dtype": "float32"}},
+            {"op": "put", "kind": "variable", "name": "alt2",
+             "value": {"dtype": "float32"}},
+        ]}, 0)
+        self.assertIs(add.get("ok"), True, add)
+        self.assertNotIn("handle", engine.commit(add["prepareId"]))
+        prepared = engine.prepare("edit", {"plan": [
+            {"op": "rebind", "scope": [], "name": "inst",
+             "ports": {input_x: "alt1"}},
+        ]}, 0)
+        self.assertIs(prepared.get("ok"), True, prepared)
+        payload = prepared["payload"]
+        # A rebind rewrites exactly the real external references of the old
+        # variable inside the instance and refreshes the binding digest; it is
+        # never a forgeable binding-list edit.
+        node = payload["doc"]["modules"]["inst"]
+        self.assertNotEqual(node, state.payload()["doc"]["modules"]["inst"])
+        used = self._leaf_names(node)
+        self.assertIn("alt1", used)
+        self.assertNotIn("x", used)
+        self.assertEqual(payload["applied"], [
+            {"op": "rebind", "scope": [], "name": "inst",
+             "ports": {input_x: "alt1"}}])
+        rebound = payload["subgraphs"]["bindings"][0]
+        self.assertEqual(rebound["instanceId"], binding["instanceId"])
+        self.assertEqual(rebound["ports"][input_x], "alt1")
+        self.assertEqual(rebound["ports"][input_a], binding["ports"][input_a],
+                         "unlisted ports stay bound")
+        self.assertEqual(rebound["snapshotDigest"], sidx.binding_digest(node))
+        self.assertNotEqual(rebound["snapshotDigest"], binding["snapshotDigest"])
+        self._assert_binding_valid(rebound, payload["doc"])
+        committed = engine.commit(prepared["prepareId"])
+        self.assertIs(committed.get("ok"), True, committed)
+        self.assertIsInstance(committed.get("handle"), str)
+        self.assertEqual(state.bindings[0]["ports"][input_x], "alt1")
+        undo = engine.restore(committed["handle"], "undo", 0)
+        self.assertIs(undo.get("ok"), True, undo)
+        self.assertEqual(state.bindings[0]["ports"][input_x], "x")
+        redo = engine.restore(committed["handle"], "redo", 0)
+        self.assertIs(redo.get("ok"), True, redo)
+        self.assertEqual(state.bindings[0]["ports"][input_x], "alt1")
+        # One partial update may carry several ports at once.
+        expected_ports = dict(binding["ports"])
+        expected_ports[input_x] = "alt2"
+        expected_ports[input_a] = "gain"
+        prepared = engine.prepare("edit", {"plan": [
+            {"op": "rebind", "scope": [], "name": "inst",
+             "ports": {input_x: "alt2", input_a: "gain"}},
+        ]}, 0)
+        self.assertIs(prepared.get("ok"), True, prepared)
+        self.assertEqual(prepared["payload"]["subgraphs"]["bindings"][0]["ports"],
+                         expected_ports)
+        self.assertEqual(prepared["payload"]["applied"], [
+            {"op": "rebind", "scope": [], "name": "inst",
+             "ports": {input_x: "alt2", input_a: "gain"}}])
+        self._assert_binding_valid(
+            prepared["payload"]["subgraphs"]["bindings"][0],
+            prepared["payload"]["doc"])
+
+    def test_rebind_noop_cannot_be_disguised_as_a_layout_change(self):
+        state, engine, _ = self._make_bound(name="inst")
+        port = self._port(state.bindings[0], sp.INPUT, "x")
+        reply = engine.prepare("edit", {
+            "plan": [{"op": "rebind", "name": "inst", "ports": {port: "x"}}],
+            "layout": {"positions": {'["subgraph","inst"]': {"x": 4, "y": 5}}},
+        }, 0)
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["errors"][0]["code"], "noop")
+
+    def test_bound_instance_layout_position_is_an_outside_change(self):
+        state, engine, _ = self._make_bound(name="inst")
+        key = json.dumps(["subgraph", "inst"], ensure_ascii=False,
+                         separators=(",", ":"))
+        layout = {"positions": {key: {"x": 4.5, "y": -2}}, "edgeStyles": {}}
+        prepared = engine.prepare("edit", {"layout": layout}, 0)
+        self.assertIs(prepared.get("ok"), True, prepared)
+        self.assertEqual(prepared["layout"], layout)
+        self.assertEqual(prepared["payload"]["applied"], [])
+        committed = engine.commit(prepared["prepareId"])
+        self.assertIs(committed.get("ok"), True, committed)
+        self.assertNotIn("handle", committed)
+        self.assertEqual(state.bindings,
+                         prepared["payload"]["subgraphs"]["bindings"])
+        # A plan step plus its outside layout position stays one atomic edit.
+        combined = engine.prepare("edit", {"plan": [
+            {"op": "describe", "kind": "module", "name": "inst",
+             "description": "说明"}], "layout": layout}, 0)
+        self.assertIs(combined.get("ok"), True, combined)
+        self.assertEqual(combined["layout"], layout)
+        self.assertIsInstance(engine.commit(combined["prepareId"]).get("handle"), str)
+        self._assert_binding_valid(state.bindings[0], state.payload()["doc"])
+
+    def test_bound_root_contained_by_another_lock_stays_locked(self):
+        state, engine = self._nested_bound_state()
+        snap = self._snap(state)
+        outer_before = copy.deepcopy(state.payload()["doc"]["modules"]["outer"])
+        outer_binding = copy.deepcopy(self._binding(state.bindings, path=[],
+                                                    name="outer"))
+        inner_binding = copy.deepcopy(self._binding(state.bindings,
+                                                    path=["outer"], name="inst"))
+        input_x = self._port(inner_binding, sp.INPUT, "x")
+        cases = [
+            ("describe inner root", {"plan": [
+                {"op": "describe", "scope": ["outer"], "kind": "module",
+                 "name": "inst", "description": "x"}]}),
+            ("params module inner root", {"plan": [
+                {"op": "params", "scope": ["outer"], "kind": "module",
+                 "name": "inst", "value": {}}]}),
+            ("params scope inner root", {"plan": [
+                {"op": "params", "scope": ["outer", "inst"], "kind": "scope",
+                 "value": {}}]}),
+            ("rename inner root", {"plan": [
+                {"op": "rename", "scope": ["outer"], "kind": "module",
+                 "name": "inst", "to": "inst2"}]}),
+            ("delete inner root", {"plan": [
+                {"op": "delete_selection", "scope": ["outer"], "items": [
+                    {"kind": "subgraph", "name": "inst"}]}]}),
+            ("rebind inner root", {"plan": [
+                {"op": "rebind", "scope": ["outer"], "name": "inst",
+                 "ports": {input_x: "gain"}}]}),
+            ("write inside inner root", {"plan": [
+                {"op": "put", "scope": ["outer", "inst"], "kind": "variable",
+                 "name": "v", "value": {"dtype": "float32"}}]}),
+            ("rename bound outer variable", {"plan": [
+                {"op": "rename", "kind": "variable", "name": "x", "to": "x2"}]}),
+        ]
+        for label, args in cases:
+            with self.subTest(case=label):
+                result = engine.prepare("edit", args, 0)
+                self.assertIs(result.get("ok"), False, (label, result))
+                self.assertEqual(result["status"], "rejected", (label, result))
+                self.assertIn("locked", json.dumps(result, ensure_ascii=False),
+                              (label, result))
+                self._assert_unchanged(state, snap, label)
+
+        # The outer binding also contains the inner lock, so it is an ancestor
+        # of that locked instance: ancestor-targeting edits stay rejected for
+        # both roots of this rare hand-built fixture.
+        self.assertEqual(sorted(ai_commands._locked_roots(state)),
+                         [("outer",), ("outer", "inst")])
+        ancestor_cases = [
+            ("describe outer root", {"plan": [
+                {"op": "describe", "kind": "module", "name": "outer",
+                 "description": "外层说明"}]}),
+            ("rename outer root", {"plan": [
+                {"op": "rename", "kind": "module", "name": "outer",
+                 "to": "outer2"}]}),
+            ("delete outer root", {"plan": [
+                {"op": "delete_selection", "items": [
+                    {"kind": "subgraph", "name": "outer"}]}]}),
+        ]
+        for label, args in ancestor_cases:
+            with self.subTest(case=label):
+                result = engine.prepare("edit", args, 0)
+                self.assertIs(result.get("ok"), False, (label, result))
+                self.assertEqual(result["status"], "rejected", (label, result))
+                self.assertIn("locked", json.dumps(result, ensure_ascii=False),
+                              (label, result))
+                self._assert_unchanged(state, snap, label)
+        # A root variable outside both locked roots is still editable.
+        ok = engine.prepare("edit", {"plan": [
+            {"op": "put", "kind": "variable", "name": "top",
+             "value": {"dtype": "float32"}}]}, 0)
+        self.assertIs(ok.get("ok"), True, ok)
+        self.assertIs(engine.commit(ok["prepareId"]).get("ok"), True)
+        self.assertEqual(self._binding(state.bindings, path=["outer"],
+                                       name="inst"), inner_binding)
+        self.assertEqual(self._binding(state.bindings, path=[], name="outer"),
+                         outer_binding)
+        self.assertEqual(state.payload()["doc"]["modules"]["outer"], outer_before)
 
     def test_nested_ancestor_sibling_operations_still_allowed(self):
         state, engine, _ = self._make_bound(doc=OUTER, path=["outer"], name="inst")

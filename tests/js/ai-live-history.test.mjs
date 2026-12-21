@@ -200,7 +200,7 @@ const APP_FUNCTIONS = [
   "aiUncommittedInput",
   "aiPendingState", "aiCanvasSnapshot",
   "aiWriteBlockReason", "aiCanWrite", "aiExclusive", "aiAdoptPayload", "aiConvergeAfterAi",
-  "aiApplyEdit", "aiApplyInsert", "aiRestoreErrorMessage", "restoreAiInsert",
+  "aiApplyEdit", "aiApplyInsert", "aiApplyTrusted", "aiRestoreErrorMessage", "restoreAiInsert",
   "documentBusy", "isDirty", "busyMessage", "canvasGestureActive",
   "adoptShapes", "adoptSubgraphs", "shapeTable", "scopeTable",
   "draftRefsFrom", "withoutDrafts", "withDrafts", "markServerChanged",
@@ -1052,4 +1052,289 @@ test("a delayed AI insert restore that loses its epoch or stack top is ignored w
   assert.equal(h.state.history.redo.length, 0, "the AI entry was not moved onto redo");
   assert.equal(h.state.aiApplying, false);
   assert.equal(h.state.aiRestoring, false);
+});
+
+// --- trusted-handle AI edit (binding-changing commits) -----------------------
+
+function seedTrustedEdit(h) {
+  h.state.positions.set(dkey([], "a"), { x: 1, y: 1 });
+  h.state.selection = [{ kind: "module", path: [], name: "a" }];
+  const beforeDoc = clone(h.state.doc);
+  const afterDoc = clone(h.state.doc);
+  docNS.addSubgraph(afterDoc, [], "inst");
+  docNS.addVariable(afterDoc, ["inst"], "iv", { dtype: "float32" });
+  const binding = {
+    path: [], name: "inst", instanceId: "inst-7", version: "1.0.0", definitionDigest: "d1",
+  };
+  const beforePayload = payloadOf(beforeDoc, [], {});
+  const afterPayload = payloadOf(afterDoc, [binding], {});
+  const layoutAfter = {
+    positions: {
+      [dkey([], "a")]: { x: 1, y: 1 },
+      [dkey([], "inst")]: { x: 40, y: 50 },
+    },
+    edgeStyles: {},
+  };
+  return { beforeDoc, afterDoc, binding, beforePayload, afterPayload, layoutAfter };
+}
+
+test("AI edit with a trusted handle: one native-history step, layouts, no PUT, undo/redo via restore", async () => {
+  const h = makeHarness(baseDoc());
+  const firstSnap = h.api.undoSnapshot();
+  const edited = clone(h.state.doc);
+  docNS.addVariable(edited, [], "w", { dtype: "float32" });
+  h.state.doc = edited;
+  h.api.recordUndo("人工编辑", firstSnap, [], 0);
+
+  const seed = seedTrustedEdit(h);
+  let applied;
+  await h.api.aiExclusive(async (tx) => {
+    applied = h.api.aiApplyEdit({
+      payload: seed.afterPayload,
+      layout: seed.layoutAfter,
+      undo: tx.undo,
+      handle: "opaque-edit-1",
+      renames: null,
+    });
+    return applied;
+  });
+  assert.equal(applied.ok, true);
+  assert.equal(h.calls.putKinds.length, 0, "trusted edit apply never PUTs/saves");
+  assert.equal(h.state.history.entries.length, 2, "history before the trusted edit is preserved");
+  assert.equal(h.state.history.entries[0].label, "人工编辑");
+  const entry = h.state.history.entries[1];
+  assert.deepEqual(Object.keys(entry).sort(), [
+    "afterLayout", "afterPath", "beforeLayout", "beforePath",
+    "epoch", "handle", "kind", "label", "path",
+  ]);
+  assert.equal(entry.kind, "ai-insert");
+  assert.equal(entry.handle, "opaque-edit-1");
+  assert.equal(entry.label, "AI 编辑");
+  assert.equal(entry.epoch, 0);
+  assert.deepEqual(entry.beforePath, []);
+  assert.deepEqual(entry.afterPath, []);
+  assert.deepEqual(entry.beforeLayout.positions, [[dkey([], "a"), { x: 1, y: 1 }]]);
+  assert.deepEqual(entry.afterLayout.positions, [
+    [dkey([], "a"), { x: 1, y: 1 }],
+    [dkey([], "inst"), { x: 40, y: 50 }],
+  ]);
+  assert.equal(Object.hasOwn(entry, "before"), false, "native owns the doc snapshot");
+  assert.equal(Object.hasOwn(entry, "after"), false);
+  assert.equal(JSON.stringify(entry).includes("inst-7"), false, "no binding snapshot on the page");
+  assert.deepEqual(h.state.bindings, [seed.binding]);
+  assert.equal(Object.hasOwn(h.state.doc.modules, "inst"), true);
+  assert.ok(h.state.positions.has(dkey([], "inst")));
+  assert.equal(h.state.dirty, true);
+
+  h.ctl.restore = (handle, direction) => (direction === "undo"
+    ? { ok: true, payload: seed.beforePayload }
+    : { ok: true, payload: seed.afterPayload });
+
+  await h.api.undoHistory();
+  assert.deepEqual(h.calls.restores, [{ handle: "opaque-edit-1", direction: "undo", epoch: 0 }]);
+  assert.equal(h.calls.putKinds.length, 0, "trusted edit undo uses history/restore, never a PUT");
+  assert.equal(Object.hasOwn(h.state.doc.modules, "inst"), false);
+  assert.deepEqual(h.state.bindings, []);
+  assert.deepEqual([...h.state.positions.entries()], [[dkey([], "a"), { x: 1, y: 1 }]]);
+  assert.equal(h.state.history.entries.length, 1);
+  assert.equal(h.state.history.redo.length, 1);
+  assert.equal(h.state.history.redo[0], entry);
+
+  // The earlier human step is now on top and undoes through the normal PUT path.
+  await h.api.undoHistory();
+  assert.deepEqual(h.calls.putKinds, ["undo"]);
+  assert.equal(Object.hasOwn(h.state.doc.variables, "w"), false);
+
+  await h.api.redoHistory();
+  assert.deepEqual(h.calls.putKinds, ["undo", "redo"]);
+  await h.api.redoHistory();
+  assert.deepEqual(h.calls.restores[1], {
+    handle: "opaque-edit-1", direction: "redo", epoch: 0,
+  });
+  assert.equal(Object.hasOwn(h.state.doc.modules, "inst"), true);
+  assert.deepEqual(h.state.bindings, [seed.binding]);
+  assert.deepEqual(
+    [...h.state.positions.keys()].sort(),
+    [dkey([], "a"), dkey([], "inst")].sort(),
+  );
+  assert.equal(h.state.history.entries.length, 2);
+  assert.equal(h.state.history.redo.length, 0);
+  assert.equal(h.calls.errors.flat().length, 0);
+});
+
+test("AI edit with a trusted handle follows a renamed scope through undo and redo", async () => {
+  const h = makeHarness(scopeDoc());
+  h.state.path = ["block"];
+  h.state.selection = [
+    { kind: "variable", path: ["block"], name: "inner" },
+    { kind: "module", path: ["block"], name: "m" },
+  ];
+  h.state.positions.set(dkey(["block"], "m"), { x: 1, y: 2 });
+  const frame = h.state.frame;
+  const view = h.state.view;
+  const beforeDoc = clone(h.state.doc);
+  const candidate = clone(h.state.doc);
+  candidate.modules.renamed = candidate.modules.block;
+  delete candidate.modules.block;
+  const renamed = candidate.modules.renamed;
+  renamed.variables.inner2 = renamed.variables.inner;
+  delete renamed.variables.inner;
+  renamed.modules.m.inputs = ["inner2"];
+  const layout = {
+    positions: { [dkey(["renamed"], "m")]: { x: 11, y: 12 } },
+    edgeStyles: {},
+  };
+  const renames = {
+    paths: [{ from: ["block"], to: ["renamed"] }],
+    variables: [{ scope: ["block"], name: "inner", to: "inner2" }],
+  };
+  await h.api.aiExclusive(async (tx) => h.api.aiApplyEdit({
+    payload: payloadOf(candidate),
+    layout,
+    undo: tx.undo,
+    handle: "opaque-edit-rename",
+    renames,
+  }));
+
+  assert.deepEqual(h.state.path, ["renamed"]);
+  assert.deepEqual(h.state.selection, [
+    { kind: "variable", path: ["renamed"], name: "inner2" },
+    { kind: "module", path: ["renamed"], name: "m" },
+  ]);
+  assert.equal(h.state.frame, frame, "trusted edit never resets the camera");
+  assert.equal(h.state.view, view);
+  const entry = h.state.history.entries[0];
+  assert.equal(entry.kind, "ai-insert");
+  assert.equal(entry.label, "AI 编辑");
+  assert.equal(entry.handle, "opaque-edit-rename");
+  assert.deepEqual(entry.beforePath, ["block"]);
+  assert.deepEqual(entry.afterPath, ["renamed"]);
+  assert.deepEqual(entry.beforeLayout.positions, [[dkey(["block"], "m"), { x: 1, y: 2 }]]);
+  assert.deepEqual(entry.afterLayout.positions, [[dkey(["renamed"], "m"), { x: 11, y: 12 }]]);
+
+  h.ctl.restore = (handle, direction) => (direction === "undo"
+    ? { ok: true, payload: payloadOf(beforeDoc) }
+    : { ok: true, payload: payloadOf(candidate) });
+  await h.api.undoHistory();
+  assert.deepEqual(h.state.path, ["block"], "undo returns to the original scope name");
+  assert.equal(Object.hasOwn(h.state.doc.modules, "block"), true);
+  assert.equal(Object.hasOwn(h.state.doc.modules, "renamed"), false);
+  assert.deepEqual(h.state.selection, [], "selection inside the old-name scope is pruned");
+  assert.deepEqual([...h.state.positions.keys()], [dkey(["block"], "m")]);
+  assert.equal(h.state.frame, frame);
+  assert.equal(h.state.view, view);
+
+  await h.api.redoHistory();
+  assert.deepEqual(h.state.path, ["renamed"], "redo uses the post-rename scope, not the old name");
+  assert.equal(Object.hasOwn(h.state.doc.modules, "renamed"), true);
+  assert.deepEqual([...h.state.positions.keys()], [dkey(["renamed"], "m")]);
+  assert.equal(h.state.history.entries.length, 1);
+  assert.equal(h.state.history.redo.length, 0);
+  assert.equal(h.calls.errors.flat().length, 0);
+});
+
+test("AI edit with a trusted handle deleting the current scope: undo re-enters it, redo falls back", async () => {
+  const h = makeHarness(scopeDoc());
+  h.state.path = ["gone"];
+  h.state.selection = [{ kind: "module", path: ["gone"], name: "gm" }];
+  h.state.positions.set(dkey(["gone"], "gm"), { x: 7, y: 8 });
+  const frame = h.state.frame;
+  const view = h.state.view;
+  const beforeDoc = clone(h.state.doc);
+  const candidate = clone(h.state.doc);
+  delete candidate.modules.gone;
+  const layout = { positions: {}, edgeStyles: {} };
+  await h.api.aiExclusive(async (tx) => h.api.aiApplyEdit({
+    payload: payloadOf(candidate),
+    layout,
+    undo: tx.undo,
+    handle: "opaque-edit-delete",
+    renames: { paths: [], variables: [] },
+  }));
+
+  assert.deepEqual(h.state.path, [], "deleted scope falls back to the closest live ancestor");
+  assert.deepEqual(h.state.selection, []);
+  const entry = h.state.history.entries[0];
+  assert.deepEqual(entry.beforePath, ["gone"]);
+  assert.deepEqual(entry.afterPath, []);
+  assert.deepEqual(entry.beforeLayout.positions, [[dkey(["gone"], "gm"), { x: 7, y: 8 }]]);
+  assert.deepEqual(entry.afterLayout.positions, []);
+
+  h.ctl.restore = (handle, direction) => (direction === "undo"
+    ? { ok: true, payload: payloadOf(beforeDoc) }
+    : { ok: true, payload: payloadOf(candidate) });
+  await h.api.undoHistory();
+  assert.deepEqual(h.state.path, ["gone"], "undo restores the deleted scope path");
+  assert.equal(Object.hasOwn(h.state.doc.modules, "gone"), true);
+  assert.deepEqual([...h.state.positions.keys()], [dkey(["gone"], "gm")]);
+  await h.api.redoHistory();
+  assert.deepEqual(h.state.path, [], "redo lands on the converged live ancestor");
+  assert.equal(Object.hasOwn(h.state.doc.modules, "gone"), false);
+  assert.deepEqual(h.state.positions.size, 0);
+  assert.equal(h.state.frame, frame);
+  assert.equal(h.state.view, view);
+  assert.equal(h.state.history.entries.length, 1);
+  assert.equal(h.state.history.redo.length, 0);
+  assert.equal(h.calls.errors.flat().length, 0);
+});
+
+test("AI edit with a trusted handle: stale restore retires the step, busy keeps it, never a PUT", async () => {
+  const h = makeHarness(baseDoc());
+  const seed = seedTrustedEdit(h);
+  await h.api.aiExclusive(async (tx) => h.api.aiApplyEdit({
+    payload: seed.afterPayload,
+    layout: seed.layoutAfter,
+    undo: tx.undo,
+    handle: "opaque-edit-fail",
+    renames: null,
+  }));
+  const docAfter = clone(h.state.doc);
+
+  h.ctl.restore = () => ({ ok: false, status: "busy", errors: [{ message: "稍后再试" }] });
+  await h.api.undoHistory();
+  assert.equal(h.calls.restores.length, 1);
+  assert.equal(h.state.history.entries.length, 1);
+  assert.deepEqual(clone(h.state.doc), docAfter, "busy restore leaves the canvas unchanged");
+
+  h.ctl.restore = () => ({ ok: false, status: "stale", errors: [{ message: "句柄已失效" }] });
+  await h.api.undoHistory();
+  assert.equal(h.calls.restores.length, 2);
+  assert.equal(h.state.history.entries.length, 0);
+  assert.equal(h.state.history.redo.length, 0);
+  assert.deepEqual(clone(h.state.doc), docAfter, "stale restore still changes nothing");
+  assert.ok(h.calls.errors.flat().some((item) => item.message.includes("句柄已失效")));
+  assert.equal(h.calls.putKinds.length, 0);
+
+  await h.api.undoHistory();
+  assert.equal(h.calls.restores.length, 2, "a retired trusted step is never replayed");
+});
+
+test("aiApplyEdit without a valid handle keeps the ordinary snapshot path", async () => {
+  const h = makeHarness(baseDoc());
+  const first = clone(h.state.doc);
+  docNS.addVariable(first, [], "z", { dtype: "float32" });
+  await h.api.aiExclusive(async (tx) => h.api.aiApplyEdit({
+    payload: payloadOf(first),
+    layout: { positions: {}, edgeStyles: {} },
+    undo: tx.undo,
+    handle: "",
+    renames: null,
+  }));
+  const second = clone(h.state.doc);
+  docNS.addVariable(second, [], "q", { dtype: "float32" });
+  await h.api.aiExclusive(async (tx) => h.api.aiApplyEdit({
+    payload: payloadOf(second),
+    layout: { positions: {}, edgeStyles: {} },
+    undo: tx.undo,
+    handle: 7,
+    renames: null,
+  }));
+  assert.equal(h.state.history.entries.length, 2);
+  for (const entry of h.state.history.entries) {
+    assert.equal(entry.kind, undefined);
+    assert.equal(Object.hasOwn(entry, "handle"), false);
+    assert.ok(entry.before && entry.after, "ordinary AI edits keep page snapshots");
+  }
+  assert.equal(h.calls.putKinds.length, 0);
+  assert.equal(h.calls.restores.length, 0);
 });

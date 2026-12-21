@@ -7903,6 +7903,20 @@ function aiConvergeAfterAi(renames) {
 /** Adopt an AI edit commit: doc/shapes/bindings + full layout + one undo step. */
 function aiApplyEdit(input) {
   const change = input && typeof input === "object" ? input : {};
+  // A binding-changing commit returns the same opaque native handle as an
+  // insert: the before/after document and binding snapshots live only in the
+  // native host, so append one trusted AI history step (opaque handle + both
+  // page layout halves) instead of page snapshots. Rename/delete of the scope
+  // the step was recorded in is carried through beforePath/afterPath.
+  if (typeof change.handle === "string" && change.handle !== "") {
+    const undo = change.undo && typeof change.undo === "object" ? change.undo : null;
+    const beforePath = undo && Array.isArray(undo.path) ? [...undo.path] : [...state.path];
+    const applied = aiApplyTrusted(change, "AI 编辑", { beforePath });
+    if (applied.ok) {
+      applied.path = [...state.path];
+    }
+    return applied;
+  }
   if (!change.payload || typeof change.payload !== "object" || !change.payload.doc) {
     return { ok: false, status: "rejected", errors: [issue("", "AI 编辑缺少候选文档")] };
   }
@@ -7920,18 +7934,21 @@ function aiApplyEdit(input) {
 }
 
 /**
- * Adopt an AI insert commit: same payload/layout adoption, then append one
- * trusted history entry holding only the opaque native handle and both layout
- * halves. Prior history is kept; the redo stack clears like any new edit.
+ * Adopt a trusted-handle AI commit (insert or binding-changing edit): capture
+ * both page layout halves, adopt the payload + layout, converge navigation,
+ * then append one history entry holding only the opaque handle and the two
+ * layouts. Prior history is kept; the redo stack clears like any new edit.
+ * `paths` (edit only) records the recorded scope and the converged post-step
+ * scope so undo/redo can navigate across a rename or a deleted scope.
  */
-function aiApplyInsert(input) {
+function aiApplyTrusted(input, label, paths) {
   const change = input && typeof input === "object" ? input : {};
   if (!change.payload || typeof change.payload !== "object" || !change.payload.doc) {
-    return { ok: false, status: "rejected", errors: [issue("", "AI 插入缺少候选文档")] };
+    return { ok: false, status: "rejected", errors: [issue("", label + "缺少候选文档")] };
   }
   const handle = typeof change.handle === "string" ? change.handle : "";
   if (!handle) {
-    return { ok: false, status: "rejected", errors: [issue("", "AI 插入缺少可信句柄")] };
+    return { ok: false, status: "rejected", errors: [issue("", label + "缺少可信句柄")] };
   }
   const undo = change.undo && typeof change.undo === "object" ? change.undo : null;
   const beforeLayout = captureLayoutSnapshot(state);
@@ -7941,17 +7958,26 @@ function aiApplyInsert(input) {
   const entry = {
     epoch: undo ? undo.epoch : state.history.epoch,
     kind: "ai-insert",
-    label: "AI 插入",
+    label,
     path: undo && Array.isArray(undo.path) ? [...undo.path] : [...state.path],
     handle,
     beforeLayout,
     afterLayout,
   };
+  if (paths) {
+    entry.beforePath = Array.isArray(paths.beforePath) ? [...paths.beforePath] : entry.path;
+    entry.afterPath = [...state.path];
+  }
   state.history = pushUndo(state.history, entry);
   renderUndo();
   renderErrors([]);
   render();
   return { ok: true, entry };
+}
+
+/** Adopt an AI insert commit and append its trusted native-history step. */
+function aiApplyInsert(input) {
+  return aiApplyTrusted(input, "AI 插入", null);
 }
 
 function aiRestoreErrorMessage(result, fallback) {
@@ -7972,7 +7998,8 @@ async function restoreAiInsert(direction) {
     return false;
   }
   const undoWord = direction === "undo" ? "撤销" : "重做";
-  const fallback = "无法" + undoWord + " AI 插入";
+  const label = typeof entry.label === "string" && entry.label ? entry.label : "AI 插入";
+  const fallback = "无法" + undoWord + " " + label;
   if (entry.epoch !== state.history.epoch) {
     renderErrors([issue("", "历史已因外部操作重置，无法" + undoWord + "旧操作")]);
     return true;
@@ -8030,6 +8057,12 @@ async function restoreAiInsert(direction) {
         direction === "undo" ? entry.beforeLayout : entry.afterLayout,
       );
       aiAdoptPayload(payload, layout);
+      // A trusted edit may have renamed or deleted the scope it was recorded
+      // in: land on the recorded side's scope, then prune dead selection.
+      const destination = direction === "undo" ? entry.beforePath : entry.afterPath;
+      if (Array.isArray(destination)) {
+        state.path = aiNearestLivePath(state.doc, destination);
+      }
       aiConvergeAfterAi(null);
       if (direction === "undo") {
         state.history = pushRedo(popUndo(state.history), entry);

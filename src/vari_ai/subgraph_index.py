@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from . import subgraph_ports as sp
+from .errors import VariError
 
 _INDEX_FIELDS = frozenset({"version", "modelDigest", "bindings"})
 _BINDING_FIELDS = frozenset({
@@ -738,6 +739,248 @@ def reconcile_on_put(old_doc: Any, new_doc: Any,
     return {"bindings": result_bindings, "issues": issues}
 
 
+# --- one-instance external port rebinding ------------------------------------
+
+
+def _rebind_binding(binding: Any, doc: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and canonicalise the binding that is about to be rebound."""
+    if not isinstance(binding, Mapping):
+        sp.fail(sp.issue("binding", "index-invalid", "绑定记录必须是对象"))
+    try:
+        return _validate_binding(binding, doc, "binding")
+    except _Reject as exc:
+        sp.fail(sp.issue("binding", exc.code, exc.message))
+
+
+def _rebind_request(ports: Any, order: Mapping[str, Mapping[str, Any]]) -> dict[str, str]:
+    """Validate the partial portId -> external variable name mapping."""
+    if not isinstance(ports, Mapping):
+        sp.fail(sp.issue("ports", "binding-invalid", "ports 必须是 portId 到变量名的映射"))
+    if not ports:
+        sp.fail(sp.issue("ports", "binding-invalid", "ports 至少需要指定一个端口"))
+    requested: dict[str, str] = {}
+    issues: list[dict[str, str]] = []
+    for port_id, variable in ports.items():
+        if not isinstance(port_id, str) or port_id not in order:
+            issues.append(sp.issue(f"ports.{port_id}", "binding-invalid",
+                                   f"绑定没有端口 {port_id!r}"))
+            continue
+        if not isinstance(variable, str) or not variable.isidentifier():
+            issues.append(sp.issue(f"ports.{port_id}", "binding-invalid",
+                                   f"端口 {port_id} 的目标变量名必须是合法标识符: {variable!r}"))
+            continue
+        requested[port_id] = variable
+    if issues:
+        sp.fail(issues)
+    return requested
+
+
+def _rebind_shape_compatible(expected: Any, actual: Any) -> bool:
+    """Shapes may differ only on symbolic axes; known integers must agree."""
+    if expected is None or actual is None:
+        return True
+    if not isinstance(expected, list) or not isinstance(actual, list):
+        return False
+    if len(expected) != len(actual):
+        return False
+    for left, right in zip(expected, actual):
+        try:
+            first, second = sp.resolve_dim(left), sp.resolve_dim(right)
+        except (VariError, TypeError):
+            return False
+        if first == second:
+            continue
+        if isinstance(first, int) and isinstance(second, int):
+            return False
+    return True
+
+
+def _rebind_private_names(node: Mapping[str, Any],
+                          module_path: Sequence[str]) -> list[set[str]]:
+    """Private declarations visible at one leaf inside the instance subtree."""
+    stack: list[set[str]] = []
+    scope: Any = node
+    remaining = list(module_path)
+    while True:
+        variables = scope.get("variables", {}) if isinstance(scope, Mapping) else None
+        stack.append(set(variables) if isinstance(variables, Mapping) else set())
+        if not remaining:
+            return stack
+        segment = remaining.pop(0)
+        modules = scope.get("modules", {}) if isinstance(scope, Mapping) else None
+        child = modules.get(segment) if isinstance(modules, Mapping) else None
+        if not isinstance(child, Mapping) or "op" in child:
+            return stack
+        scope = child
+
+
+def _rebind_outside_uses(doc: Mapping[str, Any], path: Sequence[str], name: str,
+                         variable: str, *, outputs: bool) -> list[dict[str, str]]:
+    """External readers/writers of variable outside the instance subtree.
+
+    Reuses the expansion planner's lexical resolution so shadowing declarations
+    inside sibling scopes never count as an outside use.
+    """
+    from . import subgraph_expand as expand
+
+    chain = expand._chain(doc, tuple(path))
+    target = expand._visible(chain, variable)
+    if target is None:
+        return []
+    return expand._leaf_uses(doc, target, tuple(path) + (name,), outputs=outputs)
+
+
+def rebind_instance(doc: Any, binding: Any, ports: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Rebind external ports of one bound instance to other visible variables.
+
+    ``ports`` is a partial ``portId -> existing external variable name`` map:
+    one or more ports may change while every other port keeps its binding.  The
+    instance snapshot is rewritten exactly where its real external uses resolve
+    to the old variable, so private or shadowed names inside the subtree are
+    never touched.  Neither ``doc`` nor ``binding`` is mutated; the returned
+    document and binding are fresh objects and the binding still validates
+    against the returned document.
+    """
+    raw = _as_doc(doc)
+    current = _rebind_binding(binding, raw)
+    path = _path_list(current.get("path"))
+    name = current.get("name")
+    if not isinstance(name, str):
+        sp.fail(sp.issue("binding", "index-invalid", "绑定实例名无效"))
+    located = _locate_scope(raw, path)
+    node = _locate_node(raw, path, name)
+    if located is None or node is None:
+        sp.fail(sp.issue(_module_label(path, name), "index-invalid",
+                         f"绑定指向的实例不存在: {_module_label(path, name)}"))
+    order = {item["portId"]: item for item in current["portOrder"]}
+    requested = _rebind_request(ports, order)
+    old_ports = dict(current["ports"])
+    final_ports = dict(old_ports)
+    final_ports.update(requested)
+    issues: list[dict[str, str]] = []
+
+    seen: dict[str, str] = {}
+    for port_id, variable in final_ports.items():
+        previous = seen.get(variable)
+        if previous is not None:
+            issues.append(sp.issue(
+                f"ports.{port_id}", "duplicate-variable",
+                f"端口 {port_id} 与端口 {previous} 共用变量 {variable}"))
+        else:
+            seen[variable] = port_id
+
+    old_uses = _external_uses(node)
+    used_vars, bound_vars = set(old_uses.values()), set(old_ports.values())
+    if used_vars != bound_vars:
+        missing = sorted(bound_vars - used_vars)
+        extra = sorted(used_vars - bound_vars)
+        issues.append(sp.issue(
+            _module_label(path, name), "binding-invalid",
+            f"实例内容的外部使用与端口映射不一致（端口未使用 {missing}，未绑定使用 {extra}）"))
+
+    for port_id, target in requested.items():
+        info = order[port_id]
+        label = f"ports.{port_id}"
+        found = _resolve_declaration(raw, path, target)
+        if found is None:
+            issues.append(sp.issue(
+                label, "binding-target",
+                f"端口 {port_id} 的目标变量 {target} 在作用域 {_scope_label(path)} 不可见"))
+            continue
+        _decl_path, scope = found
+        variables = scope.get("variables", {})
+        body = variables.get(target) if isinstance(variables, Mapping) else None
+        if not isinstance(body, Mapping):
+            issues.append(sp.issue(label, "binding-target",
+                                   f"端口 {port_id} 的目标变量 {target} 声明无效"))
+            continue
+        if isinstance(body.get("embedded"), str):
+            issues.append(sp.issue(
+                label, "embedded-invalid",
+                f"端口 {port_id} 的目标变量 {target} 是内嵌变量，不能被外部端口绑定"))
+            continue
+        dtype = body.get("dtype")
+        if not isinstance(dtype, str) or not dtype:
+            issues.append(sp.issue(label, "binding-target",
+                                   f"端口 {port_id} 的目标变量 {target} 声明缺少 dtype"))
+        elif info.get("dtype") != dtype:
+            issues.append(sp.issue(
+                label, "dtype-mismatch",
+                f"端口 {port_id} 的 dtype 是 {info.get('dtype')!r}，"
+                f"目标变量 {target} 的 dtype 是 {dtype!r}"))
+        shape = body.get("shape")
+        if shape is not None and not isinstance(shape, list):
+            issues.append(sp.issue(label, "binding-target",
+                                   f"端口 {port_id} 的目标变量 {target} 的 shape 必须是数组或 null"))
+        elif not _rebind_shape_compatible(info.get("shape"), shape):
+            issues.append(sp.issue(
+                label, "shape-mismatch",
+                f"端口 {port_id} 的 shape {info.get('shape')} 与"
+                f"目标变量 {target} 的 shape {shape} 不兼容"))
+        if order[port_id].get("direction") == sp.OUTPUT:
+            writers = _rebind_outside_uses(raw, path, name, target, outputs=True)
+            if writers:
+                issues.append(sp.issue(
+                    label, "output-not-free",
+                    f"端口 {port_id} 改绑到变量 {target}，但实例外仍有写者: "
+                    f"{', '.join(item['module'] for item in writers)}"))
+        old_var = old_ports[port_id]
+        if old_var != target:
+            positions = [location for location, used in old_uses.items() if used == old_var]
+            if not positions:
+                issues.append(sp.issue(
+                    label, "binding-invalid",
+                    f"端口 {port_id} 的旧变量 {old_var} 在实例内容中没有真实外部使用"))
+            for module_path, _kind, _index in positions:
+                if any(target in names for names in _rebind_private_names(node, module_path)):
+                    issues.append(sp.issue(
+                        label, "binding-target",
+                        f"端口 {port_id} 改绑到 {target} 会在实例内部被同名私有声明捕获: "
+                        f"{'.'.join(module_path)}"))
+                    break
+
+    output_vars = {variable for port_id, variable in final_ports.items()
+                   if order[port_id].get("direction") == sp.OUTPUT}
+    for port_id, target in requested.items():
+        if order[port_id].get("direction") != sp.OUTPUT:
+            continue
+        old_var = old_ports[port_id]
+        if old_var == target or old_var in output_vars:
+            continue
+        readers = _rebind_outside_uses(raw, path, name, old_var, outputs=False)
+        if readers:
+            issues.append(sp.issue(
+                f"ports.{port_id}", "output-still-read",
+                f"端口 {port_id} 改绑后旧输出变量 {old_var} 仍被外部读取: "
+                f"{', '.join(item['path'] for item in readers)}"))
+    if issues:
+        sp.fail(issues)
+
+    mapping = {old_ports[port_id]: target for port_id, target in requested.items()
+               if old_ports[port_id] != target}
+    rewritten = _rewrite_node(node, mapping)
+    if set(_external_uses(rewritten).values()) != set(final_ports.values()):
+        sp.fail(sp.issue(_module_label(path, name), "binding-invalid",
+                         "重绑后的实例外部使用与端口映射不一致"))
+
+    new_doc = copy.deepcopy(dict(raw))
+    new_located = _locate_scope(new_doc, path)
+    if new_located is None:
+        sp.fail(sp.issue(_module_label(path, name), "index-invalid",
+                         f"绑定指向的实例作用域不存在: {_module_label(path, name)}"))
+    new_parent, _ancestors = new_located
+    new_parent["modules"][name] = rewritten
+    new_binding = copy.deepcopy(current)
+    new_binding["ports"] = {item["portId"]: final_ports[item["portId"]]
+                            for item in current["portOrder"]}
+    new_binding["snapshotDigest"] = binding_digest(rewritten)
+    try:
+        validated = _validate_binding(new_binding, new_doc, "binding")
+    except _Reject as exc:
+        sp.fail(sp.issue("binding", exc.code, exc.message))
+    return new_doc, validated
+
+
 # --- cloning bindings into an edit-copy subtree ------------------------------
 
 
@@ -789,5 +1032,6 @@ def clone_bindings_under(bindings: Sequence[Mapping[str, Any]], new_doc: Any,
 
 __all__ = [
     "binding_digest", "binding_for", "clone_bindings_under", "index_path",
-    "make_binding", "read_index", "reconcile_on_put", "write_index",
+    "make_binding", "read_index", "rebind_instance", "reconcile_on_put",
+    "write_index",
 ]

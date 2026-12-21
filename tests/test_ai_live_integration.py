@@ -33,6 +33,7 @@ from vari_ai import shape_ops as shape_ops_module  # noqa: E402
 from vari_ai import subgraph_expand as sx  # noqa: E402
 from vari_ai import subgraph_ports as sp  # noqa: E402
 from vari_ai import subgraph_store as store  # noqa: E402
+from vari_ai import subgraph_index as sidx  # noqa: E402
 from vari_ai.app.server import AppState  # noqa: E402
 from desktop import local_transport as transport_module  # noqa: E402
 from desktop.local_transport import LocalTransport  # noqa: E402
@@ -746,31 +747,40 @@ class InsertSnapshotIntegrationTests(LiveIntegrationBase):
         self.assertNotIn("token", receipt_apply)
         self.assert_original_model_untouched()
 
-        # Locked root and ancestor-bypass targets are refused without mutation.
+        # Real forbidden counterexamples stay locked: every step of this plan
+        # is separately reported in place (no legacy count assertion).
         locked_state = copy.deepcopy(self.state.payload())
-        locked_req = self.publish("edit", {
-            "plan": [
-                {"op": "describe", "scope": ["outer"], "kind": "module",
-                 "name": "blk", "description": "tamper"},
-                {"op": "rename", "scope": [], "kind": "module",
-                 "name": "outer", "to": "outer2"},
-                {"op": "describe", "scope": [], "kind": "module",
-                 "name": "outer", "description": "ancestor changed"},
-                {"op": "params", "scope": ["outer"], "kind": "scope", "value": {}},
-                {"op": "params", "scope": [], "kind": "module", "name": "outer", "value": {}},
-                {"op": "param_defs", "scope": ["outer"],
-                 "value": {"width": {"type": "int", "default": 2}}},
-            ],
-        }, "R2")
+        locked_node = copy.deepcopy(
+            self.state.payload()["doc"]["modules"]["outer"]["modules"]["blk"])
+        locked_steps = [
+            {"op": "describe", "scope": [], "kind": "module",
+             "name": "outer", "description": "ancestor changed"},
+            {"op": "rename", "scope": [], "kind": "module",
+             "name": "outer", "to": "outer2"},
+            {"op": "params", "scope": ["outer"], "kind": "scope", "value": {}},
+            {"op": "params", "scope": [], "kind": "module", "name": "outer",
+             "value": {}},
+            {"op": "param_defs", "scope": ["outer"],
+             "value": {"width": {"type": "int", "default": 2}}},
+            {"op": "put", "scope": ["outer"], "kind": "module", "name": "blk",
+             "value": locked_node},
+            {"op": "describe", "scope": ["outer", "blk"], "kind": "variable",
+             "name": "x", "description": "internal"},
+            {"op": "group", "scope": ["outer"], "name": "G", "members": ["blk"]},
+        ]
+        locked_req = self.publish("edit", {"plan": locked_steps}, "R2")
         self.claim(locked_req)
         locked_prepare = self.post("plan/prepare", {
             "bootId": self.boot, "reqId": locked_req["reqId"], "epoch": self.epoch,
         })
         self.assertFalse(locked_prepare["ok"])
         self.assertEqual(locked_prepare["status"], "rejected")
-        self.assertGreaterEqual(len(locked_prepare["errors"]), 6)
-        self.assertTrue(all(e.get("code") == "binding-locked"
-                            for e in locked_prepare["errors"]), locked_prepare["errors"])
+        locked_errors = locked_prepare["errors"]
+        self.assertTrue(all(e.get("code") == "binding-locked" for e in locked_errors),
+                        locked_errors)
+        self.assertEqual({e.get("path") for e in locked_errors},
+                         {"plan[%d]" % index for index in range(len(locked_steps))},
+                         locked_errors)
         self.assertEqual(self.state.payload(), locked_state)
         self.assertTrue(self.post("reply", {
             "bootId": self.boot, "reqId": locked_req["reqId"],
@@ -779,6 +789,26 @@ class InsertSnapshotIntegrationTests(LiveIntegrationBase):
         })["ok"])
         self.assertEqual(self.transport.live.last_applied,
                          {"reqId": ap["reqId"], "revision": "R2"})
+
+        # Renaming an outer variable that a binding port references only
+        # changes the mapping indirectly; alone it is refused without mutation.
+        rename_var_req = self.publish("edit", {"plan": [
+            {"op": "rename", "kind": "variable", "name": "x", "to": "x2"}]}, "R2")
+        self.claim(rename_var_req)
+        rename_var_prepare = self.post("plan/prepare", {
+            "bootId": self.boot, "reqId": rename_var_req["reqId"], "epoch": self.epoch,
+        })
+        self.assertFalse(rename_var_prepare["ok"], rename_var_prepare)
+        self.assertEqual(rename_var_prepare["status"], "rejected")
+        self.assertTrue(all(e.get("code") == "binding-locked"
+                            for e in rename_var_prepare["errors"]),
+                        rename_var_prepare["errors"])
+        self.assertEqual(self.state.payload(), locked_state)
+        self.assertTrue(self.post("reply", {
+            "bootId": self.boot, "reqId": rename_var_req["reqId"],
+            "result": {"status": "rejected", "revision": "R2",
+                       "errors": rename_var_prepare["errors"]},
+        })["ok"])
 
         # Turning the switch off closes the mailbox and stops new work, but the
         # same page boot keeps its trusted handle for undo/redo.
@@ -846,6 +876,197 @@ class InsertSnapshotIntegrationTests(LiveIntegrationBase):
         self.assertEqual(outer["modules"]["sib"]["params"], {})
         self.assertEqual(outer["modules"]["sib"]["paramDefs"]["width"]["default"], 2)
         self.assertIn("sibvar", outer["variables"])
+        self.assert_original_model_untouched()
+        # Instance-level edits from the parent layer are allowed for a binding
+        # root that no other lock contains; every binding-changing commit
+        # returns the same trusted handle as insert.
+        binding = self.state.bindings[0]
+        self.assertEqual(binding["name"], "blk")
+        port_ids = {item["name"]: item["portId"] for item in binding["portOrder"]}
+        instance_key = pkey(["outer"], "subgraph", "blk")
+        describe_layout = {"positions": {instance_key: {"x": 12.5, "y": -3}},
+                           "edgeStyles": {}}
+        describe_req = self.publish("edit", {
+            "plan": [{"op": "describe", "scope": ["outer"], "kind": "module",
+                      "name": "blk", "description": "组合模块实例说明"}],
+            "layout": describe_layout,
+        }, "R3")
+        self.claim(describe_req)
+        describe_prep = self.post("plan/prepare", {
+            "bootId": self.boot, "reqId": describe_req["reqId"], "epoch": self.epoch,
+        })
+        self.assertTrue(describe_prep["ok"], describe_prep)
+        self.assertEqual(describe_prep["layout"], describe_layout)
+        describe_applied = describe_prep["payload"]["applied"]
+        self.assertEqual((describe_applied[0]["op"], describe_applied[0]["kind"],
+                          describe_applied[0]["name"]), ("describe", "module", "blk"))
+        described = describe_prep["payload"]["subgraphs"]["bindings"][0]
+        self.assertEqual(described["instanceId"], binding["instanceId"])
+        self.assertEqual(described["snapshotDigest"], sidx.binding_digest(
+            describe_prep["payload"]["doc"]["modules"]["outer"]["modules"]["blk"]))
+        describe_commit = self.post("plan/commit", {
+            "bootId": self.boot, "reqId": describe_req["reqId"],
+            "prepareId": describe_prep["prepareId"], "revision": "R4",
+        })
+        self.assertTrue(describe_commit["ok"], describe_commit)
+        self.assertIsInstance(describe_commit.get("handle"), str)
+        self.assertTrue(self.post("reply", {
+            "bootId": self.boot, "reqId": describe_req["reqId"],
+            "result": {"status": "applied", "revision": "R4",
+                       "applied": describe_prep["payload"].get("applied")},
+        })["ok"])
+        self.assertEqual(
+            json.loads(self.state.text)["modules"]["outer"]["modules"]["blk"]
+            ["description"], "组合模块实例说明")
+        self.assertEqual(self.state.bindings[0]["snapshotDigest"],
+                         sidx.binding_digest(json.loads(self.state.text)["modules"]
+                                             ["outer"]["modules"]["blk"]))
+        self.assert_original_model_untouched()
+
+        # The dedicated live rebind step rewrites only the real external uses
+        # of the changed port and refreshes the binding digest.
+        rebind_req = self.publish("edit", {
+            "plan": [{"op": "rebind", "scope": ["outer"], "name": "blk",
+                      "ports": {port_ids["a"]: "gain"}}],
+        }, "R4")
+        self.claim(rebind_req)
+        rebind_prep = self.post("plan/prepare", {
+            "bootId": self.boot, "reqId": rebind_req["reqId"], "epoch": self.epoch,
+        })
+        self.assertTrue(rebind_prep["ok"], rebind_prep)
+        rebound = rebind_prep["payload"]["subgraphs"]["bindings"][0]
+        expected_ports = dict(binding["ports"])
+        expected_ports[port_ids["a"]] = "gain"
+        self.assertEqual(rebound["ports"], expected_ports)
+        self.assertEqual(rebind_prep["payload"]["applied"], [
+            {"op": "rebind", "scope": ["outer"], "name": "blk",
+             "ports": {port_ids["a"]: "gain"}}])
+        rebound_node = rebind_prep["payload"]["doc"]["modules"]["outer"]["modules"]["blk"]
+        self.assertEqual(rebound["snapshotDigest"], sidx.binding_digest(rebound_node))
+        self.assertNotEqual(rebound["snapshotDigest"], described["snapshotDigest"])
+        rebind_commit = self.post("plan/commit", {
+            "bootId": self.boot, "reqId": rebind_req["reqId"],
+            "prepareId": rebind_prep["prepareId"], "revision": "R5",
+        })
+        self.assertTrue(rebind_commit["ok"], rebind_commit)
+        self.assertIsInstance(rebind_commit.get("handle"), str)
+        self.assertEqual(self.state.bindings[0]["ports"][port_ids["a"]], "gain")
+        self.assertTrue(self.post("reply", {
+            "bootId": self.boot, "reqId": rebind_req["reqId"],
+            "result": {"status": "applied", "revision": "R5",
+                       "applied": rebind_prep["payload"].get("applied")},
+        })["ok"])
+        self.assert_original_model_untouched()
+
+        # Forged rebind targets are refused atomically, with zero state change.
+        state_before_forged = copy.deepcopy(self.state.payload())
+        for bad_ports in ({port_ids["a"]: "ghost"},
+                          {"p_" + "0" * 12: "x"},
+                          {}):
+            with self.subTest(ports=bad_ports):
+                forged_req = self.publish("edit", {
+                    "plan": [{"op": "rebind", "scope": ["outer"],
+                              "name": "blk", "ports": bad_ports}],
+                }, "R5")
+                self.claim(forged_req)
+                forged = self.post("plan/prepare", {
+                    "bootId": self.boot, "reqId": forged_req["reqId"],
+                    "epoch": self.epoch,
+                })
+                self.assertFalse(forged["ok"], forged)
+                self.assertEqual(forged["status"], "rejected")
+                self.assertTrue(forged.get("errors"), forged)
+                self.assertEqual(self.state.payload(), state_before_forged)
+                self.assertTrue(self.post("reply", {
+                    "bootId": self.boot, "reqId": forged_req["reqId"],
+                    "result": {"status": "rejected", "revision": "R5",
+                               "errors": forged["errors"]},
+                })["ok"])
+        self.assert_original_model_untouched()
+
+        # A rename moves the binding with the instance; native undo/redo keeps
+        # both sides intact.
+        rename_req = self.publish("edit", {
+            "plan": [{"op": "rename", "scope": ["outer"], "kind": "module",
+                      "name": "blk", "to": "blk2"}],
+        }, "R5")
+        self.claim(rename_req)
+        rename_prep = self.post("plan/prepare", {
+            "bootId": self.boot, "reqId": rename_req["reqId"], "epoch": self.epoch,
+        })
+        self.assertTrue(rename_prep["ok"], rename_prep)
+        self.assertEqual(rename_prep["payload"]["applied"], [
+            {"op": "rename", "kind": "module", "scope": ["outer"],
+             "name": "blk", "to": "blk2"}])
+        renamed = rename_prep["payload"]["subgraphs"]["bindings"][0]
+        self.assertEqual((renamed["path"], renamed["name"]), (["outer"], "blk2"))
+        self.assertEqual(renamed["instanceId"], binding["instanceId"])
+        rename_commit = self.post("plan/commit", {
+            "bootId": self.boot, "reqId": rename_req["reqId"],
+            "prepareId": rename_prep["prepareId"], "revision": "R6",
+        })
+        self.assertTrue(rename_commit["ok"], rename_commit)
+        rename_handle = rename_commit.get("handle")
+        self.assertIsInstance(rename_handle, str)
+        self.assertEqual(self.state.bindings[0]["name"], "blk2")
+        self.assertTrue(self.post("reply", {
+            "bootId": self.boot, "reqId": rename_req["reqId"],
+            "result": {"status": "applied", "revision": "R6",
+                       "applied": rename_prep["payload"].get("applied")},
+        })["ok"])
+        undone = self.post("history/restore", {
+            "bootId": self.boot, "handle": rename_handle, "direction": "undo",
+            "epoch": self.epoch,
+        })
+        self.assertTrue(undone["ok"], undone)
+        self.assertEqual(self.state.bindings[0]["name"], "blk")
+        self.assertIn("blk", json.loads(self.state.text)["modules"]["outer"]["modules"])
+        redone = self.post("history/restore", {
+            "bootId": self.boot, "handle": rename_handle, "direction": "redo",
+            "epoch": self.epoch,
+        })
+        self.assertTrue(redone["ok"], redone)
+        self.assertEqual(self.state.bindings[0]["name"], "blk2")
+        self.assert_original_model_untouched()
+
+        # Deleting the whole subgraph removes its binding; undo restores both
+        # the instance subtree and the binding record.
+        delete_req = self.publish("edit", {
+            "plan": [{"op": "delete_selection", "scope": ["outer"], "items": [
+                {"kind": "subgraph", "name": "blk2"}]}],
+        }, "R6")
+        self.claim(delete_req)
+        delete_prep = self.post("plan/prepare", {
+            "bootId": self.boot, "reqId": delete_req["reqId"], "epoch": self.epoch,
+        })
+        self.assertTrue(delete_prep["ok"], delete_prep)
+        self.assertEqual(delete_prep["payload"]["subgraphs"]["bindings"], [])
+        self.assertEqual(delete_prep["payload"]["applied"], [
+            {"op": "delete_selection", "scope": ["outer"], "items": [
+                {"kind": "subgraph", "name": "blk2"}]}])
+        delete_commit = self.post("plan/commit", {
+            "bootId": self.boot, "reqId": delete_req["reqId"],
+            "prepareId": delete_prep["prepareId"], "revision": "R7",
+        })
+        self.assertTrue(delete_commit["ok"], delete_commit)
+        delete_handle = delete_commit.get("handle")
+        self.assertIsInstance(delete_handle, str)
+        self.assertEqual(self.state.bindings, [])
+        self.assertNotIn("blk2",
+                         json.loads(self.state.text)["modules"]["outer"]["modules"])
+        self.assertTrue(self.post("reply", {
+            "bootId": self.boot, "reqId": delete_req["reqId"],
+            "result": {"status": "applied", "revision": "R7",
+                       "applied": delete_prep["payload"].get("applied")},
+        })["ok"])
+        restored = self.post("history/restore", {
+            "bootId": self.boot, "handle": delete_handle, "direction": "undo",
+            "epoch": self.epoch,
+        })
+        self.assertTrue(restored["ok"], restored)
+        self.assertEqual(len(self.state.bindings), 1)
+        self.assertIn("blk2",
+                      json.loads(self.state.text)["modules"]["outer"]["modules"])
         self.assert_original_model_untouched()
 
 

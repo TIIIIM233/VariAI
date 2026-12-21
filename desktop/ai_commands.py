@@ -4,10 +4,11 @@
 session.  It is pure in-memory: ``prepare`` works on shadow copies, ``commit``
 re-validates the prepared base and the library before adopting the candidate
 document/bindings through the real AppState, and ``restore`` replays trusted
-before/after snapshots captured by native ``insert.apply``.  No model file,
+before/after snapshots captured by native binding changes. No model file,
 sidecar, library or layout is ever written here.
 
-The plan executor is the bundled read-only ``variai_graph.apply_plan``.
+Ordinary plans run through the bundled read-only ``variai_graph.apply_plan``.
+The live-only ``rebind`` step uses the accepted binding index instead.
 In a frozen build it comes from PyInstaller hidden imports (see
 desktop/build_release.py); in source mode only the fixed worktree skill
 scripts next to this checkout are loaded -- never an installed/user skill.
@@ -36,7 +37,7 @@ __all__ = ["LiveCommands"]
 # The live plan whitelist: offline ``delete`` is deliberately not opened.
 ALLOWED_PLAN_OPS = frozenset({
     "put", "rename", "group", "release", "describe", "param_defs",
-    "params", "axis", "solve", "delete_selection",
+    "params", "axis", "solve", "delete_selection", "rebind",
 })
 EDIT_ARG_FIELDS = frozenset({"plan", "layout"})
 _INSERT_FIELDS = frozenset({
@@ -286,11 +287,26 @@ def _step_scope(step):
     return tuple(scope)
 
 
-def _plan_lock_issues(plan, roots):
-    """Reject plan steps that aim at a locked root, inside it, or replace/move its ancestor."""
+def _allowed_root_step(step, scope, root):
+    """Allow only instance operations, never a generic replace of the root."""
+    op = step.get("op")
+    if op == "rebind":
+        return scope + (step.get("name"),) == root
+    if op == "params" and step.get("kind") == "scope":
+        return scope == root
+    if op == "delete_selection":
+        return any(isinstance(item, dict) and item.get("kind") == "subgraph"
+                   and scope + (item.get("name"),) == root for item in step["items"])
+    return (op in ("describe", "params", "rename") and step.get("kind") == "module"
+            and scope + (step.get("name"),) == root)
+
+
+def _plan_lock_issues(plan, roots, layout):
+    """Freeze definition subtrees, including both names of a moved instance."""
     if not roots:
         return []
     issues = []
+    reserved = set()
 
     for index, step in enumerate(plan):
         if not isinstance(step, dict):
@@ -302,14 +318,11 @@ def _plan_lock_issues(plan, roots):
         if scope is None:
             continue
         where_prefix = "plan[" + str(index) + "]"
-        locked_scope = next((root for root in roots if _is_prefix(root, scope)), None)
-        if locked_scope is not None:
-            issues.append(_issue(
-                where_prefix, "binding-locked",
-                "实时编辑目标作用域 " + (("[" + ", ".join(repr(x) for x in scope) + "]") if scope else "根作用域")
-                + " 在锁定的组合模块实例 " + _module_label(locked_scope[:-1], locked_scope[-1])
-                + " 内；锁定根的元数据/params/变量/模块/嵌套一律不可修改或删除"))
-            continue
+        if any(_is_prefix(root, scope) for root in set(roots) | reserved):
+            if not (op == "params" and step.get("kind") == "scope"):
+                issues.append(_issue(where_prefix, "binding-locked",
+                                     "实时编辑不能进入绑定实例内部修改定义；请从父层操作实例"))
+                continue
         targets = []
         name = step.get("name")
         if op == "params":
@@ -321,7 +334,7 @@ def _plan_lock_issues(plan, roots):
                 targets.append(scope + (name,))
             elif kind == "scope":
                 targets.append(scope)
-        elif op in ("put", "describe", "axis"):
+        elif op in ("put", "describe", "axis", "rebind"):
             kind = step.get("kind") if op in ("put", "describe") else "module"
             if kind == "module" and isinstance(name, str):
                 targets.append(scope + (name,))
@@ -353,32 +366,36 @@ def _plan_lock_issues(plan, roots):
         elif op == "param_defs":
             targets.append(scope)
 
-        reported = set()
+        # A rename reserves both spellings for *later* steps, not its own destination.
+        protected = set(roots) | reserved
         for target in targets:
-            for root in roots:
-                if target in reported:
+            for root in protected:
+                if not (_is_prefix(root, target) or _is_prefix(target, root)):
                     continue
-                root_in_target = _is_prefix(root, target)
-                target_in_root = _is_prefix(target, root)
-                if root_in_target:
-                    # target equals or is inside the locked root subtree
-                    issues.append(_issue(
-                        where_prefix, "binding-locked",
-                        "实时编辑不能修改/删除锁定的组合模块实例 " + _module_label(root[:-1], root[-1])
-                        + "（目标 " + _module_label(target[:-1], target[-1])
-                        + " 在锁定根或其内）；请使用现有组合模块流程"))
-                    reported.add(target)
-                elif target_in_root:
-                    # Strict ancestor of a locked root: replacing/renaming it,
-                    # changing its params/paramDefs/description or moving a
-                    # member all alter the locked instance's definition scope.
-                    issues.append(_issue(
-                        where_prefix, "binding-locked",
-                        "实时编辑不能修改锁定的组合模块实例 " + _module_label(root[:-1], root[-1])
-                        + " 的祖先节点 " + _module_label(target[:-1], target[-1])
-                        + "（替换/改名/释放/分组/describe/params/param_defs 等祖先改动都不允许绕过锁定）；"
-                          "祖先内不相干的兄弟节点/变量仍可修改"))
-                    reported.add(target)
+                if (root not in reserved and root == target
+                        and _allowed_root_step(step, scope, root)):
+                    if op in ("delete_selection", "rename"):
+                        reserved.add(root)
+                        if op == "rename" and isinstance(step.get("to"), str):
+                            reserved.add(scope + (step["to"],))
+                    continue
+                issues.append(_issue(where_prefix, "binding-locked",
+                                     f"不能改动绑定实例 {_module_label(root[:-1], root[-1])} 的内部、"
+                                     "整体定义或祖先，亦不能在同一计划中复用已改名/删除的实例"))
+                break
+
+    # The tile itself belongs to its parent. Layout entries below it do not.
+    for table, patch in layout.items():
+        for key in patch:
+            try:
+                parts = json.loads(key)
+            except ValueError:
+                continue  # malformed layout keys are rejected by the page
+            if not isinstance(parts, list) or not parts:
+                continue
+            path = parts[:-2] if table == "positions" else parts[0]
+            if isinstance(path, list) and any(_is_prefix(root, path) for root in set(roots) | reserved):
+                issues.append(_issue("layout." + table, "binding-locked", "不能编辑锁定实例内部的布局"))
     return issues
 
 
@@ -434,6 +451,68 @@ def _existing_binding_issues(bindings, old_doc, new_doc):
             issues.append(_issue(label, "binding-locked",
                                  "锁定的组合模块实例 " + label + " 的快照摘要与绑定记录不符"))
     return issues
+
+
+def _edit_bindings(bindings, old_doc, new_doc, applied):
+    """Derive binding changes from accepted graph steps, not a client binding list."""
+    if not bindings:
+        return []
+    # Only these operations change the identity, existence or metadata of a root.
+    removed, renamed, mutable = set(), {}, {}
+    for step in applied:
+        op = step["op"]
+        scope = tuple(step["scope"])
+        if op == "delete_selection":
+            removed.update(scope + (item["name"],) for item in step["items"]
+                           if item["kind"] == "subgraph")
+        elif op == "rename" and step["kind"] == "module":
+            renamed[scope + (step["name"],)] = step["to"]
+        elif op in ("params", "describe") and step["kind"] in ("scope", "module"):
+            root = scope if step["kind"] == "scope" else scope + (step["name"],)
+            mutable.setdefault(root, set()).add("description" if op == "describe" else "params")
+
+    updated = []
+    for binding in bindings:
+        path, name = binding["path"], binding["name"]
+        root = tuple(path) + (name,)
+        if root in removed and _locate_node(new_doc, path, name) is None:
+            continue
+        new_name = renamed.get(root, name)
+        node = _locate_node(new_doc, path, new_name)
+        expected = dict(_locate_node(old_doc, path, name))
+        if node is None or "op" in node or (new_name != name and _locate_node(new_doc, path, name) is not None):
+            sp.fail(sp.issue(_module_label(path, name), "binding-locked", "不能替换或移动绑定实例"))
+        for field in mutable.get(root, ()):
+            if field in node:
+                expected[field] = node[field]
+            else:
+                expected.pop(field, None)
+        digest = sidx.binding_digest(node)
+        if sidx.binding_digest(expected) != digest:
+            sp.fail(sp.issue(_module_label(path, name), "binding-locked",
+                             "计划改动了绑定实例内部；更换外部变量请使用单步 rebind"))
+        if root in mutable:
+            try:
+                sidx._validate_root_meta(new_doc, path, new_name, node)
+            except sidx._MetaInvalid as exc:
+                sp.fail(sp.issue(_module_label(path, name), "params-invalid", exc.message))
+        updated.append(dict(binding, name=new_name, snapshotDigest=digest))
+    return updated
+
+
+def _rebind(doc, bindings, step):
+    """One explicit live-only mapping update; offline graph plans have no bindings."""
+    path, name = _step_scope(step), step.get("name")
+    if path is None or not isinstance(name, str) or set(step) - {"op", "scope", "name", "ports"}:
+        sp.fail(sp.issue("plan[0]", "invalid-rebind", "rebind 仅接受 scope、name、ports"))
+    binding = sidx.binding_for(bindings, path, name)
+    if binding is None:
+        sp.fail(sp.issue("plan[0].name", "instance-not-found", "重绑目标必须是已有组合模块实例"))
+    new_doc, changed = sidx.rebind_instance(doc, binding, step.get("ports"))
+    if changed["ports"] == binding["ports"]:
+        sp.fail(sp.issue("plan[0].ports", "noop", "rebind 未改动任何端口；只移动实例请直接提交布局"))
+    updated = [changed if b["instanceId"] == binding["instanceId"] else b for b in bindings]
+    return new_doc, updated, [dict(step, scope=list(path))]
 
 
 def _validate_snapshot_bindings(text, bindings):
@@ -553,7 +632,7 @@ def _validate_insert_bindings(state, old_doc, new_doc, before_bindings, after_bi
 
 
 class LiveCommands:
-    """Shadow prepare -> revalidated commit -> trusted insert restore."""
+    """Shadow prepare -> revalidated commit -> trusted binding restore."""
 
     # The page history keeps at most 50 entries; keeping the same bounded
     # number of trusted handles stops full before/after snapshots growing
@@ -655,17 +734,24 @@ class LiveCommands:
             return _failure("rejected", bad)
 
         old_doc = json.loads(self.state.text)
-        lock_issues = _plan_lock_issues(plan_steps, _locked_roots(self.state))
+        roots = _locked_roots(self.state)
+        lock_issues = _plan_lock_issues(plan_steps, roots, layout)
         if lock_issues:
             return _failure("rejected", lock_issues)
+        if self.state.bindings:
+            issues = _validate_snapshot_bindings(self.state.text, self.state.bindings)
+            if issues:
+                return _failure("rejected", issues)
 
-        graph = _load_graph_module()
-        candidate_json = copy.deepcopy(old_doc)
-        try:
-            applied, warnings, structure_changed = graph.apply_plan(
+        rebind = any(isinstance(s, dict) and s.get("op") == "rebind" for s in plan_steps)
+        if rebind and len(plan_steps) != 1:
+            return _failure("rejected", [_issue("plan", "invalid-rebind", "rebind 必须作为单独一步提交")])
+        if rebind:
+            candidate_json, new_bindings, applied = _rebind(old_doc, self.state.bindings, plan_steps[0])
+        else:
+            candidate_json = copy.deepcopy(old_doc)
+            applied, _, _ = _load_graph_module().apply_plan(
                 candidate_json, copy.deepcopy(plan_steps), _ops_meta(self.state))
-        except Exception as exc:
-            return _failure("rejected", _issues_from_exception(exc))
 
         try:
             raw_text = json.dumps(candidate_json, ensure_ascii=False, allow_nan=False)
@@ -675,9 +761,12 @@ class LiveCommands:
         candidate_text = document.dump()
         candidate_doc = json.loads(candidate_text)
 
-        binding_issues = _existing_binding_issues(self.state.bindings, old_doc, candidate_doc)
-        if binding_issues:
-            return _failure("rejected", binding_issues)
+        if not rebind:
+            new_bindings = _edit_bindings(self.state.bindings, old_doc, candidate_doc, applied)
+        if new_bindings:
+            binding_issues = _validate_snapshot_bindings(candidate_text, new_bindings)
+            if binding_issues:
+                return _failure("rejected", binding_issues)
 
         if candidate_doc == old_doc and not _layout_has_patch(layout):
             return _failure("rejected", [_issue(
@@ -685,7 +774,6 @@ class LiveCommands:
                 "计划应用后模型没有任何实际改动（且未提供有效 layout 变更）；未创建候选")])
 
         prepare_id = "p_" + secrets.token_urlsafe(12)
-        new_bindings = copy.deepcopy(self.state.bindings)
         applied_copy = copy.deepcopy(applied)
         payload = _shadow_payload(document, new_bindings, self.state, applied_copy)
         self._candidate = {
@@ -837,27 +925,43 @@ class LiveCommands:
         # (no second apply_plan / second inference).
         if not self._base_matches(candidate):
             return self._stale_base()
-        old_doc = json.loads(self.state.text)
-        new_doc = candidate.get("after_doc")
-        if not isinstance(new_doc, dict):
-            try:
-                new_doc = json.loads(candidate["after_text"])
-            except (TypeError, ValueError) as exc:
-                return _failure("stale", _issues_from_exception(exc))
-        binding_issues = _existing_binding_issues(self.state.bindings, old_doc, new_doc)
-        if binding_issues:
-            return _failure("stale", binding_issues)
+        return self._adopt_candidate(candidate)
+
+    def _adopt_candidate(self, candidate):
+        """Only native snapshots can restore a changed binding set (including deletion)."""
         document = candidate.get("after_document")
         if not isinstance(document, Document):
             try:
                 document = Document.load(candidate["after_text"])
             except Exception as exc:
                 return _failure("stale", _issues_from_exception(exc))
+        changed = candidate["base_bindings"] != candidate["after_bindings"]
+        if candidate["after_bindings"]:
+            issues = _validate_snapshot_bindings(candidate["after_text"], candidate["after_bindings"])
+            if issues:
+                return _failure("stale", issues)
         self.state._adopt_document(document, copy.deepcopy(candidate["after_bindings"]))
         self._drop_undone_handles()
         payload = copy.deepcopy(self.state.payload())
         payload["applied"] = copy.deepcopy(candidate["applied"])
-        return {"ok": True, "payload": payload}
+        result = {"ok": True, "payload": payload}
+        if changed:
+            result["handle"] = self._remember_change(candidate)
+        return result
+
+    def _remember_change(self, candidate):
+        handle = "h_" + secrets.token_urlsafe(18)
+        self._handles[handle] = {
+            "epoch": candidate["epoch"],
+            "undone": False,
+            "before": _snapshot_record(candidate["base_text"], candidate["base_bindings"]),
+            "after": _snapshot_record(candidate["after_text"], candidate["after_bindings"]),
+        }
+        while len(self._handles) > self.MAX_HANDLES:
+            # FIFO eviction mirrors the page history cap; the oldest snapshots
+            # are the least likely still to be reachable by undo/redo.
+            self._handles.pop(next(iter(self._handles)))
+        return handle
 
     def _commit_insert(self, candidate):
         if not self._base_matches(candidate):
@@ -896,28 +1000,7 @@ class LiveCommands:
             candidate["after_bindings"])
         if binding_issues:
             return _failure("stale", binding_issues)
-        document = candidate.get("after_document")
-        if not isinstance(document, Document):
-            try:
-                document = Document.load(candidate["after_text"])
-            except Exception as exc:
-                return _failure("stale", _issues_from_exception(exc))
-        self.state._adopt_document(document, copy.deepcopy(candidate["after_bindings"]))
-        self._drop_undone_handles()
-        handle = "h_" + secrets.token_urlsafe(18)
-        self._handles[handle] = {
-            "epoch": candidate["epoch"],
-            "undone": False,
-            "before": _snapshot_record(candidate["base_text"], candidate["base_bindings"]),
-            "after": _snapshot_record(candidate["after_text"], candidate["after_bindings"]),
-        }
-        while len(self._handles) > self.MAX_HANDLES:
-            # FIFO eviction mirrors the page history cap; the oldest snapshots
-            # are the least likely still to be reachable by undo/redo.
-            self._handles.pop(next(iter(self._handles)))
-        payload = copy.deepcopy(self.state.payload())
-        payload["applied"] = copy.deepcopy(candidate["applied"])
-        return {"ok": True, "payload": payload, "handle": handle}
+        return self._adopt_candidate(candidate)
 
     # -- trusted undo/redo -------------------------------------------------
 
