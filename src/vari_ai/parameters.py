@@ -13,14 +13,26 @@ complete instance value mapping (pass {} when there are no values) and the
 already resolved values of the direct parent scope.  resolve_ref resolves one
 {"$param": "name"} reference, and validate_description checks plain-text
 descriptions (at most 4096 Unicode characters; explicit null is rejected).
+
+``dim`` accepts a positive integer, a single legacy symbol, or a bounded
+symbol-bearing expression over decimal integer literals and
+``+ - * // %`` (parentheses and interior spaces allowed).  Expression text is
+kept exactly as written for persistence; it is only parsed for validation,
+never executed.  ``dims`` is a 0..64 item array whose items are ``dim`` values
+or the integer placeholder ``-1`` (placeholders are allowed only in ``dims``).
+Single-symbol and integer ``dim`` values take a fast path that does not import
+the shape folder.
 """
 
 from __future__ import annotations
 
+import ast
 import keyword
 import math
 import re
 from collections.abc import Mapping
+
+from .errors import ShapeError
 
 MAX_PARAMS = 64
 MAX_SAFE_INTEGER = 9_007_199_254_740_991
@@ -28,8 +40,11 @@ MAX_TEXT_CHARS = 4096
 MAX_INTS_ITEMS = 64
 MAX_CHOICES = 64
 MAX_SYMBOL_CHARS = 64
+MAX_DIMS_ITEMS = 64
+MAX_DIM_EXPR_CHARS = 500
+MAX_DIM_EXPR_NODES = 200
 
-PARAM_TYPES = ("int", "float", "bool", "string", "enum", "ints", "dim")
+PARAM_TYPES = ("int", "float", "bool", "string", "enum", "ints", "dim", "dims")
 _DEF_FIELDS = frozenset(
     {"type", "default", "description", "min", "max", "choices", "required"}
 )
@@ -38,6 +53,41 @@ _NAME_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}")
 _SYMBOL_PATTERN = re.compile(
     r"[A-Za-z][A-Za-z0-9_]{0,%d}" % (MAX_SYMBOL_CHARS - 1)
 )
+_ALLOWED_DIM_NODES = (
+    ast.Expression, ast.BinOp, ast.UnaryOp, ast.Name, ast.Constant, ast.Load,
+    ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod, ast.USub,
+)
+_DIM_FORBIDDEN = {
+    ast.Call: "函数调用",
+    ast.Pow: "幂运算 **",
+    ast.Attribute: "属性访问",
+    ast.Subscript: "下标或索引",
+    ast.Lambda: "lambda 表达式",
+    ast.Compare: "比较运算",
+    ast.BoolOp: "布尔运算",
+    ast.IfExp: "条件表达式",
+    ast.List: "列表",
+    ast.Tuple: "元组",
+    ast.Dict: "字典",
+    ast.Set: "集合",
+    ast.JoinedStr: "字符串",
+    ast.FormattedValue: "格式化字符串",
+    ast.NamedExpr: "赋值表达式",
+    ast.Starred: "星号展开",
+    ast.Slice: "切片",
+    ast.Div: "真除法 /",
+    ast.BitAnd: "位运算 &",
+    ast.BitOr: "位运算 |",
+    ast.BitXor: "位运算 ^",
+    ast.LShift: "位移 <<",
+    ast.RShift: "位移 >>",
+    ast.MatMult: "矩阵乘 @",
+    ast.Invert: "按位取反 ~",
+    ast.Not: "逻辑非 not",
+    ast.And: "逻辑与 and",
+    ast.Or: "逻辑或 or",
+    ast.UAdd: "一元加号 +",
+}
 
 
 class ParameterError(ValueError):
@@ -187,6 +237,227 @@ def _validate_bounds(
         )
 
 
+def _indexed_path(path: tuple[object, ...], index: int) -> tuple[object, ...]:
+    """Point one ParameterError path at the 'index' item of its last part."""
+    last = path[-1]
+    return (*path[:-1], f"{last}[{index}]")
+
+
+def _dim_error(
+    name: str,
+    what: str,
+    detail: str,
+    path: tuple[object, ...],
+    *,
+    code: str = "value",
+) -> ParameterError:
+    # Indexed dims items carry the same element suffix on ``param`` so
+    # callers that build ``params.<param>`` paths keep the [i] location.
+    suffix = what[what.rfind("["):] if what.endswith("]") and "[" in what else ""
+    return ParameterError(
+        f"参数 {name}: {what}{detail}", param=f"{name}{suffix}",
+        field=what, path=path, code=code,
+    )
+
+
+def _validate_dim_expression(
+    name: str, text: str, what: str, path: tuple[object, ...]
+) -> str:
+    """Validate one dimension expression and return its original text.
+
+    A single legacy symbol is the fast path and never imports the shape
+    folder.  Every other expression is parsed with the AST whitelist and then
+    folded once by resolve_dim only to reject constant zero division and
+    constant negative results; the folded spelling is deliberately discarded.
+    """
+    if _SYMBOL_PATTERN.fullmatch(text) is not None:
+        if keyword.iskeyword(text) or text in _RESERVED_NAMES:
+            raise _dim_error(
+                name, what,
+                f" 包含非法符号名 {text!r}（不能是 Python 关键字或保留名）",
+                path,
+            )
+        return text
+    if len(text) > MAX_DIM_EXPR_CHARS:
+        raise _dim_error(
+            name, what,
+            f" 的维度表达式最多 {MAX_DIM_EXPR_CHARS} 个字符", path,
+            code="limit",
+        )
+    if "\\" in text:
+        raise _dim_error(name, what, " 的维度表达式不允许反斜杠续行", path)
+    if any(ord(char) < 32 or ord(char) == 127 for char in text):
+        raise _dim_error(
+            name, what, " 的维度表达式不能包含换行或控制字符", path
+        )
+    if not text.isascii():
+        raise _dim_error(
+            name, what,
+            " 的维度表达式只允许 ASCII 符号、整数、空格和 + - * // % 等记号",
+            path,
+        )
+    if text != text.strip():
+        raise _dim_error(name, what, " 的维度表达式首尾不能有空白", path)
+    if "#" in text:
+        raise _dim_error(name, what, " 的维度表达式不允许注释", path)
+    try:
+        tree = ast.parse(text, mode="eval")
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        raise _dim_error(
+            name, what, f" 不是合法的维度表达式: {text!r}", path
+        ) from None
+    nodes = list(ast.walk(tree))
+    if len(nodes) > MAX_DIM_EXPR_NODES:
+        raise _dim_error(
+            name, what,
+            f" 的维度表达式 AST 节点过多（上限 {MAX_DIM_EXPR_NODES} 个）",
+            path, code="limit",
+        )
+    names: list[str] = []
+    for node in nodes:
+        if isinstance(node, ast.Name):
+            names.append(node.id)
+            continue
+        if isinstance(node, ast.Constant):
+            if type(node.value) is not int:
+                raise _dim_error(
+                    name, what,
+                    " 的维度表达式只允许整数常量和符号", path,
+                )
+            source = text[node.col_offset:node.end_col_offset]
+            if re.fullmatch(r"0|[1-9][0-9]*", source) is None:
+                raise _dim_error(
+                    name, what,
+                    " 中的整数常量只允许无前导零的十进制字面量: "
+                    f"{source!r}",
+                    path,
+                )
+            if abs(node.value) > MAX_SAFE_INTEGER:
+                raise _dim_error(
+                    name, what,
+                    " 中的整数常量绝对值不能超过安全整数 "
+                    f"±{MAX_SAFE_INTEGER}",
+                    path, code="limit",
+                )
+            continue
+        if isinstance(node, _ALLOWED_DIM_NODES):
+            continue
+        label = _DIM_FORBIDDEN.get(type(node), type(node).__name__)
+        raise _dim_error(
+            name, what,
+            f" 不允许{label}（维度表达式只允许符号、整数、括号和 + - * // %）",
+            path,
+        )
+    if not names:
+        detail = " 必须包含至少一个符号"
+        if text.strip() == "-1":
+            detail += "；-1 占位只能作为 dims 中的整数项书写"
+        else:
+            detail += "，不能是纯数字字符串"
+        raise _dim_error(name, what, detail, path)
+    for symbol in names:
+        if (
+            _SYMBOL_PATTERN.fullmatch(symbol) is None
+            or keyword.iskeyword(symbol)
+            or symbol in _RESERVED_NAMES
+        ):
+            raise _dim_error(
+                name, what,
+                f" 包含非法符号名 {symbol!r}（需匹配 "
+                "[A-Za-z][A-Za-z0-9_]{0,63}，单个符号名最多 "
+                f"{MAX_SYMBOL_CHARS} 字符，不能是 Python 关键字或保留名）",
+                path,
+            )
+    try:
+        from .shape import resolve_dim
+        resolve_dim(text)
+    except ShapeError as exc:
+        raise _dim_error(
+            name, what, f" 的维度表达式无效: {exc.message}", path
+        ) from None
+    except (RecursionError, MemoryError):
+        raise _dim_error(
+            name, what, " 的维度表达式嵌套过深", path, code="limit"
+        ) from None
+    return text
+
+
+def _validate_dim_item(
+    name: str,
+    value: object,
+    what: str,
+    path: tuple[object, ...],
+    *,
+    placeholder: bool,
+) -> int | str:
+    """Validate one dim item; the integer -1 placeholder is dims-only."""
+    if type(value) is int:
+        if placeholder and value == -1:
+            return -1
+        if value < -MAX_SAFE_INTEGER or value > MAX_SAFE_INTEGER:
+            raise _dim_error(
+                name, what,
+                f" {value} 超出安全整数范围 ±{MAX_SAFE_INTEGER}", path,
+                code="limit",
+            )
+        if value < 1:
+            if not placeholder and value == -1:
+                raise _dim_error(
+                    name, what,
+                    " -1 只在 dims 输入中允许作为占位整数；dim 必须是 "
+                    f"1 到 {MAX_SAFE_INTEGER} 的正整数、单个合法符号或"
+                    "受限维度表达式",
+                    path,
+                )
+            allowed = (
+                f"1 到 {MAX_SAFE_INTEGER} 的正整数或 -1 占位"
+                if placeholder
+                else f"1 到 {MAX_SAFE_INTEGER} 的正整数"
+            )
+            raise _dim_error(
+                name, what,
+                f" 必须是 {allowed}、单个合法符号或受限维度表达式，"
+                f"收到整数 {value}",
+                path,
+            )
+        return value
+    if isinstance(value, str):
+        return _validate_dim_expression(name, value, what, path)
+    allowed = (
+        "正整数、-1 占位、单个合法符号或受限维度表达式"
+        if placeholder
+        else "正整数、单个合法符号或受限维度表达式"
+    )
+    raise _dim_error(name, what, f" 必须是{allowed}", path, code="type")
+
+
+def _validate_dims(
+    name: str,
+    value: object,
+    what: str,
+    path: tuple[object, ...],
+) -> list[int | str]:
+    if not isinstance(value, list):
+        raise _dim_error(
+            name, what,
+            f" 必须是维度数组（最多 {MAX_DIMS_ITEMS} 项）", path,
+            code="type",
+        )
+    if len(value) > MAX_DIMS_ITEMS:
+        raise _dim_error(
+            name, what, f" 最多 {MAX_DIMS_ITEMS} 项", path, code="limit"
+        )
+    items: list[int | str] = []
+    for index, item in enumerate(value):
+        items.append(
+            _validate_dim_item(
+                name, item, f"{what}[{index}]", _indexed_path(path, index),
+                placeholder=True,
+            )
+        )
+    return items
+
+
 def _validate_value(
     name: str,
     typ: str,
@@ -197,8 +468,9 @@ def _validate_value(
 ) -> object:
     """Check one concrete value and return it as a JSON value.
 
-    ints become list[int], float values become float, dim/string/enum/bool
-    keep their JSON type; None is always rejected.
+    ints/dims become fresh lists, float values become float, dim/string/enum/
+    bool keep their JSON type; None is always rejected.  Dimension expression
+    strings are returned exactly as written (never materialised or rewritten).
     """
     if value is None:
         raise ParameterError(
@@ -259,28 +531,11 @@ def _validate_value(
             items.append(item)
         return items
     if typ == "dim":
-        if type(value) is int:
-            if value < 1 or value > MAX_SAFE_INTEGER:
-                raise ParameterError(
-                    f"参数 {name}: {what}必须是正整数或单个合法符号",
-                    param=name, field=what, path=path, code="value",
-                )
-            return value
-        if isinstance(value, str):
-            if (
-                _SYMBOL_PATTERN.fullmatch(value) is None
-                or keyword.iskeyword(value)
-                or value in _RESERVED_NAMES
-            ):
-                raise ParameterError(
-                    f"参数 {name}: {what}必须是正整数或单个合法符号",
-                    param=name, field=what, path=path, code="value",
-                )
-            return value
-        raise ParameterError(
-            f"参数 {name}: {what}必须是正整数或单个合法符号", param=name,
-            field=what, path=path, code="value",
+        return _validate_dim_item(
+            name, value, what, path, placeholder=False
         )
+    if typ == "dims":
+        return _validate_dims(name, value, what, path)
     raise ParameterError(
         f"参数 {name}: 未知类型 {typ!r}", param=name, field=what, path=path,
         code="type",
@@ -559,7 +814,8 @@ def resolve_params(
     values, bad types/ranges, and references outside the direct parent are
     all rejected with a ValueError that names the parameter.  Defaults are
     filled into the result; the caller's mappings and nested lists are never
-    shared.  float values are normalised to float and ints to list[int].
+    shared.  float values are normalised to float, ints and dims to fresh
+    lists; ``dim`` expression strings are returned exactly as written.
     """
     validated = validate_defs(defs)
     if not isinstance(values, Mapping):
@@ -621,6 +877,9 @@ def resolve_params(
 
 __all__ = [
     "MAX_CHOICES",
+    "MAX_DIM_EXPR_CHARS",
+    "MAX_DIM_EXPR_NODES",
+    "MAX_DIMS_ITEMS",
     "MAX_INTS_ITEMS",
     "MAX_PARAMS",
     "MAX_SAFE_INTEGER",

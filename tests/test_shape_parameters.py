@@ -155,7 +155,7 @@ class ParameterSchemaTests(unittest.TestCase):
             {"x": {"type": "dim", "default": 0}},
             {"x": {"type": "dim", "default": -1}},
             {"x": {"type": "dim", "default": 1.5}},
-            {"x": {"type": "dim", "default": "N + 1"}},
+            {"x": {"type": "dim", "default": "N ** 2"}},
             {"x": {"type": "dim", "default": "for"}},
             {"x": {"type": "dim", "default": "constructor"}},
             {"x": {"type": "dim", "default": "A" * 65}},
@@ -174,6 +174,10 @@ class ParameterSchemaTests(unittest.TestCase):
     def test_validate_defs_allows_sixty_four_parameters(self) -> None:
         raw = {f"p{i}": {"type": "int", "default": i} for i in range(MAX_PARAMS)}
         self.assertEqual(len(validate_defs(raw)), MAX_PARAMS)
+
+    def test_validate_defs_keeps_dim_expression_default_verbatim(self) -> None:
+        validated = validate_defs({"d": {"type": "dim", "default": "N + 1"}})
+        self.assertEqual(validated["d"]["default"], "N + 1")
 
     def test_description_is_plain_bounded_text(self) -> None:
         self.assertEqual(validate_description(""), "")
@@ -278,7 +282,7 @@ class ParameterSchemaTests(unittest.TestCase):
             ({"height": 1, "sizes": [1, True]}, None, "sizes"),
             ({"height": 1, "sizes": [2] * (MAX_INTS_ITEMS + 1)}, None, "sizes"),
             ({"height": 1, "dims": 0}, None, "dims"),
-            ({"height": 1, "dims": "N + 1"}, None, "dims"),
+            ({"height": 1, "dims": "N ** 2"}, None, "dims"),
             ({"height": 1, "width": {"$param": "hidden"}}, None, "width"),
             ({"height": 1, "width": {"$param": "hidden", "extra": 1}}, None, "width"),
             ({"height": 1, "width": {"$param": 5}}, None, "width"),
@@ -591,7 +595,19 @@ class ShapeParamEvaluateTests(ShapeParamParseCase):
             evaluate_shape_op(op, (("B",),), {"d": "M", "d2": 8}),
             ("B", "M + 1", 8),
         )
-        for bad in (0, -2, 1.5, "N + 1", "for", "N,M", "", "constructor", True):
+        self.assertEqual(
+            evaluate_shape_op(op, (("B",),), {"d": "N + 1", "d2": 8}),
+            ("B", "N + 2", 8),
+        )
+        nplus = self.op(
+            "def ParamDimNPlus(x):\n    return (x[0], d2)\n",
+            {"d2": {"type": "dim", "default": "N + 1"}},
+        )
+        self.assertEqual(evaluate_shape_op(nplus, (("B",),)), ("B", "N + 1"))
+        for bad in (
+            0, -2, 1.5, "for", "N,M", "", "constructor", True,
+            "N ** 2", "N +", "len(N)", "N[0]",
+        ):
             with self.subTest(bad=bad):
                 error = self._raises_param(op, (("B",),), {"d": bad, "d2": 8})
                 self.assertEqual(error.path, "params.d")

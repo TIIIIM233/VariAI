@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import functools
+import math
 import operator
 
 from .errors import ShapeError
@@ -67,20 +68,23 @@ def _key(node):
         return None
 
 
-def _same(a, b):
-    ka, kb = _key(a), _key(b)
-    return ka is not None and ka == kb
+def _is_positive_int(node):
+    return (isinstance(node, ast.Constant) and type(node.value) is int
+            and not isinstance(node.value, bool) and node.value > 0)
 
 
-def _positive_atom(node):
-    # A base symbol is assumed a positive integer (>= 1). A literal positive
-    # int is a known non-zero divisor. Derived expressions such as N - 1 are
-    # deliberately NOT positive atoms: they may be zero (N == 1).
-    if isinstance(node, ast.Name):
+def _is_positive_expr(node):
+    """Conservatively prove a dimension expression is a positive integer.
+
+    Only positive integer literals, base symbols (>= 1), and additions or
+    multiplications of such expressions qualify. Subtraction, floor division,
+    modulo, calls and derived terms such as ``N - 1`` may be zero or negative,
+    so callers must not assume them non-zero (for example to cancel them).
+    """
+    if _is_positive_int(node) or isinstance(node, ast.Name):
         return True
-    if (isinstance(node, ast.Constant) and type(node.value) is int
-            and not isinstance(node.value, bool) and node.value > 0):
-        return True
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mult)):
+        return _is_positive_expr(node.left) and _is_positive_expr(node.right)
     return False
 
 
@@ -94,12 +98,13 @@ def _divmod_parts(node):
 def _has_unsafe_divmod(tree):
     for nd in ast.walk(tree):
         parts = _divmod_parts(nd)
-        if parts is not None and not _positive_atom(parts[1]):
+        if parts is not None and not _is_positive_expr(parts[1]):
             return True
     return False
 
 
 def _flatten_mul(node):
+    # Split a product into its integer coefficient and its other factors.
     coeff = 1
     factors = []
     stack = [node]
@@ -111,89 +116,254 @@ def _flatten_mul(node):
         elif (isinstance(x, ast.Constant) and type(x.value) is int
               and not isinstance(x.value, bool)):
             coeff *= x.value
-        elif (isinstance(x, ast.UnaryOp) and isinstance(x.op, ast.USub)
-              and isinstance(x.operand, ast.Constant)
-              and type(x.operand.value) is int):
-            coeff *= -x.operand.value
+        elif isinstance(x, ast.UnaryOp) and isinstance(x.op, (ast.USub, ast.UAdd)):
+            if isinstance(x.op, ast.USub):
+                coeff = -coeff
+            stack.append(x.operand)
         else:
             factors.append(x)
     return coeff, factors
 
 
-def _has_name(factors, rid):
-    return any(isinstance(f, ast.Name) and f.id == rid for f in factors)
+def _canonical_key(node):
+    # Structural identity under shape's commutative canonical folding.
+    try:
+        value = _shape_canonical(node)
+    except ShapeError:
+        return ("raw", ast.dump(node, include_attributes=False))
+    if isinstance(value, int):
+        return ("int", value)
+    if isinstance(value, str):
+        return ("str", value)
+    return ("raw", ast.dump(node, include_attributes=False))
 
 
-def _remove_one_name(factors, rid):
-    out = []
-    removed = False
-    for f in factors:
-        if not removed and isinstance(f, ast.Name) and f.id == rid:
-            removed = True
-            continue
-        out.append(f)
-    return out, removed
+def _build_product(coeff, factors):
+    # Rebuild ``coeff * factors...`` as an AST product.
+    if coeff == 0:
+        return ast.Constant(0)
+    node = None
+    if coeff != 1 or not factors:
+        node = ast.Constant(coeff)
+    for factor in factors:
+        node = factor if node is None else ast.BinOp(node, ast.Mult(), factor)
+    return node
 
 
-def _add_terms(node):
+def _sum_terms(node):
+    # Flatten additions/subtractions to additive terms; subtracted terms are
+    # wrapped in a unary minus, which _flatten_mul turns into a coefficient.
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        return _add_terms(node.left) + _add_terms(node.right)
+        return _sum_terms(node.left) + _sum_terms(node.right)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub):
+        return _sum_terms(node.left) + [
+            ast.UnaryOp(ast.USub(), term) for term in _sum_terms(node.right)]
     return [node]
 
 
-def _divide_term_by_name(term, rid):
-    # term // rid for a sum-distribution term; every term must contain rid.
-    if isinstance(term, ast.Name):
-        return ast.Constant(1) if term.id == rid else None
-    if isinstance(term, ast.BinOp) and isinstance(term.op, ast.Mult):
+def _sum_nodes(terms):
+    kept = [term for term in terms
+            if not (isinstance(term, ast.Constant)
+                    and type(term.value) is int and term.value == 0)]
+    if not kept:
+        return ast.Constant(0)
+    node = kept[0]
+    for term in kept[1:]:
+        node = ast.BinOp(node, ast.Add(), term)
+    return node
+
+
+def _factor_sum(left):
+    # Factor a common numeric coefficient and shared factors out of a sum:
+    # 64 * N + 64 -> 64 * (N + 1). Zero terms are ignored. Returns
+    # (factor, remainder) or None when there is no common factor to extract.
+    data = []
+    for term in _sum_terms(left):
         coeff, factors = _flatten_mul(term)
-        if not _has_name(factors, rid):
+        if coeff == 0:
+            continue
+        data.append((coeff, list(factors),
+                     [_canonical_key(factor) for factor in factors]))
+    if not data:
+        return (ast.Constant(1), ast.Constant(0))
+    common_coeff = 0
+    for coeff, _, _ in data:
+        common_coeff = math.gcd(common_coeff, abs(coeff))
+    common_counts = {}
+    for key in data[0][2]:
+        if key in common_counts:
+            continue
+        count = data[0][2].count(key)
+        for _, _, keys in data[1:]:
+            count = min(count, keys.count(key))
+            if count == 0:
+                break
+        if count:
+            common_counts[key] = count
+    if common_coeff == 1 and not common_counts:
+        return None
+    representatives = {}
+    for factor, key in zip(data[0][1], data[0][2]):
+        representatives.setdefault(key, factor)
+    factor_nodes = []
+    for key, count in common_counts.items():
+        factor_nodes.extend([representatives[key]] * count)
+    factor_node = _build_product(common_coeff, factor_nodes)
+    remainder_terms = []
+    for coeff, factors, keys in data:
+        needed = dict(common_counts)
+        remaining = []
+        for factor, key in zip(factors, keys):
+            if needed.get(key, 0):
+                needed[key] -= 1
+                continue
+            remaining.append(factor)
+        remainder_terms.append(_build_product(coeff // common_coeff, remaining))
+    remainder = _sum_nodes(remainder_terms)
+    if isinstance(remainder, ast.Constant) and remainder.value == 0:
+        return (ast.Constant(1), ast.Constant(0))
+    return (factor_node, remainder)
+
+def _exact_quotient(left, right):
+    # Return a quotient AST only when left is provably divisible by right;
+    # right is already known to be a positive expression. None means the
+    # divisibility is unproven: p // (B * H) never assumes p is a multiple.
+    if _canonical_key(left) == _canonical_key(right):
+        return ast.Constant(1)
+
+    if isinstance(left, ast.BinOp) and isinstance(left.op, (ast.Add, ast.Sub)):
+        terms = _sum_terms(left)
+        if len(terms) > 1:
+            quotients = []
+            for term in terms:
+                quotient = _exact_quotient(term, right)
+                if quotient is None:
+                    quotients = None
+                    break
+                quotients.append(quotient)
+            if quotients is not None:
+                return _sum_nodes(quotients)
+            # Every term divisible is not the only exact case: a common sum
+            # factor can match the divisor, e.g. 64 * N + 64 = 64 * (N + 1).
+            factored = _factor_sum(left)
+            if factored is not None:
+                factor, remainder = factored
+                if isinstance(remainder, ast.Constant) and remainder.value == 0:
+                    return ast.Constant(0)
+                return _exact_quotient(
+                    ast.BinOp(factor, ast.Mult(), remainder), right)
+
+    left_coeff, left_factors = _flatten_mul(left)
+    right_coeff, right_factors = _flatten_mul(right)
+    if right_coeff <= 0:
+        return None
+    if left_coeff == 0:
+        return ast.Constant(0)  # 0 is a multiple of every positive divisor
+
+    remaining = list(left_factors)
+    keys = [_canonical_key(factor) for factor in remaining]
+    for factor in right_factors:
+        key = _canonical_key(factor)
+        try:
+            index = keys.index(key)
+        except ValueError:
             return None
-        rest, removed = _remove_one_name(factors, rid)
-        if not removed:
-            return None
-        node = ast.Constant(coeff) if coeff != 1 else None
-        for f in rest:
-            node = f if node is None else ast.BinOp(node, ast.Mult(), f)
-        return node if node is not None else ast.Constant(1)
-    return None
+        keys.pop(index)
+        remaining.pop(index)
+    if left_coeff % right_coeff != 0:
+        return None
+    return _build_product(left_coeff // right_coeff, remaining)
 
 
-_PREC = {ast.Add: 2, ast.Sub: 2, ast.Mult: 4, ast.FloorDiv: 4, ast.Mod: 4}
+def _partial_fdiv(left, right):
+    # floor((g * a) / (g * b)) == floor(a / b) for a positive integer g, so
+    # removing a common positive factor is safe for //. The same is NOT true
+    # for %: (B * D) % (B * H) must never become D % H.
+    if isinstance(left, ast.BinOp) and isinstance(left.op, (ast.Add, ast.Sub)):
+        partial = _partial_fdiv_sum(left, right)
+        if partial is not None:
+            return partial
+        factored = _factor_sum(left)
+        if factored is not None:
+            factor, remainder = factored
+            if not (isinstance(remainder, ast.Constant) and remainder.value == 0):
+                return _partial_fdiv(
+                    ast.BinOp(factor, ast.Mult(), remainder), right)
+        return None
+    left_coeff, left_factors = _flatten_mul(left)
+    right_coeff, right_factors = _flatten_mul(right)
+    if right_coeff <= 0:
+        return None
+    if left_coeff == 0:
+        return ast.Constant(0)
+    common_coeff = math.gcd(abs(left_coeff), right_coeff)
+    remaining = list(left_factors)
+    keys = [_canonical_key(factor) for factor in remaining]
+    kept_right = []
+    for factor in right_factors:
+        key = _canonical_key(factor)
+        try:
+            index = keys.index(key)
+        except ValueError:
+            kept_right.append(factor)
+            continue
+        keys.pop(index)
+        remaining.pop(index)
+    if common_coeff == 1 and len(kept_right) == len(right_factors):
+        return None  # nothing safe could be cancelled: keep the unknown quotient
+    new_left = _build_product(left_coeff // common_coeff, remaining)
+    new_right = _build_product(right_coeff // common_coeff, kept_right)
+    if isinstance(new_right, ast.Constant) and new_right.value == 1:
+        return new_left
+    return ast.BinOp(new_left, ast.FloorDiv(), new_right)
 
 
-def _prec(node):
-    if isinstance(node, ast.BinOp):
-        return _PREC.get(type(node.op), 8)
-    return 8
-
-
-def _render(node, minimum=0):
-    if isinstance(node, ast.Constant) and type(node.value) is int:
-        return str(node.value)
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.BinOp):
-        p = _prec(node)
-        left = _render(node.left, p + 1)
-        right = _render(node.right, p + 1)
-        if left is None or right is None:
-            return None
-        op = {ast.Add: " + ", ast.Sub: " - ", ast.Mult: " * ",
-              ast.FloorDiv: " // ", ast.Mod: " % "}.get(type(node.op))
-        if op is None:
-            return None
-        text = left + op + right
-        return "(" + text + ")" if p < minimum else text
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-        inner = _render(node.operand, 9)
-        return ("-" + inner) if inner is not None else None
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-        args = [_render(a, 0) for a in node.args]
-        if any(a is None for a in args):
-            return None
-        return node.func.id + "(" + ", ".join(args) + ")"
-    return None
+def _partial_fdiv_sum(left, right):
+    # Cancel only factors present in EVERY term of a sum against the divisor.
+    right_coeff, right_factors = _flatten_mul(right)
+    if right_coeff <= 0:
+        return None
+    # Each entry is [term, coefficient, factors, canonical factor keys].
+    data = []
+    for term in _sum_terms(left):
+        coeff, factors = _flatten_mul(term)
+        if coeff == 0:
+            continue
+        data.append([term, coeff, list(factors),
+                     [_canonical_key(factor) for factor in factors]])
+    if not data:
+        return ast.Constant(0)
+    common_coeff = right_coeff
+    for _, coeff, _, _ in data:
+        common_coeff = math.gcd(common_coeff, abs(coeff))
+    changed = common_coeff != 1
+    kept_right = []
+    for factor in right_factors:
+        key = _canonical_key(factor)
+        positions = []
+        for _, _, _, keys in data:
+            try:
+                positions.append(keys.index(key))
+            except ValueError:
+                positions = None
+                break
+        if positions is None:
+            kept_right.append(factor)
+            continue
+        for entry, position in zip(data, positions):
+            entry[2].pop(position)
+            entry[3].pop(position)
+        changed = True
+    if not changed:
+        return None
+    terms = []
+    for _, coeff, factors, _ in data:
+        terms.append(_build_product(coeff // common_coeff, factors))
+    new_left = _sum_nodes(terms)
+    new_right = _build_product(right_coeff // common_coeff, kept_right)
+    if isinstance(new_right, ast.Constant) and new_right.value == 1:
+        return new_left
+    return ast.BinOp(new_left, ast.FloorDiv(), new_right)
 
 
 def _shape_canonical(node):
@@ -284,8 +454,8 @@ def simplify_dim(text):
     if body is None:
         return None
     try:
-        # Safety first: reject the ENTIRE expression if it contains ANY possibly
-        # zero divisor (e.g. N // (N - 1) nested inside a product/modulus) or any
+        # Safety first: reject the ENTIRE expression if it contains ANY divisor
+        # not provably positive (e.g. N - 1 may be zero or negative) or any
         # broadcast/function Call. Otherwise coefficient/modulo cancellation such
         # as ((N // (N - 1)) * 4) % 4 -> 0 would swallow a division-by-zero risk,
         # and (broadcast(N, M) * 4) % 4 -> 0 would swallow the broadcast
@@ -297,58 +467,32 @@ def simplify_dim(text):
 
         is_mod = isinstance(body, ast.BinOp) and isinstance(body.op, ast.Mod)
         is_fdiv = isinstance(body, ast.BinOp) and isinstance(body.op, ast.FloorDiv)
-        if (is_mod or is_fdiv) and not _positive_atom(body.right):
-            return None
-
         if is_mod:
             right = body.right
-            if _same(body.left, right):
-                return 0  # N % N, with N a known positive atom
-            if (isinstance(right, ast.Constant) and type(right.value) is int
-                    and not isinstance(right.value, bool) and right.value > 0):
-                coeff, factors = _flatten_mul(body.left)
-                if factors and coeff % right.value == 0:
-                    return 0  # (8 * N) % 4: whole product is a multiple of k
+            if not _is_positive_expr(right):
+                return None
+            # Remainders are never partially cancelled: (B * D) % (B * H) is
+            # not D % H. Only proven exact divisibility yields zero.
+            if _exact_quotient(body.left, right) is not None:
+                return 0
             return None
 
         if is_fdiv:
             right = body.right
-            if not isinstance(right, ast.Name):
-                return None  # only base-symbol divisors are proven non-zero here
-            rid = right.id
-            left = body.left
-
-            if isinstance(left, ast.BinOp) and isinstance(left.op, ast.Add):
-                terms = _add_terms(left)
-                quot = []
-                for term in terms:
-                    q = _divide_term_by_name(term, rid)
-                    if q is None:
-                        return None  # a term lacks the factor: no safe distribution
-                    quot.append(q)
-                node = quot[0]
-                for q in quot[1:]:
-                    node = ast.BinOp(node, ast.Add(), q)
-                return _shape_canonical(node)
-
-            coeff, factors = _flatten_mul(left)
-            if _has_name(factors, rid):
-                rest, removed = _remove_one_name(factors, rid)
-                if not removed:
-                    return None
-                if not rest:
-                    return coeff  # N // N -> 1 (or 8*N//N -> 8)
-                node = ast.Constant(coeff) if coeff != 1 else None
-                for f in rest:
-                    node = f if node is None else ast.BinOp(node, ast.Mult(), f)
-                return _shape_canonical(node)
+            if not _is_positive_expr(right):
+                return None
+            exact = _exact_quotient(body.left, right)
+            if exact is not None:
+                return _shape_canonical(exact)
+            partial = _partial_fdiv(body.left, right)
+            if partial is not None:
+                return _shape_canonical(partial)
             return None
 
-       # Only the unsafe-divisor cancellation/modulo patterns are simplified;
-       # general expressions keep their existing canonical render.
-        # Safe polynomial distribution/difference cancellation via bounded,
-        # lazy SymPy expansion (interleaved multiply/add with cancellable
-        # terms); None keeps the old render without SymPy or when not shorter.
+        # General expressions keep their existing canonical render. Safe
+        # polynomial distribution/difference cancellation via bounded, lazy
+        # SymPy expansion (interleaved multiply/add with cancellable terms);
+        # None keeps the old render without SymPy or when not shorter.
         poly_node = _sympy_polynomial(body)
         if poly_node is not None:
             canonical = _shape_canonical(poly_node)
@@ -369,61 +513,93 @@ def _as_ast(value):
     return None
 
 
-def _positive_increment(node):
-    # Strictly positive additive term: a positive literal or a base
-    # positive-integer symbol (N, M). Derived terms such as N - 1 are not Add
-    # nodes and are not assumed strictly positive here.
-    if isinstance(node, ast.Constant):
-        return type(node.value) is int and not isinstance(node.value, bool) and node.value > 0
-    return isinstance(node, ast.Name)
+def _constant_int_value(node):
+    if (isinstance(node, ast.Constant) and type(node.value) is int
+            and not isinstance(node.value, bool)):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        inner = node.operand
+        if (isinstance(inner, ast.Constant) and type(inner.value) is int
+                and not isinstance(inner.value, bool)):
+            return -inner.value if isinstance(node.op, ast.USub) else inner.value
+    return None
 
 
 def _sum_dominates(sum_node, base_node):
     # True if sum_node is X + inc where X is structurally base_node and inc is
-    # a strictly positive term (literal > 0 or a base symbol such as N/M).
-    # Either Add operand may be the base, so N + M dominates BOTH N and M, not
-    # just the first returned side. Derived terms (N - 1) are not positive
-    # increments via _positive_increment (they may be zero).
+    # a provably positive expression (positive literal, base symbol, or an
+    # Add/Mult of those). Either Add operand may be the base, so N + M
+    # dominates BOTH N and M, not just the first returned side. Derived terms
+    # such as N - 1 are not positive under _is_positive_expr (they may be 0).
     if not (isinstance(sum_node, ast.BinOp) and isinstance(sum_node.op, ast.Add)):
         return False
     if _key(base_node) is None:
         return False
     x, y = sum_node.left, sum_node.right
-    if _key(x) == _key(base_node) and _positive_increment(y):
+    if _key(x) == _key(base_node) and _is_positive_expr(y):
         return True
-    if _key(y) == _key(base_node) and _positive_increment(x):
+    if _key(y) == _key(base_node) and _is_positive_expr(x):
         return True
     return False
 
 
-def _positive_name_compare(ln, op, rn):
-    # Base positive-integer symbol axioms against 0/1 bounds. Only proven
-    # True facts are returned; unknown/boundary cases stay None.
-    name = None
-    const = None
-    name_left = False
-    if isinstance(ln, ast.Name) and isinstance(rn, ast.Constant):
-        name, const, name_left = ln, rn.value, True
-    elif isinstance(rn, ast.Name) and isinstance(ln, ast.Constant):
-        name, const, name_left = rn, ln.value, False
-    if name is None or type(const) is not int or isinstance(const, bool):
-        return None
-    if const not in (0, 1):
-        return None
-    # Normalise to: name OP const  (flip when the name is on the right).
-    if not name_left:
-        flip = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!="}
-        op = flip.get(op, op)
-    if const == 0:
-        if op in (">", ">="):
-            return True   # N > 0, N >= 0 (N >= 1)
-        if op == "==":
-            return False  # a positive base symbol is never zero (also 0 == N)
-        if op == "!=":
-            return True
-    if const == 1:
-        if op == ">=":
-            return True   # N >= 1
+def _positive_expr_compare(expr, op, value):
+    # expr is conservatively positive (>= 1) and value is an integer constant.
+    # Positivity alone only decides boundaries at 0/1 and below; e.g. N + 1 >= 2
+    # needs a sharper lower bound and stays unknown. Only proven facts return.
+    if op == ">":
+        return True if value <= 0 else None
+    if op == ">=":
+        return True if value <= 1 else None
+    if op == "<":
+        return False if value <= 1 else None
+    if op == "<=":
+        return False if value <= 0 else None
+    if op == "==":
+        return False if value <= 0 else None
+    if op == "!=":
+        return True if value <= 0 else None
+    return None
+
+
+def _is_negative_expr(node):
+    # Conservatively prove a dimension expression is a negative integer: a
+    # negated positive expression, a negative numeric coefficient times only
+    # positive factors, or a sum/subtraction of known negative/positive parts.
+    # Derived or possibly-zero forms such as -(B - 1), 1 - B or -B + H are
+    # deliberately not guessed negative.
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        return _is_positive_expr(node.operand)
+    if isinstance(node, ast.BinOp):
+        if isinstance(node.op, ast.Mult):
+            coeff, factors = _flatten_mul(node)
+            return coeff < 0 and all(_is_positive_expr(f) for f in factors)
+        if isinstance(node.op, ast.Add):
+            return _is_negative_expr(node.left) and _is_negative_expr(node.right)
+        if isinstance(node.op, ast.Sub):
+            if not _is_positive_expr(node.right):
+                return False
+            return (_constant_int_value(node.left) == 0
+                    or _is_negative_expr(node.left))
+    return False
+
+
+def _negative_expr_compare(op, value):
+    # expr is conservatively negative (<= -1) and value is an integer constant.
+    # Only boundaries at 0/-1 can be decided from strict negativity; e.g.
+    # -B < -1 stays unknown because B may be 1.
+    if op == "<":
+        return True if value >= 0 else None
+    if op == "<=":
+        return True if value >= -1 else None
+    if op == ">":
+        return False if value >= 0 else None
+    if op == ">=":
+        return False if value >= 0 else None
+    if op == "==":
+        return False if value >= 0 else None
+    if op == "!=":
+        return True if value >= 0 else None
     return None
 
 
@@ -477,6 +653,11 @@ def compare_dims(left, op, right):
     if ln is None or rn is None:
         return None
 
+    left_const = _constant_int_value(ln)
+    right_const = _constant_int_value(rn)
+    if left_const is not None and right_const is not None:
+        return _OPS[op](left_const, right_const)
+
     # Unknown / possibly-zero denominators: no equality fast path, no proof.
     if _has_unsafe_divmod(ln) or _has_unsafe_divmod(rn):
         return None
@@ -509,9 +690,30 @@ def compare_dims(left, op, right):
         if fop in growth_false:
             return False
 
-    positive = _positive_name_compare(ln, op, rn)
-    if positive is not None:
-        return positive
+    # A conservatively positive expression is >= 1: decide comparisons against
+    # integer bounds on either side, flipping the operator when it is on the
+    # right (e.g. 0 < B * H and N + 1 > 0).
+    if _is_positive_expr(ln) and right_const is not None:
+        positive = _positive_expr_compare(ln, op, right_const)
+        if positive is not None:
+            return positive
+    if _is_positive_expr(rn) and left_const is not None:
+        positive = _positive_expr_compare(rn, flip.get(op, op), left_const)
+        if positive is not None:
+            return positive
+
+    # A conservatively negative expression is <= -1: decide comparisons against
+    # integer bounds on either side, flipping the operator when it is on the
+    # right (e.g. -B < 0 and 0 > -B). Derived, possibly-zero forms such as
+    # -(B - 1) or 1 - B are not negative and stay unknown.
+    if _is_negative_expr(ln) and right_const is not None:
+        negative = _negative_expr_compare(op, right_const)
+        if negative is not None:
+            return negative
+    if _is_negative_expr(rn) and left_const is not None:
+        negative = _negative_expr_compare(flip.get(op, op), left_const)
+        if negative is not None:
+            return negative
 
     # Distinct independent symbols are not proven unequal merely by name.
     if op == "==":

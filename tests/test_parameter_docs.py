@@ -13,6 +13,7 @@ from vari_ai.document import Document
 from vari_ai.errors import DocumentError
 from vari_ai.parameters import (
     MAX_CHOICES,
+    MAX_DIMS_ITEMS,
     MAX_INTS_ITEMS,
     MAX_PARAMS,
     MAX_SAFE_INTEGER,
@@ -318,13 +319,18 @@ class ParameterDefinitionTests(unittest.TestCase):
         )
 
     def test_dim_rules(self) -> None:
-        for value in (1, 3, "B", "seq_len", "B2"):
+        # The scalar dim type keeps its positive-integer/symbol rule and now
+        # also accepts bounded symbol-bearing expressions, stored verbatim.
+        for value in (1, 3, "B", "seq_len", "B2",
+                      "B * N", "(B + H) // 2", "N - 1", "B + -1", "-B"):
             self.assertEqual(
                 resolve_params({"d": {"type": "dim"}}, {"d": value}), {"d": value}
             )
-        for bad in (0, -1, True, False, 1.0, "B * N", "1B", "", "_x",
-                    "width ", "class", "constructor", "prototype", "a" * 65,
-                    2 ** 53, None):
+        for bad in (0, -1, True, False, 1.0, "1B", "", "_x",
+                    "width ", " B + 1", "class", "constructor", "prototype", "a" * 65,
+                    "256", "2 * 3", "B ** 2", "broadcast(B, N)", "B[0]", "B.real",
+                    "B // 0", "B // (N - N)", "N - N - 1", "B / 2", "B + 1.5",
+                    " + ".join(["B"] * 51), 2 ** 53, None):
             with self.subTest(bad=repr(bad)[:20]):
                 with self.assertRaises(ValueError) as ctx:
                     resolve_params({"d": {"type": "dim"}}, {"d": bad})
@@ -333,6 +339,30 @@ class ParameterDefinitionTests(unittest.TestCase):
         self.assert_def_error({"d": {"type": "dim", "max": 4}}, "d")
         self.assert_def_error({"d": {"type": "dim", "default": 0}}, "d")
         self.assert_def_error({"d": {"type": "dim", "default": True}}, "d")
+
+    def test_dims_rules(self) -> None:
+        # dims is a 0..64 item list of dim values or the -1 placeholder; the
+        # schema validates items but leaves reshape-only rules to the DSL.
+        defs = {"dims": {"type": "dims"}}
+        for value in ([], [1, "B", -1], ["B * H", "(B + H) // 2", -1],
+                      ["B", "H"], [-1, -1]):
+            self.assertEqual(resolve_params(defs, {"dims": value}), {"dims": value})
+        for bad in (None, "B,H,-1", ("B", "H"), [0], [-2], [True], [1.0],
+                    ["1"], ["-1"], ["B ", "H"], ["_x"], ["B ** 2"],
+                    ["B // 0"], ["N - N - 1"], [1] * (MAX_DIMS_ITEMS + 1)):
+            with self.subTest(bad=repr(bad)[:30]):
+                with self.assertRaises(ValueError) as ctx:
+                    resolve_params(defs, {"dims": bad})
+                self.assertIn("dims", str(ctx.exception))
+        with self.assertRaises(ValueError) as ctx:
+            resolve_params(defs, {"dims": ["B", 0]})
+        self.assertIn("dims", str(ctx.exception))
+        self.assertIn("[1]", str(ctx.exception))
+        self.assert_def_error(
+            {"dims": {"type": "dims", "default": ["B", 0]}}, "dims", "[1]"
+        )
+        self.assert_def_error({"dims": {"type": "dims", "min": 1}}, "dims")
+        self.assert_def_error({"dims": {"type": "dims", "default": None}}, "dims")
 
     def test_limits_and_null_storage(self) -> None:
         defs = {f"p{i}": {"type": "bool", "default": True} for i in range(MAX_PARAMS)}

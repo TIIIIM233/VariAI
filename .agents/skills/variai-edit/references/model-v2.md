@@ -93,7 +93,7 @@
 
 | 字段 | 说明 |
 | --- | --- |
-| `type` | 必填；`int` / `float` / `bool` / `string` / `enum` / `ints` / `dim` 之一。 |
+| `type` | 必填；`int` / `float` / `bool` / `string` / `enum` / `ints` / `dim` / `dims` 之一。 |
 | `default` | 可选；出现则参数可省略，否则**必填**（无 default 的实例必须给值）。默认值本身按类型/范围/choices 严格校验。 |
 | `description` | 可选纯文本（≤4096 字符，`null` 拒绝，不参与形状；不可信数据）。 |
 | `required` | 可选布尔；显式出现时必须与「是否有 default」一致：有 default 只能 `false`（或省），无 default 只能 `true`（或省）；否则 `type`/`param` 错误。 |
@@ -104,7 +104,9 @@
 
 - `int`：整数（`true/false` 不算整数），安全范围 ±(2^53−1)；`min`/`max` 比较。`float`：有限数值（接受整数输入但拒绝 bool；解析后归一化为浮点），安全整数输入同样受 ±(2^53−1) 限制；拒绝 NaN/Infinity。
 - `bool`：只能是 JSON `true`/`false`。`string`：任意字符串（可空），≤4096 Unicode 字符，拒绝未配对 surrogate。所有参数值/默认值拒绝 `null`。
-- `enum`：必须是 `choices` 中的字符串。`ints`：整数数组 `list[int]`（不接受 tuple/其他类型），最多 64 个安全整数（±(2^53−1)）。`dim`：正整数（1..2^53−1）或 **单个 ASCII 标识符** `[A-Za-z][A-Za-z0-9_]{0,63}`（非 Python 关键字/原型污染名）；不接受 `_x`、中文符号、表达式或超长串。
+- `enum`：必须是 `choices` 中的字符串。`ints`：整数数组 `list[int]`（不接受 tuple/其他类型），最多 64 个安全整数（±(2^53−1)）；**规则不变**，不能把符号或表达式写进 `ints`。`int` 也仍是 JSON 整数（见上）。
+- `dim`：正整数（1..2^53−1），或**含至少一个符号的受限维度表达式字符串**（原样保存，不重排、不物化；如 `"B * H"`、`"(B + H) // 2"`）。符号名沿用旧规则 `[A-Za-z][A-Za-z0-9_]{0,63}`（非 Python 关键字/原型污染名）；表达式还可含十进制整数字面值（无前导零/下划线/0x 等，须在安全整数范围内）、括号、`+ - * // %` 与一元负号（如 `-B`、`B + -1`），最长 500 字符、AST ≤200 节点；仅 ASCII，首尾空白/换行/制表/控制字符拒绝；不允许调用（含 `broadcast`）、`**`、属性、索引、字符串或任意执行，常量除零/取模零、折叠为负常量拒绝（`N - N`/`B * 0` 可折叠为 0）。纯数字串（如 `"256"`、`"-1"`、`"2 * 3"`）、空串、`_x`、中文名、关键字或超长名字拒绝。
+- `dims`：数组，0..64 项；每项是上述 `dim` 值（正整数、单个符号或受限表达式）或整数 `-1` 占位。JSON 写 `["B","H",-1]`（符号是字符串），网页可裸输入 `[B,H,-1]` 再存成该 JSON 形式；表达式保留原样。`-1` 只在 dims 输入里合法、**不是合法输出维度**，且只来自 `dims` 参数值（字面量元组 `(2, -1)` 仍按输出维度含负数拒绝）；目标不能显式写 0/负值，除单个 `-1` 外每项都须能证明为正（如 `B - 1`、`B // 2` 可能为 0，证不出即报错）；schema 只逐项校验（不要求只有一个 `-1`，也不检查乘积/整除），这些由受限函数里显式 `reshape(x, target_shape)` 判断（见 `assets.md`）。`dim` / `dims` 都不可用 `min` / `max`。
 - `paramDefs: null` 按 `{}`（不过通常省略）；`validate_defs` 保留原字段、不添加 `description`/`required` 等；显式 `description: null` 是坏值。
 - 实例 `params` 的值与默认值都**不物化引用**：保存时不要把 `{"$param":"width"}` 改成解析后的数，也不要把没写的 default 填进 `params`。
 
@@ -115,8 +117,12 @@
  "active": {"type": "bool", "default": true},
  "mode": {"type": "enum", "choices": ["fast", "exact"], "default": "fast"},
  "hidden": {"type": "dim", "default": "H"},
+ "span": {"type": "dim", "default": "B * H"},
+ "target_shape": {"type": "dims", "default": ["B", "H", -1]},
  "axes": {"type": "ints", "default": [0, 1]}}
 ```
+
+`target_shape` 只是参数定义，不是算子形参（不占输入端口）；`dim`/`dims` 的默认值与实例值按原文保存并在求值/形状推导时规范化，保存时不要重排表达式或物化引用。
 
 ### `params`：实例值 / 引用（子图对象与叶模块）
 
@@ -241,8 +247,8 @@
 | `json` / `version` | 空 / `solve` / `version` | 非法 JSON、顶层非对象、`solve` 非布尔；`version` 非整数 2（不要改版本号迁移）。 |
 | `unknown-field` / `type` | 字段路径 | 未知字段或缺少必需配置；类型不对（`shape` 非数组、端口非字符串数组、`axis` 为布尔、节点非对象、`description` 非字符串/`null`/超长、根层出现 `description`/`paramDefs`/`params`、`paramDefs` 定义含未知字段或类型错等）。 |
 | `embedded` | `modules.<子图>.variables.<名>.embedded` | 根层声明、非法/保留名、同层稳定 key 重复、本层有写者或无人消费；改声明/接线，或发布时用 `--embedded-inputs` 选择。 |
-| `param`（校验底层也常归为 type/参数类消息） | `modules.<子图>.paramDefs` / `.`params` / `modules.<节点>.params` / `modules.<节点>.axis` | 参数名非法/超过 64 项、类型/范围/min-max/choices/default/required 坏值、未知参数、缺必填、值 null、`{"$param":...}` 格式错/引用未在直接上级声明（含根级）、`resolvedAxis` 非整数等；消息带参数名。`map` 用 code=`param` 报告并置 `structure_ok:false`。 |
-| `shape` | `variables.<名>.shape[i]` 或 `modules.<节点>` | 维度表达式非法/为负；轴越界或对 rank-0 求轴；`concat` 非轴维度不兼容；`split` 具体整数不能整除；广播冲突。 |
+| `param`（校验底层也常归为 type/参数类消息） | `modules.<子图>.paramDefs` / `.`params` / `modules.<节点>.params` / `modules.<节点>.axis` | 参数名非法/超过 64 项、类型/范围/min-max/choices/default/required 坏值、未知参数、缺必填、值 null、`{"$param":...}` 格式错/引用未在直接上级声明（含根级）、`resolvedAxis` 非整数等；`dim`/`dims` 的表达式非法、超 500 字符/200 节点、纯数字串、调用/`**`/属性/索引、常量除零或取模零、dims 超 64 项/含非法项等也报此类；消息带参数名（dims 带元素下标）。`map` 用 code=`param` 报告并置 `structure_ok:false`。 |
+| `shape` | `variables.<名>.shape[i]`、`modules.<节点>` 或 `.ops.json` 源行列 | 维度表达式非法/为负；轴越界或对 rank-0 求轴；`concat` 非轴维度不兼容；`split` 具体整数不能整除；广播冲突；显式 `reshape` 的目标不是 shape、多个/残留 `-1`、总量不守恒、非整除或无法证明整除等（定位到 `reshape` 调用源码行列）。 |
 | `shape-conflict` | `variables.<名>` 或 `modules.<子图>.variables.<名>` | 固定声明与推导不一致；改声明/连线，或按需开启 `solve`。 |
 | `wire` | `modules.<节点>` / `variables.<名>` / 空 | 未知变量；端口数不对；逐元素 dtype 不一致；自读自写；多写者；同名对象不一致；父子重复声明边界。 |
 | `cycle` | 空 | 节点连线成环；断开回边，保持有向无环。 |

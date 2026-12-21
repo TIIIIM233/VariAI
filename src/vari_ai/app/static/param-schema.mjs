@@ -10,7 +10,7 @@
  */
 
 export const PARAM_TYPES = Object.freeze([
-  "int", "float", "bool", "string", "enum", "ints", "dim",
+  "int", "float", "bool", "string", "enum", "ints", "dim", "dims",
 ]);
 
 export const TYPE_LABELS = Object.freeze({
@@ -21,6 +21,7 @@ export const TYPE_LABELS = Object.freeze({
   enum: "枚举 enum",
   ints: "整数数组 ints",
   dim: "维度 dim",
+  dims: "维度数组 dims",
 });
 
 export const DEF_FIELDS = Object.freeze([
@@ -32,6 +33,10 @@ export const MAX_PARAMS = 64;
 export const MAX_INTS_ITEMS = 64;
 export const MAX_SAFE_INTEGER = 9007199254740991;
 export const MAX_SYMBOL_CHARS = 64;
+export const MAX_DIMS_ITEMS = 64;
+export const MAX_DIM_EXPR_CHARS = 500;
+export const MAX_DIM_EXPR_NODES = 200;
+const MAX_SAFE_BIGINT = BigInt(MAX_SAFE_INTEGER);
 
 const PY_KEYWORDS = new Set([
   "False", "None", "True", "and", "as", "assert", "async", "await", "break",
@@ -104,6 +109,520 @@ export function isValidSymbol(name) {
     && !PY_KEYWORDS.has(name) && !RESERVED_NAMES.has(name);
 }
 
+// --- restricted dimension expressions -------------------------------------
+// A dim string is kept verbatim (never evaluated as code): only integer
+// literals, symbol names, unary minus and + - * // % with parentheses are
+// allowed.  A tiny recursive-descent parser mirrors the Python AST whitelist;
+// every identifier and numeric literal is checked against the same bounds as
+// the interpreter, and constant divisors folding to zero are rejected here.
+
+class DimSyntaxError extends Error {}
+
+function bigintFloorDiv(left, right) {
+  let quotient = left / right;
+  if (left % right !== 0n && ((left < 0n) !== (right < 0n))) {
+    quotient -= 1n;
+  }
+  return quotient;
+}
+
+function tokenizeDimExpression(text) {
+  const tokens = [];
+  let index = 0;
+  while (index < text.length) {
+    const ch = text[index];
+    if (ch === " ") {
+      index += 1;
+      continue;
+    }
+    if (ch >= "0" && ch <= "9") {
+      const start = index;
+      while (index < text.length && text[index] >= "0" && text[index] <= "9") {
+        index += 1;
+      }
+      const digits = text.slice(start, index);
+      if (digits.length > 1 && digits[0] === "0") {
+        return { ok: false, error: `整数 ${digits} 不允许前导零` };
+      }
+      const value = BigInt(digits);
+      if (value > MAX_SAFE_BIGINT) {
+        return { ok: false, error: `整数字面量 ${digits} 超出安全整数范围 ±${MAX_SAFE_INTEGER}` };
+      }
+      tokens.push({ kind: "num", value, start });
+      continue;
+    }
+    if ((ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z")) {
+      const start = index;
+      while (index < text.length) {
+        const c = text[index];
+        if ((c >= "A" && c <= "Z") || (c >= "a" && c <= "z") || (c >= "0" && c <= "9") || c === "_") {
+          index += 1;
+        } else {
+          break;
+        }
+      }
+      const name = text.slice(start, index);
+      if (name.length > MAX_SYMBOL_CHARS) {
+        return { ok: false, error: `符号名 ${JSON.stringify(name.slice(0, 20) + "…")} 过长（最多 ${MAX_SYMBOL_CHARS} 个字符）` };
+      }
+      if (!isValidSymbol(name)) {
+        if (PY_KEYWORDS.has(name)) {
+          return { ok: false, error: `不允许 Python 保留字 ${JSON.stringify(name)}` };
+        }
+        if (RESERVED_NAMES.has(name)) {
+          return { ok: false, error: `不允许保留名 ${JSON.stringify(name)}` };
+        }
+        return { ok: false, error: `标识符 ${JSON.stringify(name)} 不合法` };
+      }
+      tokens.push({ kind: "name", value: name, start });
+      continue;
+    }
+    if (ch === "+" || ch === "-" || ch === "%") {
+      tokens.push({ kind: "op", value: ch, start: index });
+      index += 1;
+      continue;
+    }
+    if (ch === "*") {
+      if (text[index + 1] === "*") {
+        return { ok: false, error: "维度表达式不允许幂运算 **" };
+      }
+      tokens.push({ kind: "op", value: "*", start: index });
+      index += 1;
+      continue;
+    }
+    if (ch === "/") {
+      if (text[index + 1] !== "/") {
+        return { ok: false, error: "维度表达式只允许整除 //（不支持单斜杠 /）" };
+      }
+      tokens.push({ kind: "op", value: "//", start: index });
+      index += 2;
+      continue;
+    }
+    if (ch === "(") {
+      tokens.push({ kind: "lparen", start: index });
+      index += 1;
+      continue;
+    }
+    if (ch === ")") {
+      tokens.push({ kind: "rparen", start: index });
+      index += 1;
+      continue;
+    }
+    if (ch === ".") {
+      return { ok: false, error: "维度表达式不允许属性访问或小数（.）" };
+    }
+    if (ch === "[") {
+      return { ok: false, error: "维度表达式不允许下标访问（[ ]）" };
+    }
+    if (ch === "]") {
+      return { ok: false, error: "维度表达式不允许下标访问或多余的 ]" };
+    }
+    return { ok: false, error: `维度表达式包含非法字符 ${JSON.stringify(ch)}` };
+  }
+  return { ok: true, tokens };
+}
+
+/** Check one dim expression string; returns an error clause or null. */
+function dimExpressionIssue(text) {
+  if (typeof text !== "string") {
+    return "维度表达式必须是字符串";
+  }
+  if (countChars(text) > MAX_DIM_EXPR_CHARS) {
+    return `维度表达式最多 ${MAX_DIM_EXPR_CHARS} 个字符`;
+  }
+  if (text.trim() !== text) {
+    return "维度表达式首尾不能有空白";
+  }
+  if (text === "") {
+    return "维度表达式不能为空";
+  }
+  if (text.includes("#")) {
+    return "维度表达式不允许 # 注释";
+  }
+  const lexed = tokenizeDimExpression(text);
+  if (!lexed.ok) {
+    return lexed.error;
+  }
+  const tokens = lexed.tokens;
+  let position = 0;
+  let nodes = 1; // ast.Expression root
+  let parenDepth = 0;
+  let hasSymbol = false;
+  const peek = () => tokens[position] || null;
+  const later = (token) => (token ? token.start + 1 : text.length + 1);
+  function addNodes(weight) {
+    nodes += weight;
+    if (nodes > MAX_DIM_EXPR_NODES) {
+      throw new DimSyntaxError(`维度表达式节点数超过上限 ${MAX_DIM_EXPR_NODES}`);
+    }
+  }
+  function constantValue(value) {
+    return { constant: value, linear: { coeffs: new Map(), const: value } };
+  }
+  function symbolValue(name) {
+    return { constant: null, linear: { coeffs: new Map([[name, 1n]]), const: 0n } };
+  }
+  function linearResult(linear) {
+    if (linear.coeffs.size === 0) {
+      return { constant: linear.const, linear };
+    }
+    return { constant: null, linear };
+  }
+  // A small affine fold proves "N - N" is the constant 0 and "N - N - 1" is
+  // the constant -1, so constant zero divisors and negative constants are
+  // rejected without attempting the full symbolic algebra the backend does.
+  function combineLinear(token, left, right) {
+    if (left.linear === null || right.linear === null) {
+      return { constant: null, linear: null };
+    }
+    const sign = token.value === "-" ? -1n : 1n;
+    const coeffs = new Map(left.linear.coeffs);
+    for (const [name, amount] of right.linear.coeffs) {
+      const next = (coeffs.get(name) || 0n) + sign * amount;
+      if (next === 0n) coeffs.delete(name);
+      else coeffs.set(name, next);
+    }
+    return linearResult({
+      coeffs,
+      const: left.linear.const + sign * right.linear.const,
+    });
+  }
+  function scaleLinear(linear, factor) {
+    const coeffs = new Map();
+    for (const [name, amount] of linear.coeffs) {
+      const next = amount * factor;
+      if (next !== 0n) coeffs.set(name, next);
+    }
+    return linearResult({ coeffs, const: linear.const * factor });
+  }
+  function foldBinary(token, left, right) {
+    if (token.value === "+" || token.value === "-") {
+      return combineLinear(token, left, right);
+    }
+    if (token.value === "*") {
+      if (left.constant === 0n || right.constant === 0n) return constantValue(0n);
+      if (left.constant !== null && right.constant !== null) {
+        return constantValue(left.constant * right.constant);
+      }
+      if (left.constant !== null && right.linear !== null) {
+        return scaleLinear(right.linear, left.constant);
+      }
+      if (right.constant !== null && left.linear !== null) {
+        return scaleLinear(left.linear, right.constant);
+      }
+      return { constant: null, linear: null };
+    }
+    if (left.constant !== null && right.constant !== null) {
+      if (token.value === "//") {
+        return constantValue(bigintFloorDiv(left.constant, right.constant));
+      }
+      return constantValue(
+        left.constant - bigintFloorDiv(left.constant, right.constant) * right.constant,
+      );
+    }
+    return { constant: null, linear: null };
+  }
+  function parsePrimary() {
+    const token = peek();
+    if (token === null) {
+      throw new DimSyntaxError("维度表达式不完整：缺少操作数");
+    }
+    let result;
+    if (token.kind === "num") {
+      position += 1;
+      addNodes(1);
+      result = constantValue(token.value);
+    } else if (token.kind === "name") {
+      position += 1;
+      addNodes(2); // Name + Load
+      hasSymbol = true;
+      result = symbolValue(token.value);
+    } else if (token.kind === "lparen") {
+      position += 1;
+      parenDepth += 1;
+      if (parenDepth > 200) {
+        throw new DimSyntaxError("维度表达式括号嵌套过深（上限 200 层）");
+      }
+      result = parseAdd();
+      const close = peek();
+      if (close === null || close.kind !== "rparen") {
+        throw new DimSyntaxError("维度表达式括号不匹配：缺少 )");
+      }
+      position += 1;
+      parenDepth -= 1;
+    } else if (token.kind === "rparen") {
+      throw new DimSyntaxError(`维度表达式第 ${token.start + 1} 个字符处有多余的 )`);
+    } else {
+      throw new DimSyntaxError(`维度表达式第 ${token.start + 1} 个字符处需要操作数`);
+    }
+    const next = peek();
+    if (next !== null && next.kind === "lparen") {
+      throw new DimSyntaxError(`维度表达式不允许函数调用（第 ${next.start + 1} 个字符）`);
+    }
+    return result;
+  }
+  function parseUnary() {
+    const token = peek();
+    if (token !== null && token.kind === "op" && token.value === "-") {
+      position += 1;
+      addNodes(2); // UnaryOp + USub
+      const operand = parseUnary();
+      if (operand.linear === null) {
+        return { constant: null, linear: null };
+      }
+      return scaleLinear(operand.linear, -1n);
+    }
+    if (token !== null && token.kind === "op" && token.value === "+") {
+      throw new DimSyntaxError(`维度表达式不允许一元正号（第 ${token.start + 1} 个字符）`);
+    }
+    return parsePrimary();
+  }
+  function parseMul() {
+    let left = parseUnary();
+    for (;;) {
+      const token = peek();
+      if (token === null || token.kind !== "op"
+          || (token.value !== "*" && token.value !== "//" && token.value !== "%")) {
+        break;
+      }
+      position += 1;
+      addNodes(2); // BinOp + operator node
+      const right = parseUnary();
+      if ((token.value === "//" || token.value === "%") && right.constant === 0n) {
+        throw new DimSyntaxError(`维度表达式第 ${token.start + 1} 个字符处除数为常量 0（不允许零除）`);
+      }
+      left = foldBinary(token, left, right);
+    }
+    return left;
+  }
+  function parseAdd() {
+    let left = parseMul();
+    for (;;) {
+      const token = peek();
+      if (token === null || token.kind !== "op"
+          || (token.value !== "+" && token.value !== "-")) {
+        break;
+      }
+      position += 1;
+      addNodes(2); // BinOp + operator node
+      const right = parseMul();
+      left = foldBinary(token, left, right);
+    }
+    return left;
+  }
+  let parsed;
+  try {
+    parsed = parseAdd();
+    const leftover = peek();
+    if (leftover !== null) {
+      if (leftover.kind === "rparen") {
+        throw new DimSyntaxError(`维度表达式第 ${leftover.start + 1} 个字符处有多余的 )`);
+      }
+      throw new DimSyntaxError(`维度表达式第 ${later(leftover)} 个字符处缺少运算符`);
+    }
+  } catch (error) {
+    if (error instanceof DimSyntaxError) {
+      return error.message;
+    }
+    throw error;
+  }
+  if (!hasSymbol) {
+    return "维度表达式必须包含至少一个符号（纯数字字符串不是合法维度值；正整数请直接写整数）";
+  }
+  if (parsed.constant !== null && parsed.constant < 0n) {
+    return `维度表达式常量折叠结果为负数（${parsed.constant}），维度不能为负`;
+  }
+  return null;
+}
+
+function dimsItemIssue(item) {
+  if (typeof item === "number") {
+    if (!Number.isInteger(item) || !Number.isSafeInteger(item)) {
+      if (Number.isInteger(item)) {
+        return `整数超出安全整数范围 ±${MAX_SAFE_INTEGER}`;
+      }
+      return "必须是正整数、-1 占位或含符号的维度表达式";
+    }
+    if (item === -1) {
+      return null;
+    }
+    if (item >= 1) {
+      return null;
+    }
+    return "整数项必须是正整数，或 -1 占位";
+  }
+  if (typeof item === "string") {
+    return dimExpressionIssue(item);
+  }
+  return "必须是正整数、-1 占位或含符号的维度表达式";
+}
+
+function splitDimListItems(inner) {
+  const items = [];
+  let current = "";
+  let quote = "";
+  let depth = 0;
+  for (let index = 0; index < inner.length; index += 1) {
+    const ch = inner[index];
+    if (quote !== "") {
+      if (ch === quote) {
+        quote = "";
+      } else if (ch === "\\") {
+        return { ok: false, error: "字符串维度不支持转义字符" };
+      }
+      current += ch;
+      continue;
+    }
+    if (ch === "\"" || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+      current += ch;
+      continue;
+    }
+    if (ch === ")") {
+      depth = Math.max(0, depth - 1);
+      current += ch;
+      continue;
+    }
+    if ((ch === "," || ch === "，") && depth === 0) {
+      items.push(current);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (quote !== "") {
+    return { ok: false, error: "维度数组的引号未闭合" };
+  }
+  items.push(current);
+  return { ok: true, items };
+}
+
+/** Validate a real JSON array (types are already decoded, not UI text). */
+function validateJsonDimsArray(items, prefix) {
+  if (items.length > MAX_DIMS_ITEMS) {
+    return { ok: false, error: `${prefix}维度数组最多 ${MAX_DIMS_ITEMS} 项` };
+  }
+  const values = [];
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index];
+    const itemLabel = `参数值[${index}]（第 ${index + 1} 项）`;
+    if (typeof item === "string") {
+      const issue = dimExpressionIssue(item);
+      if (issue !== null) {
+        return { ok: false, error: `${prefix}${itemLabel}${issue}` };
+      }
+      values.push(item);
+      continue;
+    }
+    if (typeof item === "number") {
+      const issue = dimsItemIssue(item);
+      if (issue !== null) {
+        return { ok: false, error: `${prefix}${itemLabel}${issue}` };
+      }
+      values.push(item);
+      continue;
+    }
+    if (item === true || item === false || item === null) {
+      return {
+        ok: false,
+        error: `${prefix}${itemLabel}不能是布尔值或 null；符号 true/false/null 请写成带引号的字符串`,
+      };
+    }
+    return {
+      ok: false,
+      error: `${prefix}${itemLabel}必须是正整数、-1 占位或含符号的维度表达式（不支持嵌套数组或对象）`,
+    };
+  }
+  return { ok: true, value: values };
+}
+
+/** Parse the UI dims text forms into the JSON dims list (strings kept verbatim). */
+function parseDimsText(raw, prefix) {
+  let inner = raw;
+  if (raw.startsWith("[")) {
+    if (!raw.endsWith("]")) {
+      return { ok: false, error: `${prefix}维度数组缺少右括号 ]` };
+    }
+    // A real JSON array is validated by its decoded JSON types first: true,
+    // false and null stay booleans/null instead of turning into symbol names.
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return validateJsonDimsArray(parsed, prefix);
+      }
+    } catch {
+      // Not JSON (e.g. [B, H, -1] or [B*H, D//H]); fall through to the UI list
+      // syntax that also accepts bare symbols and single/double quotes.
+    }
+    inner = raw.slice(1, -1).trim();
+    if (inner === "") {
+      return { ok: true, value: [] };
+    }
+  } else if (raw.startsWith("]") || raw.endsWith("[")) {
+    return { ok: false, error: `${prefix}维度数组括号不匹配` };
+  }
+  const split = splitDimListItems(inner);
+  if (!split.ok) {
+    return { ok: false, error: `${prefix}${split.error}` };
+  }
+  const values = [];
+  for (let index = 0; index < split.items.length; index += 1) {
+    const itemLabel = `参数值[${index}]（第 ${index + 1} 项）`;
+    const rawItem = split.items[index];
+    const item = rawItem.trim();
+    if (item === "") {
+      return { ok: false, error: `${prefix}${itemLabel}不能为空` };
+    }
+    if (item === "true" || item === "false" || item === "null") {
+      return {
+        ok: false,
+        error: `${prefix}${itemLabel}不能把 ${item} 当作符号；符号 ${item} 请写成带引号的字符串`,
+      };
+    }
+    if (item[0] === "\"" || item[0] === "'") {
+      const quote = item[0];
+      if (item.length < 2 || item[item.length - 1] !== quote) {
+        return { ok: false, error: `${prefix}${itemLabel}引号未闭合` };
+      }
+      const text = item.slice(1, -1);
+      if (text.includes("\\")) {
+        return { ok: false, error: `${prefix}${itemLabel}字符串维度不支持转义字符` };
+      }
+      if (text.includes(quote)) {
+        return { ok: false, error: `${prefix}${itemLabel}引号内包含非法引号` };
+      }
+      const issue = dimExpressionIssue(text);
+      if (issue !== null) {
+        return { ok: false, error: `${prefix}${itemLabel}${issue}` };
+      }
+      values.push(text);
+      continue;
+    }
+    if (/^-?\d+$/.test(item)) {
+      if (item === "-1") {
+        values.push(-1);
+        continue;
+      }
+      if (/^[1-9]\d*$/.test(item)) {
+        values.push(Number(item));
+        continue;
+      }
+      return { ok: false, error: `${prefix}${itemLabel}整数项必须是正整数，或 -1 占位` };
+    }
+    const issue = dimExpressionIssue(item);
+    if (issue !== null) {
+      return { ok: false, error: `${prefix}${itemLabel}${issue}` };
+    }
+    values.push(item);
+  }
+  return { ok: true, value: values };
+}
+
 export function typeLabel(type) {
   return TYPE_LABELS[type] || `未知类型 ${String(type)}`;
 }
@@ -144,6 +663,25 @@ export function formatValueText(defOrType, value) {
         typeof item === "number" || typeof item === "string"
           ? String(item) : safeText(item)
       )).join(", ");
+    }
+    return safeText(value);
+  }
+  if (type === "dims") {
+    if (Array.isArray(value)) {
+      if (value.length === 0) {
+        return "[]";
+      }
+      return value.map((item) => {
+        if (typeof item === "string") {
+          // Bare JSON literal words are rejected as list items; quote a real
+          // symbol with the same spelling so it survives an edit round-trip.
+          if (item === "true" || item === "false" || item === "null") {
+            return JSON.stringify(item);
+          }
+          return item;
+        }
+        return typeof item === "number" ? String(item) : safeText(item);
+      }).join(", ");
     }
     return safeText(value);
   }
@@ -296,17 +834,36 @@ export function validateParamValue(def, value, name = "") {
     }
     return { ok: true, value };
   }
+  if (type === "dims") {
+    if (!Array.isArray(value)) {
+      return { ok: false, error: `${prefix}值必须是维度数组` };
+    }
+    if (value.length > MAX_DIMS_ITEMS) {
+      return { ok: false, error: `${prefix}维度数组最多 ${MAX_DIMS_ITEMS} 项` };
+    }
+    for (let index = 0; index < value.length; index += 1) {
+      const issue = dimsItemIssue(value[index]);
+      if (issue !== null) {
+        return { ok: false, error: `${prefix}参数值[${index}]（第 ${index + 1} 项）${issue}` };
+      }
+    }
+    return { ok: true, value: value.slice() };
+  }
   if (type === "dim") {
     if (typeof value === "number") {
       if (!Number.isSafeInteger(value) || value < 1) {
-        return { ok: false, error: `${prefix}值必须是正整数或单个合法符号` };
+        return { ok: false, error: `${prefix}值必须是正整数、单个合法符号或含符号的维度表达式` };
       }
       return { ok: true, value };
     }
-    if (typeof value === "string" && isValidSymbol(value)) {
+    if (typeof value === "string") {
+      const issue = dimExpressionIssue(value);
+      if (issue !== null) {
+        return { ok: false, error: `${prefix}${issue}` };
+      }
       return { ok: true, value };
     }
-    return { ok: false, error: `${prefix}值必须是正整数或单个合法符号` };
+    return { ok: false, error: `${prefix}值必须是正整数、单个合法符号或含符号的维度表达式` };
   }
   return { ok: false, error: `${prefix}未知类型 ${JSON.stringify(type)}` };
 }
@@ -425,6 +982,13 @@ export function parseValueText(def, text, name = "", explicit = false) {
     }
     return validateParamValue(def, parsed.value, name);
   }
+  if (type === "dims") {
+    const parsed = parseDimsText(raw, prefix);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    return validateParamValue(def, parsed.value, name);
+  }
   if (type === "dim") {
     if (/^[1-9]\d*$/.test(raw)) {
       const value = Number(raw);
@@ -433,10 +997,11 @@ export function parseValueText(def, text, name = "", explicit = false) {
       }
       return validateParamValue(def, value, name);
     }
-    if (isValidSymbol(raw)) {
-      return { ok: true, value: raw };
+    const issue = dimExpressionIssue(raw);
+    if (issue !== null) {
+      return { ok: false, error: `${prefix}${issue}` };
     }
-    return { ok: false, error: `${prefix}值必须是正整数或单个合法符号` };
+    return { ok: true, value: raw };
   }
   return { ok: false, error: `${prefix}未知类型 ${JSON.stringify(type)}` };
 }
@@ -1305,7 +1870,10 @@ function valuePlaceholder(def) {
     return `${required}整数列表，如 1, 2, 3`;
   }
   if (type === "dim") {
-    return `${required}正整数或符号，如 64 或 N`;
+    return `${required}正整数、符号或表达式，如 64、N 或 B*H`;
+  }
+  if (type === "dims") {
+    return `${required}维度列表，如 [B, H, -1]、B,H,-1 或 ["B","H",-1]`;
   }
   if (type === "string") {
     return `${required}文本`;

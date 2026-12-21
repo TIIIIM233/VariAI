@@ -511,13 +511,16 @@ function buildDefsTable({
         },
       });
     }
+    const defaultPlaceholder = row.type === "dims"
+      ? "无默认（必填）；如 [B, H, -1]"
+      : (row.type === "dim" ? "无默认（必填）；如 N 或 B*H" : "无默认（必填）");
     return h("input", {
       ...common,
       type: "text",
       autocomplete: "off",
       spellcheck: false,
       value: row.defaultText,
-      placeholder: "无默认（必填）",
+      placeholder: defaultPlaceholder,
       on: {
         input: (event) => {
           row.hasDefault = event.target.value !== "";
@@ -662,7 +665,8 @@ function paramPlaceholder(def) {
   if (type === "int") return `${required}整数，如 64`;
   if (type === "float") return `${required}数值，如 0.5`;
   if (type === "ints") return `${required}整数列表，如 1, 2, 3（最多 64 个）`;
-  if (type === "dim") return `${required}正整数或符号，如 64 或 N`;
+  if (type === "dim") return `${required}正整数、符号或表达式，如 64、N 或 B*H`;
+  if (type === "dims") return `${required}维度列表，如 [B, H, -1]、B,H,-1 或 ["B","H",-1]`;
   if (type === "string") return `${required}文本（最多 4096 字符）`;
   return required + typeLabel(type);
 }
@@ -984,7 +988,7 @@ export function createMetaEditor({ onApply } = {}) {
     });
     metaDefsTable = table;
     const tools = h("div", { class: "meta-defs-tools" },
-      h("span", { class: "meta-hint", text: state.defsEditable ? "逐项编辑；默认值留空表示必填（无默认）。" : "参数定义在此视图中只读。" }),
+      h("span", { class: "meta-hint", text: state.defsEditable ? "逐项编辑；默认值留空表示必填（无默认）。dim 可写整数、符号或表达式；dims 可写 [B, H, -1] 或 B, H, -1。" : "参数定义在此视图中只读。" }),
       table.addButton);
     metaDefsHost.replaceChildren(tools, table);
     syncMetaValidation();
@@ -1654,7 +1658,7 @@ export function createMetaEditor({ onApply } = {}) {
     regDefsTable = table;
     if (table.addButton) table.addButton.id = "op-registration-add-param";
     const tools = h("div", { class: "meta-defs-tools" },
-      h("span", { class: "meta-hint", text: "逐项编辑；默认值留空表示必填（无默认）。枚举可填 JSON 字符串数组或逗号分隔。" }),
+      h("span", { class: "meta-hint", text: "逐项编辑；默认值留空表示必填（无默认）。枚举可填 JSON 字符串数组或逗号分隔；dim 可写整数、符号或表达式，dims 可写 [B, H, -1] 或 B, H, -1。" }),
       table.addButton);
     regDefsHost.replaceChildren(tools, table);
   }

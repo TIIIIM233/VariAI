@@ -65,9 +65,21 @@ MAX_PARAM_NAME = 32
 # Declared parameters (paramDefs) that take part in shape computation.
 # The other three types (float, string, enum) are validated and echoed by the
 # schema layer but never enter the shape interpreter static environment.
-_SHAPE_PARAM_TYPES = frozenset({"int", "dim", "bool", "ints"})
-_PARAM_TYPES = frozenset({"int", "float", "bool", "string", "enum", "ints", "dim"})
+_SHAPE_PARAM_TYPES = frozenset({"int", "dim", "bool", "ints", "dims"})
+_PARAM_TYPES = frozenset({"int", "float", "bool", "string", "enum", "ints", "dim", "dims"})
 _RESERVED_PARAM_NAMES = frozenset({"__proto__", "constructor", "prototype"})
+
+
+def _static_param_type(typename: str) -> str:
+    """Static type of a declared parameter inside the shape function.
+
+    A dims parameter is an immutable dimension tuple and therefore behaves
+    exactly like a shape tuple (len, for, indexing, slicing, concatenation and
+    returning all work); its entries may include the -1 placeholder, which is
+    rejected only when it reaches an output.
+    """
+    return "shape" if typename == "dims" else typename
+
 
 _DEF_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
 _DEF_LABELS = {
@@ -613,7 +625,7 @@ class _StaticChecker:
         env = {name: "shape" for name in self._params}
         for name, typ in self._declared_types.items():
             if typ in _SHAPE_PARAM_TYPES:
-                env[name] = typ
+                env[name] = _static_param_type(typ)
         terminated, _ = self._check_block(body, env)
         if not terminated:
             raise _node_error(
@@ -855,7 +867,7 @@ class _StaticChecker:
             raise _node_error(
                 "unsupported",
                 f"参数 {name}（类型 {self._opaque[name]}）不参与形状计算；"
-                "只有 int、dim、bool、ints 参数可以在形状函数中使用",
+                "只有 int、dim、bool、ints、dims 参数可以在形状函数中使用",
                 node,
             )
         if name in self._retired:
@@ -910,8 +922,22 @@ class _StaticChecker:
                     )
                 node._vari_type = "bool"
                 return "bool"
+            if isinstance(node.op, ast.USub):
+                operand = node.operand
+                if isinstance(operand, ast.Constant) and type(operand.value) is int:
+                    if abs(operand.value) > MAX_DIM_LITERAL:
+                        raise _node_error(
+                            "limit",
+                            f"整数字面量不能超过 {MAX_DIM_LITERAL}",
+                            node,
+                        )
+                    operand._vari_type = "int"
+                    node._vari_type = "int"
+                    return "int"
             raise _node_error(
-                "unsupported", "一元负号只能用于下标、切片或 range 边界", node
+                "unsupported",
+                "一元负号只允许用于负整数字面量，或下标、切片、range 边界",
+                node,
             )
         if isinstance(node, ast.BoolOp):
             if not isinstance(node.op, (ast.And, ast.Or)):
@@ -1011,6 +1037,8 @@ class _StaticChecker:
         name = func.id
         if name == "broadcast":
             return self._check_broadcast(node, env)
+        if name == "reshape":
+            return self._check_reshape(node, env)
         if name == "range":
             raise _node_error(
                 "unsupported", "range 只能直接作为 for 的迭代对象", node
@@ -1093,6 +1121,37 @@ class _StaticChecker:
                     "shape",
                     "broadcast 的每个参数都必须是 shape"
                     "（不能是数字、整数数组或 shapes 序列）",
+                    arg,
+                )
+        return "shape"
+
+    def _check_reshape(self, node: ast.Call, env: Mapping[str, str]) -> str:
+        # A parameter, local or declared parameter named reshape keeps its old
+        # value semantics; only an unbound builtin call is accepted.
+        if (
+            "reshape" in env
+            or "reshape" in self._locals
+            or "reshape" in self._all_param_set
+        ):
+            raise _node_error(
+                "unsupported",
+                "reshape 已被同名参数或局部变量占用，不能作为内建函数调用",
+                node,
+            )
+        args = node.args
+        if len(args) != 2:
+            raise _node_error(
+                "arity",
+                "reshape 需要正好 2 个 shape 参数: reshape(x, target_shape)",
+                node,
+            )
+        for arg in args:
+            arg_type = self._check_expr(arg, env)
+            if arg_type != "shape":
+                raise _node_error(
+                    "shape",
+                    "reshape 的两个参数都必须是 shape 元组或 dims 维度序列"
+                    "（不能是整数、整数数组或 shapes 序列）",
                     arg,
                 )
         return "shape"
@@ -1393,9 +1452,11 @@ class _Evaluator:
         self._env: dict[str, object] = dict(zip(op.params, shapes))
         for name, value in (params or {}).items():
             definition = op.param_defs.get(name, {})
-            if definition.get("type") == "ints":
+            if definition.get("type") in ("ints", "dims"):
                 # JSON values stay lists in the schema layer; the interpreter
                 # works on immutable tuples so no parameter array is shared.
+                # dims behaves like a shape tuple (values were already folded
+                # by _check_resolved_value, including any -1 placeholder).
                 self._env[name] = tuple(value)  # type: ignore[arg-type]
             else:
                 self._env[name] = value
@@ -1667,6 +1728,8 @@ class _Evaluator:
         name = node.func.id
         if name == "broadcast":
             return self._interpret_broadcast(node)
+        if name == "reshape":
+            return self._interpret_reshape(node)
         if name == "len":
             value = self._interpret(node.args[0])
             if not isinstance(value, (tuple, list)):
@@ -1818,7 +1881,82 @@ class _Evaluator:
                 )
         return tuple(resolved)
 
+    def _interpret_reshape(self, node: ast.Call) -> tuple:
+        """Call the explicit reshape helper; only it may infer a -1 axis."""
+        from .reshape import reshape_shape
 
+        args = node.args
+        if len(args) != 2:
+            raise _node_error(
+                "arity",
+                "reshape 需要正好 2 个 shape 参数: reshape(x, target_shape)",
+                node,
+            )
+        first = self._interpret(args[0])
+        second = self._interpret(args[1])
+        if not isinstance(first, tuple) or not isinstance(second, tuple):
+            bad = args[0] if not isinstance(first, tuple) else args[1]
+            raise _node_error(
+                "shape",
+                "reshape 的两个参数都必须是 shape 元组或 dims 维度序列",
+                bad,
+            )
+        if len(first) > MAX_RANK:
+            raise _node_error(
+                "limit",
+                f"reshape 的输入形状秩 {len(first)} 超过上限 {MAX_RANK}",
+                args[0],
+            )
+        if len(second) > MAX_RANK:
+            raise _node_error(
+                "limit", f"reshape 的目标形状最多 {MAX_RANK} 项", args[1]
+            )
+        for dim in first:
+            if type(dim) is int and dim < 0:
+                raise _node_error(
+                    "shape",
+                    f"reshape 的输入形状不能包含负数: {dim}",
+                    args[0],
+                )
+        # Charge the axis work before entering the helper: comparing and
+        # multiplying up to 64 axes on each side is not free, and a loop must
+        # not hide that work in a single call step.
+        cost = len(first) + len(second)
+        if cost:
+            self._tick(node, cost)
+        try:
+            merged = reshape_shape(tuple(first), tuple(second))
+        except ShapeError as exc:
+            raise _node_error("shape", exc.message, node) from None
+        except RecursionError:
+            raise _node_error(
+                "limit", "reshape 的符号表达式嵌套过深", node
+            ) from None
+        except (MemoryError, OverflowError):
+            raise _node_error("limit", "reshape 的结果超出计算预算", node) from None
+        except (TypeError, ValueError) as exc:
+            raise _node_error("shape", f"reshape 失败: {exc}", node) from None
+        if not isinstance(merged, tuple):
+            raise _node_error("shape", "reshape 必须返回形状元组", node)
+        if len(merged) > MAX_RANK:
+            raise _node_error(
+                "limit",
+                f"reshape 的结果秩 {len(merged)} 超过上限 {MAX_RANK}",
+                node,
+            )
+        resolved: list[int | str] = []
+        for dim in merged:
+            if isinstance(dim, str):
+                resolved.append(self._normalise_symbol(dim, node))
+            elif type(dim) is int and 0 <= dim <= MAX_DIM_LITERAL:
+                resolved.append(dim)
+            elif type(dim) is int and dim < 0:
+                raise _node_error(
+                    "shape", f"reshape 的结果不能包含负数维度: {dim}", node
+                )
+            else:
+                raise _node_error("shape", "reshape 的结果包含非法维度", node)
+        return tuple(resolved)
 
     def _interpret_subscript(self, node: ast.Subscript) -> object:
         base = self._interpret(node.value)
@@ -1885,7 +2023,16 @@ class _Evaluator:
         if isinstance(value, bool):
             raise _node_error("shape", "元组元素必须是单个维度", node)
         if isinstance(value, int):
-            if value < 0 or value > MAX_DIM_LITERAL:
+            if value == -1:
+                raise _node_error(
+                    "shape",
+                    "输出形状不能包含未处理的 -1 占位；"
+                    "-1 只能交给 reshape(x, target_shape) 推断",
+                    node,
+                )
+            if value < 0:
+                raise _node_error("shape", f"输出形状不能包含负数维度: {value}", node)
+            if value > MAX_DIM_LITERAL:
                 raise _node_error(
                     "limit",
                     f"维度计算结果 {value} 超出 0..{MAX_DIM_LITERAL}",
@@ -2082,6 +2229,51 @@ def _param_error_path(
     return "params"
 
 
+def _resolved_param_dim(name: str, text: str, path: str) -> int | str:
+    """Fold one dim expression entering the interpreter through resolve_dim.
+
+    parameters.py has already checked the restricted syntax (length, names,
+    operators, node budget and constant zero division).  Folding here keeps
+    the legacy symbol-expression bounds and gives the evaluator the same
+    canonical spelling it uses for arithmetic; a constant expression that
+    folds negative is rejected, and a concrete folded value obeys the
+    interpreter dimension ceiling.
+    """
+    try:
+        resolved = resolve_dim(text)
+    except ShapeError as exc:
+        raise ShapeOpError(
+            "param", f"参数 {name} 的维度表达式无效: {exc.message}", path=path
+        ) from None
+    except (TypeError, RecursionError) as exc:
+        raise ShapeOpError(
+            "param", f"参数 {name} 的维度表达式无效: {exc}", path=path
+        ) from None
+    if isinstance(resolved, str):
+        if (
+            len(resolved) > _MAX_SYMBOL_CHARS
+            or _symbol_operands(resolved) > _MAX_SYMBOL_OPERANDS
+        ):
+            raise ShapeOpError(
+                "limit",
+                f"参数 {name} 的符号维度表达式过长或运算数过多"
+                f"（上限 {_MAX_SYMBOL_CHARS} 字符）",
+                path=path,
+            )
+        return resolved
+    if resolved < 0:
+        raise ShapeOpError(
+            "param", f"参数 {name} 的维度表达式不能得到负数: {resolved}", path=path
+        )
+    if resolved > MAX_DIM_LITERAL:
+        raise ShapeOpError(
+            "limit",
+            f"参数 {name} 的维度 {resolved} 超过上限 {MAX_DIM_LITERAL}",
+            path=path,
+        )
+    return resolved
+
+
 def _check_resolved_value(
     name: str,
     typ: str,
@@ -2103,7 +2295,7 @@ def _check_resolved_value(
             if value < 1:
                 raise ShapeOpError(
                     "param",
-                    f"参数 {name} 必须是正整数或单个合法符号",
+                    f"参数 {name} 必须是正整数或合法维度表达式",
                     path=path,
                 )
             if value > MAX_DIM_LITERAL:
@@ -2113,16 +2305,11 @@ def _check_resolved_value(
                     path=path,
                 )
             return value
-        if (
-            isinstance(value, str)
-            and _valid_name(value)
-            and len(value) <= _MAX_SYMBOL_CHARS
-            and not keyword.iskeyword(value)
-        ):
-            return value
+        if isinstance(value, str):
+            return _resolved_param_dim(name, value, path)
         raise ShapeOpError(
             "param",
-            f"参数 {name} 必须是正整数或单个合法符号",
+            f"参数 {name} 必须是正整数或合法维度表达式",
             path=path,
         )
     if typ == "bool":
@@ -2148,6 +2335,48 @@ def _check_resolved_value(
                     path=path,
                 )
         return list(value)
+    if typ == "dims":
+        if not isinstance(value, (list, tuple)):
+            raise ShapeOpError("param", f"参数 {name} 必须是维度列表", path=path)
+        if len(value) > MAX_TUPLE_ITEMS:
+            raise ShapeOpError(
+                "limit",
+                f"参数 {name} 的维度列表最多 {MAX_TUPLE_ITEMS} 项",
+                path=path,
+            )
+        dims: list[int | str] = []
+        for index, item in enumerate(value):
+            item_path = f"{path}[{index}]"
+            if type(item) is int:
+                if item == -1:
+                    dims.append(-1)
+                    continue
+                if item < 1:
+                    raise ShapeOpError(
+                        "param",
+                        f"参数 {name} 的第 {index} 项必须是正整数、"
+                        "合法维度表达式或 -1 占位",
+                        path=item_path,
+                    )
+                if item > MAX_DIM_LITERAL:
+                    raise ShapeOpError(
+                        "limit",
+                        f"参数 {name} 的第 {index} 项维度 {item} "
+                        f"超过上限 {MAX_DIM_LITERAL}",
+                        path=item_path,
+                    )
+                dims.append(item)
+                continue
+            if isinstance(item, str):
+                dims.append(_resolved_param_dim(name, item, item_path))
+                continue
+            raise ShapeOpError(
+                "param",
+                f"参数 {name} 的第 {index} 项必须是正整数、"
+                "合法维度表达式或 -1 占位",
+                path=item_path,
+            )
+        return tuple(dims)
     # float, string and enum are schema-only: validated by parameters.py and
     # never exposed to the shape interpreter.
     return value
@@ -2176,10 +2405,19 @@ def _resolve_instance_params(
         resolved = resolve_params(op.param_defs, dict(raw), None)
     except ValueError as exc:
         message = str(exc)
+        path = _param_error_path(message, op.param_defs)
+        # ParameterError carries the precise path, including an element
+        # subscript such as params.target_shape[1].  Keep that location
+        # instead of collapsing every value error back to params.<name>.
+        raw_path = getattr(exc, "path", None)
+        if isinstance(raw_path, tuple) and raw_path:
+            joined = ".".join(str(part) for part in raw_path)
+            if joined == "params" or joined.startswith("params."):
+                path = joined
         raise ShapeOpError(
             "param",
             f"参数值无效: {message}",
-            path=_param_error_path(message, op.param_defs),
+            path=path,
         ) from None
     except TypeError as exc:
         raise ShapeOpError(

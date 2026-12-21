@@ -16,6 +16,7 @@ from numbers import Real
 from typing import Any
 
 from .errors import Ambiguous, ShapeError, SolverMissing, Unsolved
+from .symbolic import _is_positive_expr
 
 # Two dimension expressions (512 characters each) plus the separator.
 _MAX_EQUATION_LENGTH = 2 * 512 + 16
@@ -255,22 +256,16 @@ def _prove_compare_term(left: Any, op: str, right: Any) -> Any:
 
 
 def _unguarded_division(node: ast.expr) -> bool:
-    # Safe only for a structurally positive divisor: positive int literal or a
-    # base Name (>= 1). Compound/zero/negative divisors are unguarded; callers
-    # return None rather than assuming nonzero to force a proof.
+    # Guard shared with symbolic._has_unsafe_divmod: a divisor is safe only when
+    # conservatively proven positive -- a positive int literal, a base Name
+    # (>= 1), or an Add/Mult of those. Derived/compound/zero/negative divisors
+    # stay unguarded; callers return None rather than assuming non-zero to
+    # force a proof.
     for child in ast.walk(node):
-        if isinstance(child, ast.BinOp) and isinstance(child.op, (ast.FloorDiv, ast.Mod)):
-            divisor = child.right
-            if isinstance(divisor, ast.Name):
-                continue
-            if (
-                isinstance(divisor, ast.Constant)
-                and type(divisor.value) is int
-                and not isinstance(divisor.value, bool)
-                and divisor.value > 0
-            ):
-                continue
-            return True
+        if (isinstance(child, ast.BinOp)
+                and isinstance(child.op, (ast.FloorDiv, ast.Mod))):
+            if not _is_positive_expr(child.right):
+                return True
     return False
 
 

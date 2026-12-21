@@ -158,7 +158,7 @@ class PortStaticChecker(_core._StaticChecker):
         env = {name: "shape" for name in self._params}
         for name, typ in self._declared_types.items():
             if typ in _core._SHAPE_PARAM_TYPES:
-                env[name] = typ
+                env[name] = _core._static_param_type(typ)
         env["inputs"] = "shapes"
         env["input_count"] = "int"
         env["output_count"] = "int"

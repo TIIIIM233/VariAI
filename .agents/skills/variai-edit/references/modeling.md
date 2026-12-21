@@ -125,11 +125,11 @@
  {"op":"axis","scope":["Affine","Pair"],"name":"join","value":{"$param":"axisIdx"}}
 ]
 ```
-- `param_defs` 只作用于子图（`scope` 是目标子图自身，不能是根）；`value` 是完整定义对象或 `null`。定义只允许 `type/default/description/min/max/choices/required`，types=`int/float/bool/string/enum/ints/dim`，无 default 必填（`required` 显式时须与 default 存在性一致）；`min/max` 仅 int/float，`enum` choices 非空去重字符串数组，`ints` 最多 64 个安全整数，`dim` 为正整数或 ASCII 单标识符（≤64 字符），安全整数 ±(2^53−1)，description/string ≤4096 Unicode；最多 64 个参数。详见 `model-v2.md`。
+- `param_defs` 只作用于子图（`scope` 是目标子图自身，不能是根）；`value` 是完整定义对象或 `null`。定义只允许 `type/default/description/min/max/choices/required`，types=`int/float/bool/string/enum/ints/dim/dims`，无 default 必填（`required` 显式时须与 default 存在性一致）；`min/max` 仅 int/float，`enum` choices 非空去重字符串数组，`ints` 最多 64 个安全整数（规则不变、不能写符号），`dim` 为正整数或含符号的受限表达式（括号/整数字面值/`+ - * // %`，≤500 字符、AST ≤200 节点；无调用/`**`/属性/索引；常量除零/取模零拒绝；原样保留），`dims` 为 0..64 项数组（每项 dim 值或 `-1` 占位），安全整数 ±(2^53−1)，description/string ≤4096 Unicode；最多 64 个参数。详见 `model-v2.md`。
 - `params` 三写法：`kind:"module"` 在父作用域给叶/子图模块设 `params`；`kind:"scope"` 直接把 `scope` 指向的子图对象设 `params`；`value:null` 删除整个字段（不是写 null）。`params` 的值只能是字面值或恰好 `{"$param":"上级参数名"}`；不能存 null；不是引用对象的值也不能是任意对象。
 - **不物化**：只保存用户显式写的值/引用；default 不写进 `params`（`map.resolvedParams` 仅展示）。不要在编辑时把 `{"$param":"width"}` 解析成 `8`。
 - **引用只认直接父级**：叶模块的 `params`/`axis` 用包含它的子图（如 Affine）已解析值；子图实例的 `params` 用其父级（如 Pair 的 `axisIdx` 从 Affine 的 `axisParam`）已解析值。嵌套要逐层显式传（Affine `axisParam` → Pair `params.axisIdx` → `join.axis`）；同名参数各作用域隔离。根层没有 `paramDefs`/`params`，根级/跨级引用会被拒绝；根级 `concat`/`split` 的 `axis` 只能整数。
-- **自定义形状算子**：先写独立 `OPS` 候选：`{"version":1,"ops":[{"name":"Project","source":"def Project(x):\n    return (x[0], width)\n","description":"…","paramDefs":{"width":{"type":"int","min":1,"default":64},"active":{"type":"bool","default":true}}}]}`；`width` 来自 `paramDefs` 而不占输入端口。受限解释器里 `int/dim/bool/ints` 参数进入静态类型环境并参与形状计算（如 `return (x[0], width)`）；`float/string/enum` 只做保存/校验/回显，不执行任意 Python 代码。模型里 `project` 叶模块写 `"params":{"width":{"$param":"width"},"active":{"$param":"active"}}`（在 Affine 内）或用字面量；算子缺少 `paramDefs`、有未知参数或缺少必填值时 preview 报错。叶模块 `params` 不写进 `config`；默认值为空用省略。
+- **自定义形状算子**：先写独立 `OPS` 候选：`{"version":1,"ops":[{"name":"Project","source":"def Project(x):\n    return (x[0], width)\n","description":"…","paramDefs":{"width":{"type":"int","min":1,"default":64},"active":{"type":"bool","default":true}}}]}`；`width` 来自 `paramDefs` 而不占输入端口。受限解释器里 `int/dim/bool/ints/dims` 参数进入静态类型环境并参与形状计算（如 `return (x[0], width)`；`dims` 是维度元组，可交给 `reshape`）；`float/string/enum` 只做保存/校验/回显，不执行任意 Python 代码。模型里 `project` 叶模块写 `"params":{"width":{"$param":"width"},"active":{"$param":"active"}}`（在 Affine 内）或用字面量；算子缺少 `paramDefs`、有未知参数或缺少必填值时 preview 报错。叶模块 `params` 不写进 `config`；默认值为空用省略。
 - **修改现有参数值**：`params ... value` 是整体替换该字段；要保留其他键先 `map` 读全量再写全量。`param_defs` 改定义不会自动改 `params`/`axis` 引用；同一计划里随后更新，最终以 preview 的原生校验为准。`put` 整体替换模块若省略旧 `params`/`paramDefs`/`description` 会给数据丢失 warning，不要忽略。
 
 **J. `group`/`release` 与参数引用**：
@@ -144,14 +144,23 @@
 {"name":"Dyn","source":"def Dyn(*inputs):\n    return [(input_count, sum(x[1] for x in inputs)) for _ in range(output_count)]\n","ports":{"inputs":{"mode":"dynamic","min":1,"max":null},"outputs":{"mode":"dynamic","min":1,"max":null}}}
 ```
 模型里同一算子可按实例给不同数量（先声明所有变量，不写 `ports`/`source`）：`d2:{"op":"Dyn","inputs":["x","y"],"outputs":["o1","o2"]}` 与 `d3:{"op":"Dyn","inputs":["x","y","z"],"outputs":["p1","p2","p3"]}`（`x,y,z,o1,o2,p1,p2,p3` 均在 `variables` 里）。`matchInputs` 实例的输入/输出数组须等长且至少 1；`param` 输出数量来自解析后的实例 `params.k`（例如 `Window(x,k)` 的 `paramDefs.k:int(min1,default2)`、`params:{"k":3}` 就必须 3 个输出；引用按直接父级解析）。
-- 增删端口用常规 `put` 更新叶模块 `inputs`/`outputs` 数组即可（例如给已有动态实例加一对端口）；改 `param` 输出数量要同时改 `params` 与 `outputs`。`edit` 后 `structure_ok:false`+warning 表示数量不配（例如只改一边），不要忽略；可在同一计划里补齐变量和数组再 `edit`/`preview`。离线不推导源码/形状；原生 `check`/preview 校验函数形参（fixed 位置参数数量、dynamic **只接受唯一 `*inputs`**）、白名单内多输出返回项数与形状。新源码可读 `inputs`/`input_count`/`output_count`，返回元组=1 输出，多输出用显式 list 或直接返回 `inputs`/切片（`[x]` 仍 1 个），白名单新增列表、单层推导与 `sum(...)`（生成器仅可直接作 sum 实参）；列表推导循环变量是独立作用域，可遮蔽同名输入形参/局部量（保留名/内建名不可作循环变量；旧 `for` 仍不得复用已有名），仍禁 `eval`/任意调用、`if` 过滤/嵌套推导等；旧模式不可用这些新名称。改源码/`ports` 交完整 `--ops` 候选（build 本地校 `ports`，checker 再验源码），不要手写已有伴随。
+- 增删端口用常规 `put` 更新叶模块 `inputs`/`outputs` 数组即可（例如给已有动态实例加一对端口）；改 `param` 输出数量要同时改 `params` 与 `outputs`。`edit` 后 `structure_ok:false`+warning 表示数量不配（例如只改一边），不要忽略；可在同一计划里补齐变量和数组再 `edit`/`preview`。离线不推导源码/形状；原生 `check`/preview 校验函数形参（fixed 位置参数数量、dynamic **只接受唯一 `*inputs`**）、白名单内多输出返回项数与形状。新源码可读 `inputs`/`input_count`/`output_count`，返回元组=1 输出，多输出用显式 list 或直接返回 `inputs`/切片（`[x]` 仍 1 个），白名单新增列表、单层推导与 `sum(...)`（生成器仅可直接作 sum 实参）；列表推导循环变量是独立作用域，可遮蔽同名输入形参/局部量（保留名/内建名不可作循环变量；旧 `for` 仍不得复用已有名），仍禁 `eval`/任意调用（`broadcast`/`reshape` 内建除外）、`if` 过滤/嵌套推导等；旧模式不可用这些新名称。改源码/`ports` 交完整 `--ops` 候选（build 本地校 `ports`，checker 再验源码），不要手写已有伴随。
+
+**L. `dims` 参数与内建 `reshape`（重写 Reshape 类算子）**：
+- 用户要 `target_shape` 接受 `[B, H, -1]` 时，用 `dims` 参数 + 显式内建 `reshape(x, target_shape)`；**内建无需单独注册；自定义算子可以命名为 `Reshape`**（避免与目录已登记项重名；按调用名识别），也不要把 `target_shape` 写成函数形参/输入端口。`OPS` 条目：
+```json
+{"name":"MyReshape","source":"def MyReshape(x):\n    return reshape(x, target_shape)\n","description":"按实例 target_shape 重排形状；单个 -1 自动推断。","paramDefs":{"target_shape":{"type":"dims","default":["B","H",-1],"description":"目标形状；单个 -1 占位"}}}
+```
+  叶节点：`{"op":"MyReshape","inputs":["x"],"outputs":["y"],"params":{"target_shape":["B","H",-1]}}`（网页可直接输入 `[B,H,-1]`，JSON 保存为带引号符号的数组）；`target_shape` 只来自 `paramDefs`，**不是** `MyReshape(x)` 的形参。先在 `variables` 声明 `x` / `y`：输入 `x` 为 `[B,H,W,C]`、目标 `["B","H",-1]` → 输出 `[B,H,C * W]`；具体输入 `[2,3,4,5]` 要把目标改为 `[2,3,-1]` 才得 `[2,3,20]`（符号不会按位置自动绑定到具体数）；`y` 可只写 dtype 由推导得出。`reshape` 是受限 DSL 白名单内建，无需单独注册；自定义算子可以命名为 `Reshape`（避免与目录已登记项重名）；按调用名识别，不硬编码算子名；旧/固定/新端口模式都可用，严格两个 shape 序列、无关键字。
+- `dims` 每项是 `dim` 值（正整数、单个符号或受限表达式）或整数 `-1`，共 0..64 项；`dim` 表达式保留原文（如 `B * H`、`(B + H) // 2`、`B + -1`；仅 ASCII、无首尾空白/换行/控制字符，≤500 字符、AST ≤200 节点，无调用/`**`/属性/索引，十进制整数字面值（无前导零/下划线/0x 等）在安全范围内，常量除零/取模零/折叠为负常量拒绝）。`dim`/`dims` 无 `min`/`max`；`int`/`ints` 语义不变。`-1` 仅 dims 输入合法、不是输出维度；schema 不检查是否只有一个 `-1` 或总量守恒。
+- 约束由 `reshape` 调用时判定：`-1` 只能来自 `dims` 参数值（字面量元组 `(2, -1)` 仍按输出维度含负数拒绝；不含 `-1` 的普通元组/切片可用）；只允许一个 `-1`；目标中除单个 `-1` 外的每一项都须证明为正（如 `B - 1`、`B // 2` 可能为 0，证不出即报错）；无 `-1` 要证明输入/目标总乘积相等，有 `-1` 要证明其余维乘积为正且整除输入总量；推断轴 = 总量 // 已知乘积（输入含 `0` 轴可推 `0`，空元组标量可用），不猜、不取 floor。非整除（`[2,3,4]`→`[5,-1]`，24 不能被 5 整除）、无法证明（`[B,N]`→`[2,-1]` 或 `[M,2]`）、多个 `-1`、目标含其它 0/负值、输出残留 `-1`（如直接 `return target_shape`）都会报带源码行列的错误。`dims` 也可 `len`/循环/索引/切片/拼接，`if d == -1:` 可用；仅不含 `-1` 的 `return target_shape` 合法。
 
 ## 五、子图深度、边界与算子选择
 
 - 按功能切不按层切：分支/阶段/可独立解释的块各一子图；简单线性图保持扁平；通常 1–2 层，确有可复用内部块才再嵌套。
 - 边界最小且在外层：只把跨块输入、输出、外部共享参数放边界（声明在块外层）；临时量用私有 `variables`；分支参数按分支命名。不要在外层和子图重复声明同一接线名；私有化用 group private，拆层用 release。
 - 遮蔽只在有意时用：兄弟子图各自私有 `t` 正常；子图声明与外层同名的局部变量即遮蔽，先 map 看 shadows/captures；rename 自动按解析处理。参数不同：引用只认直接父级子图的声明/已解析值，嵌套显式逐层传递，同名参数在各自作用域隔离；根层没有参数声明。`group` 会自动把被成员直接引用的当前层参数转发进新子图；`release` 遇到非空注释/参数定义/实例值/直接参数引用会明确拒绝。
-- 少注册、复用定义：内置→子图→已有形状算子→仍不足且获准才最少注册；不为每层/左右/调用点重复注册缩放/加法/拼接/切分；不假称数值计算；现有能用不引入 `--ops`。确需自定义参数化形状算子时，在 `OPS` 条目写 `description`/`paramDefs`，`int/dim/bool/ints` 参数进入受限静态类型环境参与形状；其他类型只保存/校验/回显，不执行任意代码。
+- 少注册、复用定义：内置→子图→已有形状算子→仍不足且获准才最少注册；不为每层/左右/调用点重复注册缩放/加法/拼接/切分；不假称数值计算；现有能用不引入 `--ops`。确需自定义参数化形状算子时，在 `OPS` 条目写 `description`/`paramDefs`，`int/dim/bool/ints/dims` 参数进入受限静态类型环境参与形状；其他类型只保存/校验/回显，不执行任意代码。
 - 既有扁平图仅按需改；不顺手重构。改结构会使旧布局键失配（edit 有 warning）：离线新建走 build `--from`+`--layout`，或让不兼容旧布局整份省略并读 warnings；布局/绑定细节见 `assets.md`。
 
 ## 六、返工速查
@@ -180,7 +189,8 @@
 | `release` 拒绝含 description/paramDefs/params/参数引用 | 这是防丢注释/防引用改义的显式保护：保留子图结构；或先 `describe ... description:null` 清自身说明，移除/迁移参数绑定与引用后再释放。不要手改索引/把引用物化成值绕过。 |
 | `group` 拒绝成员参数引用 | 成员直接 `params`/`axis` 引用了当前层未声明的参数、或引用格式坏、当前层 `paramDefs` 无效。先补齐当前层 `paramDefs` 并修正为 `{"$param":"..."}`，或不要封装该成员；group 会自动转发已声明的参数。 |
 | `put` warning 称移除 description/paramDefs/params/embedded | put 是整体替换，旧元数据不会自动保留。把旧字段写回新 value，或改用 `describe`/`params`/`param_defs`/`axis` 定向编辑；`embedded` 值走 `library embedded`，不要手改/误删标记；读 warning 并结合 preview 确认。 |
-| 自定义形状算子 `paramDefs` 错误 / `Project(x, width)` 形状不对 | 见 `assets.md`：算子定义 register 的 `paramDefs` 与叶 `params` 对齐（不占输入端口）；`int/dim/bool/ints` 可进静态形状环境，其他三类只校验回显；改算子后重做完整 `--ops` 候选 + preview。 |
+| 自定义形状算子 `paramDefs` 错误 / `Project(x, width)` 形状不对 | 见 `assets.md`：算子定义 register 的 `paramDefs` 与叶 `params` 对齐（不占输入端口）；`int/dim/bool/ints/dims` 可进静态形状环境，其他三类只校验回显；改算子后重做完整 `--ops` 候选 + preview。 |
+| `reshape` 报非整除/无法证明/多个 `-1` | 见配方 L：`dims` 参数只存值（`-1` 仅占位），由显式 `reshape(x, target_shape)` 推断单个 `-1`；总量须证明守恒/整除，错误定位到源码行列；不猜、不取 floor；不要把 `target_shape` 塞进函数形参；内建 reshape 无需另行注册，自定义算子可命名为 `Reshape`（避免与目录已登记项重名）。 |
 | 动态算子报 `ports` 无效 / 端口数量不符 | `ports` 缺键/多余键/模式错/非严格整数/超界、`matchInputs` 不可能有正输入、`param` 未声明或非 `int`：修正完整 `--ops` 候选（build 本地即拒）；模型数量问题按 `map` 的 `wire` 路径核对 `inputs`/`outputs` 与解析后 `params`，不截断、不夹取；源码与返回项数以原生 check/preview 为准。 |
 
 只做符号形状自洽的离线建模；数值、布局与绑定以 VariAI 实际打开与用户确认为准。

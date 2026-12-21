@@ -2,11 +2,10 @@
 
 Standard library unittest only.  Every test uses a private temporary directory and synthetic
 models; the trusted checker is simulated with an in-process subprocess.run mock.  The real
-core parameters.py is loaded read-only for a focused differential check (no import of the
-vari_ai package and no writes outside the temporary test root).
+core parameters module is imported read-only for a focused differential check (no writes
+outside the temporary test root).
 """
 import copy
-import importlib.util
 import io
 import json
 import subprocess
@@ -1032,9 +1031,10 @@ class SkillParamsTests(unittest.TestCase):
         core_path = WORKTREE / "src" / "vari_ai" / "parameters.py"
         if not core_path.is_file():
             self.skipTest("core parameters.py not present")
-        spec = importlib.util.spec_from_file_location("variai_core_parameters_readonly", str(core_path))
-        core = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(core)
+        src = str(WORKTREE / "src")
+        if src not in sys.path:
+            sys.path.insert(0, src)
+        from vari_ai import parameters as core
 
         def outcome(module, name, *args, **kwargs):
             try:
@@ -1061,6 +1061,13 @@ class SkillParamsTests(unittest.TestCase):
             {"d": {"type": "dim", "default": 1}},
             {"d": {"type": "dim", "default": "Width_1"}},
             {"d": {"type": "dim", "default": "A" * 64}},
+            {"d": {"type": "dim", "default": "N + 1"}},
+            {"d": {"type": "dim", "default": "(B + H) // 2"}},
+            {"d": {"type": "dim", "default": "B * H % 4"}},
+            {"d": {"type": "dim", "default": "-B"}},
+            {"d": {"type": "dims", "default": []}},
+            {"d": {"type": "dims", "default": ["B", "H", -1]}},
+            {"d": {"type": "dims", "default": [1, "B * 2", -1]}},
             {"w": {"type": "int"}},
             {"w": {"type": "int", "required": True}},
             {"w": {"type": "int", "default": 1, "required": False}},
@@ -1093,7 +1100,34 @@ class SkillParamsTests(unittest.TestCase):
             {"d": {"type": "dim", "default": "A" * 65}},
             {"d": {"type": "dim", "default": "class"}},
             {"d": {"type": "dim", "default": "constructor"}},
-            {"d": {"type": "dim", "default": "N + 1"}},
+            {"d": {"type": "dim", "default": "16"}},
+            {"d": {"type": "dim", "default": "+B"}},
+            {"d": {"type": "dim", "default": " B + 1"}},
+            {"d": {"type": "dim", "default": "B + 1 "}},
+            {"d": {"type": "dim", "default": "B\n+ 1"}},
+            {"d": {"type": "dim", "default": "B + 1 # comment"}},
+            {"d": {"type": "dim", "default": "B ** 2"}},
+            {"d": {"type": "dim", "default": "abs(B)"}},
+            {"d": {"type": "dim", "default": "B.real"}},
+            {"d": {"type": "dim", "default": "B[0]"}},
+            {"d": {"type": "dim", "default": "B + 1.5"}},
+            {"d": {"type": "dim", "default": "B + 9007199254740992"}},
+            {"d": {"type": "dim", "default": "B // 0"}},
+            {"d": {"type": "dim", "default": "B % (2 - 2)"}},
+            {"d": {"type": "dim", "default": "B // (N - N)"}},
+            {"d": {"type": "dim", "default": "B // (N * 0)"}},
+            {"d": {"type": "dim", "default": "N - N - 1"}},
+            {"d": {"type": "dim", "default": "B * "}},
+            {"d": {"type": "dim", "default": "B + " + "B + " * 100 + "B"}},
+            {"d": {"type": "dim", "default": "B" * 500 + " + B"}},
+            {"d": {"type": "dims", "default": "B"}},
+            {"d": {"type": "dims", "default": ["B", 0]}},
+            {"d": {"type": "dims", "default": ["B", True]}},
+            {"d": {"type": "dims", "default": ["B"] * 65}},
+            {"d": {"type": "dims", "default": ["-1"]}},
+            {"d": {"type": "dims", "default": ["B", "N ** 2"]}},
+            {"d": {"type": "dims", "default": ["B", None]}},
+            {"d": {"type": "dims", "min": 1, "default": []}},
             {"s": {"type": "string", "default": "x" * 4097}},
             {"s": {"type": "string", "default": "x", "description": "x" * 4097}},
             {"s": {"type": "string", "default": "x", "description": None}},
@@ -1127,6 +1161,13 @@ class SkillParamsTests(unittest.TestCase):
             ({"a": {"type": "ints", "default": [1]}}, {"a": [2, 3]}, None),
             ({"a": {"type": "float"}}, {"a": OVER}, None),
             ({"a": {"type": "float", "default": 2}}, {}, None),
+            ({"a": {"type": "dim"}}, {"a": "B + 1"}, None),
+            ({"a": {"type": "dim"}}, {"a": "N - N - 1"}, None),
+            ({"a": {"type": "dim"}}, {"a": "B // (N - N)"}, None),
+            ({"a": {"type": "dims"}}, {"a": ["B", "H", -1]}, None),
+            ({"a": {"type": "dims", "default": ["B"]}}, {"a": []}, None),
+            ({"a": {"type": "dims"}}, {"a": ["B", 0]}, None),
+            ({"a": {"type": "dims"}}, {"a": ["B"] * 65}, None),
         ]
         for index, (defs, values, outer) in enumerate(resolve_cases):
             same("resolve %d" % index, "resolve_params", defs, values, outer)
