@@ -662,8 +662,8 @@ function boundBinding(overrides = {}) {
   };
 }
 
-async function runEditScenarios(doc, bindings, scenarios) {
-  const world = makeWorld({ doc, bindings, epoch: 1 });
+async function runEditScenarios(doc, bindings, scenarios, options = {}) {
+  const world = makeWorld({ doc, bindings, epoch: 1, layout: options.layout });
   const timers = makeTimers();
   const replies = new Map();
   const states = [];
@@ -940,6 +940,601 @@ test('edit: a binding root nested inside another locked root stays fully frozen'
   assert.equal(result.commitCount, 0);
   assert.deepEqual(result.world.state.bindings, [outerBinding, innerBinding]);
 });
+
+// ---- bound instances inside grouping, release and plain-ancestor renames ----
+
+function rootLeaf() {
+  return { op: 'k', inputs: ['x'], outputs: ['y'] };
+}
+
+function groupSourceDoc() {
+  return {
+    version: 2,
+    variables: { x: { dtype: 'float32' }, y: { dtype: 'float32' } },
+    modules: {
+      A: { variables: {}, modules: { i1: boundNode() } },
+      B: boundNode(),
+      C: rootLeaf(),
+    },
+  };
+}
+
+function groupTargetDoc() {
+  return {
+    version: 2,
+    variables: { x: { dtype: 'float32' }, y: { dtype: 'float32' } },
+    modules: {
+      G: {
+        variables: {},
+        modules: {
+          A: { variables: {}, modules: { i1: boundNode() } },
+          B: boundNode(),
+          C: rootLeaf(),
+        },
+      },
+    },
+  };
+}
+
+test('edit: group accepts bound instances, plain ancestors and ordinary members together', async () => {
+  const doc0 = groupSourceDoc();
+  const doc1 = groupTargetDoc();
+  const b1 = boundBinding({ instanceId: 'inst_aaaaaaaaaaaa', path: ['A'], name: 'i1' });
+  const b2 = boundBinding({ instanceId: 'inst_bbbbbbbbbbbb', path: [], name: 'B' });
+  const b1After = { ...clone(b1), path: ['G', 'A'] };
+  const b2After = { ...clone(b2), path: ['G'] };
+  const applied = [{ op: 'group', scope: [], name: 'G', members: ['A', 'B', 'C'], private: [] }];
+  const layout = {
+    positions: {
+      [pkey(['A'], 'subgraph', 'i1')]: { x: 1, y: 2 },
+      [pkey([], 'subgraph', 'B')]: { x: 3, y: 4 },
+      [pkey([], 'module', 'C')]: { x: 5, y: 6 },
+    },
+    edgeStyles: { [ekey(['A'], 'i1', 'inputs', 0, 'x')]: { mode: 'elbow' } },
+  };
+  const result = await runEditScenarios(doc0, [b1, b2], [{
+    id: 'group-mixed', doc: doc1, bindings: [b1After, b2After], plan: applied, applied,
+  }], { layout });
+  const reply = result.replies.get('group-mixed');
+  assert.equal(reply.status, 'applied', replyCodes(reply));
+  assert.deepEqual(reply.applied, applied);
+  assert.equal(result.commitCount, 1);
+  assert.deepEqual(result.states[0].doc, doc1);
+  assert.deepEqual(result.states[0].bindings, [b1After, b2After]);
+  assert.deepEqual(result.states[0].layout.positions[pkey(['G', 'A'], 'subgraph', 'i1')], { x: 1, y: 2 });
+  assert.deepEqual(result.states[0].layout.positions[pkey(['G'], 'subgraph', 'B')], { x: 3, y: 4 });
+  assert.deepEqual(result.states[0].layout.positions[pkey(['G'], 'module', 'C')], { x: 5, y: 6 });
+  assert.deepEqual(result.states[0].layout.edgeStyles[ekey(['G', 'A'], 'i1', 'inputs', 0, 'x')], { mode: 'elbow' });
+});
+
+test('edit: rename of a plain ancestor migrates a bound instance prefix and its layout', async () => {
+  const makeOuter = () => ({ variables: {}, modules: { inst: boundNode(), sib: rootLeaf() } });
+  const doc0 = {
+    version: 2,
+    variables: { x: { dtype: 'float32' }, y: { dtype: 'float32' } },
+    modules: { outer: makeOuter(), other: rootLeaf() },
+  };
+  const doc1 = {
+    version: 2,
+    variables: { x: { dtype: 'float32' }, y: { dtype: 'float32' } },
+    modules: { outer2: makeOuter(), other: rootLeaf() },
+  };
+  const binding = boundBinding({ path: ['outer'], name: 'inst' });
+  const bindingAfter = { ...clone(binding), path: ['outer2'] };
+  const applied = [{ op: 'rename', kind: 'module', scope: [], name: 'outer', to: 'outer2' }];
+  const layout = {
+    positions: {
+      [pkey(['outer'], 'subgraph', 'inst')]: { x: 1, y: 2 },
+      [pkey(['outer'], 'module', 'sib')]: { x: 3, y: 4 },
+    },
+    edgeStyles: { [ekey(['outer'], 'inst', 'inputs', 0, 'x')]: { mode: 'elbow' } },
+  };
+  const result = await runEditScenarios(doc0, [binding], [{
+    id: 'rename-ancestor', doc: doc1, bindings: [bindingAfter], plan: applied, applied,
+  }], { layout });
+  const reply = result.replies.get('rename-ancestor');
+  assert.equal(reply.status, 'applied', replyCodes(reply));
+  assert.deepEqual(reply.applied, applied);
+  assert.equal(result.commitCount, 1);
+  assert.deepEqual(result.states[0].bindings, [bindingAfter]);
+  assert.deepEqual(result.states[0].layout.positions[pkey(['outer2'], 'subgraph', 'inst')], { x: 1, y: 2 });
+  assert.deepEqual(result.states[0].layout.positions[pkey(['outer2'], 'module', 'sib')], { x: 3, y: 4 });
+  assert.deepEqual(result.states[0].layout.edgeStyles[ekey(['outer2'], 'inst', 'inputs', 0, 'x')], { mode: 'elbow' });
+});
+
+test('edit: release of a plain ancestor follows real conflict renames and migrates the binding', async () => {
+  const doc0 = {
+    version: 2,
+    variables: { x: { dtype: 'float32' }, y: { dtype: 'float32' } },
+    modules: {
+      G: { variables: {}, modules: { i1: boundNode(), other: rootLeaf() } },
+      other: rootLeaf(),
+    },
+  };
+  const doc1 = {
+    version: 2,
+    variables: { x: { dtype: 'float32' }, y: { dtype: 'float32' } },
+    modules: { i1: boundNode(), other_2: rootLeaf(), other: rootLeaf() },
+  };
+  const binding = boundBinding({ path: ['G'], name: 'i1' });
+  const bindingAfter = { ...clone(binding), path: [] };
+  const applied = [{
+    op: 'release', scope: [], name: 'G', movedVariables: [],
+    movedModules: ['i1', 'other_2'], renamedVariables: [],
+    renamedModules: [{ from: 'other', to: 'other_2' }],
+  }];
+  const layout = {
+    positions: {
+      [pkey(['G'], 'subgraph', 'i1')]: { x: 7, y: 8 },
+      [pkey(['G'], 'module', 'other')]: { x: 9, y: 10 },
+    },
+    edgeStyles: {},
+  };
+  const plan = [{ op: 'release', scope: [], name: 'G' }];
+  const result = await runEditScenarios(doc0, [binding], [{
+    id: 'release-conflict', doc: doc1, bindings: [bindingAfter], plan, applied,
+  }], { layout });
+  const reply = result.replies.get('release-conflict');
+  assert.equal(reply.status, 'applied', replyCodes(reply));
+  assert.deepEqual(reply.applied, applied);
+  assert.equal(result.commitCount, 1);
+  assert.deepEqual(result.states[0].bindings, [bindingAfter]);
+  assert.deepEqual(result.states[0].layout.positions[pkey([], 'subgraph', 'i1')], { x: 7, y: 8 });
+  assert.deepEqual(result.states[0].layout.positions[pkey([], 'module', 'other_2')], { x: 9, y: 10 });
+});
+
+test('edit: a reply cannot populate an unrequested node at a vacated binding path', async () => {
+  const doc = boundDoc0();
+  const binding = boundBinding();
+  const plan = [{ op: 'rename', kind: 'module', name: 'inst', to: 'renamed' }];
+  const result = await runEditScenarios(doc, [binding], [{
+    id: 'forged-vacancy', plan, applied: plan, bindings: [{ ...binding, name: 'renamed' }],
+    doc: { ...doc, modules: { ...doc.modules, inst: rootLeaf(), renamed: doc.modules.inst } },
+  }]);
+  const reply = result.replies.get('forged-vacancy');
+  assert.equal(reply.status, 'rejected');
+  assert.match(replyCodes(reply), /binding-locked/);
+  assert.equal(result.commitCount, 0);
+});
+
+test('edit: release after a rename validates collisions by name, not key iteration order', async () => {
+  const a = boundNode(), b = rootLeaf();
+  const doc = { version: 2, variables: {}, modules: {
+    G: { variables: {}, modules: { old: b, b: a } }, a: b, b,
+  } };
+  const binding = boundBinding({ path: ['G'], name: 'b' });
+  const plan = [
+    { op: 'rename', kind: 'module', scope: ['G'], name: 'old', to: 'a' },
+    { op: 'release', scope: [], name: 'G' },
+  ];
+  const applied = [plan[0], { ...plan[1], movedModules: ['a_2', 'b_2'],
+    renamedModules: [{ from: 'a', to: 'a_2' }, { from: 'b', to: 'b_2' }],
+    movedVariables: [], renamedVariables: [] }];
+  const result = await runEditScenarios(doc, [binding], [{
+    id: 'release-order', plan, applied, doc: { ...doc, modules: { a: b, b, a_2: b, b_2: a } },
+    bindings: [{ ...binding, path: [], name: 'b_2' }],
+  }]);
+  const reply = result.replies.get('release-order');
+  assert.equal(reply.status, 'applied', replyCodes(reply));
+});
+
+test('edit: multi-step group, ancestor rename and release migrate bindings by the current path', async () => {
+  const doc0 = {
+    version: 2,
+    variables: { x: { dtype: 'float32' }, y: { dtype: 'float32' } },
+    modules: { inst: boundNode(), z: rootLeaf() },
+  };
+  const binding = boundBinding();
+  const applied = [
+    { op: 'group', scope: [], name: 'G', members: ['inst'], private: [] },
+    { op: 'rename', kind: 'module', scope: [], name: 'G', to: 'G2' },
+    { op: 'release', scope: [], name: 'G2', movedVariables: [], movedModules: ['inst'], renamedVariables: [], renamedModules: [] },
+  ];
+  const plan = applied.map((entry) => entry.op === 'release' ? { op: 'release', scope: [], name: 'G2' } : clone(entry));
+  const layout = {
+    positions: { [pkey([], 'subgraph', 'inst')]: { x: 11, y: 12 } },
+    edgeStyles: { [ekey([], 'inst', 'inputs', 0, 'x')]: { mode: 'elbow' } },
+  };
+  const result = await runEditScenarios(doc0, [binding], [{
+    id: 'group-rename-release', doc: clone(doc0), bindings: [clone(binding)], plan, applied,
+    layout: { positions: { [pkey([], 'module', 'z')]: { x: 99, y: 98 } } },
+  }], { layout });
+  const reply = result.replies.get('group-rename-release');
+  assert.equal(reply.status, 'applied', replyCodes(reply));
+  assert.deepEqual(reply.applied, applied);
+  assert.equal(result.commitCount, 1);
+  assert.deepEqual(result.states[0].doc, doc0);
+  assert.deepEqual(result.states[0].bindings, [clone(binding)]);
+  assert.deepEqual(result.states[0].layout.positions[pkey([], 'subgraph', 'inst')], { x: 11, y: 12 });
+  assert.deepEqual(result.states[0].layout.edgeStyles[ekey([], 'inst', 'inputs', 0, 'x')], { mode: 'elbow' });
+  assert.equal(result.states[0].doc.modules.inst !== undefined, true);
+  assert.equal(result.states[0].doc.modules.G, undefined);
+  assert.equal(result.states[0].doc.modules.G2, undefined);
+});
+
+test('edit: a moved bound instance still accepts parent metadata edits at its current path', async () => {
+  const doc0 = boundDoc0();
+  const b0 = boundBinding();
+  const movedNode = { ...boundNode(), description: 'moved' };
+  const doc1 = { version: 2, variables: clone(doc0.variables), modules: { other: rootLeaf() } };
+  doc1.modules.G = { variables: {}, modules: { inst: movedNode } };
+  const b1 = { ...clone(b0), path: ['G'], snapshotDigest: 'c'.repeat(64) };
+  const plan = [
+    { op: 'group', scope: [], name: 'G', members: ['inst'], private: [] },
+    { op: 'describe', kind: 'module', scope: ['G'], name: 'inst', description: 'moved' },
+  ];
+  const applied = [
+    { op: 'group', scope: [], name: 'G', members: ['inst'], private: [] },
+    { op: 'describe', kind: 'module', scope: ['G'], name: 'inst', set: true, deleted: false, changed: true },
+  ];
+  const result = await runEditScenarios(doc0, [b0], [{
+    id: 'group-describe', doc: doc1, bindings: [b1], plan, applied,
+  }]);
+  const reply = result.replies.get('group-describe');
+  assert.equal(reply.status, 'applied', replyCodes(reply));
+  assert.equal(result.commitCount, 1);
+  assert.equal(result.states[0].doc.modules.G.modules.inst.description, 'moved');
+  assert.deepEqual(result.states[0].bindings, [b1]);
+});
+
+test('edit: release cannot dissolve a bound instance itself', async () => {
+  const doc0 = boundDoc0();
+  const b0 = boundBinding();
+  const applied = [{ op: 'release', scope: [], name: 'inst' }];
+  const result = await runEditScenarios(doc0, [b0], [{
+    id: 'release-instance', doc: clone(doc0), bindings: [b0], plan: applied, applied,
+  }]);
+  const reply = result.replies.get('release-instance');
+  assert.equal(reply.status, 'rejected', 'release of an instance must be rejected');
+  assert.match(replyCodes(reply), /binding-locked/);
+  assert.equal(result.commitCount, 0);
+  assert.deepEqual(result.world.state.bindings, [b0]);
+});
+
+test('edit: forged release movedModules/renamedModules paths are rejected', async () => {
+  const makeDoc = (modules, variables) => ({ version: 2, variables, modules });
+  const vars = { x: { dtype: 'float32' }, y: { dtype: 'float32' } };
+  const baseDoc = makeDoc({ G: { variables: {}, modules: { i1: boundNode() } }, z: rootLeaf() }, clone(vars));
+  const binding = boundBinding({ path: ['G'], name: 'i1' });
+  const forgedRenameDoc = makeDoc({ i1_2: boundNode(), z: rootLeaf() }, clone(vars));
+  const forgedRenameBinding = { ...clone(binding), path: [], name: 'i1_2' };
+  const conflictDoc = makeDoc({ evil: boundNode(), i1: rootLeaf(), z: rootLeaf() }, clone(vars));
+  const conflictBinding = { ...clone(binding), path: [], name: 'evil' };
+  const scenarios = [
+    {
+      id: 'forged-rename', doc: forgedRenameDoc, bindings: [forgedRenameBinding],
+      plan: [{ op: 'release', scope: [], name: 'G' }],
+      applied: [{ op: 'release', scope: [], name: 'G', movedVariables: [],
+        movedModules: ['i1_2'], renamedVariables: [], renamedModules: [{ from: 'i1', to: 'i1_2' }] }],
+      expect: /invalid-release/,
+    },
+    {
+      id: 'forged-conflict-name', doc: conflictDoc, bindings: [conflictBinding],
+      plan: [{ op: 'release', scope: [], name: 'G' }],
+      applied: [{ op: 'release', scope: [], name: 'G', movedVariables: [],
+        movedModules: ['evil'], renamedVariables: [], renamedModules: [{ from: 'i1', to: 'evil' }] }],
+      expect: /invalid-release/,
+    },
+  ];
+  const result = await runEditScenarios(baseDoc, [binding], scenarios);
+  for (const sc of scenarios) {
+    const reply = result.replies.get(sc.id);
+    assert.equal(reply.status, 'rejected', sc.id + ' must be rejected');
+    assert.match(replyCodes(reply), sc.expect, sc.id + ' codes: ' + replyCodes(reply));
+  }
+  assert.equal(result.commitCount, 0);
+  assert.deepEqual(result.world.state.bindings, [binding]);
+
+  // A forged movedModules list that omits a real sibling child is rejected too.
+  const twoChildDoc = makeDoc({ G: { variables: {}, modules: { i1: boundNode(), i2: rootLeaf() } }, z: rootLeaf() }, clone(vars));
+  const movedAfterDoc = makeDoc({ i1: boundNode(), i2: rootLeaf(), z: rootLeaf() }, clone(vars));
+  const movedResult = await runEditScenarios(twoChildDoc, [binding], [{
+    id: 'forged-moved', doc: movedAfterDoc, bindings: [{ ...clone(binding), path: [] }],
+    plan: [{ op: 'release', scope: [], name: 'G' }],
+    applied: [{ op: 'release', scope: [], name: 'G', movedVariables: [],
+      movedModules: ['i1'], renamedVariables: [], renamedModules: [] }],
+  }]);
+  const movedReply = movedResult.replies.get('forged-moved');
+  assert.equal(movedReply.status, 'rejected', 'forged movedModules must be rejected');
+  assert.match(replyCodes(movedReply), /invalid-release/);
+  assert.equal(movedResult.commitCount, 0);
+  assert.deepEqual(movedResult.world.state.bindings, [binding]);
+});
+
+test('edit: release that would rewrite a binding port variable is rejected as a whole', async () => {
+  const doc0 = {
+    version: 2,
+    variables: { x: { dtype: 'float32' }, y: { dtype: 'float32' } },
+    modules: {
+      G: {
+        variables: { x: { dtype: 'float32' } },
+        modules: { i1: { variables: {}, modules: { leaf: { op: 'k', inputs: [], outputs: [] } } } },
+      },
+    },
+  };
+  const binding = boundBinding({
+    path: ['G'], name: 'i1', ports: { p_x: 'x' },
+    portOrder: [{ portId: 'p_x', direction: 'input', name: 'X' }],
+  });
+  const doc1 = {
+    version: 2,
+    variables: { x: { dtype: 'float32' }, y: { dtype: 'float32' }, x_2: { dtype: 'float32' } },
+    modules: { i1: { variables: {}, modules: { leaf: { op: 'k', inputs: [], outputs: [] } } } },
+  };
+  const applied = [{ op: 'release', scope: [], name: 'G', movedVariables: ['x_2'],
+    movedModules: ['i1'], renamedVariables: [{ from: 'x', to: 'x_2' }], renamedModules: [] }];
+  const result = await runEditScenarios(doc0, [binding], [{
+    id: 'release-port-rewrite', doc: doc1, bindings: [binding],
+    plan: [{ op: 'release', scope: [], name: 'G' }], applied,
+  }]);
+  const reply = result.replies.get('release-port-rewrite');
+  assert.equal(reply.status, 'rejected', 'release rewriting a binding port must be rejected');
+  assert.match(replyCodes(reply), /invalid-release/);
+  assert.equal(result.commitCount, 0);
+  assert.deepEqual(result.world.state.bindings, [binding]);
+});
+
+test('edit: after grouping, ancestor metadata/delete/put and inside layout stay rejected', async () => {
+  const doc0 = boundDoc0();
+  const b0 = boundBinding();
+  const groupedDoc = () => {
+    return {
+      version: 2,
+      variables: clone(doc0.variables),
+      modules: { G: { variables: {}, modules: { inst: boundNode() } }, other: rootLeaf() },
+    };
+  };
+  const groupedBinding = { ...clone(b0), path: ['G'], snapshotDigest: 'c'.repeat(64) };
+  const groupStep = { op: 'group', scope: [], name: 'G', members: ['inst'], private: [] };
+  const describeTarget = groupedDoc(); describeTarget.modules.G.description = 'note';
+  const paramsTarget = groupedDoc(); paramsTarget.modules.G.params = { p: 1 };
+  const putTarget = groupedDoc(); putTarget.modules.G.modules.inst = rootLeaf();
+  const scenarios = [
+    {
+      id: 'ancestor-describe', doc: describeTarget, bindings: [groupedBinding],
+      plan: [clone(groupStep), { op: 'describe', kind: 'module', scope: [], name: 'G', description: 'note' }],
+      applied: [clone(groupStep), { op: 'describe', kind: 'module', scope: [], name: 'G', set: true }],
+      expect: /binding-locked/,
+    },
+    {
+      id: 'ancestor-delete', doc: groupedDoc(), bindings: [groupedBinding],
+      plan: [clone(groupStep), { op: 'delete_selection', scope: [], items: [{ kind: 'subgraph', name: 'G' }] }],
+      applied: [clone(groupStep), { op: 'delete_selection', scope: [], items: [{ kind: 'subgraph', name: 'G' }] }],
+      expect: /binding-locked/,
+    },
+    {
+      id: 'ancestor-params', doc: paramsTarget, bindings: [groupedBinding],
+      plan: [clone(groupStep), { op: 'params', kind: 'scope', scope: ['G'], value: { p: 1 } }],
+      applied: [clone(groupStep), { op: 'params', kind: 'scope', scope: ['G'], value: { p: 1 } }],
+      expect: /binding-locked/,
+    },
+    {
+      id: 'moved-root-put', doc: putTarget, bindings: [groupedBinding],
+      plan: [clone(groupStep), { op: 'put', kind: 'module', scope: ['G'], name: 'inst', value: rootLeaf() }],
+      applied: [clone(groupStep), { op: 'put', kind: 'module', scope: ['G'], name: 'inst', value: rootLeaf() }],
+      expect: /binding-locked/,
+    },
+    {
+      id: 'moved-root-layout', doc: groupedDoc(), bindings: [groupedBinding],
+      plan: [clone(groupStep)],
+      applied: [clone(groupStep)],
+      layout: { positions: { [pkey(['G', 'inst'], 'module', 'leafA')]: { x: 1, y: 2 } } },
+      expect: /binding-locked/,
+    },
+  ];
+  const result = await runEditScenarios(doc0, [b0], scenarios);
+  for (const sc of scenarios) {
+    const reply = result.replies.get(sc.id);
+    assert.equal(reply.status, 'rejected', sc.id + ' must be rejected');
+    assert.match(replyCodes(reply), sc.expect, sc.id + ' codes: ' + replyCodes(reply));
+  }
+  assert.equal(result.commitCount, 0);
+  assert.equal(result.applyInputs.length, 0);
+  assert.deepEqual(result.world.state.doc, doc0);
+  assert.deepEqual(result.world.state.bindings, [b0]);
+});
+
+test('edit: a binding that does not follow a group move is rejected', async () => {
+  const doc0 = groupSourceDoc();
+  const moveDoc = groupTargetDoc();
+  const b1 = boundBinding({ instanceId: 'inst_aaaaaaaaaaaa', path: ['A'], name: 'i1' });
+  const b2 = boundBinding({ instanceId: 'inst_bbbbbbbbbbbb', path: [], name: 'B' });
+  const keepB1 = clone(b1);
+  const movedB2 = { ...clone(b2), path: ['G'] };
+  const emptyG = { version: 2, variables: clone(moveDoc.variables), modules: { G: { variables: {}, modules: {} }, C: rootLeaf() } };
+  const scenarios = [
+    { id: 'binding-not-migrated', doc: moveDoc, bindings: [keepB1, movedB2],
+      plan: [{ op: 'group', scope: [], name: 'G', members: ['A', 'B', 'C'], private: [] }],
+      applied: [{ op: 'group', scope: [], name: 'G', members: ['A', 'B', 'C'], private: [] }],
+      expect: /bindings-changed/ },
+    { id: 'binding-target-missing', doc: emptyG, bindings: [b1, movedB2],
+      plan: [{ op: 'group', scope: [], name: 'G', members: ['A', 'B', 'C'], private: [] }],
+      applied: [{ op: 'group', scope: [], name: 'G', members: ['A', 'B', 'C'], private: [] }],
+      expect: /binding-locked/ },
+  ];
+  const result = await runEditScenarios(doc0, [b1, b2], scenarios);
+  for (const sc of scenarios) {
+    const reply = result.replies.get(sc.id);
+    assert.equal(reply.status, 'rejected', sc.id + ' must be rejected');
+    assert.match(replyCodes(reply), sc.expect, sc.id + ' codes: ' + replyCodes(reply));
+  }
+  assert.equal(result.commitCount, 0);
+  assert.equal(result.applyInputs.length, 0);
+  assert.deepEqual(result.world.state.bindings, [b1, b2]);
+});
+
+test('edit: deleting a bound root does not block a later unrelated sibling step', async () => {
+  const doc0 = boundDoc0();
+  const b0 = boundBinding();
+  const doc1 = {
+    version: 2,
+    variables: clone(doc0.variables),
+    modules: { other: { op: 'k', inputs: ['x'], outputs: ['y'], description: 'sib' } },
+  };
+  const plan = [
+    { op: 'delete_selection', scope: [], items: [{ kind: 'subgraph', name: 'inst' }] },
+    { op: 'describe', kind: 'module', scope: [], name: 'other', description: 'sib' },
+  ];
+  const applied = [
+    { op: 'delete_selection', scope: [], items: [{ kind: 'subgraph', name: 'inst' }] },
+    { op: 'describe', kind: 'module', scope: [], name: 'other', description: 'sib' },
+  ];
+  const result = await runEditScenarios(doc0, [b0], [{
+    id: 'delete-then-sibling', doc: doc1, bindings: [], plan, applied,
+  }]);
+  const reply = result.replies.get('delete-then-sibling');
+  assert.equal(reply.status, 'applied', replyCodes(reply));
+  assert.equal(result.commitCount, 1);
+  assert.deepEqual(result.states[0].bindings, []);
+  assert.equal(result.states[0].doc.modules.inst, undefined);
+  assert.equal(result.states[0].doc.modules.other.description, 'sib');
+});
+test('edit: a double-binding outer root cannot rename directly but may move with a group', async () => {
+  const innerNode = () => ({ variables: {}, modules: { leaf: rootLeaf() } });
+  const outerNode = () => ({ variables: {}, modules: { inner: innerNode(), sib: rootLeaf() } });
+  const doc0 = {
+    version: 2,
+    variables: { x: { dtype: 'float32' }, y: { dtype: 'float32' } },
+    modules: { outer: outerNode(), other: rootLeaf() },
+  };
+  const outerBinding = boundBinding({ instanceId: 'inst_111111111111', path: [], name: 'outer', ports: {}, portOrder: [] });
+  const innerBinding = boundBinding({ instanceId: 'inst_222222222222', path: ['outer'], name: 'inner', ports: {}, portOrder: [] });
+  const renamedDoc = {
+    version: 2,
+    variables: clone(doc0.variables),
+    modules: { outer2: outerNode(), other: rootLeaf() },
+  };
+  const renamedBindings = [
+    { ...clone(outerBinding), name: 'outer2' },
+    { ...clone(innerBinding), path: ['outer2'] },
+  ];
+  const renamed = await runEditScenarios(doc0, [outerBinding, innerBinding], [{
+    id: 'outer-rename', doc: renamedDoc, bindings: renamedBindings,
+    plan: [{ op: 'rename', kind: 'module', scope: [], name: 'outer', to: 'outer2' }],
+    applied: [{ op: 'rename', kind: 'module', scope: [], name: 'outer', to: 'outer2' }],
+  }]);
+  const rejected = renamed.replies.get('outer-rename');
+  assert.equal(rejected.status, 'rejected', 'outer binding root with a nested binding must not rename directly');
+  assert.match(replyCodes(rejected), /binding-locked/);
+  assert.equal(renamed.commitCount, 0);
+  assert.deepEqual(renamed.world.state.bindings, [outerBinding, innerBinding]);
+
+  const groupedDoc = {
+    version: 2,
+    variables: clone(doc0.variables),
+    modules: { G: { variables: {}, modules: { outer: outerNode() } }, other: rootLeaf() },
+  };
+  const groupStep = { op: 'group', scope: [], name: 'G', members: ['outer'], private: [] };
+  const groupedBindings = [
+    { ...clone(outerBinding), path: ['G'] },
+    { ...clone(innerBinding), path: ['G', 'outer'] },
+  ];
+  const grouped = await runEditScenarios(doc0, [outerBinding, innerBinding], [{
+    id: 'outer-group', doc: groupedDoc, bindings: groupedBindings,
+    plan: [clone(groupStep)], applied: [clone(groupStep)],
+  }]);
+  const appliedGroup = grouped.replies.get('outer-group');
+  assert.equal(appliedGroup.status, 'applied', replyCodes(appliedGroup));
+  assert.deepEqual(grouped.states[0].bindings, groupedBindings);
+});
+
+test('edit: put of a same-name plain module then release renames the moved instance', async () => {
+  const doc0 = {
+    version: 2,
+    variables: { x: { dtype: 'float32' }, y: { dtype: 'float32' } },
+    modules: { inst: boundNode(), other: rootLeaf() },
+  };
+  const binding = boundBinding();
+  const docAfterPut = {
+    version: 2,
+    variables: clone(doc0.variables),
+    modules: { G: { variables: {}, modules: { inst: boundNode() } }, other: rootLeaf(), inst: rootLeaf() },
+  };
+  const docFinal = {
+    version: 2,
+    variables: clone(doc0.variables),
+    modules: { inst_2: boundNode(), other: rootLeaf(), inst: rootLeaf() },
+  };
+  const plan = [
+    { op: 'group', scope: [], name: 'G', members: ['inst'], private: [] },
+    { op: 'put', kind: 'module', scope: [], name: 'inst', value: rootLeaf() },
+    { op: 'release', scope: [], name: 'G' },
+  ];
+  const applied = [
+    { op: 'group', scope: [], name: 'G', members: ['inst'], private: [] },
+    { op: 'put', kind: 'module', scope: [], name: 'inst', created: true, replaced: false },
+    { op: 'release', scope: [], name: 'G', movedVariables: [], movedModules: ['inst_2'],
+      renamedVariables: [], renamedModules: [{ from: 'inst', to: 'inst_2' }] },
+  ];
+  const bindingAfter = { ...clone(binding), path: [], name: 'inst_2' };
+  const result = await runEditScenarios(doc0, [binding], [{
+    id: 'put-release-rename', doc: docFinal, bindings: [bindingAfter], plan, applied,
+  }]);
+  const reply = result.replies.get('put-release-rename');
+  assert.equal(reply.status, 'applied', replyCodes(reply));
+  assert.equal(result.commitCount, 1);
+  assert.deepEqual(result.states[0].bindings, [bindingAfter]);
+  assert.deepEqual(result.states[0].doc.modules.inst_2, boundNode());
+  assert.deepEqual(result.states[0].doc.modules.inst, rootLeaf());
+});
+
+test('edit: release cannot recreate a path reserved by an earlier root rename', async () => {
+  const doc0 = {
+    version: 2,
+    variables: { x: { dtype: 'float32' }, y: { dtype: 'float32' } },
+    modules: { inst: boundNode(), G: { variables: {}, modules: { inst: rootLeaf() } }, other: rootLeaf() },
+  };
+  const binding = boundBinding();
+  const docFinal = {
+    version: 2,
+    variables: clone(doc0.variables),
+    modules: { inst2: boundNode(), inst: rootLeaf(), other: rootLeaf() },
+  };
+  const plan = [
+    { op: 'rename', kind: 'module', scope: [], name: 'inst', to: 'inst2' },
+    { op: 'release', scope: [], name: 'G' },
+  ];
+  const applied = [
+    { op: 'rename', kind: 'module', scope: [], name: 'inst', to: 'inst2' },
+    { op: 'release', scope: [], name: 'G', movedVariables: [], movedModules: ['inst'],
+      renamedVariables: [], renamedModules: [] },
+  ];
+  const result = await runEditScenarios(doc0, [binding], [{
+    id: 'release-reserved-path', doc: docFinal, bindings: [{ ...clone(binding), name: 'inst2' }], plan, applied,
+  }]);
+  const reply = result.replies.get('release-reserved-path');
+  assert.equal(reply.status, 'rejected', 'release must not recreate a reserved root path');
+  assert.match(replyCodes(reply), /binding-locked|invalid-release/);
+  assert.equal(result.commitCount, 0);
+  assert.deepEqual(result.world.state.bindings, [binding]);
+});
+
+test('edit: layout inside an intermediate binding path stays rejected after it moves again', async () => {
+  const doc0 = {
+    version: 2,
+    variables: { x: { dtype: 'float32' }, y: { dtype: 'float32' } },
+    modules: { inst: boundNode(), z: rootLeaf() },
+  };
+  const binding = boundBinding();
+  const plan = [
+    { op: 'group', scope: [], name: 'G', members: ['inst'], private: [] },
+    { op: 'release', scope: [], name: 'G' },
+  ];
+  const applied = [
+    { op: 'group', scope: [], name: 'G', members: ['inst'], private: [] },
+    { op: 'release', scope: [], name: 'G', movedVariables: [], movedModules: ['inst'],
+      renamedVariables: [], renamedModules: [] },
+  ];
+  const layout = { positions: { [pkey(['G', 'inst'], 'module', 'leafA')]: { x: 1, y: 2 } } };
+  const result = await runEditScenarios(doc0, [binding], [{
+    id: 'layout-intermediate', doc: clone(doc0), bindings: [clone(binding)], plan, applied, layout,
+  }]);
+  const reply = result.replies.get('layout-intermediate');
+  assert.equal(reply.status, 'rejected', 'layout inside a transient binding root must be rejected');
+  assert.match(replyCodes(reply), /binding-locked/);
+  assert.equal(result.commitCount, 0);
+});
+
 
 test('edit: single-step rebind rewrites external leaf uses and ports only; forged or partial rewrites are rejected', async () => {
   const makeDoc = () => ({

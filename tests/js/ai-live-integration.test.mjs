@@ -111,6 +111,7 @@ const APP_FUNCTIONS = [
   "cloneDoc",
   "samePath",
   "aiMapToPlain", "aiPlainToMap", "aiPrefixPath", "aiMapPath", "aiNearestLivePath",
+  "aiApplyMovePath", "aiApplyMoveItem",
   "aiRenamedVariableName", "aiSameSelection", "aiTextEntryControl", "aiControlVisible",
   "aiUncommittedInput", "aiPendingState", "aiCanvasSnapshot",
   "aiWriteBlockReason", "aiCanWrite", "aiExclusive", "aiAdoptPayload", "aiConvergeAfterAi",
@@ -784,6 +785,165 @@ test("integration: locked-root ancestor metadata is rejected while unrelated sib
   live.stop();
 });
 
+test("integration: binding-changing group reaches the trusted handle, migrates layout and undo/redo restores the native snapshot", async () => {
+  const doc0 = boundIntegrationDoc();
+  const binding = boundIntegrationBinding();
+  const h = makeHarness(doc0);
+  h.state.bindings = [binding];
+  h.state.path = ["inst"];
+  h.state.selection = [{ kind: "module", path: ["inst"], name: "a" }];
+  h.state.positions.set(pkey([], "subgraph", "inst"), { x: 11, y: 22 });
+  h.state.positions.set(pkey([], "module", "other"), { x: 33, y: 44 });
+  const grouped = clone(doc0);
+  grouped.modules.G = {
+    variables: {},
+    modules: { inst: clone(doc0.modules.inst), other: clone(doc0.modules.other) },
+  };
+  delete grouped.modules.inst;
+  delete grouped.modules.other;
+  const afterBinding = { ...clone(binding), path: ["G"] };
+  const groupEntry = { op: "group", scope: [], name: "G", members: ["inst", "other"], private: [] };
+  const afterPayload = payloadOf(grouped, [afterBinding], {});
+  afterPayload.applied = [groupEntry];
+  const beforePayload = payloadOf(clone(doc0), [clone(binding)], {});
+  const scenarios = [{
+    reqId: "int-bgroup", plan: [clone(groupEntry)], applied: [clone(groupEntry)],
+    payload: afterPayload, beforePayload, afterPayload, handle: "h-int-bgroup",
+  }];
+  const timers = makeTimers();
+  const document = makeDocument();
+  const window = makeWindow();
+  const built = makeEditScenarioTransport({ bootId: "boot-int-bgroup", timers, scenarios });
+  const live = createAiLive({
+    snapshot: h.api.aiCanvasSnapshot, canWrite: h.api.aiCanWrite,
+    exclusive: h.api.aiExclusive, applyEdit: h.api.aiApplyEdit,
+    applyInsert: h.api.aiApplyInsert,
+    ready: () => Boolean(h.state.doc) && !h.state.aiApplying,
+    fetch: built.transport.fetch, document, window, timers,
+  });
+  await live.start();
+  await live.pollNow();
+  await live.pollNow();
+  const reply = built.replyById.get("int-bgroup");
+  assert.equal(reply.status, "applied", JSON.stringify(reply));
+  assert.equal(Object.hasOwn(reply, "handle"), false, "the trusted handle stays page/native-only");
+  assert.deepEqual(h.state.bindings, [afterBinding], "only the binding path prefix moves");
+  assert.deepEqual(h.state.path, ["G", "inst"], "navigation follows the moved instance into the group");
+  assert.deepEqual(h.state.selection, [{ kind: "module", path: ["G", "inst"], name: "a" }]);
+  assert.deepEqual(h.state.positions.get(pkey(["G"], "subgraph", "inst")), { x: 11, y: 22 });
+  assert.deepEqual(h.state.positions.get(pkey(["G"], "module", "other")), { x: 33, y: 44 });
+  assert.equal(h.state.positions.has(pkey([], "subgraph", "inst")), false);
+  assert.equal(h.state.history.entries.length, 1);
+  const entry = h.state.history.entries[0];
+  assert.equal(entry.kind, "ai-insert");
+  assert.equal(entry.handle, "h-int-bgroup");
+  assert.equal(entry.label, "AI 编辑");
+  assert.equal(JSON.stringify(entry).includes("inst_0123456789ab"), false, "no binding snapshot on the page");
+  assert.equal(h.calls.putKinds.length, 0);
+
+  h.aiLive.restore = async (handle, direction, epoch) => {
+    h.calls.restores.push({ handle, direction, epoch });
+    return live.restore(handle, direction, epoch);
+  };
+  await h.api.undoHistory();
+  assert.deepEqual(h.calls.restores, [{ handle: "h-int-bgroup", direction: "undo", epoch: 0 }]);
+  assert.deepEqual(h.state.bindings, [binding]);
+  assert.deepEqual(h.state.doc.modules.inst, doc0.modules.inst);
+  assert.deepEqual(h.state.path, ["inst"], "undo re-enters the pre-group instance scope");
+  assert.deepEqual(h.state.positions.get(pkey([], "subgraph", "inst")), { x: 11, y: 22 });
+  assert.deepEqual(h.state.positions.get(pkey([], "module", "other")), { x: 33, y: 44 });
+  assert.equal(h.state.history.entries.length, 0);
+
+  await h.api.redoHistory();
+  assert.deepEqual(h.calls.restores[1], { handle: "h-int-bgroup", direction: "redo", epoch: 0 });
+  assert.deepEqual(h.state.bindings, [afterBinding]);
+  assert.deepEqual(h.state.positions.get(pkey(["G"], "subgraph", "inst")), { x: 11, y: 22 });
+  assert.equal(h.calls.putKinds.length, 0, "trusted binding group undo/redo never PUTs");
+  assert.equal(h.calls.errors.flat().length, 0);
+  live.stop();
+});
+
+test("integration: releasing a binding group follows conflict renames and restores the released scope on undo", async () => {
+  const base = boundIntegrationDoc();
+  const doc0 = {
+    version: 2,
+    variables: clone(base.variables),
+    modules: {
+      G: { variables: {}, modules: { inst: clone(base.modules.inst), other: clone(base.modules.other) } },
+      other: clone(base.modules.other),
+    },
+  };
+  const binding = boundIntegrationBinding({ path: ["G"], name: "inst" });
+  const h = makeHarness(doc0);
+  h.state.bindings = [binding];
+  h.state.path = ["G"];
+  h.state.selection = [{ kind: "module", path: ["G"], name: "other" }];
+  h.state.positions.set(pkey(["G"], "subgraph", "inst"), { x: 7, y: 8 });
+  h.state.positions.set(pkey(["G"], "module", "other"), { x: 9, y: 10 });
+  const released = {
+    version: 2,
+    variables: clone(base.variables),
+    modules: {
+      inst: clone(base.modules.inst),
+      other_2: clone(base.modules.other),
+      other: clone(base.modules.other),
+    },
+  };
+  const afterBinding = { ...clone(binding), path: [] };
+  const appliedEntry = {
+    op: "release", scope: [], name: "G", movedModules: ["inst", "other_2"],
+    movedVariables: [], renamedModules: [{ from: "other", to: "other_2" }], renamedVariables: [],
+  };
+  const afterPayload = payloadOf(released, [afterBinding], {});
+  afterPayload.applied = [appliedEntry];
+  const beforePayload = payloadOf(clone(doc0), [clone(binding)], {});
+  const scenarios = [{
+    reqId: "int-brelease", plan: [{ op: "release", scope: [], name: "G" }],
+    applied: [appliedEntry], payload: afterPayload, beforePayload, afterPayload, handle: "h-int-brelease",
+  }];
+  const timers = makeTimers();
+  const document = makeDocument();
+  const window = makeWindow();
+  const built = makeEditScenarioTransport({ bootId: "boot-int-brelease", timers, scenarios });
+  const live = createAiLive({
+    snapshot: h.api.aiCanvasSnapshot, canWrite: h.api.aiCanWrite,
+    exclusive: h.api.aiExclusive, applyEdit: h.api.aiApplyEdit,
+    applyInsert: h.api.aiApplyInsert,
+    ready: () => Boolean(h.state.doc) && !h.state.aiApplying,
+    fetch: built.transport.fetch, document, window, timers,
+  });
+  await live.start();
+  await live.pollNow();
+  await live.pollNow();
+  const reply = built.replyById.get("int-brelease");
+  assert.equal(reply.status, "applied", JSON.stringify(reply));
+  assert.deepEqual(h.state.bindings, [afterBinding]);
+  assert.deepEqual(h.state.path, [], "navigation climbs out of the released group");
+  assert.deepEqual(h.state.selection, [{ kind: "module", path: [], name: "other_2" }],
+    "the moved member follows its real conflict rename");
+  assert.deepEqual(h.state.positions.get(pkey([], "subgraph", "inst")), { x: 7, y: 8 });
+  assert.deepEqual(h.state.positions.get(pkey([], "module", "other_2")), { x: 9, y: 10 });
+  assert.equal(h.state.positions.has(pkey([], "subgraph", "G")), false);
+  assert.equal(h.state.history.entries[0].handle, "h-int-brelease");
+  assert.equal(h.calls.putKinds.length, 0);
+
+  h.aiLive.restore = async (handle, direction, epoch) => {
+    h.calls.restores.push({ handle, direction, epoch });
+    return live.restore(handle, direction, epoch);
+  };
+  await h.api.undoHistory();
+  assert.deepEqual(h.calls.restores, [{ handle: "h-int-brelease", direction: "undo", epoch: 0 }]);
+  assert.deepEqual(h.state.bindings, [binding]);
+  assert.deepEqual(h.state.path, ["G"], "undo re-enters the released scope");
+  assert.deepEqual(h.state.positions.get(pkey(["G"], "subgraph", "inst")), { x: 7, y: 8 });
+  assert.deepEqual(h.state.positions.get(pkey(["G"], "module", "other")), { x: 9, y: 10 });
+  await h.api.redoHistory();
+  assert.deepEqual(h.state.bindings, [afterBinding]);
+  assert.deepEqual(h.state.path, []);
+  assert.equal(h.calls.errors.flat().length, 0);
+  live.stop();
+});
+
 // --- bound instance rename/delete/rebind through the trusted native handle ----
 
 function boundIntegrationDoc() {
@@ -1119,5 +1279,158 @@ test("integration: HTTP 413 gets a same-reqId short rejected receipt, redelivers
   assert.equal(transport.byUrl("/api/ai/next").length, nextBefore + 1);
   assert.equal(live.getState().unreplied, 0);
   assert.equal(live.getState().pendingCommits, 0);
+  live.stop();
+});
+
+// --- group / rename-ancestor / release navigation and layout --------------
+
+function groupIntegrationDoc() {
+  const doc = docNS.emptyDoc();
+  docNS.addVariable(doc, [], "x", { dtype: "float32" });
+  docNS.addVariable(doc, [], "y", { dtype: "float32" });
+  docNS.addModule(doc, [], "a", "Scale", ["x"], ["y"], {});
+  docNS.addModule(doc, [], "b", "Scale", ["x"], ["y"], {});
+  docNS.addSubgraph(doc, [], "sub");
+  docNS.addModule(doc, ["sub"], "inner", "Scale", ["x"], [], {});
+  return doc;
+}
+
+function makeEditScenarioTransport({ bootId, timers, scenarios }) {
+  const snapshotReq = {
+    reqId: "snap-" + bootId, op: "snapshot", args: {}, ifRevision: null,
+    expiresAt: timers.now() + 60000,
+  };
+  const byId = new Map(scenarios.map((sc) => [sc.reqId, sc]));
+  const order = scenarios.slice();
+  const editReqs = new Map(order.map((sc) => [sc.reqId, {
+    reqId: sc.reqId, op: "edit",
+    args: { plan: clone(sc.plan), ...(sc.layout ? { layout: clone(sc.layout) } : {}) },
+    ifRevision: null, expiresAt: timers.now() + 60000,
+  }]));
+  let current = snapshotReq;
+  const replyById = new Map();
+  const prepareBodies = [];
+  const commitBodies = [];
+  const restoreBodies = [];
+  const transport = makeTransport(({ url, method, body }) => {
+    if (url === "/api/ai/status" && method === "GET") return { ok: true, bootId, enabled: true };
+    if (url === "/api/ai/next") return { ok: true, request: current };
+    if (url === "/api/ai/plan/prepare") {
+      prepareBodies.push(clone(body));
+      const sc = byId.get(body.reqId);
+      assert.ok(sc, "prepare for a known scenario " + body.reqId);
+      return { ok: true, prepareId: "p-" + sc.reqId, payload: clone(sc.payload), layout: sc.layout ? clone(sc.layout) : {} };
+    }
+    if (url === "/api/ai/plan/commit") {
+      commitBodies.push(clone(body));
+      const sc = byId.get(body.reqId);
+      const out = { ok: true, payload: clone(sc.payload) };
+      if (sc.handle) out.handle = sc.handle;
+      return out;
+    }
+    if (url === "/api/ai/reply") {
+      replyById.set(body.reqId, clone(body.result));
+      if (body.reqId === snapshotReq.reqId) {
+        editReqs.get(order[0].reqId).ifRevision = body.result.revision;
+        current = editReqs.get(order[0].reqId);
+      } else {
+        const at = order.findIndex((sc) => sc.reqId === body.reqId);
+        const next = order[at + 1];
+        if (next) {
+          editReqs.get(next.reqId).ifRevision = body.result.revision;
+          current = editReqs.get(next.reqId);
+        } else {
+          current = null;
+        }
+      }
+      return { ok: true };
+    }
+    if (url === "/api/ai/history/restore") {
+      restoreBodies.push(clone(body));
+      const sc = [...byId.values()].find((entry) => entry.handle === body.handle);
+      assert.ok(sc, "restore for a known handle " + body.handle);
+      return { ok: true, payload: clone(body.direction === "undo" ? sc.beforePayload : sc.afterPayload) };
+    }
+    throw new Error("unexpected " + method + " " + url);
+  });
+  return { transport, snapshotReq, replyById, prepareBodies, commitBodies, restoreBodies, editReqs };
+}
+
+test("integration: group, rename of the group ancestor and release converge path/selection/layout through the real controller", async () => {
+  const doc0 = groupIntegrationDoc();
+  const h = makeHarness(doc0);
+  h.state.path = ["sub"];
+  h.state.selection = [{ kind: "module", path: ["sub"], name: "inner" }];
+  h.state.positions.set(pkey([], "module", "a"), { x: 10, y: 10 });
+  h.state.positions.set(pkey([], "module", "b"), { x: 20, y: 20 });
+  h.state.positions.set(pkey([], "subgraph", "sub"), { x: 30, y: 30 });
+  h.state.positions.set(pkey(["sub"], "module", "inner"), { x: 40, y: 40 });
+  const groupedDoc = clone(doc0);
+  groupedDoc.modules.G = {
+    variables: {},
+    modules: { a: clone(doc0.modules.a), b: clone(doc0.modules.b), sub: clone(doc0.modules.sub) },
+  };
+  delete groupedDoc.modules.a;
+  delete groupedDoc.modules.b;
+  delete groupedDoc.modules.sub;
+  const groupEntry = { op: "group", scope: [], name: "G", members: ["a", "b", "sub"], private: [] };
+  const releaseEntry = {
+    op: "release", scope: [], name: "G", movedModules: ["a", "b", "sub"], movedVariables: [],
+    renamedModules: [], renamedVariables: [],
+  };
+  const scenarios = [
+    { reqId: "int-group", plan: [groupEntry], applied: [groupEntry], payload: payloadOf(groupedDoc, [], {}) },
+    { reqId: "int-release", plan: [{ op: "release", scope: [], name: "G" }], applied: [releaseEntry], payload: payloadOf(doc0, [], {}) },
+    {
+      reqId: "int-cycle",
+      plan: [groupEntry, { op: "rename", kind: "module", scope: [], name: "G", to: "G2" }, { op: "release", scope: [], name: "G2" }],
+      applied: [
+        groupEntry,
+        { op: "rename", kind: "module", scope: [], name: "G", to: "G2" },
+        { ...releaseEntry, name: "G2" },
+      ],
+      layout: { positions: { [pkey([], "module", "a")]: { x: 71, y: 72 } } },
+      payload: payloadOf(doc0, [], {}),
+    },
+  ];
+  for (const scenario of scenarios) scenario.payload.applied = scenario.applied;
+  const timers = makeTimers();
+  const document = makeDocument();
+  const window = makeWindow();
+  const built = makeEditScenarioTransport({ bootId: "boot-int-group", timers, scenarios });
+  const live = createAiLive({
+    snapshot: h.api.aiCanvasSnapshot, canWrite: h.api.aiCanWrite,
+    exclusive: h.api.aiExclusive, applyEdit: h.api.aiApplyEdit,
+    applyInsert: h.api.aiApplyInsert,
+    ready: () => Boolean(h.state.doc) && !h.state.aiApplying,
+    fetch: built.transport.fetch, document, window, timers,
+  });
+  await live.start();
+  await live.pollNow(); // snapshot
+  await live.pollNow();
+  assert.equal(built.replyById.get("int-group").status, "applied");
+  assert.equal(h.state.doc.modules.a, undefined);
+  assert.deepEqual(h.state.path, ["G", "sub"], "navigation follows the member into the new group");
+  assert.deepEqual(h.state.selection, [{ kind: "module", path: ["G", "sub"], name: "inner" }]);
+  assert.deepEqual(h.state.positions.get(pkey(["G"], "module", "a")), { x: 10, y: 10 });
+  assert.deepEqual(h.state.positions.get(pkey(["G", "sub"], "module", "inner")), { x: 40, y: 40 });
+  assert.equal(h.calls.putKinds.length, 0);
+
+  await live.pollNow();
+  assert.equal(built.replyById.get("int-release").status, "applied");
+  assert.deepEqual(h.state.path, ["sub"], "release lands back on the member scope");
+  assert.deepEqual(h.state.selection, [{ kind: "module", path: ["sub"], name: "inner" }]);
+  assert.deepEqual(h.state.positions.get(pkey([], "module", "a")), { x: 10, y: 10 });
+  assert.deepEqual(h.state.positions.get(pkey(["sub"], "module", "inner")), { x: 40, y: 40 });
+
+  await live.pollNow();
+  assert.equal(built.replyById.get("int-cycle").status, "applied");
+  assert.deepEqual(h.state.path, ["sub"], "group -> rename -> release leaves navigation unchanged");
+  assert.deepEqual(h.state.selection, [{ kind: "module", path: ["sub"], name: "inner" }]);
+  assert.deepEqual(h.state.positions.get(pkey([], "module", "a")), { x: 71, y: 72 }, "layout patch applies on the composed layout");
+  assert.deepEqual(h.state.positions.get(pkey(["sub"], "module", "inner")), { x: 40, y: 40 });
+  assert.equal(h.state.history.entries.length, 3);
+  assert.equal(h.calls.putKinds.length, 0);
+  assert.equal(h.calls.errors.flat().length, 0);
   live.stop();
 });

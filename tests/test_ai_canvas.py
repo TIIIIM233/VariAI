@@ -180,7 +180,8 @@ class AiCanvasStaticTests(unittest.TestCase):
 
     def test_09_navigation_follows_renames_and_falls_back_without_resetting_camera(self):
         converge = function_body(self.app, "aiConvergeAfterAi")
-        for fragment in ("aiNearestLivePath(state.doc, aiMapPath(state.path, renames))",
+        for fragment in ("aiNearestLivePath(state.doc,", "aiMapPath(state.path, renames)",
+                         "aiApplyMovePath(state.path, moves)", "aiApplyMoveItem(item, moves)",
                          "aiMapPath(oldPath, renames)", "aiRenamedVariableName",
                          "pruneSelection(mapped, state.doc, state.path, state.drafts)",
                          "applySelectionState(next, \"ai\")"):

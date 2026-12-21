@@ -261,13 +261,12 @@ function migrateVariableRename(positions, edgeStyles, oldDoc, scope, name, to) {
   }
 }
 
-function migrateModuleRename(positions, edgeStyles, oldDoc, newDoc, scope, name, to) {
+function migrateModuleRename(positions, edgeStyles, scope, name, to) {
   const source = Array.isArray(scope) ? scope : [];
   if (typeof name !== 'string' || typeof to !== 'string') return;
-  const oldNode = (scopeAt(oldDoc, source) || {}).modules?.[name];
-  const newNode = (scopeAt(newDoc, source) || {}).modules?.[to];
-  const movedScope = isSubgraph(oldNode) || isSubgraph(newNode);
   const oldRoot = [...source, name];
+  // Intermediate groups may exist in neither snapshot. Only scopes have
+  // descendants, so always migrate the prefix and let final pruning validate it.
   const newRoot = [...source, to];
   for (const key of [...positions.keys()]) {
     const parsed = parsePositionKey(key);
@@ -277,7 +276,7 @@ function migrateModuleRename(positions, edgeStyles, oldDoc, newDoc, scope, name,
       moveEntry(positions, key, positionKey(parsed.path, parsed.kind, to));
       continue;
     }
-    if (movedScope && isPrefixPath(oldRoot, parsed.path)) {
+    if (isPrefixPath(oldRoot, parsed.path)) {
       const nextPath = [...newRoot, ...parsed.path.slice(oldRoot.length)];
       moveEntry(positions, key, positionKey(nextPath, parsed.kind, parsed.name));
     }
@@ -285,7 +284,7 @@ function migrateModuleRename(positions, edgeStyles, oldDoc, newDoc, scope, name,
   for (const key of [...edgeStyles.keys()]) {
     const parsed = parseEdgeStyleKey(key);
     if (!parsed) continue;
-    if (movedScope && isPrefixPath(oldRoot, parsed.path)) {
+    if (isPrefixPath(oldRoot, parsed.path)) {
       const nextPath = [...newRoot, ...parsed.path.slice(oldRoot.length)];
       moveEntry(edgeStyles, key, edgeStyleKey(nextPath, parsed.module, parsed.kind, parsed.index, parsed.variable));
       continue;
@@ -404,7 +403,7 @@ export function migrateLayout(options) {
     if (entry.op === 'rename' && entry.kind === 'variable') {
       migrateVariableRename(maps.positions, maps.edgeStyles, oldDoc, scope, entry.name, entry.to);
     } else if (entry.op === 'rename' && entry.kind === 'module') {
-      migrateModuleRename(maps.positions, maps.edgeStyles, oldDoc, newDoc, scope, entry.name, entry.to);
+      migrateModuleRename(maps.positions, maps.edgeStyles, scope, entry.name, entry.to);
     } else if (entry.op === 'group') {
       migrateGroup(maps.positions, maps.edgeStyles, entry);
     } else if (entry.op === 'release') {
@@ -528,19 +527,81 @@ function bindingKey(binding) {
   return JSON.stringify([path, binding.name]);
 }
 
+function moduleNameOf(raw) {
+  if (typeof raw === 'string') return raw === '' ? null : raw;
+  if (isPlainObject(raw) && typeof raw.name === 'string' && raw.name !== '') return raw.name;
+  return null;
+}
+
+function structuralStep(entry, scope, name) {
+  const steps = [];
+  if (entry.op === 'group') {
+    for (const raw of Array.isArray(entry.members) ? entry.members : []) {
+      const member = moduleNameOf(raw);
+      if (member !== null) steps.push({ op: 'move', from: [...scope, member], to: [...scope, name, member] });
+    }
+  } else if (entry.op === 'release') {
+    // Variable conflict renames belong to the released group scope, so a parent
+    // selection with the same name is never renamed; then descendants move out,
+    // and finally the group shell itself disappears.
+    for (const item of Array.isArray(entry.renamedVariables) ? entry.renamedVariables : []) {
+      if (isPlainObject(item) && typeof item.from === 'string' && typeof item.to === 'string') {
+        steps.push({ op: 'variable', scope: [...scope, name], name: item.from, to: item.to });
+      }
+    }
+    const oldName = new Map();
+    for (const item of Array.isArray(entry.renamedModules) ? entry.renamedModules : []) {
+      if (isPlainObject(item) && typeof item.from === 'string' && typeof item.to === 'string') {
+        oldName.set(item.to, item.from);
+      }
+    }
+    const moved = new Set();
+    for (const raw of Array.isArray(entry.movedModules) ? entry.movedModules : []) {
+      if (typeof raw !== 'string' || raw === '') continue;
+      moved.add(raw);
+      steps.push({ op: 'move', from: [...scope, name, oldName.has(raw) ? oldName.get(raw) : raw], to: [...scope, raw] });
+    }
+    for (const item of Array.isArray(entry.renamedModules) ? entry.renamedModules : []) {
+      if (!isPlainObject(item) || typeof item.from !== 'string' || typeof item.to !== 'string') continue;
+      if (moved.has(item.to)) continue;
+      steps.push({ op: 'move', from: [...scope, name, item.from], to: [...scope, item.to] });
+    }
+    steps.push({ op: 'move', from: [...scope, name], to: [...scope] });
+  }
+  return steps;
+}
+
+/**
+ * Rename report for navigation convergence. `paths`/`variables` keep the
+ * historical rename-step-only shape. Group and release are structural moves
+ * without a rename step, so when either appears the applied plan also reports
+ * an ordered `moves` list the page replays step by step (a later release can
+ * undo an earlier group, which no single-stage from/to table can express).
+ */
 function collectRenames(applied) {
   const renames = { paths: [], variables: [] };
+  const moves = [];
+  let structural = false;
   for (const entry of appliedEntries(applied)) {
     const scope = Array.isArray(entry.scope) ? [...entry.scope] : [];
-    if (entry.op !== 'rename') continue;
-    if (entry.kind === 'module' && typeof entry.name === 'string' && typeof entry.to === 'string') {
+    const name = typeof entry.name === 'string' && entry.name !== '' ? entry.name : null;
+    if (entry.op === 'rename' && entry.kind === 'module'
+        && typeof entry.name === 'string' && typeof entry.to === 'string') {
       renames.paths.push({ from: [...scope, entry.name], to: [...scope, entry.to] });
-    } else if (entry.kind === 'variable' && typeof entry.name === 'string' && typeof entry.to === 'string') {
-      renames.variables.push({ scope, name: entry.name, to: entry.to });
+      moves.push({ op: 'move', from: [...scope, entry.name], to: [...scope, entry.to] });
+    } else if (entry.op === 'rename' && entry.kind === 'variable'
+        && typeof entry.name === 'string' && typeof entry.to === 'string') {
+      renames.variables.push({ scope: [...scope], name: entry.name, to: entry.to });
+      moves.push({ op: 'variable', scope: [...scope], name: entry.name, to: entry.to });
+    } else if (entry.op === 'group' || entry.op === 'release') {
+      structural = true;
+      if (name !== null) moves.push(...structuralStep(entry, scope, name));
     }
   }
+  if (structural) renames.moves = moves;
   return renames;
 }
+
 
 function appliedFromPlan(plan) {
   if (!Array.isArray(plan)) return [];

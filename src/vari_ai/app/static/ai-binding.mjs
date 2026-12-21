@@ -11,18 +11,27 @@
  *    (not contained by another binding root) accepts parent-layer instance
  *    operations: describe/params kind=module, params kind=scope pointing at
  *    the instance, rename kind=module, delete_selection items kind=subgraph and
- *    external tile layout.
+ *    external tile layout. A bound instance may move as a whole: group members,
+ *    plain-ancestor renames and releases of an unbound plain ancestor migrate
+ *    its path (and every nested binding path) with it; later steps are checked
+ *    against that current path, never against a globally opened ancestor.
  *  - Binding records keep their identity (instanceId/moduleId/version/
- *    definitionDigest/path/portOrder/...); a rename may change name, a delete
- *    may remove the record, and only the dedicated single-step rebind may
- *    change ports. Everything else is rejected.
+ *    definitionDigest/portOrder/...); a group/release/ancestor move may change
+ *    path/name, a direct rename may change name only for a root without a
+ *    nested binding, a delete may remove the record, and only the dedicated
+ *    single-step rebind may change ports. Everything else is rejected.
+ *  - release may only dissolve an unbound plain ancestor. Its applied
+ *    movedModules/renamedModules must be exactly the real same-name conflict
+ *    renames; a variable conflict that would rewrite a binding port or an
+ *    instance definition rejects the whole plan.
  *  - rebind rewrites the instance's external leaf port uses through an
  *    old -> new visible-variable mapping, respecting lexical shadowing; the
  *    resulting node must be exactly that rewrite.
  *  - A root renamed or deleted by a step is reserved for the rest of the plan:
- *    neither its old nor its new spelling may be touched again.
+ *    neither its old nor its new spelling may be touched again, including as a
+ *    release migration target.
  *  - Layout may move the instance tile from its parent scope and style its
- *    external ports, never a position/style inside the locked subtree.
+ *    external ports, never a position/style inside any root the plan visited.
  */
 
 function isPlainObject(value) {
@@ -214,109 +223,8 @@ function duplicateBindingIssues(bindings) {
   return errors;
 }
 
-// ---- locked step and layout checks -----------------------------------------
+// ---- layout checks ---------------------------------------------------------
 
-function sameTarget(scope, name, root) {
-  return typeof name === 'string' && pathEqual(rootOf(scope, name), root);
-}
-
-function allowedRootStep(step, scope, root) {
-  const op = step.op;
-  if (op === 'rebind') return sameTarget(scope, step.name, root);
-  if (op === 'params' && step.kind === 'scope') return pathEqual(scope, root);
-  if (op === 'delete_selection') {
-    const items = Array.isArray(step.items) ? step.items : [];
-    return items.some((item) => isPlainObject(item) && item.kind === 'subgraph'
-      && sameTarget(scope, item.name, root));
-  }
-  return (op === 'describe' || op === 'params' || op === 'rename')
-    && step.kind === 'module' && sameTarget(scope, step.name, root);
-}
-
-function stepTargets(step, scope) {
-  const targets = [];
-  const name = step.name;
-  if (step.op === 'params') {
-    if (step.kind === 'module' && typeof name === 'string') targets.push(rootOf(scope, name));
-    else if (step.kind === 'scope') targets.push([...scope]);
-  } else if (step.op === 'put' || step.op === 'describe') {
-    if (step.kind === 'module' && typeof name === 'string') targets.push(rootOf(scope, name));
-  } else if (step.op === 'axis' || step.op === 'rebind') {
-    if (typeof name === 'string') targets.push(rootOf(scope, name));
-  } else if (step.op === 'rename' && step.kind === 'module') {
-    if (typeof name === 'string') targets.push(rootOf(scope, name));
-    if (typeof step.to === 'string') targets.push(rootOf(scope, step.to));
-  } else if (step.op === 'group') {
-    if (typeof name === 'string') targets.push(rootOf(scope, name));
-    for (const member of Array.isArray(step.members) ? step.members : []) {
-      if (typeof member === 'string') targets.push(rootOf(scope, member));
-    }
-  } else if (step.op === 'release') {
-    if (typeof name === 'string') targets.push(rootOf(scope, name));
-  } else if (step.op === 'delete_selection') {
-    for (const item of Array.isArray(step.items) ? step.items : []) {
-      if (isPlainObject(item) && (item.kind === 'module' || item.kind === 'subgraph')
-          && typeof item.name === 'string') {
-        targets.push(rootOf(scope, item.name));
-      }
-    }
-  } else if (step.op === 'param_defs') {
-    targets.push([...scope]);
-  }
-  return targets;
-}
-
-/**
- * Reject every applied/requested step that enters a locked definition subtree,
- * replaces/renames an ancestor, or reuses a root already renamed/deleted by an
- * earlier step of the same plan.
- */
-export function lockedPlanIssues(steps, roots) {
-  const issues = [];
-  const rootList = (Array.isArray(roots) ? roots : []).filter((root) => Array.isArray(root) && root.length > 0);
-  if (rootList.length === 0) return { issues, reserved: [] };
-  const reserved = [];
-  const reservedKeys = new Set();
-  const list = Array.isArray(steps) ? steps : [];
-  list.forEach((step, index) => {
-    if (!isPlainObject(step)) return;
-    const scope = scopeOf(step);
-    if (scope === null) return;
-    const where = 'plan[' + index + ']';
-    const inside = [...rootList, ...reserved].find((root) => isPrefixPath(root, scope));
-    if (inside) {
-      const isTargetParams = step.op === 'params' && step.kind === 'scope';
-      if (!isTargetParams) {
-        issues.push(issue(where, 'binding-locked',
-          '实时编辑不能进入绑定实例内部修改定义；请从父层操作实例'));
-        return;
-      }
-    }
-    const protectedRoots = [...rootList, ...reserved];
-    for (const target of stepTargets(step, scope)) {
-      for (const root of protectedRoots) {
-        if (!isPrefixPath(root, target) && !isPrefixPath(target, root)) continue;
-        const rootKey = pathKey(root);
-        if (!reservedKeys.has(rootKey) && pathEqual(root, target)
-            && allowedRootStep(step, scope, root)) {
-          if (step.op === 'delete_selection' || step.op === 'rename') {
-            if (!reservedKeys.has(rootKey)) { reservedKeys.add(rootKey); reserved.push(root); }
-            if (step.op === 'rename' && typeof step.to === 'string') {
-              const next = rootOf(scope, step.to);
-              const nextKey = pathKey(next);
-              if (!reservedKeys.has(nextKey)) { reservedKeys.add(nextKey); reserved.push(next); }
-            }
-          }
-          continue;
-        }
-        issues.push(issue(where, 'binding-locked',
-          '不能改动绑定实例的内部、整体定义或祖先，亦不能在同一计划中复用已改名/删除的实例'));
-        break;
-      }
-    }
-  });
-  return { issues, reserved };
-}
 
 function layoutEntries(layoutPatch) {
   const out = [];
@@ -348,47 +256,20 @@ export function layoutLockIssues(layoutPatch, roots, reserved) {
   return issues;
 }
 
-// ---- edit binding derivation -------------------------------------------------
+// ---- ordered plan scan ------------------------------------------------------
 
-function deriveChanges(steps) {
-  const changes = { removed: new Map(), renamed: new Map(), mutable: new Map(), rebound: new Map() };
-  const list = Array.isArray(steps) ? steps : [];
-  for (const step of list) {
-    if (!isPlainObject(step)) continue;
-    const scope = scopeOf(step);
-    if (scope === null) continue;
-    if (step.op === 'delete_selection') {
-      for (const item of Array.isArray(step.items) ? step.items : []) {
-        if (isPlainObject(item) && item.kind === 'subgraph' && typeof item.name === 'string') {
-          const root = rootOf(scope, item.name);
-          changes.removed.set(pathKey(root), { root });
-        }
-      }
-    } else if (step.op === 'rename' && step.kind === 'module'
-        && typeof step.name === 'string' && typeof step.to === 'string') {
-      const root = rootOf(scope, step.name);
-      changes.renamed.set(pathKey(root), { root, to: step.to });
-    } else if ((step.op === 'params' || step.op === 'describe')
-        && (step.kind === 'module' || step.kind === 'scope')) {
-      const root = step.kind === 'scope' ? [...scope] : rootOf(scope, step.name);
-      if (root.length === 0) continue;
-      const key = pathKey(root);
-      if (!changes.mutable.has(key)) changes.mutable.set(key, { root, fields: new Map() });
-      changes.mutable.get(key).fields.set(step.op === 'describe' ? 'description' : 'params', step);
-    } else if (step.op === 'rebind' && typeof step.name === 'string') {
-      const root = rootOf(scope, step.name);
-      changes.rebound.set(pathKey(root), { root, ports: isPlainObject(step.ports) ? step.ports : null });
-    }
-  }
-  return changes;
+const COMPARE_FIELDS = ['op', 'kind', 'name', 'to', 'scope', 'items', 'ports', 'members', 'private'];
+
+function stepField(step, key) {
+  const value = step[key];
+  if (key === 'scope') return value === undefined ? [] : value;
+  if (key === 'members' || key === 'private') return Array.isArray(value) ? value : [];
+  return value;
 }
 
-const COMPARE_FIELDS = ['op', 'kind', 'name', 'to', 'scope', 'items', 'ports'];
-
 function stepMatchesPlan(appliedStep, planStep) {
-  if (!isPlainObject(planStep)) return false;
-  const fieldValue = (step, key) => key === 'scope' && step.scope === undefined ? [] : step[key];
-  return COMPARE_FIELDS.every((key) => deepEqual(fieldValue(appliedStep, key), fieldValue(planStep, key)));
+  if (!isPlainObject(planStep) || !isPlainObject(appliedStep)) return false;
+  return COMPARE_FIELDS.every((key) => deepEqual(stepField(appliedStep, key), stepField(planStep, key)));
 }
 
 function bindingFieldIssues(expected, actual, nodeChanged) {
@@ -431,8 +312,6 @@ function validateRebind(options) {
       continue;
     }
     const value = ports[portId];
-    // Python str.isidentifier() accepts Unicode names, so accept any nonempty
-    // name; the visibility check below proves it really is a live variable.
     if (typeof value !== 'string' || value === '') {
       errors.push(issue('plan[0].ports.' + portId, 'invalid-rebind', '端口变量名不合法: ' + String(value)));
       continue;
@@ -461,6 +340,311 @@ function validateRebind(options) {
   return { errors, newPorts, expected };
 }
 
+function trackStepTargets(step, scope) {
+  const out = [];
+  const push = (path, role, extra) => {
+    if (Array.isArray(path)) out.push(Object.assign({ path, role }, extra || {}));
+  };
+  const name = step.name;
+  if (step.op === 'params') {
+    if (step.kind === 'module' && typeof name === 'string') push(rootOf(scope, name), 'module');
+    else if (step.kind === 'scope') push([...scope], 'scope');
+  } else if (step.op === 'put') {
+    if (step.kind === 'module' && typeof name === 'string') push(rootOf(scope, name), 'module');
+  } else if (step.op === 'describe') {
+    if (step.kind === 'module' && typeof name === 'string') push(rootOf(scope, name), 'module');
+  } else if (step.op === 'axis') {
+    if (typeof name === 'string') push(rootOf(scope, name), 'module');
+  } else if (step.op === 'rebind') {
+    if (typeof name === 'string') push(rootOf(scope, name), 'rebind');
+  } else if (step.op === 'rename' && step.kind === 'module') {
+    if (typeof name === 'string') push(rootOf(scope, name), 'rename');
+    if (typeof step.to === 'string') push(rootOf(scope, step.to), 'rename-to');
+  } else if (step.op === 'group') {
+    if (typeof name === 'string') push(rootOf(scope, name), 'group');
+    for (const member of Array.isArray(step.members) ? step.members : []) {
+      if (typeof member === 'string') push(rootOf(scope, member), 'group-member');
+    }
+  } else if (step.op === 'release') {
+    if (typeof name === 'string') push(rootOf(scope, name), 'release');
+  } else if (step.op === 'delete_selection') {
+    for (const item of Array.isArray(step.items) ? step.items : []) {
+      if (isPlainObject(item) && (item.kind === 'module' || item.kind === 'subgraph')
+          && typeof item.name === 'string') {
+        push(rootOf(scope, item.name), 'delete', { itemKind: item.kind });
+      }
+    }
+  } else if (step.op === 'param_defs') {
+    push([...scope], 'scope');
+  }
+  return out;
+}
+
+function allowedExactTarget(step, target) {
+  if (target.role === 'rebind') return step.op === 'rebind';
+  if (target.role === 'scope') return step.op === 'params' && step.kind === 'scope';
+  if (target.role === 'delete') return step.op === 'delete_selection' && target.itemKind === 'subgraph';
+  if (target.role === 'group-member') return step.op === 'group';
+  if (target.role === 'rename') return step.op === 'rename' && step.kind === 'module';
+  if (target.role === 'module') return (step.op === 'describe' || step.op === 'params') && step.kind === 'module';
+  return false;
+}
+
+function allowedAncestorTarget(step, target) {
+  if (step.op === 'group' && target.role === 'group-member') return true;
+  if (step.op === 'rename' && step.kind === 'module' && target.role === 'rename') return true;
+  if (step.op === 'release' && target.role === 'release') return true;
+  return false;
+}
+
+// Replay names only: native code owns wiring, parameter forwarding and shape
+// validation. The page needs the module namespaces to verify release aliases.
+function namesOf(node) {
+  if (!isPlainObject(node) || Object.hasOwn(node, 'op')) return null;
+  return {
+    modules: new Map(Object.entries(node.modules || {}).map(([name, child]) => [name, namesOf(child)])),
+    variables: new Set(Object.keys(node.variables || {})),
+  };
+}
+
+function namesAt(tree, scope) {
+  for (const name of scope) tree = tree?.modules.get(name);
+  return tree;
+}
+
+// A local variable with the same spelling in a deeper ordinary subgroup does
+// not refer to the declaration being released.
+function shadowsBelow(tree, segments, variable) {
+  for (const segment of segments) {
+    tree = tree?.modules.get(segment);
+    if (tree?.variables.has(variable)) return true;
+  }
+  return false;
+}
+
+function sameMembers(actual, expected) {
+  return Array.isArray(actual) && actual.length === expected.size
+    && new Set(actual).size === actual.length && actual.every((item) => expected.has(item));
+}
+
+function releaseChildren(parent, block, context) {
+  const { step, appliedStep, scope, trackers, errors, where, touchesReserved } = context;
+  const reject = (message) => errors.push(issue(where, 'invalid-release', message));
+  if (!block) return reject('解组对象必须是普通子图');
+  const taken = new Set([...parent.modules.keys(), ...block.modules.keys()]);
+  const names = new Map();
+  const renamed = new Set();
+  for (const child of block.modules.keys()) {
+    let name = child;
+    if (parent.modules.has(name)) {
+      let suffix = 2;
+      while (taken.has(`${child}_${suffix}`)) suffix++;
+      name = `${child}_${suffix}`;
+      taken.add(name);
+      renamed.add(stableStringify({ from: child, to: name }));
+    }
+    if (touchesReserved([...scope, name])) {
+      errors.push(issue(where, 'binding-locked', '解组不能复用已改名或删除的实例路径'));
+      return;
+    }
+    names.set(child, name);
+  }
+  const { movedModules, renamedModules, movedVariables, renamedVariables } = appliedStep;
+  // Native rename preserves key order; Map.delete/set need not. Compare pairs, not slots.
+  if (!sameMembers(movedModules, new Set(names.values())) || !Array.isArray(renamedModules)
+      || !sameMembers(renamedModules.map(stableStringify), renamed)) {
+    return reject('解组回执的模块路径与实际重名冲突不符');
+  }
+  if (!Array.isArray(renamedVariables)) return reject('缺少解组变量改名清单');
+  const aliases = new Map();
+  for (const item of renamedVariables) {
+    if (!item || !block.variables.has(item.from) || aliases.has(item.from)
+        || typeof item.to !== 'string' || block.variables.has(item.to) || parent.variables.has(item.to)) {
+      return reject('解组变量改名清单无效');
+    }
+    aliases.set(item.from, item.to);
+  }
+  const outputs = new Set([...block.variables].map((name) => aliases.get(name) ?? name));
+  if (outputs.size !== block.variables.size || !sameMembers(movedVariables, outputs)) {
+    return reject('解组回执的变量清单与改名不符');
+  }
+  const prefix = [...scope, step.name];
+  for (const tracker of trackers) {
+    if (tracker.removed || !isPrefixPath(prefix, tracker.path)) continue;
+    const [child, ...tail] = tracker.path.slice(prefix.length);
+    if (!names.has(child)) return reject('绑定路径不在解组清单中');
+    for (const name of Object.values(tracker.binding.ports || {})) {
+      if (aliases.has(name) && !shadowsBelow(block, tracker.path.slice(prefix.length, -1), name)) {
+        return reject('解组会改写绑定端口引用');
+      }
+    }
+    tracker.path = [...scope, names.get(child), ...tail];
+  }
+  parent.modules.delete(step.name);
+  for (const [oldName, name] of names) parent.modules.set(name, block.modules.get(oldName));
+  for (const name of outputs) parent.variables.add(name);
+}
+
+function applyPlannedStep(context) {
+  const { step, scope, structure, trackers, errors, where } = context;
+  const { op, kind, name, to } = step;
+  const current = trackers.filter((tracker) => !tracker.removed);
+  if (op === 'describe' || op === 'params' || op === 'rebind') {
+    const path = kind === 'scope' ? scope : [...scope, name];
+    const tracker = current.find((t) => pathEqual(t.path, path));
+    if (!tracker || kind === 'variable') return;
+    if (op === 'rebind') tracker.rebound = step;
+    else tracker.mutable.set(op === 'describe' ? 'description' : 'params', step);
+    return;
+  }
+  const group = namesAt(structure, scope);
+  if (!group) return;
+  const { modules, variables } = group;
+  if (op === 'group') {
+    if (!Array.isArray(step.members) || (step.private !== undefined && !Array.isArray(step.private))) {
+      errors.push(issue(where, 'invalid-group', '分组成员和私有变量必须是数组'));
+      return;
+    }
+    const members = new Set(step.members);
+    const privates = new Set(step.private || []);
+    if (modules.has(name) || members.size === 0 || !sameMembers(step.members, members)
+        || [...members].some((member) => !modules.has(member))
+        || [...privates].some((variable) => !variables.has(variable))) {
+      errors.push(issue(where, 'invalid-group', '分组成员、私有变量或组名不符合当前作用域'));
+      return;
+    }
+    const child = { modules: new Map(), variables: privates };
+    for (const member of members) {
+      child.modules.set(member, modules.get(member));
+      modules.delete(member);
+    }
+    modules.set(name, child);
+    for (const variable of privates) variables.delete(variable);
+    for (const tracker of current) {
+      if (isPrefixPath(scope, tracker.path) && members.has(tracker.path[scope.length])) {
+        tracker.path = [...scope, name, ...tracker.path.slice(scope.length)];
+      }
+    }
+  } else if (op === 'release') {
+    releaseChildren(group, modules.get(name), context);
+  } else if (op === 'rename' && kind === 'module') {
+    if (!modules.has(name) || modules.has(to)) {
+      errors.push(issue(where, 'invalid-rename', '改名目标与当前模块不一致'));
+      return;
+    }
+    modules.set(to, modules.get(name));
+    modules.delete(name);
+    for (const tracker of current) {
+      if (isPrefixPath([...scope, name], tracker.path)) tracker.path[scope.length] = to;
+    }
+  } else if (op === 'rename' && kind === 'variable') {
+    variables.delete(name);
+    variables.add(to);
+  } else if (op === 'put') {
+    if (kind === 'module') modules.set(name, namesOf(step.value));
+    if (kind === 'variable') variables.add(name);
+  } else if (op === 'delete_selection' && Array.isArray(step.items)) {
+    for (const item of step.items) {
+      if (item) (item.kind === 'variable' ? variables : modules).delete(item.name);
+    }
+  }
+}
+
+function scanBindingPlan(pairs, oldDoc, entries) {
+  const errors = [];
+  const structure = namesOf(oldDoc);
+  const trackers = entries.map((entry) => ({
+    binding: entry.binding,
+    initial: [...entry.root],
+    path: [...entry.root],
+    removed: false,
+    mutable: new Map(),
+    rebound: null,
+  }));
+  const reserved = [];
+  const visited = new Map();
+  const reserve = (path) => reserved.push([...path]);
+  const insideReserved = (path) => reserved.some((root) => isPrefixPath(root, path));
+  const touchesReserved = (path) => insideReserved(path) || reserved.some((root) => isPrefixPath(path, root));
+  const remember = (path) => visited.set(pathKey(path), [...path]);
+  for (const tracker of trackers) remember(tracker.path);
+  for (const pair of pairs) {
+    const step = pair.planStep;
+    if (!isPlainObject(step)) continue;
+    const appliedStep = isPlainObject(pair.appliedStep) ? pair.appliedStep : {};
+    const scope = scopeOf(step);
+    if (scope === null) continue;
+    const where = 'plan[' + pair.index + ']';
+    const active = trackers.filter((tracker) => !tracker.removed);
+    const inside = active.find((tracker) => isPrefixPath(tracker.path, scope));
+    if (inside && !(step.op === 'params' && step.kind === 'scope')) {
+      errors.push(issue(where, 'binding-locked', '实时编辑不能进入绑定实例内部修改定义；请从父层操作实例'));
+      continue;
+    }
+    if (insideReserved(scope)) {
+      errors.push(issue(where, 'binding-locked', '不能在同一计划中复用已改名/删除的实例路径'));
+      continue;
+    }
+    const targets = trackStepTargets(step, scope);
+    let blocked = false;
+    for (const target of targets) {
+      if (touchesReserved(target.path)) {
+        errors.push(issue(where, 'binding-locked', '不能在同一计划中复用已改名/删除的实例路径'));
+        blocked = true;
+        break;
+      }
+      for (const tracker of active) {
+        if (pathEqual(tracker.path, target.path)) {
+          const nestedRootRename = step.op === 'rename' && step.kind === 'module'
+            && target.role === 'rename'
+            && active.some((other) => other !== tracker
+              && isPrefixPath(tracker.path, other.path) && !pathEqual(tracker.path, other.path));
+          if (nestedRootRename || !allowedExactTarget(step, target)) {
+            errors.push(issue(where, 'binding-locked', '不能改动绑定实例的内部、整体定义或祖先，也不能直接改名含嵌套绑定的外层根'));
+            blocked = true;
+            break;
+          }
+        } else if (isPrefixPath(tracker.path, target.path)) {
+          errors.push(issue(where, 'binding-locked', '实时编辑不能进入绑定实例内部修改定义；请从父层操作实例'));
+          blocked = true;
+          break;
+        } else if (isPrefixPath(target.path, tracker.path)) {
+          if (!allowedAncestorTarget(step, target)) {
+            errors.push(issue(where, 'binding-locked', '不能改动绑定实例的祖先或整体定义'));
+            blocked = true;
+            break;
+          }
+        }
+      }
+      if (blocked) break;
+    }
+    if (blocked) continue;
+    if (step.op === 'rename' && step.kind === 'module' && typeof step.name === 'string') {
+      const sourcePath = rootOf(scope, step.name);
+      if (active.some((tracker) => pathEqual(tracker.path, sourcePath))) {
+        reserve(sourcePath);
+        if (typeof step.to === 'string') reserve(rootOf(scope, step.to));
+      }
+    }
+    if (step.op === 'delete_selection') {
+      for (const tracker of active) {
+        for (const item of Array.isArray(step.items) ? step.items : []) {
+          if (isPlainObject(item) && item.kind === 'subgraph'
+              && pathEqual(tracker.path, rootOf(scope, item.name))) {
+            reserve(tracker.path);
+            tracker.removed = true;
+          }
+        }
+      }
+    }
+    applyPlannedStep({
+      step, appliedStep, scope, structure, trackers, errors, where, touchesReserved,
+    });
+    for (const tracker of trackers) if (!tracker.removed) remember(tracker.path);
+  }
+  return { errors, trackers, structure, visited: [...visited.values()] };
+}
+
 /**
  * Independently validate one AI edit candidate. Returns an array of
  * {path, code, message} issues; an empty array means the page may adopt it.
@@ -483,39 +667,28 @@ export function validateEditCandidate(options) {
     if (entry.root === null) errors.push(issue('bindings', 'binding-invalid', '绑定记录缺少有效路径或实例名'));
   }
   errors.push(...duplicateBindingIssues(newBindings));
-  const roots = entries.filter((entry) => entry.root !== null).map((entry) => entry.root);
 
-  // 1. Both the requested plan and the applied summary must respect the locks.
-  const reserved = [];
-  for (const steps of [plan, applied]) {
-    if (!Array.isArray(steps)) continue;
-    const checked = lockedPlanIssues(steps, roots);
-    for (const item of checked.issues) errors.push(item);
-    for (const root of checked.reserved) reserved.push(root);
-  }
-
-  // 2. The applied summary must correspond to the requested plan step by step.
+  // 1. The applied summary must correspond to the requested plan step by step.
   // No request plan means no root-level authorization at all: a layout-only
   // edit may not smuggle instance operations in through the reply.
-  let changes = deriveChanges([]);
+  const pairs = [];
   if (plan === null) {
     if (applied.length > 0) {
       errors.push(issue('plan', 'applied-mismatch', '没有请求计划时不能只凭 applied 授权绑定或实例变更'));
     }
-  } else if (applied.length !== plan.length) {
-    errors.push(issue('plan', 'applied-mismatch', 'applied 与请求计划步数不一致'));
   } else {
+    if (applied.length !== plan.length) {
+      errors.push(issue('plan', 'applied-mismatch', 'applied 与请求计划步数不一致'));
+    }
     for (let index = 0; index < plan.length; index += 1) {
       if (!stepMatchesPlan(applied[index], plan[index])) {
         errors.push(issue('plan[' + index + ']', 'applied-mismatch', 'applied 与请求计划不一致'));
       }
+      pairs.push({ index, planStep: plan[index], appliedStep: applied[index] });
     }
-    // The request owns the authoritative values (applied carries no
-    // description/params value); it must still match applied structurally.
-    changes = deriveChanges(plan);
   }
 
-  // 3. Rebind cannot share its plan with another operation.
+  // 2. Rebind cannot share its plan with another operation.
   const hasRebind = applied.some((step) => step.op === 'rebind')
     || (plan !== null && plan.some((step) => isPlainObject(step) && step.op === 'rebind'));
   if (hasRebind) {
@@ -526,38 +699,46 @@ export function validateEditCandidate(options) {
     }
   }
 
-  // 4. Every old binding root keeps its identity; its definition stays frozen
-  // except for an accepted root-metadata edit or the dedicated rebind rewrite.
+  // 3. Walk the plan in order: lock checks use each binding's current path and
+  // group/release/ancestor-rename steps migrate those paths like the native plan.
+  const liveEntries = entries.filter((entry) => entry.root !== null);
+  const scan = scanBindingPlan(pairs, oldDoc, liveEntries);
+  for (const item of scan.errors) errors.push(item);
+  // Moving a subtree can free a name for another planned module. A reply may
+  // not fill a vacated address unless the plan actually put something there.
+  for (const path of scan.visited) {
+    const parent = namesAt(scan.structure, path.slice(0, -1));
+    if (!parent?.modules.has(path[path.length - 1]) && nodeAt(newDoc, path) !== undefined) {
+      errors.push(issue(nodeLabel(path), 'binding-locked', '回包在已迁出的绑定路径保留了未授权的节点'));
+    }
+  }
+
+  // 4. Every old binding keeps its identity; its definition stays frozen except
+  // for an accepted root-metadata edit or the dedicated rebind rewrite.
   const newById = new Map();
   for (const binding of newBindings) {
     const id = isPlainObject(binding) ? binding.instanceId : null;
     if (typeof id === 'string' && id !== '') newById.set(id, binding);
   }
   const seenIds = new Set();
-  for (const entry of entries) {
-    if (entry.root === null) continue;
-    const binding = entry.binding;
+  for (const tracker of scan.trackers) {
+    const binding = tracker.binding;
     const id = typeof binding.instanceId === 'string' ? binding.instanceId : '';
     if (id === '') {
       errors.push(issue('bindings', 'binding-invalid', '绑定记录缺少 instanceId'));
       continue;
     }
     seenIds.add(id);
-    const key = entry.key;
-    const renamed = changes.renamed.get(key);
-    const removed = changes.removed.get(key);
-    const rebound = changes.rebound.get(key);
-    const mutable = changes.mutable.get(key);
-    const newName = renamed ? renamed.to : binding.name;
-    const oldRoot = entry.root;
-    const newRoot = [...binding.path, newName];
+    const expectedRoot = tracker.path;
+    const oldRoot = tracker.initial;
+    const newName = expectedRoot[expectedRoot.length - 1];
     const oldNode = nodeAt(oldDoc, oldRoot);
-    const node = nodeAt(newDoc, newRoot);
+    const node = nodeAt(newDoc, expectedRoot);
     const actual = newById.get(id);
 
-    if (removed) {
+    if (tracker.removed) {
       if (node !== undefined) {
-        errors.push(issue(nodeLabel(oldRoot), 'binding-locked', '删除绑定实例时旧节点必须真正移除'));
+        errors.push(issue(nodeLabel(expectedRoot), 'binding-locked', '删除绑定实例时旧节点必须真正移除'));
       }
       if (actual !== undefined) {
         errors.push(issue('bindings', 'bindings-changed', '删除绑定实例后不得保留其绑定记录'));
@@ -565,32 +746,28 @@ export function validateEditCandidate(options) {
       continue;
     }
     if (!isPlainObject(node) || Object.prototype.hasOwnProperty.call(node, 'op')) {
-      errors.push(issue(nodeLabel(newRoot), 'binding-locked', '不能替换、移动或删除绑定实例: ' + bindingLabel(binding)));
+      errors.push(issue(nodeLabel(expectedRoot), 'binding-locked', '不能替换、移动或删除绑定实例: ' + bindingLabel(binding)));
       continue;
-    }
-    if (newName !== binding.name && nodeAt(newDoc, binding.path.concat([binding.name])) !== undefined) {
-      errors.push(issue(nodeLabel(oldRoot), 'binding-locked', '改名后旧实例名必须消失'));
     }
     if (actual === undefined) {
       errors.push(issue('bindings', 'bindings-changed', '既有绑定记录不得被移除: ' + String(binding.name)));
       continue;
     }
 
-    let expectedNode;
+    let expectedNode = clone(oldNode);
     let expectedPorts = binding.ports;
-    if (rebound) {
-      if (mutable) {
+    if (tracker.rebound) {
+      if (tracker.mutable.size > 0) {
         errors.push(issue('plan', 'invalid-rebind', 'rebind 不能与实例元数据编辑合并'));
       }
-      const checked = validateRebind({ binding, oldNode, newDoc, ports: rebound.ports });
+      const checked = validateRebind({ binding, oldNode, newDoc, ports: tracker.rebound.ports });
       for (const item of checked.errors) errors.push(item);
       if (checked.errors.length === 0) {
         expectedNode = checked.expected;
         expectedPorts = checked.newPorts;
       }
-    } else if (mutable) {
-      expectedNode = clone(oldNode);
-      for (const [field, step] of mutable.fields) {
+    } else {
+      for (const [field, step] of tracker.mutable) {
         // Verify against the requested value, never against the candidate.
         const value = field === 'description' ? step.description : step.value;
         if (value === null || value === undefined) delete expectedNode[field];
@@ -598,24 +775,22 @@ export function validateEditCandidate(options) {
       }
       if (Object.prototype.hasOwnProperty.call(node, 'description')
           && typeof node.description !== 'string') {
-        errors.push(issue(nodeLabel(newRoot), 'binding-locked', '实例注释必须是字符串'));
+        errors.push(issue(nodeLabel(expectedRoot), 'binding-locked', '实例注释必须是字符串'));
       }
       if (Object.prototype.hasOwnProperty.call(node, 'params') && !isPlainObject(node.params)) {
-        errors.push(issue(nodeLabel(newRoot), 'binding-locked', '实例 params 必须是对象'));
+        errors.push(issue(nodeLabel(expectedRoot), 'binding-locked', '实例 params 必须是对象'));
       }
-    } else {
-      expectedNode = clone(oldNode);
     }
     if (expectedNode !== undefined && !deepEqual(node, expectedNode)) {
-      const code = rebound ? 'invalid-rebind' : 'binding-locked';
-      const message = rebound
+      const code = tracker.rebound ? 'invalid-rebind' : 'binding-locked';
+      const message = tracker.rebound
         ? '实例内容必须恰好是旧节点按端口旧→新外部变量映射改写的等价结果'
         : '计划改动了绑定实例内部；更换外部变量请使用单步 rebind';
-      errors.push(issue(nodeLabel(newRoot), code, message));
+      errors.push(issue(nodeLabel(expectedRoot), code, message));
     }
     const nodeChanged = expectedNode !== undefined && !deepEqual(node, oldNode);
-    const expectedBinding = { ...clone(binding), name: newName };
-    if (rebound && expectedPorts !== undefined) expectedBinding.ports = clone(expectedPorts);
+    const expectedBinding = { ...clone(binding), path: expectedRoot.slice(0, -1), name: newName };
+    if (tracker.rebound && expectedPorts !== undefined) expectedBinding.ports = clone(expectedPorts);
     for (const fieldIssue of bindingFieldIssues(expectedBinding, actual, nodeChanged)) errors.push(fieldIssue);
   }
   for (const binding of newBindings) {
@@ -625,9 +800,10 @@ export function validateEditCandidate(options) {
     }
   }
 
-  // 5. Layout may move the tile from its parent scope but never enter a root.
+  // 5. Layout may move the tile from its parent scope but never enter a root;
+  // every path a binding root passed through during the plan stays protected.
   for (const patch of Array.isArray(opts.layoutPatches) ? opts.layoutPatches : []) {
-    for (const item of layoutLockIssues(patch, roots, reserved)) errors.push(item);
+    errors.push(...layoutLockIssues(patch, scan.visited));
   }
   return dedupeIssues(errors);
 }

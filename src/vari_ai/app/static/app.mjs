@@ -7860,17 +7860,94 @@ function aiAdoptPayload(payload, layout) {
   markServerChanged();
 }
 
+/** Follow one path through the ordered structural moves of an AI plan. */
+function aiApplyMovePath(path, moves) {
+  let current = Array.isArray(path) ? [...path] : [];
+  for (const step of Array.isArray(moves) ? moves : []) {
+    if (!step || step.op !== "move" || !Array.isArray(step.from) || !Array.isArray(step.to)) {
+      continue;
+    }
+    if (aiPrefixPath(current, step.from)) {
+      current = [...step.to, ...current.slice(step.from.length)];
+    }
+  }
+  return current;
+}
+
+/** Map one selected item through move/variable steps; null when it disappears. */
+function aiApplyMoveItem(item, moves) {
+  const isVariable = item.kind === "variable";
+  let path = Array.isArray(item.path) ? [...item.path] : [];
+  let name = item.name;
+  let full = isVariable ? null : [...path, name];
+  for (const step of Array.isArray(moves) ? moves : []) {
+    if (!step) {
+      continue;
+    }
+    if (step.op === "move" && Array.isArray(step.from) && Array.isArray(step.to)) {
+      if (isVariable) {
+        if (aiPrefixPath(path, step.from)) {
+          path = [...step.to, ...path.slice(step.from.length)];
+        }
+      } else if (aiPrefixPath(full, step.from)) {
+        full = [...step.to, ...full.slice(step.from.length)];
+      }
+      continue;
+    }
+    if (!isVariable || step.op !== "variable" || typeof step.name !== "string") {
+      continue;
+    }
+    if (step.name !== name || !aiPrefixPath(path, step.scope)) {
+      continue;
+    }
+    // A closer local declaration of the new name keeps the selection unchanged;
+    // a same-name item outside the moved scope was never this declaration. The
+    // step path can be mid-plan (later moves renamed it again), so a missing
+    // scope simply cannot shadow.
+    if (!samePath(path, step.scope)) {
+      let shadowed = false;
+      try {
+        shadowed = declaresVariable(state.doc, path, step.to);
+      } catch {
+        shadowed = false;
+      }
+      if (shadowed) {
+        continue;
+      }
+    }
+    name = step.to;
+  }
+  if (isVariable) {
+    return { ...item, path, name };
+  }
+  if (full.length === 0) {
+    return null;
+  }
+  return { ...item, path: full.slice(0, -1), name: full[full.length - 1] };
+}
+
 /**
- * Keep navigation where the user left it after an AI step: follow renames on
- * the current path and still-valid selection, fall back to the closest live
- * ancestor when that scope disappeared, and prune dead selection items. View,
- * frame and unrelated scopes are never reset.
+ * Keep navigation where the user left it after an AI step: follow renames and
+ * the ordered structural moves of grouping/releasing on the current path and
+ * still-valid selection, fall back to the closest live ancestor when that scope
+ * disappeared, and prune dead selection items. View, frame and unrelated
+ * scopes are never reset.
  */
 function aiConvergeAfterAi(renames) {
-  state.path = aiNearestLivePath(state.doc, aiMapPath(state.path, renames));
+  const moves = renames && Array.isArray(renames.moves) ? renames.moves : null;
+  state.path = aiNearestLivePath(state.doc, moves
+    ? aiApplyMovePath(state.path, moves)
+    : aiMapPath(state.path, renames));
   const mapped = [];
   for (const item of Array.isArray(state.selection) ? state.selection : []) {
     if (!item || typeof item !== "object" || typeof item.name !== "string") {
+      continue;
+    }
+    if (moves) {
+      const next = aiApplyMoveItem(item, moves);
+      if (next) {
+        mapped.push(next);
+      }
       continue;
     }
     const oldPath = Array.isArray(item.path) ? [...item.path] : [];

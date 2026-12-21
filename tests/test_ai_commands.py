@@ -137,6 +137,15 @@ OUTER = {
     }}},
 }
 
+WRAP = {
+    "version": 2,
+    "variables": {
+        "x": {"dtype": "float32"}, "a": {"dtype": "float32"},
+        "gain": {"dtype": "float32"},
+    },
+    "modules": {"wrap": {"variables": {}, "modules": {}}},
+}
+
 
 class LiveCommandsCase(unittest.TestCase):
     def setUp(self):
@@ -224,6 +233,24 @@ class LiveCommandsCase(unittest.TestCase):
         self.assertIs(committed.get("ok"), True, committed)
         return state, engine, committed
 
+    def _insert_bound(self, engine, name, *, path=None, outputs=None, inputs=None):
+        _, args = self._apply_args(engine, path=path, name=name, outputs=outputs,
+                                   inputs=inputs)
+        prepared = engine.prepare("insert.apply", args, 0)
+        self.assertIs(prepared.get("ok"), True, prepared)
+        committed = engine.commit(prepared["prepareId"])
+        self.assertIs(committed.get("ok"), True, committed)
+        return committed
+
+    @staticmethod
+    def _address(binding):
+        return list(binding["path"]), binding["name"]
+
+    @staticmethod
+    def _without_address(binding):
+        return {key: copy.deepcopy(value) for key, value in binding.items()
+                if key not in ("path", "name")}
+
     # -- binding helpers for instance-level live operations -----------------
 
     @staticmethod
@@ -303,6 +330,51 @@ class LiveCommandsCase(unittest.TestCase):
         state = AppState(self.model_path, library_dir=self.lib)
         self.assertEqual(len(state.bindings), 2)
         return state, LiveCommands(state)
+
+    def _capturing_bound_state(self):
+        """A real binding record whose instance node captures outer variables."""
+        state0, _engine0, _committed0 = self._make_bound(name="inst")
+        binding = copy.deepcopy(state0.bindings[0])
+        node = {"variables": {}, "modules": {
+            "add1": _leaf("add", ["x", "a"], "gain")}}
+        outputs = [item for item in binding["portOrder"]
+                   if item["direction"] == sp.OUTPUT]
+        binding["ports"] = {}
+        for item in binding["portOrder"]:
+            if item["direction"] == sp.INPUT:
+                binding["ports"][item["portId"]] = item["name"]
+        binding["ports"][outputs[0]["portId"]] = "gain"
+        binding["ports"][outputs[1]["portId"]] = "extra"
+        binding["snapshotDigest"] = sidx.binding_digest(node)
+        doc = {
+            "version": 2,
+            "variables": {name: {"dtype": "float32"}
+                          for name in ("x", "a", "gain", "extra")},
+            "modules": {"inst": node,
+                        "pump": {"op": "mul", "inputs": ["a", "a"],
+                                 "outputs": ["x"]}},
+        }
+        self._write_doc(doc)
+        state = AppState(self.model_path, library_dir=self.lib)
+        sidx.write_index(self.model_path, state.text, [binding])
+        state = AppState(self.model_path, library_dir=self.lib)
+        self.assertEqual(len(state.bindings), 1)
+        return state, LiveCommands(state)
+
+    def _grouped_bound_state(self):
+        """A bound instance in G, whose output variable p is genuinely private."""
+        state, engine = self._fresh(TARGET)
+        self._insert_bound(engine, "inst", outputs={"y": "p", "z": "z"})
+        prepared = engine.prepare("edit", {"plan": [
+            {"op": "put", "kind": "module", "name": "pump",
+             "value": _leaf("mul", ["a", "p"], "gain")},
+            {"op": "group", "name": "G", "members": ["pump", "inst"], "private": ["p"]}]}, 0)
+        self.assertTrue(prepared["ok"], prepared)
+        self.assertTrue(engine.commit(prepared["prepareId"])["ok"])
+        self.assertNotIn("p", json.loads(state.text)["variables"])
+        self.assertIn("p", json.loads(state.text)["modules"]["G"]["variables"])
+        self.assertEqual(self._address(state.bindings[0]), (["G"], "inst"))
+        return state, engine
 
     # -- basic edit prepare/commit ----------------------------------------
 
@@ -812,14 +884,10 @@ class LiveCommandsCase(unittest.TestCase):
             ("put whole instance changed", {"plan": [
                 {"op": "put", "kind": "module", "name": "inst",
                  "value": {"variables": {}, "modules": {}}}]}),
-            ("group instance", {"plan": [
-                {"op": "group", "name": "G", "members": ["inst"]}]}),
             ("release instance", {"plan": [{"op": "release", "name": "inst"}]}),
             ("delete selection inside instance", {"plan": [
                 {"op": "delete_selection", "scope": ["inst"], "items": [
                     {"kind": "variable", "name": "y"}]}]}),
-            ("rename variable bound to a port", {"plan": [
-                {"op": "rename", "kind": "variable", "name": "x", "to": "x2"}]}),
             ("axis on the instance", {"plan": [
                 {"op": "axis", "name": "inst", "value": 0}]}),
         ]
@@ -832,6 +900,15 @@ class LiveCommandsCase(unittest.TestCase):
                               (label, result))
                 self._assert_unchanged(state, snap, label)
                 self.assertIsNone(engine._candidate)
+        # A bound port still freezes its variable name: renaming a variable that
+        # a frozen port references has no safe silent rewrite, so it is refused.
+        renamed_variable = engine.prepare("edit", {"plan": [
+            {"op": "rename", "kind": "variable", "name": "x", "to": "x2"}]}, 0)
+        self.assertIs(renamed_variable.get("ok"), False, renamed_variable)
+        self.assertEqual(renamed_variable["status"], "rejected", renamed_variable)
+        self.assertTrue(renamed_variable.get("errors"), renamed_variable)
+        self._assert_unchanged(state, snap, "rename variable bound to a port")
+        self.assertIsNone(engine._candidate)
         # Same-plan ordering: once the root is renamed or deleted no later step
         # may touch it again under the old or the new name.  Every plan below is
         # graph-valid, so only the lock rule can refuse it.
@@ -934,11 +1011,6 @@ class LiveCommandsCase(unittest.TestCase):
         cases = [
             ("replace ancestor same tree", {"plan": [
                 {"op": "put", "kind": "module", "name": "outer", "value": outer}]}),
-            ("rename ancestor", {"plan": [
-                {"op": "rename", "kind": "module", "name": "outer", "to": "outer2"}]}),
-            ("release ancestor", {"plan": [{"op": "release", "name": "outer"}]}),
-            ("group ancestor", {"plan": [
-                {"op": "group", "name": "G", "members": ["outer"]}]}),
             ("delete ancestor", {"plan": [
                 {"op": "delete_selection", "items": [{"kind": "subgraph", "name": "outer"}]}]}),
             ("modify inside nested root", {"plan": [
@@ -983,7 +1055,18 @@ class LiveCommandsCase(unittest.TestCase):
             ("delete nested root", {"plan": [
                 {"op": "delete_selection", "scope": ["outer"], "items": [
                     {"kind": "subgraph", "name": "inst"}]}]}),
+            ("rename ancestor", {"plan": [
+                {"op": "rename", "kind": "module", "name": "outer", "to": "outer2"}]}),
+            ("release ancestor", {"plan": [{"op": "release", "name": "outer"}]}),
+            ("group ancestor", {"plan": [
+                {"op": "group", "name": "G", "members": ["outer"]}]}),
         ]
+        addresses = {
+            "rename nested root": (["outer"], "inst2"),
+            "rename ancestor": (["outer2"], "inst"),
+            "release ancestor": ([], "inst"),
+            "group ancestor": (["G", "outer"], "inst"),
+        }
         for label, args in allowed:
             with self.subTest(case=label):
                 state_x, engine_x, _ = self._make_bound(
@@ -995,9 +1078,9 @@ class LiveCommandsCase(unittest.TestCase):
                     self.assertEqual(payload["subgraphs"]["bindings"], [])
                 else:
                     check = payload["subgraphs"]["bindings"][0]
-                    if label.startswith("rename"):
-                        self.assertEqual(check["name"], "inst2")
-                        self.assertEqual(check["path"], ["outer"])
+                    expected = addresses.get(label, (["outer"], check["name"]))
+                    self.assertEqual((check["path"], check["name"]),
+                                     expected, label)
                     self._assert_binding_valid(check, payload["doc"])
                 commit = engine_x.commit(prepared["prepareId"])
                 self.assertIs(commit.get("ok"), True, (label, commit))
@@ -1010,6 +1093,275 @@ class LiveCommandsCase(unittest.TestCase):
         self.assertIs(engine.commit(ok["prepareId"]).get("ok"), True)
         self.assertEqual(state.bindings, [binding])
         self.assertEqual(state.payload()["doc"]["modules"]["outer"], outer)
+
+    # -- grouping/rename/release move prefixes, never the frozen instance -----
+
+    def test_group_mixed_bound_members_migrates_prefixes_and_reloads(self):
+        state, engine = self._fresh(WRAP)
+        self._insert_bound(engine, "inst", path=["wrap"],
+                           outputs={"y": "inst_y", "z": "inst_z"})
+        self._insert_bound(engine, "top", outputs={"y": "top_y", "z": "top_z"})
+        self._insert_bound(engine, "keep", outputs={"y": "keep_y", "z": "keep_z"})
+        sibling = engine.prepare("edit", {"plan": [
+            {"op": "put", "kind": "module", "name": "sib",
+             "value": {"op": "mul", "inputs": ["x", "a"], "outputs": ["gain"]}}]}, 0)
+        self.assertIs(sibling.get("ok"), True, sibling)
+        self.assertIs(engine.commit(sibling["prepareId"]).get("ok"), True)
+        before = copy.deepcopy(state.bindings)
+        originals = {binding["name"]: binding for binding in before}
+        prepared = engine.prepare("edit", {"plan": [
+            {"op": "group", "name": "G",
+             "members": ["wrap", "top", "sib"]}]}, 0)
+        self.assertIs(prepared.get("ok"), True, prepared)
+        self.assertEqual(prepared["payload"]["applied"], [
+            {"op": "group", "scope": [], "name": "G",
+             "members": ["wrap", "top", "sib"], "private": []}])
+        migrated = {binding["name"]: binding
+                    for binding in prepared["payload"]["subgraphs"]["bindings"]}
+        self.assertEqual(self._address(migrated["inst"]), (["G", "wrap"], "inst"))
+        self.assertEqual(self._address(migrated["top"]), (["G"], "top"))
+        self.assertEqual(self._address(migrated["keep"]), ([], "keep"))
+        for name in ("inst", "top", "keep"):
+            self.assertEqual(self._without_address(migrated[name]),
+                             self._without_address(originals[name]), name)
+            self._assert_binding_valid(migrated[name], prepared["payload"]["doc"])
+        committed = engine.commit(prepared["prepareId"])
+        self.assertIs(committed.get("ok"), True, committed)
+        self.assertEqual(state.bindings, list(migrated.values()))
+        self.assertIn("G", json.loads(state.text)["modules"])
+        # A native save/reload keeps every migrated address; the index order may
+        # change on reopen, so compare by instanceId.
+        self.assertEqual(state.save()["errors"], [])
+        reloaded = AppState(self.model_path, library_dir=self.lib)
+        by_id = {binding["instanceId"]: binding for binding in state.bindings}
+        self.assertEqual({binding["instanceId"]: binding
+                          for binding in reloaded.bindings}, by_id)
+        reloaded_doc = json.loads(reloaded.text)
+        for binding in reloaded.bindings:
+            self._assert_binding_valid(binding, reloaded_doc)
+        # Native undo returns every instance to its original prefix; redo migrates.
+        handle = committed["handle"]
+        undone = engine.restore(handle, "undo", 0)
+        self.assertIs(undone.get("ok"), True, undone)
+        self.assertEqual(state.bindings, before)
+        redone = engine.restore(handle, "redo", 0)
+        self.assertIs(redone.get("ok"), True, redone)
+        self.assertEqual(state.bindings, list(migrated.values()))
+
+    def test_group_private_breaking_a_stay_behind_binding_is_rejected(self):
+        state, engine = self._fresh(TARGET)
+        self._insert_bound(engine, "inst")
+        self._insert_bound(engine, "keep", outputs={"y": "keep_y", "z": "keep_z"})
+        snap = self._snap(state)
+        # Moving the shared boundary variable into the new group would leave the
+        # ungrouped instance's frozen ports pointing at nothing: refuse as a whole.
+        result = engine.prepare("edit", {"plan": [
+            {"op": "group", "name": "G", "members": ["inst"],
+             "private": ["x"]}]}, 0)
+        self.assertIs(result.get("ok"), False, result)
+        self.assertEqual(result["status"], "rejected")
+        self.assertTrue(result.get("errors"), result)
+        self._assert_unchanged(state, snap, "group private breaks stay-behind binding")
+        self.assertIsNone(engine._candidate)
+
+    def test_rename_ordinary_ancestor_path_history_lock_and_layout(self):
+        state, engine = self._fresh(WRAP)
+        self._insert_bound(engine, "inst", path=["wrap"])
+        first = engine.prepare("edit", {"plan": [
+            {"op": "rename", "kind": "module", "scope": [], "name": "wrap",
+             "to": "wrap2"}]}, 0)
+        self.assertIs(first.get("ok"), True, first)
+        self.assertEqual(self._address(first["payload"]["subgraphs"]["bindings"][0]),
+                         (["wrap2"], "inst"))
+        self.assertIs(engine.commit(first["prepareId"]).get("ok"), True)
+        identity = self._without_address(state.bindings[0])
+        second = engine.prepare("edit", {"plan": [
+            {"op": "rename", "kind": "module", "scope": [], "name": "wrap2",
+             "to": "wrap3"}]}, 0)
+        self.assertIs(second.get("ok"), True, second)
+        self.assertEqual(self._address(second["payload"]["subgraphs"]["bindings"][0]),
+                         (["wrap3"], "inst"))
+        self.assertEqual(self._without_address(
+            second["payload"]["subgraphs"]["bindings"][0]), identity)
+        second_commit = engine.commit(second["prepareId"])
+        self.assertIs(second_commit.get("ok"), True, second_commit)
+        second_handle = second_commit["handle"]
+        # Undo the newer rename to the earlier path, redo to the latest one.
+        self.assertIs(engine.restore(second_handle, "undo", 0).get("ok"), True)
+        self.assertEqual(self._address(state.bindings[0]), (["wrap2"], "inst"))
+        self.assertIs(engine.restore(second_handle, "redo", 0).get("ok"), True)
+        self.assertEqual(self._address(state.bindings[0]), (["wrap3"], "inst"))
+        # The tile layout key is parent-layer; anything deeper is still frozen.
+        tile = json.dumps(["wrap3", "subgraph", "inst"])
+        deep = json.dumps(["wrap3", "inst", "module", "add1"])
+        blocked = engine.prepare("edit", {"layout": {"positions": {
+            deep: {"x": 1, "y": 2}}}}, 0)
+        self.assertIs(blocked.get("ok"), False, blocked)
+        self.assertEqual(blocked["errors"][0]["code"], "binding-locked")
+        allowed = engine.prepare("edit", {"layout": {"positions": {
+            tile: {"x": 4, "y": 5}}}}, 0)
+        self.assertIs(allowed.get("ok"), True, allowed)
+        self.assertIs(engine.commit(allowed["prepareId"]).get("ok"), True)
+        # Ancestor metadata stays frozen while the instance itself is editable.
+        frozen = engine.prepare("edit", {"plan": [
+            {"op": "describe", "kind": "module", "name": "wrap3",
+             "description": "ancestor"}]}, 0)
+        self.assertIs(frozen.get("ok"), False, frozen)
+        self.assertEqual(frozen["errors"][0]["code"], "binding-locked")
+        editable = engine.prepare("edit", {"plan": [
+            {"op": "describe", "scope": ["wrap3"], "kind": "module", "name": "inst",
+             "description": "实例"}]}, 0)
+        self.assertIs(editable.get("ok"), True, editable)
+        self.assertIs(engine.commit(editable["prepareId"]).get("ok"), True)
+
+    def test_release_cannot_recreate_reserved_root_and_group_paths_stay_locked(self):
+        state, engine, _ = self._make_bound(name="inst")
+        snap = self._snap(state)
+        group = {"op": "group", "name": "G", "members": ["inst"]}
+        rename = {"op": "rename", "kind": "module", "name": "G", "to": "H"}
+        release = {"op": "release", "name": "H"}
+        shadow = {"op": "put", "kind": "module", "name": "H", "value": {
+            "variables": {}, "modules": {"inst": {"variables": {}, "modules": {}}}}}
+        inside = {"op": "put", "kind": "variable", "name": "v",
+                  "scope": ["inst"], "value": {"dtype": "float32"}}
+        cases = [
+            {"plan": [shadow, dict(rename, name="inst", to="other"), release]},
+            {"plan": [group, rename, release, inside]},
+            {"plan": [group, rename, dict(inside, scope=["H", "inst"])]},
+            {"plan": [group, rename], "layout": {"positions": {
+                json.dumps(["G", "inst", "module", "add1"]): {"x": 1, "y": 2}}}},
+        ]
+        for args in cases:
+            with self.subTest(args=args):
+                result = engine.prepare("edit", args, 0)
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["errors"][0]["code"], "binding-locked")
+                self.assertIsNone(engine._candidate)
+                self._assert_unchanged(state, snap, "rejected migration")
+
+    def test_release_renames_conflicting_child_and_binding_name(self):
+        state, engine = self._fresh(TARGET)
+        self._insert_bound(engine, "dup")
+        sibling = engine.prepare("edit", {"plan": [
+            {"op": "put", "kind": "module", "name": "sib",
+             "value": {"op": "mul", "inputs": ["x", "a"], "outputs": ["gain"]}}]}, 0)
+        self.assertIs(sibling.get("ok"), True, sibling)
+        self.assertIs(engine.commit(sibling["prepareId"]).get("ok"), True)
+        grouped = engine.prepare("edit", {"plan": [
+            {"op": "group", "name": "G", "members": ["dup", "sib"]}]}, 0)
+        self.assertIs(grouped.get("ok"), True, grouped)
+        self.assertIs(engine.commit(grouped["prepareId"]).get("ok"), True)
+        before = copy.deepcopy(state.bindings[0])
+        self.assertEqual(self._address(before), (["G"], "dup"))
+        # A root-level "dup" collides with the direct child moved out by release.
+        collide = engine.prepare("edit", {"plan": [
+            {"op": "put", "kind": "variable", "name": "extra",
+             "value": {"dtype": "float32"}},
+            {"op": "put", "kind": "module", "name": "dup",
+             "value": {"op": "add", "inputs": ["x", "a"], "outputs": ["extra"]}}]}, 0)
+        self.assertIs(collide.get("ok"), True, collide)
+        self.assertIs(engine.commit(collide["prepareId"]).get("ok"), True)
+        released = engine.prepare("edit", {"plan": [
+            {"op": "release", "scope": [], "name": "G"}]}, 0)
+        self.assertIs(released.get("ok"), True, released)
+        self.assertEqual(released["payload"]["applied"], [
+            {"op": "release", "scope": [], "name": "G",
+             "movedVariables": [], "movedModules": ["dup_2", "sib"],
+             "renamedVariables": [], "renamedModules": [
+                 {"from": "dup", "to": "dup_2"}]}])
+        moved = released["payload"]["subgraphs"]["bindings"][0]
+        self.assertEqual(self._address(moved), ([], "dup_2"))
+        self.assertEqual(self._without_address(moved), self._without_address(before))
+        self._assert_binding_valid(moved, released["payload"]["doc"])
+        self.assertIs(engine.commit(released["prepareId"]).get("ok"), True)
+        self.assertEqual(state.bindings, [moved])
+
+    def test_release_then_delete_without_port_rewrite_is_allowed(self):
+        state, engine = self._grouped_bound_state()
+        result = engine.prepare("edit", {"plan": [
+            {"op": "release", "name": "G"},
+            {"op": "delete_selection", "items": [{"kind": "subgraph", "name": "inst"}]}]}, 0)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(engine.commit(result["prepareId"])["ok"])
+        self.assertEqual(state.bindings, [])
+
+    def test_release_variable_conflict_rewriting_bound_instance_is_rejected(self):
+        state, engine = self._grouped_bound_state()
+        # A root-level "p" collides with the private G.p bound to an output port.
+        put = engine.prepare("edit", {"plan": [
+            {"op": "put", "kind": "variable", "name": "p",
+             "value": {"dtype": "float32", "shape": [3]}}]}, 0)
+        self.assertIs(put.get("ok"), True, put)
+        self.assertIs(engine.commit(put["prepareId"]).get("ok"), True)
+        snap = self._snap(state)
+        # Release would rename G.p to p_2 and rewrite the frozen instance internals
+        # (and the port mapping); the whole plan must be refused.
+        result = engine.prepare("edit", {"plan": [
+            {"op": "release", "scope": [], "name": "G"}]}, 0)
+        self.assertIs(result.get("ok"), False, result)
+        self.assertEqual(result["status"], "rejected")
+        self.assertTrue(result.get("errors"), result)
+        self.assertIn("locked", json.dumps(result, ensure_ascii=False))
+        self._assert_unchanged(state, snap, "release rewrites bound instance internals")
+        self.assertIsNone(engine._candidate)
+        # Removing the instance in a later step cannot conceal the port rewrite.
+        removed = engine.prepare("edit", {"plan": [
+            {"op": "release", "name": "G"},
+            {"op": "delete_selection", "items": [{"kind": "subgraph", "name": "inst"}]}]}, 0)
+        self.assertFalse(removed["ok"], removed)
+        self.assertEqual(removed["errors"][0]["code"], "binding-locked")
+        self._assert_unchanged(state, snap, "delete after unsafe release")
+
+    def test_double_bound_order_keeps_ancestor_rename_locked_and_group_open(self):
+        # Both binding orders must decide identically: renaming the outer
+        # double-bound root is refused, while grouping its whole subtree moves
+        # both routes (outer and the nested instance) in one step.
+        state, engine = self._nested_bound_state()
+        for reverse in (False, True):
+            with self.subTest(reversed=reverse):
+                if reverse:
+                    state.bindings.reverse()
+                renamed = engine.prepare("edit", {"plan": [
+                    {"op": "rename", "kind": "module", "name": "outer",
+                     "to": "outer2"}]}, 0)
+                self.assertIs(renamed.get("ok"), False, renamed)
+                self.assertIn("locked", json.dumps(renamed, ensure_ascii=False))
+                grouped = engine.prepare("edit", {"plan": [
+                    {"op": "group", "name": "G", "members": ["outer"]}]}, 0)
+                self.assertIs(grouped.get("ok"), True, grouped)
+                migrated = grouped["payload"]["subgraphs"]["bindings"]
+                self.assertEqual(sorted(tuple(item["path"]) for item in migrated),
+                                 [("G",), ("G", "outer")])
+                self.assertEqual(sorted(item["name"] for item in migrated),
+                                 ["inst", "outer"])
+                for item in migrated:
+                    self._assert_binding_valid(item, grouped["payload"]["doc"])
+
+    def test_release_rewriting_a_capturing_instance_is_rejected(self):
+        state, engine = self._capturing_bound_state()
+        grouped = engine.prepare("edit", {"plan": [
+            {"op": "group", "name": "G", "members": ["inst", "pump"],
+             "private": ["x"]}]}, 0)
+        self.assertIs(grouped.get("ok"), True, grouped)
+        self.assertEqual(self._address(
+            grouped["payload"]["subgraphs"]["bindings"][0]), (["G"], "inst"))
+        self.assertIs(engine.commit(grouped["prepareId"]).get("ok"), True)
+        put = engine.prepare("edit", {"plan": [
+            {"op": "put", "kind": "variable", "name": "x",
+             "value": {"dtype": "float32"}}]}, 0)
+        self.assertIs(put.get("ok"), True, put)
+        self.assertIs(engine.commit(put["prepareId"]).get("ok"), True)
+        snap = self._snap(state)
+        # The conflicting variable forces a rewrite of a leaf inside the bound
+        # instance; its frozen definition must win, so the whole plan is refused.
+        result = engine.prepare("edit", {"plan": [
+            {"op": "release", "scope": [], "name": "G"}]}, 0)
+        self.assertIs(result.get("ok"), False, result)
+        self.assertEqual(result["status"], "rejected")
+        self.assertTrue(result.get("errors"), result)
+        self.assertIn("locked", json.dumps(result, ensure_ascii=False))
+        self._assert_unchanged(state, snap, "release rewrites instance internals")
+        self.assertIsNone(engine._candidate)
 
     def test_bound_instance_metadata_edits_resign_binding_and_commit_handle(self):
         state, engine, _ = self._make_bound(name="inst")

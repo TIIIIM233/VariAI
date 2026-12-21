@@ -301,12 +301,77 @@ def _allowed_root_step(step, scope, root):
             and scope + (step.get("name"),) == root)
 
 
-def _plan_lock_issues(plan, roots, layout):
-    """Freeze definition subtrees, including both names of a moved instance."""
+def _relocated_root(step, scope, root, released_names):
+    """Move a complete subtree, preserving everything below its direct child."""
+    if not _is_prefix(scope, root) or len(root) <= len(scope):
+        return root
+    tail = root[len(scope):]
+    name = step.get("name")
+    if not isinstance(name, str):
+        return root
+    op = step.get("op")
+    members = step.get("members")
+    if op == "group" and isinstance(members, list) and tail[0] in members:
+        return scope + (name,) + tail
+    if tail[0] != name:
+        return root
+    if op == "rename" and step.get("kind") == "module" and isinstance(step.get("to"), str):
+        return scope + (step["to"],) + tail[1:]
+    if op == "release" and len(tail) > 1:
+        return scope + (released_names.get(tail[1], tail[1]),) + tail[2:]
+    return root
+
+
+def _module_targets(step, scope):
+    """All module addresses read or written by a step, including destinations."""
+    op, kind = step["op"], step.get("kind")
+    if op == "param_defs" or (op == "params" and kind == "scope"):
+        return {scope}
+    if op == "delete_selection":
+        items = step.get("items")
+        if not isinstance(items, list):
+            return set()
+        names = [item.get("name") for item in items if isinstance(item, dict)
+                 and item.get("kind") in ("module", "subgraph")]
+    elif op == "group":
+        members = step.get("members")
+        names = [step.get("name"), *(members if isinstance(members, list) else [])]
+    elif op == "rename" and kind == "module":
+        names = [step.get("name"), step.get("to")]
+    elif op in ("release", "axis", "rebind") or (
+            kind == "module" and op in ("params", "put", "describe")):
+        names = [step.get("name")]
+    else:
+        return set()
+    return {scope + (name,) for name in names if isinstance(name, str)}
+
+
+def _moves_whole_subtree(step, scope, target, root, protected):
+    if not _is_prefix(target, root):
+        return False
+    op = step.get("op")
+    if op == "group":
+        # Only members travel into the group; its destination must be free.
+        return target != scope + (step.get("name"),)
+    if op == "release" or (op == "rename" and step.get("kind") == "module"):
+        # A bound root containing another binding is not a plain ancestor.
+        return target not in protected and target == scope + (step.get("name"),)
+    return False
+
+
+def _binding_routes(plan, roots, layout, applied=None):
+    """Track each original root through successive scopes, checking locks at every step.
+
+    Preflight can check up to the first release. Its generated child names are
+    known only after shadow execution, so resume with the trusted graph results.
+    """
+    routes = {root: root for root in roots}
+    mutable = {}
     if not roots:
-        return []
-    issues = []
+        return routes, mutable
     reserved = set()
+    layout_locks = set(roots)
+    issues = []
 
     for index, step in enumerate(plan):
         if not isinstance(step, dict):
@@ -318,71 +383,54 @@ def _plan_lock_issues(plan, roots, layout):
         if scope is None:
             continue
         where_prefix = "plan[" + str(index) + "]"
-        if any(_is_prefix(root, scope) for root in set(roots) | reserved):
+        protected = set(routes.values()) | reserved
+        if any(_is_prefix(root, scope) for root in protected):
             if not (op == "params" and step.get("kind") == "scope"):
                 issues.append(_issue(where_prefix, "binding-locked",
                                      "实时编辑不能进入绑定实例内部修改定义；请从父层操作实例"))
                 continue
-        targets = []
-        name = step.get("name")
-        if op == "params":
-            # Both instance forms target a node: kind=module names a module in
-            # this scope; kind=scope is the subgraph node at this scope itself.
-            # (Previously this branch was shadowed and kind=scope never checked.)
-            kind = step.get("kind")
-            if kind == "module" and isinstance(name, str):
-                targets.append(scope + (name,))
-            elif kind == "scope":
-                targets.append(scope)
-        elif op in ("put", "describe", "axis", "rebind"):
-            kind = step.get("kind") if op in ("put", "describe") else "module"
-            if kind == "module" and isinstance(name, str):
-                targets.append(scope + (name,))
-        elif op == "rename":
-            if step.get("kind") == "module":
-                if isinstance(name, str):
-                    targets.append(scope + (name,))
-                to = step.get("to")
-                if isinstance(to, str):
-                    targets.append(scope + (to,))
-        elif op == "group":
-            if isinstance(name, str):
-                targets.append(scope + (name,))
-            members = step.get("members")
-            if isinstance(members, list):
-                for member in members:
-                    if isinstance(member, str):
-                        targets.append(scope + (member,))
-        elif op == "release":
-            if isinstance(name, str):
-                targets.append(scope + (name,))
-        elif op == "delete_selection":
-            items = step.get("items")
-            if isinstance(items, list):
-                for item in items:
-                    if (isinstance(item, dict) and item.get("kind") in ("module", "subgraph")
-                            and isinstance(item.get("name"), str)):
-                        targets.append(scope + (item["name"],))
-        elif op == "param_defs":
-            targets.append(scope)
-
-        # A rename reserves both spellings for *later* steps, not its own destination.
-        protected = set(roots) | reserved
+        targets = _module_targets(step, scope)
         for target in targets:
             for root in protected:
                 if not (_is_prefix(root, target) or _is_prefix(target, root)):
                     continue
-                if (root not in reserved and root == target
-                        and _allowed_root_step(step, scope, root)):
-                    if op in ("delete_selection", "rename"):
-                        reserved.add(root)
-                        if op == "rename" and isinstance(step.get("to"), str):
-                            reserved.add(scope + (step["to"],))
+                if root not in reserved and (
+                        _moves_whole_subtree(step, scope, target, root, protected)
+                        or (root == target and _allowed_root_step(step, scope, root))):
                     continue
                 issues.append(_issue(where_prefix, "binding-locked",
-                                     f"不能改动绑定实例 {_module_label(root[:-1], root[-1])} 的内部、"
-                                     "整体定义或祖先，亦不能在同一计划中复用已改名/删除的实例"))
+                                     f"不能拆解或改写绑定实例 {_module_label(root[:-1], root[-1])}，"
+                                     "不能改动其内部、替换其祖先或复用已改名/删除的实例"))
                 break
+        if issues:
+            continue
+        released_names = {}
+        if op == "release":
+            if applied is None:
+                return None  # Collision names come only from the native graph result.
+            result = applied[index]
+            # An unbound child can also reclaim a deleted/renamed instance slot.
+            if any(_is_prefix(scope + (child,), root) for child in result["movedModules"]
+                   for root in reserved):
+                issues.append(_issue(where_prefix, "binding-locked", "解组不能复用已改名/删除的实例路径"))
+                continue
+            released_names = {item["from"]: item["to"] for item in result["renamedModules"]}
+        for original, current in list(routes.items()):
+            if current in targets:
+                if op == "delete_selection":
+                    reserved.add(current)
+                    del routes[original]
+                    continue
+                if op in ("params", "describe"):
+                    field = "description" if op == "describe" else "params"
+                    mutable.setdefault(original, set()).add(field)
+            moved = _relocated_root(step, scope, current, released_names)
+            if moved == current:
+                continue
+            if op == "rename" and current == scope + (step["name"],):
+                reserved.update((current, moved))
+            routes[original] = moved
+            layout_locks.add(moved)
 
     # The tile itself belongs to its parent. Layout entries below it do not.
     for table, patch in layout.items():
@@ -394,9 +442,11 @@ def _plan_lock_issues(plan, roots, layout):
             if not isinstance(parts, list) or not parts:
                 continue
             path = parts[:-2] if table == "positions" else parts[0]
-            if isinstance(path, list) and any(_is_prefix(root, path) for root in set(roots) | reserved):
+            if isinstance(path, list) and any(_is_prefix(root, path) for root in layout_locks):
                 issues.append(_issue("layout." + table, "binding-locked", "不能编辑锁定实例内部的布局"))
-    return issues
+    if issues:
+        sp.fail(issues)
+    return routes, mutable
 
 
 def _locate_node(doc, path, name):
@@ -453,35 +503,19 @@ def _existing_binding_issues(bindings, old_doc, new_doc):
     return issues
 
 
-def _edit_bindings(bindings, old_doc, new_doc, applied):
-    """Derive binding changes from accepted graph steps, not a client binding list."""
-    if not bindings:
-        return []
-    # Only these operations change the identity, existence or metadata of a root.
-    removed, renamed, mutable = set(), {}, {}
-    for step in applied:
-        op = step["op"]
-        scope = tuple(step["scope"])
-        if op == "delete_selection":
-            removed.update(scope + (item["name"],) for item in step["items"]
-                           if item["kind"] == "subgraph")
-        elif op == "rename" and step["kind"] == "module":
-            renamed[scope + (step["name"],)] = step["to"]
-        elif op in ("params", "describe") and step["kind"] in ("scope", "module"):
-            root = scope if step["kind"] == "scope" else scope + (step["name"],)
-            mutable.setdefault(root, set()).add("description" if op == "describe" else "params")
-
+def _edit_bindings(bindings, old_doc, new_doc, routes, mutable, shadow_nodes):
+    """Check migrated instances and any removed after an in-place port rewrite."""
     updated = []
     for binding in bindings:
-        path, name = binding["path"], binding["name"]
-        root = tuple(path) + (name,)
-        if root in removed and _locate_node(new_doc, path, name) is None:
-            continue
-        new_name = renamed.get(root, name)
-        node = _locate_node(new_doc, path, new_name)
-        expected = dict(_locate_node(old_doc, path, name))
-        if node is None or "op" in node or (new_name != name and _locate_node(new_doc, path, name) is not None):
-            sp.fail(sp.issue(_module_label(path, name), "binding-locked", "不能替换或移动绑定实例"))
+        root = tuple(binding["path"]) + (binding["name"],)
+        if root not in routes and root not in shadow_nodes:
+            continue  # explicit whole-instance deletion with no release
+        *path, new_name = routes.get(root, root)
+        node = (_locate_node(new_doc, path, new_name) if root in routes
+                else shadow_nodes[root])
+        expected = dict(_locate_node(old_doc, binding["path"], binding["name"]))
+        if node is None or "op" in node:
+            sp.fail(sp.issue(_module_label(path, new_name), "binding-locked", "迁移后的绑定实例不存在或被替换"))
         for field in mutable.get(root, ()):
             if field in node:
                 expected[field] = node[field]
@@ -489,14 +523,16 @@ def _edit_bindings(bindings, old_doc, new_doc, applied):
                 expected.pop(field, None)
         digest = sidx.binding_digest(node)
         if sidx.binding_digest(expected) != digest:
-            sp.fail(sp.issue(_module_label(path, name), "binding-locked",
-                             "计划改动了绑定实例内部；更换外部变量请使用单步 rebind"))
+            sp.fail(sp.issue(_module_label(path, new_name), "binding-locked",
+                             "计划改动了绑定实例内部或端口引用；请先解决变量重名，改接端口用单步 rebind"))
+        if root not in routes:
+            continue  # validated but explicitly deleted
         if root in mutable:
             try:
                 sidx._validate_root_meta(new_doc, path, new_name, node)
             except sidx._MetaInvalid as exc:
-                sp.fail(sp.issue(_module_label(path, name), "params-invalid", exc.message))
-        updated.append(dict(binding, name=new_name, snapshotDigest=digest))
+                sp.fail(sp.issue(_module_label(path, new_name), "params-invalid", exc.message))
+        updated.append(dict(binding, path=path, name=new_name, snapshotDigest=digest))
     return updated
 
 
@@ -735,9 +771,7 @@ class LiveCommands:
 
         old_doc = json.loads(self.state.text)
         roots = _locked_roots(self.state)
-        lock_issues = _plan_lock_issues(plan_steps, roots, layout)
-        if lock_issues:
-            return _failure("rejected", lock_issues)
+        routes = _binding_routes(plan_steps, roots, layout)
         if self.state.bindings:
             issues = _validate_snapshot_bindings(self.state.text, self.state.bindings)
             if issues:
@@ -750,8 +784,14 @@ class LiveCommands:
             candidate_json, new_bindings, applied = _rebind(old_doc, self.state.bindings, plan_steps[0])
         else:
             candidate_json = copy.deepcopy(old_doc)
+            # The graph moves child objects and rewrites leaf ports in place. Keep
+            # references across release so a later deletion cannot hide a rewrite.
+            shadow_nodes = ({root: _locate_node(candidate_json, list(root[:-1]), root[-1])
+                             for root in roots} if routes is None else {})
             applied, _, _ = _load_graph_module().apply_plan(
                 candidate_json, copy.deepcopy(plan_steps), _ops_meta(self.state))
+            if routes is None:
+                routes = _binding_routes(plan_steps, roots, layout, applied)
 
         try:
             raw_text = json.dumps(candidate_json, ensure_ascii=False, allow_nan=False)
@@ -762,7 +802,8 @@ class LiveCommands:
         candidate_doc = json.loads(candidate_text)
 
         if not rebind:
-            new_bindings = _edit_bindings(self.state.bindings, old_doc, candidate_doc, applied)
+            new_bindings = _edit_bindings(self.state.bindings, old_doc, candidate_doc,
+                                          *routes, shadow_nodes=shadow_nodes)
         if new_bindings:
             binding_issues = _validate_snapshot_bindings(candidate_text, new_bindings)
             if binding_issues:

@@ -56,14 +56,16 @@
 
 ## 2. 能改什么，不能改什么
 
-- **文档 `edit` 的 `plan`**（普通步骤与离线 `edit` 同一操作语义；`scope` 可选，默认根 `[]`）：变量/形状、节点、普通子图、连线、`rename`、`group`/`release`、`describe`/`param_defs`/`params`/`axis`/`solve`、单删/批删——删除**只开放严格 `delete_selection`**，旧 `delete` 不接受。一次 `plan` 可含多个相互依赖的步骤，整体原子、只占一条撤销；独立步骤分次提交。**例外：live 另有专用 `rebind` 单步（离线不支持，见下）**，它只能单独成一个计划。
-- **布局**：`args={plan?, layout?}`；`layout={positions?:{key:{x,y}}, edgeStyles?:{key:style}}`，`null` 删除该项；`key` 用画布现有 key（从 `layout` 与当前 doc 取），未提项保留。布局仅由前端校验并应用；**不要**调 `/api/layout`，不要要求保存。
+- **文档 `edit` 的 `plan`**（普通步骤与离线 `edit` 同一操作语义；`scope` 可选，默认根 `[]`）：变量/形状、节点、普通子图、连线、`rename`、`group`/`release`、`describe`/`param_defs`/`params`/`axis`/`solve`、单删/批删——删除**只开放严格 `delete_selection`**，旧 `delete` 不接受。一次 `plan` 可含多个相互依赖的步骤，整体原子、只占一条撤销；独立步骤分次提交。**例外：live 另有专用 `rebind` 单步（离线不支持，见下）**，它只能单独成一个计划。除下条「普通祖先」列的 Live 专属放开外，其余语义与离线相同（离线与人工 GUI 的祖先/实例限制不变）。
+- **布局**：`args={plan?, layout?}`；`layout={positions?:{key:{x,y}}, edgeStyles?:{key:style}}`，`null` 删除该项；单独改布局时，从当前快照取 `key`。与 `plan` 一起提交时，非空补丁必须指向执行后的节点。分组、改名、解组会自动迁移已有布局，不要重发旧 key；若解组可能自动改名，先读新快照，再按新路径和 revision 调整位置。布局仅由前端校验并应用；**不要**调 `/api/layout`，不要要求保存。
 - **插入**：只可插入**已有**组合模块库版本（`insert.preview → insert.apply`，沿用 preview 与 `expected`）。请求字段与现有 `/api/subgraphs/insert` 同形（`path/moduleId/version/name/bindings`，可选 `params`/`description`/`embeddedValues`/`layout`；apply 另加 `expected`）。`preview.canApply` 不为 true 或有 `errors` 时不要 apply；token 过期/冲突须重预览，不要修改或重放旧 token。
-复用已有输出（`create:false`）与离线同规则，见 `references/library.md`「复用输出与作用域」：若变量将变为子图私有而子图外仍有读者，`insert.preview` 的 `errors` 会以 `output-scope-split` 整份拒绝（不要 apply）；按错误读者路径改到共同父作用域插入，或确认要独立输出后改用 `create:true` 新名并重新预览。**对图库版本，live 只支持插入，不能升级/发布/解除关联**；父层实例操作与单步 `rebind` 见下。
-- **不能**：发布/升级/解除关联/编辑副本/改内嵌值/注册或注销算子/改库或伴随文件；不能进入锁定视图或绑定实例**内部**改任何东西（含内部节点、变量、嵌套、内部连线与内部布局）；不能改锁定实例的**祖先节点**（替换/删除/改名/释放/分组等绕道一律拒绝）；不能 `put` 整体重写绑定根、不能对绑定根 `group`/`release`、不能改实例的 `paramDefs`/定义说明/内嵌值；不能 rename 外层变量来间接改端口映射；不能伪造、手写或新增绑定记录（新增绑定只属于 AI insert 的本次实例）。同一祖先作用域里与锁定实例不相干的**兄弟节点/变量仍可正常改**；不自动改接/补线；不自动保存。
-- **绑定根自身可改（父层，仅未被其他绑定记录包含的根）**：从父层允许 ① `describe` `kind:"module"` 指向实例（只改本实例说明；定义说明来自图库版本，不能改）；② `params` `kind:"module"` 指向实例，或 `params` `kind:"scope"` 且 `scope` 以该实例名结尾（只改实例参数；`paramDefs`/定义不能改）；③ `rename` `kind:"module"` 改名实例（绑定跟随新名、仍是同一实例与版本，不是解除关联）；④ `delete_selection` 的 items 含 `{"kind":"subgraph","name":"实例名"}` 删掉整个实例（同时移除其绑定记录；不等于解除关联）；⑤ 布局补丁只动实例节点在**父画布**的位置/相关边样式，实例**内部**的布局不可改。这些步骤会改变绑定记录（实例摘要/名字/存在性或端口映射），因此原生提交会在内部生成 `handle` 交给页面记可信历史（**信箱/客户端回执不含 `handle`**），按第 4 节的可信撤销处理。**同计划里改名或删除某个绑定根后，后续步骤不得再指向该根（旧名或新名）**；需要后续操作就分次提交。嵌套在另一绑定实例内部的绑定根属于外层锁内部，不享受这些父层操作，也不可直接编辑。
+复用已有输出（`create:false`）与离线同规则，见 `references/library.md`「复用输出与作用域」：若变量将变为子图私有而子图外仍有读者，`insert.preview` 的 `errors` 会以 `output-scope-split` 整份拒绝（不要 apply）；按错误读者路径改到共同父作用域插入，或确认要独立输出后改用 `create:true` 新名并重新预览。**对图库版本，live 只支持插入，不能升级/发布/解除关联**；父层实例操作、普通祖先放开与单步 `rebind` 见下。
+- **不能**：发布/升级/解除关联/编辑副本/改内嵌值/注册或注销算子/改库或伴随文件；不能进入锁定视图或绑定实例**内部**改任何东西（含内部节点、变量、嵌套、内部连线与内部布局）；不能删除、整体替换（`put`）或改**祖先**的 `description`/`paramDefs`/`params`；不能 `put` 整体重写绑定根，也不能直接 `release` 绑定根（等于解散实例）；不能改实例的 `paramDefs`/定义说明/内嵌值；不能 rename 外层变量来间接改端口映射；不能伪造、手写或新增绑定记录（新增绑定只属于 AI insert 的本次实例）。同一祖先作用域里与锁定实例不相干的**兄弟节点/变量仍可正常改**；根文档自身不能改名；不自动改接/补线；不自动保存。
+- **绑定根自身可改（父层，仅未被其他绑定记录包含的根）**：从父层允许 ① `describe` `kind:"module"` 指向实例（只改本实例说明；定义说明来自图库版本，不能改）；② `params` `kind:"module"` 指向实例，或 `params` `kind:"scope"` 且 `scope` 以该实例名结尾（只改实例参数；`paramDefs`/定义不能改）；③ `rename` `kind:"module"` 改名实例（绑定跟随新名、仍是同一实例与版本，不是解除关联）；④ `delete_selection` 的 items 含 `{"kind":"subgraph","name":"实例名"}` 删掉整个实例（同时移除其绑定记录；不等于解除关联）；⑤ 布局补丁只动实例节点在**父画布**的位置/相关边样式，实例**内部**的布局不可改。绑定记录发生变化时，原生提交会在内部生成 `handle` 交给页面记可信历史（**信箱/客户端回执不含 `handle`**），按第 4 节的可信撤销处理。**同计划里改名或删除某个绑定根后，后续步骤不得再指向该根（旧名或新名）**；需要后续操作就分次提交。嵌套在另一绑定实例内部的绑定根属于外层锁内部，不享受这些父层操作，也不可直接编辑。
+- **调整模型层级（仅 Live）**：在父层用 `group` 把一个或多个完整实例、普通模块或含实例的普通子图放进新组；用 `rename`（`kind:"module"`）改普通父组名称；用 `release` 拆掉未绑定的普通父组，不能直接拆实例。多个步骤按当前路径依次执行，后续步骤用移动后的 `scope`。系统同步迁移所有后代绑定，保留实例 ID、版本、端口与快照摘要；不要手写绑定。
+- **解组限制**：父组有非空说明、参数定义或参数值，成员直接引用父组参数，或父组声明了内嵌变量等情况仍拒绝。直接子模块与外层重名时，以 `applied` 的 `renamedModules` 为准；如需操作重名节点，请先读回执和新快照。若变量冲突会改动实例内部引用或端口，整单拒绝；报告 `errors`，不要解除关联或改用离线写回。
 - **`rebind`（仅 live 的单步；部分更新端口映射）**：`{"plan":[{"op":"rebind","scope":[],"name":"inst","ports":{"p_…":"已有可见变量名"}}]}`。`scope` 是实例所在的父作用域（根 `[]`），`name` 是父层实例名，`ports` 是 `portId -> 父作用域按词法可见的现有变量名`；一次给一个或多个端口，未列端口保持不变。`portId` 取本次 `snapshot` 的 `bindings[].ports`/`portOrder`（或 `library inspect` 的当前版本端口），不能拿别的版本或别的实例的 id。它只改端口映射与实例内对应引用：**不新建变量、不改变量声明（dtype/shape）、不改内嵌值与定义、不升级、不解除关联**；同一变量不能绑两个端口，输入/输出方向、可见性、dtype/shape 兼容、唯一写者以及“输出改绑后原输出仍有可见读者”等仍按原生规则校验，`errors` 拒绝时按错误报告，不换写法绕过。计划里只能有这一个 `rebind` 步；`applied` 与请求同形（`{op,scope,name,ports}`），原生内部另生成 `handle` 交给页面（AI 回执不含）。
-- **回执 `applied`**：普通步骤沿用 `graph.apply_plan` 的条目格式（如 `rename` 带 `name`/`to`，`delete_selection` 带 `items`，`describe` 只带 `set`/`deleted`/`changed`、**不回显** `description` 正文；`params`/`param_defs` 等同理按实际字段）；`rebind` 按上面的同形条目。绑定变化的 edit（上述父层实例操作与 `rebind`）由原生内部 `handle` 交给页面记可信历史，**信箱/客户端回执不含 `handle`**；AI 不依赖、不打印、不保存、不重放它，撤销由页面原生可信快照处理（第 4 节）。普通 edit 没有 `handle`。遇到 `rejected` 不要换一种写法绕过，按 `errors`/`error` 报告用户。
+- **回执 `applied`**：普通步骤沿用 `graph.apply_plan` 的条目格式（如 `rename` 带 `name`/`to`，`delete_selection` 带 `items`，`describe` 只带 `set`/`deleted`/`changed`、**不回显** `description` 正文；`params`/`param_defs` 等同理按实际字段；`group` 带 `members`/`private`，`release` 带实际移出的 `movedModules`/`movedVariables` 与冲突改名 `renamedModules`/`renamedVariables`，页面据此迁移布局，AI 不重算）；`rebind` 按上面的同形条目。绑定变化的 edit（上述父层实例操作、分组/祖先改名/解组与 `rebind`）由原生内部 `handle` 交给页面记可信历史，**信箱/客户端回执不含 `handle`**；AI 不依赖、不打印、不保存、不重放它，撤销由页面原生可信快照处理（第 4 节）。普通 edit 没有 `handle`。遇到 `rejected` 不要换一种写法绕过，按 `errors`/`error` 报告用户。
 - 有定向 op 就优先用：如改拼接轴用 `{"op":"axis","name":"join","value":0}`，不要用 `put` 整体重写；`put` 会整体替换并可能丢 `description`/`params`。删除用 `delete_selection`，仍被读/写的所选变量会使整步拒绝；不自动删未选变量、读者或接线。
 - 重命名/删除由前端负责让 `state.path`、布局 key、选择跟随或回最近存活祖先；AI 不需要也不应手改页面状态。
 
@@ -88,7 +90,7 @@
 - `expiresAt`（TTL）到期后，**尚未提交的请求**不再执行（prepare/commit 回 `expired`）；已提交的以回执/`lastApplied` 为准。**客户端等待超时（`--timeout`）不等于未生效**；超时/丢回执先按原 reqId 回执/`lastApplied` 核实，**不重放新请求“补”**，绝不改走离线写文件。
 - 页面重载/切换模型/关窗：旧会话、旧 revision、旧请求全失效；请用户打开模型并重新点「AI 实时协作（本模型）」。到此就停，不回落。
 - 关闭 AI 开关：AI 不再取新请求，但页面已有撤销/重做历史仍可用（含 AI 插入句柄）；重新开启须用户再点菜单，不恢复旧信箱。
-- **AI 插入与绑定变化编辑的撤销/重做**：插入成功，或上述会改绑定的父层实例操作/`rebind` 成功后，页面按原生内部 `handle` 记一步可信历史（**AI 信箱回执不含 `handle`**），用户可 Ctrl+Z / Ctrl+Shift+Z；由原生可信快照恢复（插入保留原 `instanceId`，改名/删除/重绑恢复原名字、绑定与端口映射），**不是重放 insert/plan 或再次 rebind**；若其后有普通编辑，用户先逐个撤销它们；撤销后若分叉新编辑，redo 清空。插入/实例操作前的历史保留；换模型/重载清空。人工对话框插入仍是旧行为（重置撤销栈）。AI 不得注入 bindings、不得重放旧 token 或旧 `handle`。
+- **AI 插入与绑定变化编辑的撤销/重做**：插入成功，或上述会改绑定的父层实例操作/分组/祖先改名/解组/`rebind` 成功后，页面按原生内部 `handle` 记一步可信历史（**AI 信箱回执不含 `handle`**），用户可 Ctrl+Z / Ctrl+Shift+Z；由原生可信快照恢复（插入保留原 `instanceId`，改名/删除/分组/解组/重绑恢复原名字、路径、绑定与端口映射），**不是重放 insert/plan 或再次 rebind**；若其后有普通编辑，用户先逐个撤销它们；撤销后若分叉新编辑，redo 清空。插入/实例操作前的历史保留；换模型/重载清空。人工对话框插入仍是旧行为（重置撤销栈）。AI 不得注入 bindings、不得重放旧 token 或旧 `handle`。
 - **保存**：只有用户 Ctrl+S 才写模型、`.subgraphs.json` 绑定索引与 `.layout.json`；AI 不写任何模型/伴随，不改库，不调 `/api/layout`，不调 `/api/model/save`，不自动保存。
 
 ## 5. 状态与边界速查
@@ -119,3 +121,9 @@
    {"plan":[{"op":"rebind","scope":[],"name":"inst","ports":{"p_ab12cd34ef56":"q2"}}]}
    ```
    `edit ...` 得 `applied`（同形）；原生内部另生成 `handle` 交给页面记可信历史（AI 回执不含），Ctrl+Z 一步恢复原端口绑定；进实例内部、改定义/内嵌值、解除关联仍不允许（解除关联由用户在版本面板操作）。
+
+6. 用户要把两个绑定实例和普通算子放进同一个普通子图。确认三者在同一层、组名未占用。假设两个实例分别写入 `y`、`y2`，只有 `residual_add` 读取它们，且用户希望它们仅在组内可见，就把这两个中间变量列入 `private`，避免父层残留同名声明。组外还要读写的变量不能列入。按实际接线从父层提交：
+   ```json
+   {"plan":[{"op":"group","scope":[],"name":"AttentionBlock","members":["time_attn_norm","time_attn","residual_add"],"private":["y","y2"]}]}
+   ```
+   两个实例的 `path` 从 `[]` 变为 `["AttentionBlock"]`。若之后要改组名，用新快照的 revision 提交 `{"plan":[{"op":"rename","kind":"module","name":"AttentionBlock","to":"Attention"}]}`。若要拆掉改名后的普通组，则另行提交 `{"plan":[{"op":"release","name":"Attention"}]}`。不要将分组和原样解组塞进同一计划：没有实际变化会返回 `noop`。

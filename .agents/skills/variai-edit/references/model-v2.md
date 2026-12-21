@@ -239,7 +239,7 @@
 
 `preview`/`apply` 遇 `.subgraphs.json` 会拒绝编辑（旧离线流程无法保证绑定摘要），不要删改索引或绕过；绑定模型与内嵌变量改用专用 `VariAI.exe library`（`references/library.md`），普通 PUT 不放宽保护。新建/替换/删除自定义算子、布局按 `references/assets.md` 走受控构建，不手改伴随。
 
-- **绑定实例的根（父层视角）**：绑定的组合模块实例在父层是一个子图节点。它的根 `params`/`description` 是实例元数据，可从父作用域修改；根内 `variables`/`modules`/`paramDefs` 属于定义快照，锁定不可改。改名/删除实例会同步更新/移除 `.subgraphs.json` 的绑定记录；端口重绑只能走 AI 实时协作的单步 `rebind`（现有 `library insert/upgrade` 或普通 PUT 都不能替代）。这些写入仍随模型与索引由用户保存；AI 不得手写、伪造或绕过绑定。
+- **绑定实例的根（父层视角）**：绑定的组合模块实例在父层是一个子图节点。它的根 `params`/`description` 是实例元数据，可从父作用域修改；根内 `variables`/`modules`/`paramDefs` 属于定义快照，锁定不可改。改名/删除实例会同步更新/移除 `.subgraphs.json` 的绑定记录；端口重绑只能走 AI 实时协作的单步 `rebind`（现有 `library insert/upgrade` 或普通 PUT 都不能替代）。AI 实时协作还可把完整实例分组、对普通祖先改名/解散：绑定路径前缀按步骤迁移，实例内容/ID/版本/端口/摘要不变；祖先说明/参数、删除或替换祖先、直接解散实例仍拒绝（见 `references/live.md`）。这些写入仍随模型与索引由用户保存；AI 不得手写、伪造或绕过绑定。
 
 ## 错误定位与错误码
 

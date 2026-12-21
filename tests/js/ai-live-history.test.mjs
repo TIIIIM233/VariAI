@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import * as docNS from "../../src/vari_ai/app/static/doc.mjs";
 import * as selectionNS from "../../src/vari_ai/app/static/selection.mjs";
 import * as historyNS from "../../src/vari_ai/app/static/history.mjs";
+import { migrateLayout } from "../../src/vari_ai/app/static/ai-live.mjs";
 import {
   captureLayoutSnapshot,
   captureSnapshot,
@@ -196,6 +197,7 @@ const APP_FUNCTIONS = [
   "cloneDoc",
   "samePath",
   "aiMapToPlain", "aiPlainToMap", "aiPrefixPath", "aiMapPath", "aiNearestLivePath",
+  "aiApplyMovePath", "aiApplyMoveItem",
   "aiRenamedVariableName", "aiSameSelection", "aiTextEntryControl", "aiControlVisible",
   "aiUncommittedInput",
   "aiPendingState", "aiCanvasSnapshot",
@@ -1337,4 +1339,341 @@ test("aiApplyEdit without a valid handle keeps the ordinary snapshot path", asyn
   }
   assert.equal(h.calls.putKinds.length, 0);
   assert.equal(h.calls.restores.length, 0);
+});
+
+// --- group/release layout migration and trusted-handle history ----------------
+
+const layoutKey = (path, kind, name) => JSON.stringify([...path, kind, name]);
+const edgeKey = (path, module, kind, index, variable) => JSON.stringify([[...path], module, kind, index, variable]);
+const scale = () => ({ op: "Scale", inputs: ["x"], outputs: ["y"] });
+const sortedEntries = (map) => [...map.entries()].sort((left, right) => (left[0] < right[0] ? -1 : (left[0] > right[0] ? 1 : 0)));
+
+test("migrateLayout: group moves a bound instance, member subtree and port styles into the group", () => {
+  const inner = () => ({ variables: { t: { dtype: "float32" } }, modules: { m: { op: "Scale", inputs: ["x"], outputs: ["t"] } } });
+  const oldDoc = {
+    version: 2,
+    variables: { x: { dtype: "float32" }, y: { dtype: "float32" } },
+    modules: { inst: inner(), other: scale() },
+  };
+  const newDoc = {
+    version: 2,
+    variables: clone(oldDoc.variables),
+    modules: { G: { variables: {}, modules: { inst: inner(), other: scale() } } },
+  };
+  const layout = {
+    positions: {
+      [layoutKey([], "subgraph", "inst")]: { x: 1, y: 2 },
+      [layoutKey(["inst"], "module", "m")]: { x: 3, y: 4 },
+      [layoutKey([], "module", "other")]: { x: 5, y: 6 },
+      [layoutKey([], "variable", "x")]: { x: 7, y: 8 },
+    },
+    edgeStyles: { [edgeKey([], "inst", "inputs", 0, "x")]: { mode: "elbow" } },
+  };
+  const got = migrateLayout({
+    oldDoc, newDoc, layout,
+    applied: [{ op: "group", scope: [], name: "G", members: ["inst", "other"], private: [] }],
+  });
+  assert.deepEqual(got.positions, {
+    [layoutKey(["G"], "subgraph", "inst")]: { x: 1, y: 2 },
+    [layoutKey(["G", "inst"], "module", "m")]: { x: 3, y: 4 },
+    [layoutKey(["G"], "module", "other")]: { x: 5, y: 6 },
+    [layoutKey([], "variable", "x")]: { x: 7, y: 8 },
+  });
+  assert.deepEqual(got.edgeStyles, { [edgeKey(["G"], "inst", "inputs", 0, "x")]: { mode: "elbow" } });
+});
+
+test("migrateLayout: release moves child layout out and follows conflict renames", () => {
+  const inst = () => ({ variables: { t: { dtype: "float32" } }, modules: { m: { op: "Scale", inputs: ["t"], outputs: [] } } });
+  const oldDoc = {
+    version: 2,
+    variables: { x: { dtype: "float32" }, y: { dtype: "float32" }, v: { dtype: "float32" } },
+    modules: {
+      a: scale(),
+      G: { variables: { v: { dtype: "float32" } }, modules: { a: scale(), inst: inst(), b: scale() } },
+    },
+  };
+  const newDoc = {
+    version: 2,
+    variables: { x: { dtype: "float32" }, y: { dtype: "float32" }, v_2: { dtype: "float32" } },
+    modules: { a: scale(), a_2: scale(), inst_2: inst(), b: scale() },
+  };
+  const layout = {
+    positions: {
+      [layoutKey([], "module", "a")]: { x: 1, y: 1 },
+      [layoutKey([], "subgraph", "G")]: { x: 2, y: 2 },
+      [layoutKey(["G"], "module", "a")]: { x: 3, y: 3 },
+      [layoutKey(["G"], "subgraph", "inst")]: { x: 4, y: 4 },
+      [layoutKey(["G"], "module", "b")]: { x: 5, y: 5 },
+      [layoutKey(["G"], "variable", "v")]: { x: 6, y: 6 },
+    },
+    edgeStyles: {},
+  };
+  const got = migrateLayout({
+    oldDoc, newDoc, layout,
+    applied: [{
+      op: "release", scope: [], name: "G",
+      movedModules: ["a_2", "inst_2", "b"], movedVariables: ["v_2"],
+      renamedModules: [{ from: "a", to: "a_2" }, { from: "inst", to: "inst_2" }],
+      renamedVariables: [{ from: "v", to: "v_2" }],
+    }],
+  });
+  assert.deepEqual(got.positions, {
+    [layoutKey([], "module", "a")]: { x: 1, y: 1 },
+    [layoutKey([], "module", "a_2")]: { x: 3, y: 3 },
+    [layoutKey([], "subgraph", "inst_2")]: { x: 4, y: 4 },
+    [layoutKey([], "module", "b")]: { x: 5, y: 5 },
+    [layoutKey([], "variable", "v_2")]: { x: 6, y: 6 },
+  }, "the released group tile is dropped with its scope");
+});
+
+test("migrateLayout: consecutive group -> rename ordinary group -> release composes back", () => {
+  const oldDoc = {
+    version: 2,
+    variables: { x: { dtype: "float32" }, y: { dtype: "float32" } },
+    modules: { a: scale(), b: scale() },
+  };
+  const newDoc = clone(oldDoc);
+  const layout = {
+    positions: {
+      [layoutKey([], "module", "a")]: { x: 1, y: 1 },
+      [layoutKey([], "module", "b")]: { x: 2, y: 2 },
+    },
+    edgeStyles: { [edgeKey([], "a", "inputs", 0, "x")]: { mode: "elbow" } },
+  };
+  const applied = [
+    { op: "group", scope: [], name: "G", members: ["a", "b"], private: [] },
+    { op: "rename", kind: "module", scope: [], name: "G", to: "G2" },
+    {
+      op: "release", scope: [], name: "G2", movedModules: ["a", "b"], movedVariables: [],
+      renamedModules: [], renamedVariables: [],
+    },
+  ];
+  const got = migrateLayout({ oldDoc, newDoc, layout, applied });
+  assert.deepEqual(got.positions, layout.positions, "member layout returns to where it started");
+  assert.deepEqual(got.edgeStyles, layout.edgeStyles);
+});
+
+function boundInstanceDoc() {
+  const doc = docNS.emptyDoc();
+  docNS.addVariable(doc, [], "x", { dtype: "float32" });
+  docNS.addVariable(doc, [], "y", { dtype: "float32" });
+  docNS.addSubgraph(doc, [], "inst");
+  docNS.addVariable(doc, ["inst"], "iv", { dtype: "float32" });
+  docNS.addModule(doc, ["inst"], "m", "Scale", ["iv"], []);
+  docNS.addModule(doc, [], "a", "Scale", ["x"], ["y"], {});
+  return doc;
+}
+
+function boundInstance() {
+  return {
+    path: [], name: "inst", instanceId: "inst-1", version: "1.0.0", definitionDigest: "d1",
+    ports: { p_x: "x" }, portOrder: [{ portId: "p_x", direction: "input", name: "X" }],
+  };
+}
+
+test("AI edit group with a trusted handle: binding + layout move into the group, undo/redo restore", async () => {
+  const h = makeHarness(boundInstanceDoc());
+  h.state.path = ["inst"];
+  h.state.selection = [{ kind: "module", path: ["inst"], name: "m" }];
+  h.state.positions.set(layoutKey([], "subgraph", "inst"), { x: 30, y: 40 });
+  h.state.positions.set(layoutKey(["inst"], "module", "m"), { x: 10, y: 20 });
+  const beforeDoc = clone(h.state.doc);
+  const binding = boundInstance();
+  h.state.bindings = [clone(binding)];
+  const candidate = clone(beforeDoc);
+  candidate.modules.G = { variables: {}, modules: { inst: candidate.modules.inst, a: candidate.modules.a } };
+  delete candidate.modules.inst;
+  delete candidate.modules.a;
+  const afterBinding = { ...clone(binding), path: ["G"] };
+  const afterPayload = payloadOf(candidate, [afterBinding]);
+  const beforePayload = payloadOf(beforeDoc, [clone(binding)]);
+  const layout = {
+    positions: {
+      [layoutKey(["G"], "subgraph", "inst")]: { x: 30, y: 40 },
+      [layoutKey(["G", "inst"], "module", "m")]: { x: 10, y: 20 },
+    },
+    edgeStyles: {},
+  };
+  let applied;
+  await h.api.aiExclusive(async (tx) => {
+    applied = h.api.aiApplyEdit({
+      payload: afterPayload, layout, undo: tx.undo, handle: "h-group",
+      renames: { paths: [{ from: ["inst"], to: ["G", "inst"] }, { from: ["a"], to: ["G", "a"] }], variables: [] },
+    });
+    return applied;
+  });
+  assert.equal(applied.ok, true);
+  assert.deepEqual(h.state.bindings, [afterBinding], "only the binding path prefix changes");
+  assert.deepEqual(h.state.path, ["G", "inst"], "navigation follows the moved instance into the group");
+  assert.deepEqual(h.state.selection, [{ kind: "module", path: ["G", "inst"], name: "m" }]);
+  assert.deepEqual(sortedEntries(h.state.positions), [
+    [layoutKey(["G", "inst"], "module", "m"), { x: 10, y: 20 }],
+    [layoutKey(["G"], "subgraph", "inst"), { x: 30, y: 40 }],
+  ]);
+  const entry = h.state.history.entries[0];
+  assert.equal(entry.kind, "ai-insert");
+  assert.equal(entry.handle, "h-group");
+  assert.equal(entry.label, "AI 编辑");
+  assert.deepEqual(entry.beforePath, ["inst"]);
+  assert.deepEqual(entry.afterPath, ["G", "inst"]);
+  assert.equal(JSON.stringify(entry).includes("inst-1"), false, "no binding snapshot on the page");
+  assert.equal(h.calls.putKinds.length, 0);
+
+  h.ctl.restore = (handle, direction) => (direction === "undo"
+    ? { ok: true, payload: beforePayload }
+    : { ok: true, payload: afterPayload });
+  await h.api.undoHistory();
+  assert.deepEqual(h.calls.restores, [{ handle: "h-group", direction: "undo", epoch: 0 }]);
+  assert.deepEqual(h.state.bindings, [binding]);
+  assert.deepEqual(sortedEntries(h.state.positions), [
+    [layoutKey(["inst"], "module", "m"), { x: 10, y: 20 }],
+    [layoutKey([], "subgraph", "inst"), { x: 30, y: 40 }],
+  ]);
+  assert.deepEqual(h.state.path, ["inst"], "undo re-enters the pre-group instance scope");
+  assert.equal(h.state.history.entries.length, 0);
+
+  await h.api.redoHistory();
+  assert.deepEqual(h.calls.restores[1], { handle: "h-group", direction: "redo", epoch: 0 });
+  assert.deepEqual(h.state.bindings, [afterBinding]);
+  assert.deepEqual([...h.state.positions.keys()].sort(), [
+    layoutKey(["G"], "subgraph", "inst"), layoutKey(["G", "inst"], "module", "m"),
+  ].sort());
+  assert.equal(h.state.history.entries.length, 1);
+  assert.equal(h.calls.errors.flat().length, 0);
+});
+
+test("AI edit release with a trusted handle: instance moves out, path/selection follow, undo/redo restore", async () => {
+  const doc = docNS.emptyDoc();
+  docNS.addVariable(doc, [], "x", { dtype: "float32" });
+  docNS.addVariable(doc, [], "y", { dtype: "float32" });
+  docNS.addSubgraph(doc, [], "G");
+  docNS.addSubgraph(doc, ["G"], "inst");
+  docNS.addVariable(doc, ["G", "inst"], "iv", { dtype: "float32" });
+  docNS.addModule(doc, ["G", "inst"], "m", "Scale", ["iv"], []);
+  docNS.addModule(doc, ["G"], "inner", "Scale", ["x"], []);
+  const h = makeHarness(doc);
+  h.state.path = ["G"];
+  h.state.selection = [{ kind: "module", path: ["G"], name: "inner" }];
+  h.state.positions.set(layoutKey(["G"], "subgraph", "inst"), { x: 30, y: 40 });
+  h.state.positions.set(layoutKey(["G"], "module", "inner"), { x: 10, y: 20 });
+  const beforeDoc = clone(h.state.doc);
+  const binding = { ...boundInstance(), path: ["G"] };
+  h.state.bindings = [clone(binding)];
+  const candidate = clone(beforeDoc);
+  candidate.modules.inst = candidate.modules.G.modules.inst;
+  candidate.modules.inner = candidate.modules.G.modules.inner;
+  delete candidate.modules.G;
+  const afterBinding = { ...clone(binding), path: [] };
+  const afterPayload = payloadOf(candidate, [afterBinding]);
+  const beforePayload = payloadOf(beforeDoc, [clone(binding)]);
+  const layout = {
+    positions: {
+      [layoutKey([], "subgraph", "inst")]: { x: 30, y: 40 },
+      [layoutKey([], "module", "inner")]: { x: 10, y: 20 },
+    },
+    edgeStyles: {},
+  };
+  await h.api.aiExclusive(async (tx) => h.api.aiApplyEdit({
+    payload: afterPayload, layout, undo: tx.undo, handle: "h-release",
+    renames: {
+      paths: [
+        { from: ["G"], to: [] },
+        { from: ["G", "inst"], to: ["inst"] },
+        { from: ["G", "inner"], to: ["inner"] },
+      ],
+      variables: [],
+    },
+  }));
+  assert.deepEqual(h.state.path, [], "released scope falls back to its parent");
+  assert.deepEqual(h.state.selection, [{ kind: "module", path: [], name: "inner" }], "selection follows the moved member");
+  assert.deepEqual(h.state.bindings, [afterBinding]);
+  assert.deepEqual([...h.state.positions.keys()].sort(), [
+    layoutKey([], "subgraph", "inst"), layoutKey([], "module", "inner"),
+  ].sort());
+  const entry = h.state.history.entries[0];
+  assert.equal(entry.kind, "ai-insert");
+  assert.equal(entry.handle, "h-release");
+  assert.deepEqual(entry.beforePath, ["G"]);
+  assert.deepEqual(entry.afterPath, []);
+
+  h.ctl.restore = (handle, direction) => (direction === "undo"
+    ? { ok: true, payload: beforePayload }
+    : { ok: true, payload: afterPayload });
+  await h.api.undoHistory();
+  assert.deepEqual(h.state.path, ["G"], "undo re-enters the released scope");
+  assert.deepEqual(h.state.bindings, [binding]);
+  assert.deepEqual([...h.state.positions.keys()].sort(), [
+    layoutKey(["G"], "subgraph", "inst"), layoutKey(["G"], "module", "inner"),
+  ].sort());
+  await h.api.redoHistory();
+  assert.deepEqual(h.state.path, []);
+  assert.deepEqual(h.state.bindings, [afterBinding]);
+  assert.equal(h.state.history.entries.length, 1);
+  assert.equal(h.calls.errors.flat().length, 0);
+});
+
+function releaseVariableDoc() {
+  const doc = docNS.emptyDoc();
+  docNS.addVariable(doc, [], "x", { dtype: "float32" });
+  docNS.addVariable(doc, [], "y", { dtype: "float32" });
+  docNS.addSubgraph(doc, [], "G");
+  docNS.addVariable(doc, ["G"], "x", { dtype: "float32" });
+  docNS.addSubgraph(doc, ["G"], "inst");
+  docNS.addVariable(doc, ["G", "inst"], "iv", { dtype: "float32" });
+  docNS.addModule(doc, ["G", "inst"], "m", "Scale", ["iv"], []);
+  docNS.addModule(doc, ["G"], "inner", "Scale", ["x"], []);
+  return doc;
+}
+
+function releaseVariablePayloads(doc) {
+  const binding = { ...boundInstance(), path: ["G"] };
+  const candidate = clone(doc);
+  candidate.modules.inst = candidate.modules.G.modules.inst;
+  candidate.modules.inner = candidate.modules.G.modules.inner;
+  candidate.variables.x_2 = candidate.modules.G.variables.x;
+  delete candidate.modules.G;
+  const afterBinding = { ...clone(binding), path: [] };
+  return { binding, candidate, afterBinding };
+}
+
+const releaseVariableRenames = {
+  paths: [],
+  variables: [],
+  moves: [
+    { op: "variable", scope: ["G"], name: "x", to: "x_2" },
+    { op: "move", from: ["G", "inst"], to: ["inst"] },
+    { op: "move", from: ["G", "inner"], to: ["inner"] },
+    { op: "move", from: ["G"], to: [] },
+  ],
+};
+
+test("AI edit release never renames a same-name variable already selected in the parent scope", async () => {
+  const doc = releaseVariableDoc();
+  const h = makeHarness(doc);
+  h.state.path = [];
+  h.state.selection = [{ kind: "variable", path: [], name: "x" }];
+  const beforeDoc = clone(h.state.doc);
+  const { binding, candidate, afterBinding } = releaseVariablePayloads(doc);
+  h.state.bindings = [clone(binding)];
+  await h.api.aiExclusive(async (tx) => h.api.aiApplyEdit({
+    payload: payloadOf(candidate, [afterBinding]), layout: { positions: {}, edgeStyles: {} },
+    undo: tx.undo, handle: "h-vars", renames: releaseVariableRenames,
+  }));
+  assert.equal(Object.hasOwn(h.state.doc.variables, "x_2"), true);
+  assert.equal(Object.hasOwn(h.state.doc.variables, "x"), true, "the pre-existing parent variable stays");
+  assert.deepEqual(h.state.selection, [{ kind: "variable", path: [], name: "x" }],
+    "the already-selected parent variable is not the released group's variable");
+
+  const inside = makeHarness(clone(beforeDoc));
+  inside.state.path = ["G"];
+  inside.state.selection = [{ kind: "variable", path: ["G"], name: "x" }];
+  inside.state.bindings = [clone(binding)];
+  await inside.api.aiExclusive(async (tx) => inside.api.aiApplyEdit({
+    payload: payloadOf(candidate, [afterBinding]), layout: { positions: {}, edgeStyles: {} },
+    undo: tx.undo, handle: "h-vars", renames: releaseVariableRenames,
+  }));
+  assert.deepEqual(inside.state.path, [], "the released scope falls back to the parent");
+  assert.deepEqual(inside.state.selection, [{ kind: "variable", path: [], name: "x_2" }],
+    "a selection inside the released group follows its conflict rename");
+  assert.equal(inside.calls.errors.flat().length, 0);
 });
