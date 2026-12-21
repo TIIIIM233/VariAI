@@ -86,6 +86,7 @@ import {
   graphSignature,
   orderedPorts,
   planCanvasRoutes,
+  planQuickEdgeRoutes,
   planEdgeRoutes,
   portY,
   variableCenter,
@@ -192,6 +193,7 @@ import {
 } from "./history.mjs";
 import { createAiLive } from "./ai-live.mjs";
 import { createEdgeEditor } from "./edge-ui.mjs";
+import { reconnectConflict } from "./net-ui.mjs";
 import { edgeKey, planReconnect, pruneEdgeStyles } from "./edge-edit.mjs";
 import { reconnectEdgeStyles, removePortStyles, wireEdgeStyles } from "./edge-style-move.mjs";
 import { createAlignment } from "./alignment.mjs";
@@ -1112,6 +1114,20 @@ async function edgeReconnect(edge, drop) {
   const { doc: nextDoc, edge: newEdge, changed } = planned;
   const previousStyles = state.edgeStyles;
   const nextStyles = reconnectEdgeStyles(previousStyles, state.path, edge, drop, newEdge, state.doc);
+  if (nextStyles.size > 1) {
+    try {
+      const layout = effectiveLayout(nextDoc);
+      const routes = planQuickEdgeRoutes(layout, getScope(nextDoc, path).modules);
+      const hit = reconnectConflict(routes, path, previousStyles, nextStyles);
+      if (hit) {
+        edgeNotify(`改接后「${hit.variable}」与「${hit.other}」的固定路径冲突（${Math.round(hit.x)}, ${Math.round(hit.y)}），已保留原连接`);
+        return;
+      }
+    } catch (error) {
+      edgeNotify("无法验证改接后的固定路径：" + messageOf(error));
+      return;
+    }
+  }
   const rollbackStyleMigration = () => {
     state.edgeStyles = previousStyles;
   };
@@ -4065,18 +4081,18 @@ function positionedLayout() {
 }
 
 /** The automatic layout with this page's manual positions and previews applied. */
-function effectiveLayout() {
-  if (!state.doc) {
+function effectiveLayout(doc = state.doc) {
+  if (!doc) {
     return null;
   }
   const base = layoutScope(
-    state.doc,
+    doc,
     state.path,
     currentScopeShapes(),
     boundaryHints(state.bindings, state.path),
   );
   const positioned = applyPositions(base, state.positions, state.path);
-  return previewLayout(positioned, previewOptions());
+  return previewLayout(positioned, { ...previewOptions(), doc });
 }
 
 /**
@@ -4697,8 +4713,9 @@ function drawGraph(layout) {
     routeSettlement.cancel();
   }
   svg.replaceChildren();
-  svg.classList.remove("wiring");
+  svg.classList.remove("wiring", "net-nudging");
   if (!layout) {
+    edgeEditor.resetView();
     lastExactRoutes = [];
     lastExactPathKey = null;
     svg.setAttribute("width", "0");
@@ -6388,7 +6405,7 @@ async function releaseSubgraph(name) {
 function isBlankCanvasTarget(target) {
   return target instanceof Element
     && els.canvas.contains(target)
-    && target.closest(".node, .variable, .port, .port-hit, .subgraph-port, .edge, .edge-arrow, .edge-hit, [data-edge-handle], .edge-toolbar, .edge-menu") === null;
+    && target.closest(".node, .variable, .port, .port-hit, .subgraph-port, .edge, .edge-arrow, .edge-hit, [data-edge-handle], .edge-toolbar, .edge-menu, .edge-net-trunks, .edge-net-issues, .edge-net-badge, .edge-net-branches, .edge-net-conflicts") === null;
 }
 
 /** Normalize two SVG points into an axis-aligned rectangle. */
@@ -14533,11 +14550,13 @@ function createFrameAwareNudgePreview(selection) {
   const bounds = nudgeSelectionBounds(selection);
   return {
     move(dx, dy) {
+      svg.classList.toggle("net-nudging", dx !== 0 || dy !== 0);
       preview.move(dx, dy);
       expandNudgeFrame(bounds, dx, dy);
     },
     reset() {
       preview.reset();
+      svg.classList.remove("net-nudging");
     },
   };
 }

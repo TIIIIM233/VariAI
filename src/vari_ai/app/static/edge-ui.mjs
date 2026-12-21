@@ -9,6 +9,7 @@ import { styledRoute, edgeAnchors, insertWaypoint } from './edge-path.mjs';
 import { edgeKey } from './edge-edit.mjs';
 import { edgePathData } from './routing.mjs';
 import { planBridges } from './edge-bridges.mjs';
+import { createNetUi, resolveNetRoutes } from './net-ui.mjs';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const HANDLE_INSET = 15; // 端点拖柄沿路径内缩，避开 r=10 的端口命中圆与变量手柄
@@ -20,9 +21,23 @@ export function createEdgeEditor(deps, hintsArg) {
   const { svg, canvas, point, context, clearItems, paint, changeStyle, reconnect, remove, notify, hints: hintsDeps } = deps || {};
   // 可选连线提示实例：第二参数或 deps.hints 传入同一 createWireHints 实例；缺省时控件独立工作。
   const hints = hintsArg || hintsDeps || null;
+  // 网络层：共享主干、未布通提示与手动样式冲突预检；只呈现与临时交互，不写模型。
+  const netUi = createNetUi({
+    svg,
+    canvas,
+    notify,
+    deselect: () => {
+      clearSelectionAfterCommit();
+      if (typeof clearItems === 'function') clearItems();
+    },
+    isReadOnly: () => { const c = safeContext(); return Boolean(c.locked || c.busy); },
+    selectRoute: (index, clientX, clientY) => selectRouteIndex(index, clientX, clientY),
+    resetRoute: (index) => resetRouteIndex(index),
+  });
 
   // --- 跨重绘保留的选择状态（selectedKey 是 edgeKey 字符串）---
   let registry = new Map(); // key -> { edge, key, baseRoute, styled, style, pathEl, hitEl, handlesGroup }
+  let routeRecords = []; // 与当前绘制的有效路由同序，供网络层分支列表回选
   let selectedKey = null;
   let selectedEdge = null;
   let activePointIndex = null;
@@ -400,8 +415,8 @@ export function createEdgeEditor(deps, hintsArg) {
     });
 
     entry.handlesGroup = g;
-    if (lastAnchor && lastAnchor.parentNode === svg) svg.insertBefore(g, lastAnchor);
-    else svg.appendChild(g);
+    // 拖柄盖在网络层（主干命中/警示端点）之上，保证共享主干上的折点仍可抓；端点内缩在节点盒外，不会遮挡节点。
+    svg.appendChild(g);
   }
 
   function selectEdge(edge, event, hitEl) {
@@ -430,6 +445,63 @@ export function createEdgeEditor(deps, hintsArg) {
     removeSelectedClass();
   }
 
+  // ============ 网络层回选与手动样式冲突预检 ============
+  // 分支列表/待布线列表只传索引：这里回到真实 entry，走原有选线与工具条。
+  function selectRouteIndex(index, clientX, clientY) {
+    const entry = routeRecords[index];
+    if (!entry) return false;
+    // 只读只做定位高亮，不给拖柄/工具条，避免从列表绕过锁。
+    const ro = readOnlyReason(entry);
+    if (ro) {
+      selectedKey = entry.key;
+      selectedEdge = entry.edge;
+      activePointIndex = null;
+      menuWorldPoint = null;
+      removeSelectedClass();
+      if (entry.pathEl) entry.pathEl.classList.add('is-selected');
+      removeHandles();
+      hideToolbar();
+      closeMenu();
+      notify(ro);
+      return true;
+    }
+    if (typeof clearItems === 'function') { try { clearItems(); } catch { /* noop */ } }
+    selectEdge(entry.edge, clientX != null ? { clientX, clientY } : null, entry.hitEl || null);
+    return true;
+  }
+
+  function resetRouteIndex(index) {
+    const entry = routeRecords[index];
+    if (!entry) return false;
+    const ro = readOnlyReason(entry); // 锁定/子图边界一律先拒绝
+    if (ro) { notify(ro); return false; }
+    const c = safeContext();
+    if (c.busy) { notify('文档正在处理，请稍候再改连线'); return false; }
+    try { changeStyle(entry.edge, null); }
+    catch (e) { notify((e && e.message) || '恢复自动走线失败'); return false; }
+    return true;
+  }
+
+  // 新样式与其它手动固定路径（含当前未布通的手动线）冲突时返回冲突描述。
+  function styleConflict(key, route, style) {
+    if (!style || !style.mode || style.mode === 'auto') return null;
+    let styled = null;
+    try { styled = styledRoute(route, style); } catch { return null; }
+    if (!styled || !Array.isArray(styled.segments)) return null;
+    try { return netUi.manualConflict(key, styled.segments, route && route.variable && route.variable.name); }
+    catch { return null; }
+  }
+
+  function rejectStyleConflict(key, route, style) {
+    const conflict = styleConflict(key, route, style);
+    if (!conflict) return false;
+    const where = Number.isFinite(conflict.x) && Number.isFinite(conflict.y)
+      ? '（' + Math.round(conflict.x) + ', ' + Math.round(conflict.y) + '）'
+      : '';
+    notify('与变量「' + (conflict.other || '') + '」的手动路径冲突' + where + '，已保留上次有效走线');
+    return true;
+  }
+
   // ============ 绘制（app 用 editor.draw 代替原 edge 循环）============
   // 跨线桥按整组当次可见路径计算；segments 签名相同的重绘复用结果，避免反复重绘重复检测。
   let bridgeCacheSig = null;
@@ -447,7 +519,7 @@ export function createEdgeEditor(deps, hintsArg) {
   function renderBridges(anchor) {
     const items = [];
     for (const entry of registry.values()) {
-      if (!entry || !entry.pathEl) continue;
+      if (!entry || !entry.pathEl || !entry.drawable) continue; // 未布通路由不参与桥接
       const styled = entry.styled;
       if (!styled || !Array.isArray(styled.segments) || styled.segments.length === 0) continue;
       // 轻量几何/身份数据；共享 obstacles 盒不按边复制到 item（盒位置在下方 Set 去重后单独进缓存键）。
@@ -510,36 +582,57 @@ export function createEdgeEditor(deps, hintsArg) {
   }
 
   function draw(routes, anchor, options) {
-    lastAnchor = anchor || null;
     registry = new Map();
+    routeRecords = [];
     removeHandles();
     removeBridges();
+    // 上一轮的网络层（主干/提示/浮层）由 draw 自己清，后端精算回填只删旧 edge 选择器。
+    try { netUi.clearLayers(); } catch { /* 网络层清理失败不影响主绘制 */ }
+    // 回填时 app 传的 anchor 可能正是上一轮网络层节点（已被上一步清掉）：退回当前首子节点，
+    // 否则 insertBefore 会因参照节点已脱离 svg 而抛错、整层连线画不出来。
+    const drawAnchor = anchor && anchor.parentNode === svg ? anchor : (svg.firstChild || null);
+    lastAnchor = drawAnchor;
     const skipBridges = !!(options && (options.quick === true || options.skipBridges === true));
     const list = Array.isArray(routes) ? routes : [];
     const st = styleMap();
     const path = pathArr();
     let selectedEntry = null;
+    // 先按手动样式套出每条路线的几何；只有存在手动样式时才重新精算（fixed 优先占道）。
+    const resolved = resolveNetRoutes(list, {
+      styles: st,
+      path,
+      quick: !!(options && options.quick),
+      textBoxes: options ? options.textBoxes : undefined,
+    });
+    const netRoutes = [];
+    const netEntries = [];
 
-    for (const route of list) {
-      if (!route || !route.module || !route.variable || !Array.isArray(route.segments)) continue;
-      const edge = edgeFromRoute(route);
-      const key = edgeKey(path, edge);
-      const style = st && typeof st.get === 'function' ? st.get(key) : undefined;
-      let styled = route;
-      try { styled = styledRoute(route, style); } catch { styled = route; }
-      if (!styled || !Array.isArray(styled.segments)) styled = route;
-
+    for (const record of resolved.list) {
+      if (!record) continue;
+      const { route, edge, key, style, styled } = record;
+      const issue = styled && styled.netIssue ? styled.netIssue : null;
       let pathEl = null;
-      try { pathEl = paint(styled, anchor); } catch { pathEl = null; }
-      const d = pathEl && pathEl.getAttribute ? pathEl.getAttribute('d') : edgePathData(styled.segments);
-      const hit = buildHit(styled, edge, d);
-      try { svg.insertBefore(hit, anchor); } catch { try { svg.appendChild(hit); } catch { /* noop */ } }
-
-      if (pathEl && key === selectedKey) pathEl.classList.add('is-selected');
-      const entry = { edge, key, baseRoute: route, styled, style: style || undefined, pathEl, hitEl: hit, handlesGroup: null };
+      let hit = null;
+      if (!issue) {
+        try { pathEl = paint(styled, drawAnchor); } catch { pathEl = null; }
+        const d = pathEl && pathEl.getAttribute ? pathEl.getAttribute('d') : edgePathData(styled.segments);
+        hit = buildHit(styled, edge, d);
+        try { svg.insertBefore(hit, drawAnchor); } catch { try { svg.appendChild(hit); } catch { /* noop */ } }
+        if (pathEl && key === selectedKey) pathEl.classList.add('is-selected');
+      }
+      const entry = {
+        edge, key, baseRoute: route, styled, style: style || undefined,
+        pathEl, hitEl: hit, handlesGroup: null, drawable: !issue, netIssue: issue,
+      };
       registry.set(key, entry);
+      netRoutes.push(styled);
+      netEntries.push(entry);
+      routeRecords.push(entry);
       if (key === selectedKey) selectedEntry = entry;
     }
+
+    // 共享主干命中/分叉点、未布通端点提示；先于拖柄插入，保证拖柄仍在网络层之上。
+    try { netUi.render(netRoutes, netEntries, drawAnchor, { quick: !!(options && options.quick) }); } catch { /* 网络层是渐进增强 */ }
 
     if (selectedKey) {
       if (selectedEntry) {
@@ -572,7 +665,7 @@ export function createEdgeEditor(deps, hintsArg) {
       bridgeCachePlans = [];
       return;
     }
-    try { renderBridges(anchor); } catch { /* 桥接为渐进增强，异常不得影响绘制/命中/拖动 */ }
+    try { renderBridges(drawAnchor); } catch { /* 桥接为渐进增强，异常不得影响绘制/命中/拖动 */ }
   }
 
   // app 在普通选中、导航、撤销时调用；不能每次 redrawGraph 都调用。
@@ -585,6 +678,8 @@ export function createEdgeEditor(deps, hintsArg) {
       isDragging = false;
     }
     try { if (hints && typeof hints.clear === 'function') hints.clear(); } catch { /* noop */ }
+    // 普通取消选线只收起临时高亮/浮层：主干、徽标和冲突预检用的 entries 留给下一次 draw。
+    try { netUi.dismiss(); } catch { /* 网络层临时态清理失败不影响主清空 */ }
     closeMenu();
     hideToolbar();
     removeHandles();
@@ -593,6 +688,11 @@ export function createEdgeEditor(deps, hintsArg) {
     selectedEdge = null;
     activePointIndex = null;
     menuWorldPoint = null;
+  }
+
+  function resetView() {
+    clear();
+    draw([], null);
   }
 
   const active = () => Boolean(isDragging || (gesture && gesture.dragging));
@@ -609,6 +709,7 @@ export function createEdgeEditor(deps, hintsArg) {
   function releaseGestureVisual(g) {
     try { if (hints && typeof hints.clear === 'function') hints.clear(); } catch { /* noop */ }
     if (!g) return;
+    svg.classList.remove('net-preview-pending');
     setBridgesHidden(g, false); // 放手/取消：恢复桥接组；成功提交后 draw 会移除旧组并重建
     if (g.handleEl) {
       try { if (g.handleEl.hasPointerCapture && g.handleEl.hasPointerCapture(g.pointerId)) g.handleEl.releasePointerCapture(g.pointerId); } catch { /* 捕获已释放 */ }
@@ -668,12 +769,14 @@ export function createEdgeEditor(deps, hintsArg) {
     if (event.defaultPrevented) return; // 已有处理器（端口/变量）接管，不抢
     const el = event.target instanceof Element ? event.target : null;
     if (!el || !el.closest) return;
+    // 网络层命中（主干/分叉点/待布线端点）优先处理；其它按下先收起临时高亮与浮层。
+    const c = safeContext();
+    if (c.spaceHeld || c.blocked) return;
+    if (netUi.pointerDown(event)) return;
+    netUi.dismiss();
 
     // 明示：端口、追加端口、衍生子图端口、变量自身的按下绝不拦截，保证普通端口点击/右键与变量手柄可用。
     if (el.closest('.port-hit, .subgraph-port, .port-group, .variable, [data-port-derived=true]')) return;
-
-    const c = safeContext();
-    if (c.spaceHeld || c.blocked) return; // 空格/中键平移或其它手势/模态进行中
 
     const handleEl = el.closest('[data-edge-handle]');
     if (handleEl && svg.contains(handleEl)) {
@@ -719,7 +822,11 @@ export function createEdgeEditor(deps, hintsArg) {
     g.previewEl = p;
   }
   function updatePreviewLine(g, world) {
-    if (g.previewEl) g.previewEl.setAttribute('d', previewD(g, world.x, world.y));
+    if (!g.previewEl) return;
+    const segments = [{ type: 'line', p0: g.startWorld, p1: world }];
+    const blocked = Boolean(netUi.previewConflict(g.key, segments, g.edge.variable));
+    svg.classList.toggle('net-preview-pending', blocked);
+    g.previewEl.setAttribute('d', blocked ? '' : previewD(g, world.x, world.y));
   }
   function removePreviewLine(g) {
     if (g && g.previewEl) { g.previewEl.remove(); g.previewEl = null; }
@@ -785,9 +892,22 @@ export function createEdgeEditor(deps, hintsArg) {
     const base = g.entry.baseRoute;
     let pr = null;
     try { pr = styledRoute(base, g.workingStyle); } catch { pr = null; }
-    if (pr && Array.isArray(pr.segments) && g.entry.pathEl) {
-      try { g.entry.pathEl.setAttribute('d', edgePathData(pr.segments)); } catch { /* noop */ }
+    // 瞬时预览也不得与任何已画出的异网线路共线；会冲突就保留上一次形状，提交时再精算/拒绝。
+    let blocked = true;
+    if (pr && Array.isArray(pr.segments)) {
+      try {
+        blocked = Boolean(netUi.previewConflict(g.key, pr.segments, base && base.variable && base.variable.name));
+      } catch { blocked = true; }
     }
+    svg.classList.toggle('net-preview-pending', blocked);
+    // Unplaced branches have handles but no permanent path. Give a repaired
+    // waypoint a temporary, validated preview until release or cancellation.
+    if (!g.entry.pathEl && !blocked && !g.previewEl) {
+      g.previewEl = svgEl('path', { class: 'edge-drag-preview', fill: 'none' });
+      svg.insertBefore(g.previewEl, lastAnchor);
+    }
+    if (blocked && g.previewEl) g.previewEl.setAttribute('d', '');
+    if (!blocked) (g.entry.pathEl || g.previewEl).setAttribute('d', edgePathData(pr.segments));
     // 旧遮罩/拱桥停在原几何会悬空：拖折点期间临时隐藏，不逐帧重算；取消/放手恢复，提交则整组重绘。
     setBridgesHidden(g, true);
   }
@@ -898,6 +1018,14 @@ export function createEdgeEditor(deps, hintsArg) {
       catch (e) { notify((e && e.message) || '连线重接失败'); rollbackPreview(g); restoreBar(); return; }
       clearSelectionAfterCommit(); // 重连后边的身份变化，丢弃旧选线
     } else {
+      const styleEntry = registry.get(g.key) || g.entry;
+      const styleRoute = (styleEntry && styleEntry.baseRoute) || g.entry.baseRoute;
+      if (rejectStyleConflict(g.key, styleRoute, commit.style)) {
+        // 新增固定冲突：不提交，恢复上次有效位置并提示涉及的变量与位置。
+        rollbackPreview(g);
+        restoreBar();
+        return;
+      }
       try { changeStyle(edge, commit.style); }
       catch (e) { notify((e && e.message) || '修改走线失败'); rollbackPreview(g); restoreBar(); }
       // 样式提交保留选线：app 强制重绘后 draw 会重建拖柄与工具条。
@@ -926,6 +1054,7 @@ export function createEdgeEditor(deps, hintsArg) {
     if (event.defaultPrevented) return; // 端口等已有处理器处理，不抢子图圆点/固定端口右键
     const el = event.target instanceof Element ? event.target : null;
     if (!el || !el.closest) return;
+    try { netUi.dismiss(); } catch { /* noop */ }
     if (el.closest('.port-hit, .subgraph-port, .port-group, .variable, [data-port-derived=true]')) return; // 交给 port-context / app
 
     // 锁定 / 子图边界：右键只提示，不弹可用编辑菜单。
@@ -1023,6 +1152,7 @@ export function createEdgeEditor(deps, hintsArg) {
         const oldPts = entry && entry.style && Array.isArray(entry.style.points) ? entry.style.points : [];
         // 直线不使用离线折点：切到 straight 清空，避免残留不可拖的旧点；折线/曲线保留。
         const pts = action === 'straight' ? [] : oldPts.map((p) => ({ x: p.x, y: p.y }));
+        if (entry && rejectStyleConflict(entry.key, entry.baseRoute, { mode: action, points: pts })) { closeMenu(); break; }
         try { changeStyle(edge, { mode: action, points: pts }); } catch (e) { notify((e && e.message) || '修改线型失败'); }
         closeMenu();
         break;
@@ -1036,6 +1166,7 @@ export function createEdgeEditor(deps, hintsArg) {
         let ns = null;
         try { ns = insertWaypoint(route, style, world); } catch (e) { notify((e && e.message) || '添加折点失败'); break; }
         if (!ns || !Array.isArray(ns.points)) { notify('无法在此添加折点'); break; }
+        if (entry && rejectStyleConflict(entry.key, entry.baseRoute, ns)) { closeMenu(); break; }
         try { changeStyle(edge, ns); } catch (e) { notify((e && e.message) || '添加折点失败'); }
         closeMenu();
         break;
@@ -1050,6 +1181,7 @@ export function createEdgeEditor(deps, hintsArg) {
         if (!Number.isInteger(idx) || idx < 0 || idx >= style.points.length) { notify('没有可删除的折点'); break; }
         const pts = style.points.filter((_, i) => i !== idx).map((p) => ({ x: p.x, y: p.y }));
         const mode = style.mode === 'auto' ? 'elbow' : (style.mode || 'elbow');
+        if (entry && rejectStyleConflict(entry.key, entry.baseRoute, { mode, points: pts })) { closeMenu(); break; }
         try { changeStyle(edge, { mode, points: pts }); } catch (e) { notify((e && e.message) || '删除折点失败'); }
         activePointIndex = null;
         closeMenu();
@@ -1089,6 +1221,9 @@ export function createEdgeEditor(deps, hintsArg) {
     if (event.isComposing || event.keyCode === 229) return false; // IME
     const key = event.key;
 
+    // 网络层先处理：Esc 收起主干高亮/浮层；高亮期间的 Delete 安全吞掉（不是可真删的选择）。
+    if (netUi.keydown(event)) return true;
+
     if (key === 'Escape' || key === 'Esc') {
       if (gesture) { cancelGesture(); return true; }
       if (menuEl && menuEl.classList.contains('is-open')) { closeMenu(); return true; }
@@ -1098,7 +1233,8 @@ export function createEdgeEditor(deps, hintsArg) {
 
     if ((key === 'Delete' || key === 'Backspace') && selectedEdge && !gesture) {
       const c = safeContext();
-      if (c.locked) { notify('当前作用域已锁定，不能删除连线'); return true; }
+      const ro = readOnlyReason(registry.get(selectedKey));
+      if (ro) { notify(ro); return true; }
       if (c.busy) { notify('文档正在处理，请稍候'); return true; }
       const edge = selectedEdge;
       isDragging = false;
@@ -1122,5 +1258,5 @@ export function createEdgeEditor(deps, hintsArg) {
     window.addEventListener('blur', onGestureCancel, false);
   }
 
-  return { draw, clear, active, keydown, selected, viewChanged };
+  return { draw, clear, resetView, active, keydown, selected, viewChanged, net: netUi };
 }

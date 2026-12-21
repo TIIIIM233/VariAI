@@ -1,16 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
 import * as routingReal from "../../src/vari_ai/app/static/routing.mjs";
+import { ROUTING_SOURCE, importRoutingTwin } from "./routing-probe.mjs";
 
 // Pre-laning golden twin: the frozen digest below pins the router before the
 // second-pass separateRouteLanes call. Load an in-memory copy of routing.mjs with
 // that one standalone call removed (exactly one occurrence asserted); the product
-// file on disk is never modified. The real public planEdgeRoutes stays on
+// file on disk is never modified; routing-probe.mjs resolves its relative
+// imports against the real module. The real public planEdgeRoutes stays on
 // routingReal for the post-laning invariant check at the end of this file.
-const ROUTING_URL = new URL("../../src/vari_ai/app/static/routing.mjs", import.meta.url);
-const ROUTING_SOURCE = readFileSync(ROUTING_URL, "utf8");
 const LANE_CALL_LINE = "separateRouteLanes(routes, obstacles);";
 const preLaneLines = ROUTING_SOURCE.split("\n");
 let laneCallRemovals = 0;
@@ -18,8 +17,7 @@ const preLaneSource = preLaneLines.filter((line) => {
   if (line.trim() === LANE_CALL_LINE) { laneCallRemovals += 1; return false; }
   return true;
 }).join("\n");
-const preLaneUrl = "data:text/javascript;base64," + Buffer.from(preLaneSource, "utf8").toString("base64");
-const { planEdgeRoutes: planBeforeLane } = await import(preLaneUrl);
+const { planEdgeRoutes: planBeforeLane } = await importRoutingTwin(preLaneSource);
 // The original scorer/fanout tests run on the real public router so the
 // 130000 hypot budget is measured on the live path. planBeforeLane is the
 // pre-laning twin, used only for the frozen fanout digest geometry.
@@ -65,9 +63,7 @@ test("dense fanout skips losing clash work without changing any segment or arrow
 
 test("a bounded clash scan never hides a clean route or caches a partial penalty", async () => {
   // Test-only export, as in routing-clash.test.mjs.
-  const source = readFileSync(new URL("../../src/vari_ai/app/static/routing.mjs", import.meta.url), "utf8");
-  const code = Buffer.from(source + "\nexport { createClashScorer };").toString("base64");
-  const { createClashScorer } = await import(`data:text/javascript;base64,${code}`);
+  const { createClashScorer } = await importRoutingTwin(ROUTING_SOURCE + "\nexport { createClashScorer };");
   const line = (y) => [{ type: "line", p0: { x: 0, y }, p1: { x: 100, y } }];
   const score = createClashScorer([{ segments: line(0) }, { segments: line(0) }]);
   const candidate = line(0);

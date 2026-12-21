@@ -22,7 +22,12 @@
  * route that folds outside the boxes is still framed even with negative
  * positions. Measurement and view share that one route plan: ordinary scopes
  * use `planEdgeRoutes`; scopes above 12 edges use a bounded thumbnail router
- * with per-edge approximate fallback under explicit grid/work ceilings.
+ * with per-edge approximate fallback under explicit grid/work ceilings, then
+ * revalidate the whole route set with `settleNetRoutes` (quick once the scope
+ * reaches the canvas background-route threshold) so a preview only paints
+ * conflict-free nets. Every route settlement cannot place keeps its segments as
+ * the edit anchor and reports `netIssue`; the view paints those as pending and
+ * counts them instead of drawing them as connected wires.
  *
  * `scale` is clamped to [0.4, 1]; content shrinks toward a 960x640 target and
  * cards keep at least 224x96 with a 16px pad on the left, right, top of the
@@ -37,11 +42,13 @@ import { getScope, isSubgraph } from "./doc.mjs";
 import { layoutScope } from "./layout.mjs";
 import { applyPositions } from "./positions.mjs";
 import {
+  BACKGROUND_ROUTE_MIN_EDGES,
   MODULE_OUTPUT_LEAD,
   PORT_APPROACH,
   VARIABLE_LEAD,
   planEdgeRoutes,
   portY,
+  settleNetRoutes,
   variableCenter,
 } from "./routing.mjs";
 import { boundaryHints } from "./subgraph.mjs";
@@ -741,6 +748,13 @@ function fallbackSegments(item, boxes, lanes) {
 function thumbnailEdgeRoutes(layout, nodes, limits) {
   const specs = previewRouteSpecs(layout, nodes);
   if (specs.length === 0) return [];
+  // Same shared obstacle references every canvas route carries: settlement
+  // rechecks and repairs dense probes against the real module/variable boxes.
+  const obstacles = {
+    modules: Array.isArray(layout.modules) ? layout.modules : [],
+    variables: Array.isArray(layout.variables) ? layout.variables : [],
+    texts: [],
+  };
   const boxes = [];
   for (const box of [...(layout.modules || []), ...(layout.variables || [])]) {
     if (!isPlainObject(box) || ![box.x, box.y, box.w, box.h].every(Number.isFinite)) continue;
@@ -801,6 +815,7 @@ function thumbnailEdgeRoutes(layout, nodes, limits) {
       index: item.spec.index,
       total: item.spec.total,
       port: item.spec.port,
+      obstacles,
       segments,
       thumbnail: true,
     };
@@ -812,6 +827,11 @@ function thumbnailEdgeRoutes(layout, nodes, limits) {
 
 function lastResortRoutes(layout, nodes) {
   const routes = [];
+  const obstacles = {
+    modules: Array.isArray(layout.modules) ? layout.modules : [],
+    variables: Array.isArray(layout.variables) ? layout.variables : [],
+    texts: [],
+  };
   let specs = [];
   try {
     specs = previewRouteSpecs(layout, nodes);
@@ -834,6 +854,7 @@ function lastResortRoutes(layout, nodes) {
       index: spec.index,
       total: spec.total,
       port: spec.port,
+      obstacles,
       segments,
       thumbnail: true,
       fallback: true,
@@ -842,13 +863,88 @@ function lastResortRoutes(layout, nodes) {
   return routes;
 }
 
+/** First finite anchor of a route: its own segments, then its port, then origin. */
+function routeAnchor(route) {
+  const segments = Array.isArray(route.segments) ? route.segments : [];
+  for (const segment of segments) {
+    for (const point of [segment && segment.p0, segment && segment.p1]) {
+      if (isPlainObject(point) && Number.isFinite(point.x) && Number.isFinite(point.y)) {
+        return { x: point.x, y: point.y };
+      }
+    }
+  }
+  const port = route.port;
+  if (isPlainObject(port) && Number.isFinite(port.x) && Number.isFinite(port.y)) {
+    return { x: port.x, y: port.y };
+  }
+  return { x: 0, y: 0 };
+}
+
+/**
+ * One route settlement cannot place. The segments stay as the edit anchor; the
+ * view treats `netIssue` as the only reason not to paint a connected net, so an
+ * unplaced branch is never drawn as a normal wire, arrow or bridge.
+ */
+function markRoutePending(route) {
+  if (isPlainObject(route.netIssue)) return route;
+  const anchor = routeAnchor(route);
+  route.netIssue = { kind: "pending", other: "", x: anchor.x, y: anchor.y };
+  return route;
+}
+
+/** Every route of a plan no validator could check is unplaced, never painted. */
+function markAllRoutesPending(routes) {
+  for (const route of routes) {
+    if (route) markRoutePending(route);
+  }
+}
+
+/**
+ * Revalidate the complete dense route set with the same settlement the canvas
+ * uses. It returns the routes in input order, keeps the segments of a route it
+ * cannot place and adds `netIssue`; a branch it repairs comes back as a new
+ * object without an issue, so a fallback that was rebuilt counts as placed.
+ * Thumbnail/fallback markers stay attached so framing, drawing and the existing
+ * degradation contract keep seeing the same routes. Returns false when the
+ * shared settlement throws or returns an unusable table; the caller then marks
+ * every route pending, because an unvalidated path must never be painted as a
+ * connected wire.
+ */
+function settleThumbnailRoutes(routes, quick) {
+  let settled;
+  try {
+    settled = settleNetRoutes(routes, { quick });
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(settled) || settled.length !== routes.length) return false;
+  for (let index = 0; index < routes.length; index += 1) {
+    const base = routes[index];
+    const next = settled[index];
+    if (!isPlainObject(next)) continue;
+    next.thumbnail = true;
+    if (base.fallback === true) {
+      next.fallback = true;
+      // Same object means the settlement kept the approximate geometry; a new
+      // object without an issue means it rebuilt a real path for the branch.
+      if (next === base && !isPlainObject(next.netIssue)) markRoutePending(next);
+    }
+    routes[index] = next;
+  }
+  return true;
+}
+
 /**
  * One route plan for a read-only preview: small scopes keep the exact full
  * router; scopes with more than THUMBNAIL_EDGE_LIMIT edges use the bounded
  * thumbnail router. Dense scopes never re-run the full router for the whole
  * layer: oversized grids or exhausted work budget degrade one edge at a time to
- * a bounded approximate path. Public limits are optional and only exist so an
- * embedder or test can lower the ceilings; production uses the constants.
+ * a bounded approximate path. The whole dense route set is then revalidated by
+ * the shared net settlement the canvas uses — exact local repairs below the
+ * canvas background-route threshold, quick marking above it — so a preview
+ * paints only routes that are proven conflict free; everything else keeps its
+ * anchors and reports `netIssue`. Public limits are optional and only exist so
+ * an embedder or test can lower the ceilings; production uses the constants.
  * The returned plan is bound to the exact layout/nodes objects it planned for,
  * so callers never reuse a stale route table after those change.
  */
@@ -857,7 +953,14 @@ export function planPreviewRoutes(layout, nodes, limits = {}) {
   const settings = isPlainObject(limits) ? limits : {};
   const edges = isPlainObject(layout) && Array.isArray(layout.edges) ? layout.edges : [];
   if (edges.length <= THUMBNAIL_EDGE_LIMIT) {
-    return { layout, nodes: safeNodes, routes: planEdgeRoutes(layout, safeNodes, []), thumbnail: false };
+    return {
+      layout,
+      nodes: safeNodes,
+      routes: planEdgeRoutes(layout, safeNodes, []),
+      thumbnail: false,
+      settled: true,
+      quick: false,
+    };
   }
   const caps = {
     gridVertices: Number.isFinite(settings.gridVertices)
@@ -867,12 +970,24 @@ export function planPreviewRoutes(layout, nodes, limits = {}) {
       ? Math.max(0, settings.workBudget)
       : THUMBNAIL_WORK_BUDGET,
   };
+  // Above the canvas threshold exact local repairs would defeat the point of a
+  // bounded thumbnail: quick revalidation keeps the cost flat and leaves the
+  // conflicts explicitly pending.
+  const quick = edges.length >= BACKGROUND_ROUTE_MIN_EDGES;
+  let routes;
+  let degraded = false;
   try {
-    const routes = thumbnailEdgeRoutes(layout, safeNodes, caps);
-    return { layout, nodes: safeNodes, routes, thumbnail: true };
+    routes = thumbnailEdgeRoutes(layout, safeNodes, caps);
   } catch {
-    return { layout, nodes: safeNodes, routes: lastResortRoutes(layout, safeNodes), thumbnail: true };
+    degraded = true;
+    routes = lastResortRoutes(layout, safeNodes);
   }
+  let settled = false;
+  if (!degraded) settled = settleThumbnailRoutes(routes, quick);
+  // Over-budget lane fallbacks and a failed validation keep their segments as
+  // edit anchors only: every branch of such a plan is explicitly unplaced.
+  if (!settled) markAllRoutesPending(routes);
+  return { layout, nodes: safeNodes, routes, thumbnail: true, settled, quick };
 }
 
 /**

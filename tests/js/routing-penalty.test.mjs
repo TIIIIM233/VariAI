@@ -18,15 +18,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { planEdgeRoutes } from "../../src/vari_ai/app/static/routing.mjs";
+import { ROUTING_SOURCE, importRoutingTwin } from "./routing-probe.mjs";
 
-const ROUTING_SOURCE = readFileSync(
-  new URL("../../src/vari_ai/app/static/routing.mjs", import.meta.url),
-  "utf8",
-);
-// routing.mjs has no imports, so a data-URL twin can expose its unexported
-// scoring helpers to this test without widening the public module interface.
+// routing-probe.mjs resolves relative imports against the real routing.mjs, so
+// the data-URL twin can expose unexported scoring helpers without widening the
+// public module interface, even after routing.mjs gains a net-*.mjs dependency.
 const PROBE_SOURCE = ROUTING_SOURCE + [
   "",
   "globalThis.__variRoutingPenaltyProbe = {",
@@ -39,7 +36,7 @@ const PROBE_SOURCE = ROUTING_SOURCE + [
   "};",
   "",
 ].join("\n");
-await import(`data:text/javascript;base64,${Buffer.from(PROBE_SOURCE, "utf8").toString("base64")}`);
+await importRoutingTwin(PROBE_SOURCE);
 const probe = globalThis.__variRoutingPenaltyProbe;
 
 // --- previous whole-path routePenalty, kept verbatim as the differential oracle ---

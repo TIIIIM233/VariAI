@@ -8,6 +8,12 @@
  * wires, nested subgraphs and boundary connectors. Everything here is
  * presentation only: no document, layout or history state is touched, and the
  * inner marks never take business pointer input.
+ *
+ * Routes the preview's settlement could not place carry `netIssue`: they are
+ * painted as two short disconnected end marks (never as the whole line) without
+ * an arrow, and the card corner counts the unplaced branches (or says 未校验
+ * when the preview could not be revalidated at all), so a thumbnail never
+ * pretends an unrouted net is wired.
  */
 
 import {
@@ -33,6 +39,22 @@ const WIDTH_SAFETY = 1.04;
 const BOUNDARY_GUTTER = 8;
 const BOUNDARY_ENTRY_GAP = 8;
 const BOUNDARY_CORNER = 4;
+// An unplaced branch must not read as a connected wire: faded dashes, a dashed
+// ring at its anchor, no arrow and no hit target.
+const ISSUE_DASH = "3 2.6";
+const ISSUE_OPACITY = "0.62";
+const ISSUE_STATUS_OPACITY = "0.72";
+const ISSUE_STATUS_SIZE = "9.2";
+// An unplaced branch keeps only these short marks at its two ends: long enough
+// to locate the endpoints, short enough that the middle stays visibly open.
+const ISSUE_STUB = 7;
+const ISSUE_RING = 2.6;
+const ISSUE_KINDS = ["pending", "fixed", "blocked"];
+const ISSUE_LABELS = {
+  pending: "待布线",
+  fixed: "固定路径冲突",
+  blocked: "本轮未找到通路",
+};
 
 // Estimated advances for the preview's own type scale. The base figures come
 // from the same proportional/monospace tables the editor chips use, so a
@@ -193,6 +215,180 @@ function safeLayout(layout) {
     variables: Array.isArray(source.variables) ? source.variables : [],
     edges: Array.isArray(source.edges) ? source.edges : [],
   };
+}
+
+/** The route plan bound to this exact layout/nodes pair, replanned when stale. */
+function routesFor(layout, nodes, routePlan) {
+  try {
+    if (routePlan && routePlan.layout === layout && routePlan.nodes === nodes
+      && Array.isArray(routePlan.routes)) {
+      return routePlan;
+    }
+    return planPreviewRoutes(layout, nodes);
+  } catch {
+    return { routes: [], thumbnail: false, settled: true };
+  }
+}
+
+/** The settlement issue that forbids painting this route as connected. */
+function routeIssue(route) {
+  const issue = route && route.netIssue;
+  return issue && typeof issue === "object" ? issue : null;
+}
+
+function issueLabel(issue) {
+  return ISSUE_LABELS[issue.kind] || ISSUE_LABELS.pending;
+}
+
+function issueDescription(route, issue) {
+  const name = route && route.variable && typeof route.variable.name === "string"
+    ? route.variable.name + "："
+    : "";
+  const other = typeof issue.other === "string" && issue.other
+    ? "，与变量 " + issue.other + " 冲突"
+    : "";
+  return name + issueLabel(issue) + other;
+}
+
+/** Where an unplaced branch is marked: its issue point, else its port, else its start. */
+function issuePoint(route, issue) {
+  if (Number.isFinite(issue.x) && Number.isFinite(issue.y)) {
+    return { x: issue.x, y: issue.y };
+  }
+  const port = route && route.port;
+  if (port && Number.isFinite(port.x) && Number.isFinite(port.y)) {
+    return { x: port.x, y: port.y };
+  }
+  for (const segment of route && Array.isArray(route.segments) ? route.segments : []) {
+    const point = segment && segment.p0;
+    if (point && Number.isFinite(point.x) && Number.isFinite(point.y)) {
+      return { x: point.x, y: point.y };
+    }
+  }
+  return null;
+}
+
+/** Dashed ring at the anchor of a branch that has no drawable segments left. */
+function issueAnchorMark(doc, route, issue) {
+  const node = svg(doc, "g", { class: "sg-mini-edge-anchor" });
+  node.append(svg(doc, "title", {}, issueDescription(route, issue)));
+  const point = issuePoint(route, issue);
+  if (point) {
+    node.append(svg(doc, "circle", {
+      cx: round(point.x),
+      cy: round(point.y),
+      r: 2.4,
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": "1.1",
+      "stroke-dasharray": ISSUE_DASH,
+      opacity: ISSUE_OPACITY,
+    }));
+  }
+  return node;
+}
+
+/** One short mark from `from` toward `toward`, clamped to `length`. */
+function issueStub(from, toward, length) {
+  const dx = toward.x - from.x;
+  const dy = toward.y - from.y;
+  const span = Math.hypot(dx, dy);
+  if (!(span > 1e-6)) {
+    return null;
+  }
+  const t = Math.min(1, length / span);
+  return {
+    from: { x: round(from.x), y: round(from.y) },
+    to: { x: round(from.x + dx * t), y: round(from.y + dy * t) },
+  };
+}
+
+/** Small dashed ring: the only mark left when a branch has no usable direction. */
+function issueRingData(point) {
+  const center = point || { x: 0, y: 0 };
+  const left = round(center.x - ISSUE_RING);
+  const right = round(center.x + ISSUE_RING);
+  const y = round(center.y);
+  return "M " + left + " " + y
+    + " A " + ISSUE_RING + " " + ISSUE_RING + " 0 1 1 " + right + " " + y
+    + " A " + ISSUE_RING + " " + ISSUE_RING + " 0 1 1 " + left + " " + y;
+}
+
+/**
+ * An unplaced branch is never painted as a wire, not even faded: only the two
+ * ends keep a short mark along their own tangent, so both endpoints stay
+ * locatable while the middle of the path is visibly open. Degenerate geometry
+ * keeps a small ring instead of the whole line.
+ */
+function issueDisconnectedData(segments) {
+  const first = segments[0];
+  const last = segments[segments.length - 1];
+  const start = first && first.p0;
+  const startToward = first && first.p1;
+  const end = last && (last.type === "cubic" ? last.p3 : last.p1);
+  const endToward = last && (last.type === "cubic" ? last.p2 : last.p0);
+  const startStub = start && startToward ? issueStub(start, startToward, ISSUE_STUB) : null;
+  const endStub = end && endToward ? issueStub(end, endToward, ISSUE_STUB) : null;
+  if (!startStub || !endStub) {
+    return issueRingData(end || start);
+  }
+  return "M " + startStub.from.x + " " + startStub.from.y
+    + " L " + startStub.to.x + " " + startStub.to.y
+    + " M " + endStub.from.x + " " + endStub.from.y
+    + " L " + endStub.to.x + " " + endStub.to.y;
+}
+
+/** Edge/unplaced counts of one painted route plan, including its validation state. */
+function statusSummary(plan) {
+  const routes = plan && Array.isArray(plan.routes) ? plan.routes : [];
+  const counts = { pending: 0, fixed: 0, blocked: 0 };
+  for (const route of routes) {
+    const issue = routeIssue(route);
+    if (!issue) {
+      continue;
+    }
+    counts[ISSUE_KINDS.includes(issue.kind) ? issue.kind : "pending"] += 1;
+  }
+  return {
+    total: routes.length,
+    counts,
+    unsettled: counts.pending + counts.fixed + counts.blocked,
+    unvalidated: Boolean(plan && plan.thumbnail === true && plan.settled === false),
+  };
+}
+
+function statusText(summary) {
+  if (summary.unsettled > 0) {
+    return summary.total + " 条线 · " + summary.unsettled + " 条未布通";
+  }
+  return summary.total + " 条线 · 未校验";
+}
+
+function statusDetail(summary) {
+  const parts = ISSUE_KINDS.map((kind) => ISSUE_LABELS[kind] + " " + summary.counts[kind]);
+  return summary.total + " 条连接：" + parts.join("，")
+    + (summary.unvalidated ? "；本轮未做冲突校验" : "");
+}
+
+/** Corner note: count of unplaced branches, or the explicit "unvalidated" state. */
+function appendRouteStatus(doc, container, frame, plan) {
+  const summary = statusSummary(plan);
+  if (summary.unsettled === 0 && !summary.unvalidated) {
+    return null;
+  }
+  const node = svg(doc, "text", {
+    class: "sg-preview-issue",
+    x: round(frame.x + frame.w - 10),
+    y: round(frame.y + frame.h - 8),
+    "text-anchor": "end",
+    fill: "currentColor",
+    opacity: ISSUE_STATUS_OPACITY,
+    "font-size": ISSUE_STATUS_SIZE,
+    "font-weight": "600",
+  }, statusText(summary));
+  node.setAttribute("aria-label", statusDetail(summary));
+  container.append(node);
+  return node;
 }
 
 function previewGeometry(module, preview) {
@@ -565,8 +761,9 @@ function drawMiniOpen(doc, parent, module, preview) {
   });
   const layout = safeLayout(preview && preview.layout);
   const nodes = preview && preview.nodes && typeof preview.nodes === "object" ? preview.nodes : {};
-  drawScope(doc, content, layout, nodes, preview && preview.routePlan);
+  const plan = drawScope(doc, content, layout, nodes, preview && preview.routePlan);
   group.append(content);
+  appendRouteStatus(doc, group, module, plan);
   if (showHint) {
     group.append(svg(doc, "text", {
       class: "sg-preview-hint",
@@ -582,26 +779,42 @@ function drawMiniOpen(doc, parent, module, preview) {
   parent.append(group);
 }
 
+/**
+ * Paint the inner world of one card and return the route plan it painted, so
+ * the caller can label the same counts without planning twice. A route with
+ * `netIssue` is a failed settlement, not a wire: only two short disconnected
+ * end marks are painted (no arrow, never the whole line); a route with no
+ * segments left only marks its anchor point.
+ */
 function drawScope(doc, container, layout, nodes, routePlan) {
+  const plan = routesFor(layout, nodes, routePlan);
   const edges = svg(doc, "g", { class: "sg-mini-edges" });
-  let routes = [];
-  try {
-    if (routePlan && routePlan.layout === layout && routePlan.nodes === nodes
-      && Array.isArray(routePlan.routes)) {
-      routes = routePlan.routes;
-    } else {
-      routes = planPreviewRoutes(layout, nodes).routes;
+  for (const route of plan.routes) {
+    if (!route || typeof route !== "object") {
+      continue;
     }
-  } catch {
-    routes = [];
-  }
-  for (const route of routes) {
-    if (!route || !Array.isArray(route.segments) || route.segments.length === 0) {
+    const segments = Array.isArray(route.segments) ? route.segments : [];
+    const issue = routeIssue(route);
+    if (segments.length === 0) {
+      if (issue) {
+        edges.append(issueAnchorMark(doc, route, issue));
+      }
+      continue;
+    }
+    if (issue) {
+      const path = svg(doc, "path", {
+        class: "sg-mini-edge sg-mini-edge-pending",
+        d: issueDisconnectedData(segments),
+        "stroke-dasharray": ISSUE_DASH,
+        opacity: ISSUE_OPACITY,
+      });
+      path.append(svg(doc, "title", {}, issueDescription(route, issue)));
+      edges.append(path);
       continue;
     }
     edges.append(svg(doc, "path", {
       class: "sg-mini-edge",
-      d: edgePathData(route.segments),
+      d: edgePathData(segments),
     }));
     for (const arrow of routeArrows(doc, route)) {
       edges.append(arrow);
@@ -624,6 +837,7 @@ function drawScope(doc, container, layout, nodes, routePlan) {
     }
     drawMiniVariable(doc, container, variable);
   }
+  return plan;
 }
 
 function moveExistingTitles(group, module) {
@@ -712,8 +926,9 @@ function buildPreview(doc, group, module, preview) {
   });
   const layout = safeLayout(preview && preview.layout);
   const nodes = preview && preview.nodes && typeof preview.nodes === "object" ? preview.nodes : {};
-  drawScope(doc, content, layout, nodes, preview && preview.routePlan);
+  const plan = drawScope(doc, content, layout, nodes, preview && preview.routePlan);
   root.append(content);
+  appendRouteStatus(doc, root, module, plan);
   if (isEmptyLayout(layout)) {
     root.append(emptyHint(doc, module));
   }

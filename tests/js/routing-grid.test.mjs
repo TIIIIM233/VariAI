@@ -13,17 +13,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
 import {
   emptyDoc, getScope, addVariable, addModule,
 } from "../../src/vari_ai/app/static/doc.mjs";
 import { layoutScope } from "../../src/vari_ai/app/static/layout.mjs";
 import * as routingReal from "../../src/vari_ai/app/static/routing.mjs";
+import { ROUTING_SOURCE, importRoutingTwin } from "./routing-probe.mjs";
 
-const ROUTING_URL = new URL("../../src/vari_ai/app/static/routing.mjs", import.meta.url);
-const ROUTING_SOURCE = readFileSync(ROUTING_URL, "utf8");
-// routing.mjs has no imports, so a data-URL twin can expose its unexported
-// grid builder to this test without widening the public module interface.
+// routing-probe.mjs resolves relative imports against the real routing.mjs, so
+// the data-URL twin can expose unexported helpers without widening the public
+// module interface, even after routing.mjs gains a net-*.mjs dependency.
 // typeof keeps the probe importable before the helper exists (red run).
 const PROBE_SOURCE = ROUTING_SOURCE + [
   "",
@@ -33,7 +32,7 @@ const PROBE_SOURCE = ROUTING_SOURCE + [
   "};",
   "",
 ].join("\n");
-await import(`data:text/javascript;base64,${Buffer.from(PROBE_SOURCE, "utf8").toString("base64")}`);
+await importRoutingTwin(PROBE_SOURCE);
 const probe = globalThis.__variRoutingGridProbe;
 
 // Pre-laning golden twin. The frozen route digests below pin the router before
@@ -49,8 +48,7 @@ const preLaneSource = preLaneLines.filter((line) => {
   if (line.trim() === LANE_CALL_LINE) { laneCallRemovals += 1; return false; }
   return true;
 }).join("\n");
-const preLaneUrl = "data:text/javascript;base64," + Buffer.from(preLaneSource, "utf8").toString("base64");
-const { planEdgeRoutes: planBeforeLane } = await import(preLaneUrl);
+const { planEdgeRoutes: planBeforeLane } = await importRoutingTwin(preLaneSource);
 // Bind the public names used by the original tests back to the real routed
 // module: idx30, nudge, 133 and the scorer budget must run on the live path.
 // planBeforeLane is the pre-laning twin, used only for the four frozen SHAs
@@ -62,6 +60,28 @@ test("pre-laning golden twin strips exactly one standalone separateRouteLanes ca
   assert.equal(typeof planBeforeLane, "function");
   assert.equal(typeof planEdgeRoutes, "function");
   assert.equal(typeof sampleRoute, "function");
+});
+
+test("probe twin resolves a synthetic relative net module that a raw data:URL cannot", async () => {
+  // In-memory stand-in for a future `import ... from "./net-geometry.mjs"`:
+  // the raw data:URL form is what used to break once routing.mjs gained any
+  // relative dependency. Both imports stay synthetic; no product file changes.
+  const synthetic = [
+    'import { layoutScope } from "./layout.mjs";',
+    'export const twinProbe = typeof layoutScope;',
+  ].join("\n");
+  const rawUrl = "data:text/javascript;base64," + Buffer.from(synthetic, "utf8").toString("base64");
+  await assert.rejects(import(rawUrl), /ERR_UNSUPPORTED_RESOLVE_REQUEST|Invalid relative URL/);
+  const twin = await importRoutingTwin(synthetic);
+  assert.equal(twin.twinProbe, "function");
+
+  // The real router plus one injected relative import: the live source must
+  // still load as a twin and keep its public planEdgeRoutes export.
+  const injected = 'import { layoutScope as __probeLayoutScope } from "./layout.mjs";\n' + ROUTING_SOURCE;
+  const injectedUrl = "data:text/javascript;base64," + Buffer.from(injected, "utf8").toString("base64");
+  await assert.rejects(import(injectedUrl), /ERR_UNSUPPORTED_RESOLVE_REQUEST|Invalid relative URL/);
+  const routerTwin = await importRoutingTwin(injected);
+  assert.equal(typeof routerTwin.planEdgeRoutes, "function");
 });
 
 // --- original scan, kept verbatim as the differential oracle ---------------

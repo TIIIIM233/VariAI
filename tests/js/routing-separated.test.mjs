@@ -5,11 +5,8 @@
  * fragment is not imported or referenced by path. Dense geometry is the shared
  * synthetic flow-scene fixture (no real model, no examples/model.json, no exe).
  *
- * The improvement target is the evidenced REAL old revision 5d541ee baseline
- * (flow-base/static copy), NOT scene.auto: buildFlowScene() and planEdgeRoutes()
- * run the same current algorithm, so comparing the integrated pass to scene.auto
- * would compare it to itself and can never go green. geometryMetrics returns
- * geometry only; endpoint/arrow/node safety comes from measureScene (scene.auto).
+ * The new limit is zero for different variables, including short leads. Same
+ * variable branches are allowed to share runs of any length.
  *
  * Run targeted, never full discover:
  *   node --test tests/js/routing-separated.test.mjs
@@ -19,12 +16,7 @@ import assert from "node:assert/strict";
 import { planEdgeRoutes } from "../../src/vari_ai/app/static/routing.mjs";
 import { buildFlowScene, geometryMetrics } from "../bench/flow-scene.mjs";
 
-// Precise old-revision overlap constants are owned by flow-fixture and the
-// routing-flow-scene baseline (mergeRuns calibration is updated separately), so
-// this lane test does not duplicate a transient total. It guards the stable
-// behavioral contract: no graph-wide shared straight bus survives, endpoints /
-// arrows / node clearance stay perfect, and repeated plans are deterministic.
-const MAX_BUS_RUN_PX = 120;
+
 
 const scene = buildFlowScene();
 const layout = scene.autoLayout;
@@ -35,15 +27,18 @@ function planAuto() {
   return planEdgeRoutes(layout, nodes, []);
 }
 
-test("lane separation brings dense auto long overlap to the old-version target with endpoints and arrows intact", () => {
+test("dense auto rejects all foreign straight buses with endpoints and arrows intact", () => {
   const routes = planAuto();
   assert.equal(routes.length, scene.auto.routeCount, "route count/order is unchanged");
 
-  const m = geometryMetrics(routes, boxes);
-  assert.ok(
-    m.maxOverlapRunPx < MAX_BUS_RUN_PX,
-    "no severe shared straight bus should remain: max overlap run " + m.maxOverlapRunPx + " >= " + MAX_BUS_RUN_PX
-  );
+  for (const [i, route] of routes.entries()) {
+    assert.ok(!route.netIssue);
+    for (const other of routes.slice(0, i)) {
+      if (other.variable.name === route.variable.name) continue;
+      assert.equal(geometryMetrics([other, route], boxes).maxOverlapRunPx, 0,
+        `${other.variable.name} and ${route.variable.name} must not share a run`);
+    }
+  }
 
   // geometryMetrics is geometry-only; these safety fields are measureScene/scene.auto.
   assert.equal(scene.auto.endpointErrorPx, 0, "route endpoints are preserved");

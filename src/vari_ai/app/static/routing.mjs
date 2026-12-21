@@ -17,6 +17,8 @@
  * here touches the DOM, so `node --test` can check it.
  */
 
+import { assignTracks } from "./net-router.mjs";
+
 export const PORT_RADIUS = 5;
 export const PORT_ADD_RADIUS = 7;
 // The arrow end of every input edge keeps a full 24px horizontal lead. The
@@ -310,288 +312,159 @@ function edgeSpecs(layout, nodes) {
   return specs;
 }
 
-/**
- * Second-pass lane separation for long collinear bus runs. Mutates
- * route.segments in place at the end of exact routing; preserves route
- * count/order/endpoints and the 8/10/24 port leads. Short shared-endpoint
- * leads are exempt; a conflicting straight run is nudged to a nearby free
- * independent lane (+/-6,12,18) with a short staircase. Lane choice minimizes
- * added crossings as well as overlap. No imports; module-scope helpers only.
- */
-function separateRouteLanes(routes, obstacles) {
-  if (!Array.isArray(routes) || routes.length < 2 || !obstacles) return;
-
-  const TRACK_TOL = 0.75;
-  const SEVERE_LEN = 26;
-  const INSET = 8;
-  const MIN_MIDDLE = 12;
-  const MAX_ADDED = 42;
-  const LEAD_RADIUS = 2;
-  const LANES = [6, -6, 12, -12, 18, -18, 3, -3];
-  // Bounded work for very large graphs. These cap iterations/candidate tries;
-  // they are NOT an edge-count skip: the pass stays active on every graph.
-  const MAX_RECORDS = 32;
-  const MAX_MOVES = 32;
-  const MAX_TRIES = 80;
-
-  const leadStart = (route) => (route.fromVariable ? VARIABLE_LEAD : MODULE_OUTPUT_LEAD);
-  const leadEnd = (route) => (route.fromVariable ? PORT_APPROACH : VARIABLE_LEAD);
-
-  function blockersFor(route) {
-    const ownMod = route.module && route.module.name;
-    const ownVar = route.variable && route.variable.name;
-    const ownSide = route.side;
-    const ownIndex = route.index;
-    return {
-      texts: obstacles.texts || [],
-      modules: (obstacles.modules || []).filter((m) => m && m.name !== ownMod),
-      variables: (obstacles.variables || []).filter((c) => c && c.name !== ownVar),
-      ports: (obstacles.ports || []).filter((c) =>
-        c && !(c.module === ownMod && c.kind === ownSide && c.index === ownIndex && !c.append)),
-    };
-  }
-
-  function runsOfSegments(segs) {
-    const out = [];
-    if (!segs) return out;
-    for (let idx = 0; idx < segs.length; idx += 1) {
-      const s = segs[idx];
-      if (!s || s.type !== "line" || !s.p0 || !s.p1) continue;
-      const h = Math.abs(s.p0.y - s.p1.y) < 1e-6;
-      const v = Math.abs(s.p0.x - s.p1.x) < 1e-6;
-      if (!h && !v) continue;
-      const axis = h ? "h" : "v";
-      const fixed = h ? s.p0.y : s.p0.x;
-      const lo = h ? Math.min(s.p0.x, s.p1.x) : Math.min(s.p0.y, s.p1.y);
-      const hi = h ? Math.max(s.p0.x, s.p1.x) : Math.max(s.p0.y, s.p1.y);
-      if (hi - lo > 1e-6) out.push({ axis, fixed, lo, hi, idx });
+// A foreign straight run blocks travel along its axis only. A* may still
+// cross that run on the perpendicular axis. Its endpoints and all rounded
+// corners are checked again on the final SVG geometry by assignTracks.
+function laneRects(wires, gap) {
+  const rects = [];
+  for (const wire of wires) {
+    for (const { type, p0: a, p1: b } of wire.segments) {
+      if (type !== "line") continue;
+      if (a.x === b.x) {
+        rects.push({ axis: "v", x: a.x - gap, w: 2 * gap, y: Math.min(a.y, b.y), h: Math.abs(a.y - b.y) });
+      } else if (a.y === b.y) {
+        rects.push({ axis: "h", y: a.y - gap, h: 2 * gap, x: Math.min(a.x, b.x), w: Math.abs(a.x - b.x) });
+      }
     }
-    return out;
   }
+  return rects;
+}
 
-  const runsOfRoute = (route) => runsOfSegments(route && route.segments);
+function routeBlockers(spec, obstacles) {
+  return {
+    texts: obstacles.texts,
+    modules: obstacles.modules.filter((module) => module.name !== spec.module.name),
+    variables: obstacles.variables.filter((candidate) => candidate.name !== spec.variable.name),
+    ports: obstacles.ports.filter((candidate) => !(
+      candidate.module === spec.module.name
+      && candidate.kind === spec.side
+      && candidate.index === spec.index
+      && !candidate.append
+    )),
+  };
+}
 
-  function overlapLen(a, b) {
-    if (!a || !b || a.axis !== b.axis) return 0;
-    if (Math.abs(a.fixed - b.fixed) > TRACK_TOL) return 0;
-    const lo = Math.max(a.lo, b.lo);
-    const hi = Math.min(a.hi, b.hi);
-    return hi > lo ? hi - lo : 0;
+// Start with nearby tracks, preserving the 8/10/24 leads. For a tight
+// corridor allow smaller corner radii before trying a new A* topology.
+function* repairBranch(route, wires, obstacles) {
+  const endpoints = routeEndPoints(route);
+  if (!endpoints) return;
+  const { start, end } = endpoints;
+  const { fromVariable, variable, port, module } = route;
+  const leads = leadDirections(start, end, fromVariable, variable, port);
+  const blockers = routeBlockers(route, obstacles);
+  const span = Math.abs(start.x - end.x) + Math.abs(start.y - end.y);
+  const limit = Math.max(routeLength(route.segments), span) + Math.max(96, span * 0.5);
+  const safe = segments => segments.length && routeLength(segments) <= limit
+    && !orthoBlocked(segments, blockers) && !routeHitsOwn(segments, route);
+  const first = leads.startDistance - GRID_CORNER;
+  const last = leads.endDistance - GRID_CORNER;
+  const compact = fromVariable ? COMPACT_PORT_APPROACH : last;
+  const xs = new Set();
+  for (const { type, p0, p1 } of route.segments) {
+    if (type === "line" && p0.x === p1.x) xs.add(p0.x);
   }
-
-  // Sorted/sliding-window detection: group runs by axis, sort by fixed track,
-  // compare only runs on the same/adjacent track. Avoids all-pairs scanning.
-  function detectOverlaps(rs) {
-    const perAxis = { h: [], v: [] };
-    rs.forEach((route, ri) => {
-      for (const run of runsOfRoute(route)) perAxis[run.axis].push({ ...run, ri });
-    });
-    const out = [];
-    let coaxChecks = 0;
-    const MAX_COAX_CHECKS = 30000;
-    const MAX_ACCUM_RECORDS = 2048;
-    scan: for (const axis of ["h", "v"]) {
-      const arr = perAxis[axis].sort((p, q) => p.fixed - q.fixed);
-      for (let a = 0; a < arr.length; a += 1) {
-        for (let b = a + 1; b < arr.length; b += 1) {
-          if (arr[b].fixed - arr[a].fixed > TRACK_TOL) break;
-          coaxChecks += 1;
-          if (coaxChecks > MAX_COAX_CHECKS) break scan;
-          const ra = arr[a], rb = arr[b];
-          if (ra.ri === rb.ri) continue;
-          const len = overlapLen(ra, rb);
-          if (len <= SEVERE_LEN) continue;
-          let i, j, ai, bi;
-          if (ra.ri < rb.ri) { i = ra.ri; ai = ra.idx; j = rb.ri; bi = rb.idx; }
-          else { j = ra.ri; bi = ra.idx; i = rb.ri; ai = rb.idx; }
-          out.push({ i, j, len, ai, bi });
-          if (out.length >= MAX_ACCUM_RECORDS) break scan;
+  xs.add((start.x + end.x) / 2);
+  xs.add(start.x + leads.start * leads.startDistance);
+  xs.add(end.x - leads.end * leads.endDistance);
+  if (start.y !== end.y) {
+    for (const minimum of new Set([last, compact])) {
+      for (const shift of [6, -6, 0, 12, -12, 3, -3, 2, -2, 4, -4, 8, -8, 18, -18]) {
+        for (const base of xs) {
+          const x = base + shift;
+          const room = Math.min((x-start.x) * leads.start - first, (end.x - x) * leads.end - minimum);
+          if (room < 0) continue;
+          const segments = orthoRoute([start, { x, y: start.y }, { x, y: end.y }, end], Math.min(GRID_CORNER, room));
+          if (safe(segments)) yield segments;
         }
       }
     }
-    out.sort((p, q) => q.len - p.len);
-    return out;
   }
-
-  function totalOverlapAgainst(rs, moverIdx, candidateSegs) {
-    const mine = runsOfSegments(candidateSegs);
-    let total = 0;
-    for (let k = 0; k < rs.length; k += 1) {
-      if (k === moverIdx) continue;
-      const other = runsOfRoute(rs[k]);
-      for (let a = 0; a < mine.length; a += 1) {
-        for (let b = 0; b < other.length; b += 1) total += overlapLen(mine[a], other[b]);
+  // Crop the search graph, never the validation set. The final check still
+  // sees every box and network, even when a bus leaves this corridor.
+  const bounds = routeBounds(route.segments);
+  const local = r => r.x <= bounds.right + 96 && r.x + r.w >= bounds.left - 96
+    && r.y <= bounds.bottom + 96 && r.y + r.h >= bounds.top - 96;
+  const boxes = planningRects(blockers, [module, variable]).filter(local);
+  boxes.push(...blockers.ports.map(portPlanRect).filter(local));
+  for (const gap of [6, 3, 2]) {
+    const rects = boxes.concat(laneRects(wires, gap).filter(local));
+    for (const lead of new Set([last, compact])) {
+      for (const radius of [GRID_CORNER, 0]) {
+        const a = { x: start.x + leads.start * (first + radius), y: start.y };
+        const b = { x: end.x - leads.end * (lead + radius), y: end.y };
+        const path = astarPath(a, b, leads, rects);
+        if (path) {
+          const segments = orthoRoute([start, ...path, end], radius);
+          if (safe(segments)) yield segments;
+          if (path.length < 4 || radius === 0) continue;
+          // Move a whole straight run, including its two adjoining elbows.
+          for (let j = 1; j < Math.min(path.length - 2, 9); ++j) {
+            const key = path[j].x === path[j + 1].x ? "x" : "y";
+            for (const delta of [-6, 6, -3, 3, -12, 12]) {
+              const moved = path.map((point, i) => (i === j || i === j + 1)
+                ? { ...point, [key]: point[key] + delta } : point);
+              // Do not turn a terminal into a reversed or truncated lead.
+              if ((moved[1].x - start.x) * leads.start < first + radius
+                || (end.x - moved.at(-2).x) * leads.end < lead + radius) continue;
+              const adjusted = orthoRoute([start, ...moved, end], radius);
+              if (safe(adjusted)) yield adjusted;
+            }
+          }
+        }
       }
     }
-    return total;
   }
+}
 
-  function selfOverlap(segs) {
-    const runs = runsOfSegments(segs);
-    let total = 0;
-    for (let i = 0; i < runs.length; i += 1) {
-      for (let j = i + 1; j < runs.length; j += 1) {
-        if (Math.abs(runs[i].idx - runs[j].idx) <= 1) continue;
-        total += overlapLen(runs[i], runs[j]);
-      }
-    }
-    return total;
+// Reserve both short terminal runs before assigning flexible bus segments.
+// A later branch must not be trapped against its own port by an earlier bus.
+function terminalRuns(route) {
+  const first = route.segments[0];
+  const last = route.segments.at(-1);
+  const runs = [];
+  function reserve(segment, reverse, distance) {
+    if (segment?.type !== "line" || segment.p0.y !== segment.p1.y) return;
+    const a = reverse ? segment.p1 : segment.p0;
+    const b = reverse ? segment.p0 : segment.p1;
+    const dx = Math.sign(b.x - a.x) * Math.min(distance, Math.abs(b.x - a.x));
+    if (dx) runs.push(lineSeg(a, { x: a.x + dx, y: a.y }));
   }
+  reserve(first, false, route.fromVariable ? VARIABLE_LEAD : MODULE_OUTPUT_LEAD);
+  reserve(last, true, route.fromVariable ? COMPACT_PORT_APPROACH : VARIABLE_LEAD);
+  return runs;
+}
 
-  const samePoint = (a, b) =>
-    a && b && Math.abs(a.x - b.x) <= 0.01 && Math.abs(a.y - b.y) <= 0.01;
-
-  // Proper interior H/V crossings of one segment against other route lines.
-  // Shared endpoints and rounded-cubic corners are excluded by the inset margin.
-  function hvCrossings(seg, otherLines) {
-    if (!seg || seg.type !== "line" || !seg.p0 || !seg.p1) return 0;
-    const isH = Math.abs(seg.p0.y - seg.p1.y) < 1e-6;
-    const isV = Math.abs(seg.p0.x - seg.p1.x) < 1e-6;
-    if (!isH && !isV) return 0;
-    let count = 0;
-    for (const o of otherLines) {
-      if (!o || o.type !== "line" || !o.p0 || !o.p1) continue;
-      const oh = Math.abs(o.p0.y - o.p1.y) < 1e-6;
-      const ov = Math.abs(o.p0.x - o.p1.x) < 1e-6;
-      if (isH && ov) {
-        const hy = seg.p0.y;
-        const hx0 = Math.min(seg.p0.x, seg.p1.x), hx1 = Math.max(seg.p0.x, seg.p1.x);
-        const vx = o.p0.x;
-        const vy0 = Math.min(o.p0.y, o.p1.y), vy1 = Math.max(o.p0.y, o.p1.y);
-        if (vx > hx0 + 0.5 && vx < hx1 - 0.5 && hy > vy0 + 0.5 && hy < vy1 - 0.5) count += 1;
-      } else if (isV && oh) {
-        const vx = seg.p0.x;
-        const vy0 = Math.min(seg.p0.y, seg.p1.y), vy1 = Math.max(seg.p0.y, seg.p1.y);
-        const hy = o.p0.y;
-        const hx0 = Math.min(o.p0.x, o.p1.x), hx1 = Math.max(o.p0.x, o.p1.x);
-        if (hy > vy0 + 0.5 && hy < vy1 - 0.5 && vx > hx0 + 0.5 && vx < hx1 - 0.5) count += 1;
-      }
-    }
-    return count;
+/** Revalidate already styled routes; fixed styles take precedence over automatic wires. */
+export function settleNetRoutes(routes, { quick = false, textBoxes, obstacles } = {}) {
+  const shared = routes[0]?.obstacles;
+  const scene = obstacles ?? {
+    modules: shared?.modules ?? [], variables: shared?.variables ?? [],
+    texts: textBoxes ?? shared?.texts ?? [], ports: shared?.ports ?? [],
+  };
+  if (quick) {
+    // A cached shape may still match both ends after an unrelated box moved.
+    // Keep its anchors for editing but never reserve lanes for invisible wires.
+    const pending = new Map();
+    const clear = routes.filter((route, i) => {
+      if (route.fixed || !orthoBlocked(route.segments, routeBlockers(route, scene))) return true;
+      const { x, y } = route.port;
+      pending.set(i, { ...route, netIssue: { kind: "pending", other: "", x, y } });
+      return false;
+    });
+    const placed = assignTracks(clear, null);
+    let cursor = 0;
+    return routes.map((_, i) => pending.get(i) ?? placed[cursor++]);
   }
+  return assignTracks(routes, (route, wires) => repairBranch(route, wires, scene), terminalRuns);
+}
 
-  function countAddedCrossings(detour, originalSeg, rs, moverIdx) {
-    const otherLines = [];
-    for (let k = 0; k < rs.length; k += 1) {
-      if (k === moverIdx) continue;
-      const segs = rs[k] && rs[k].segments;
-      if (!segs) continue;
-      for (const s of segs) if (s && s.type === "line") otherLines.push(s);
-    }
-    let detourCross = 0;
-    for (const s of detour) detourCross += hvCrossings(s, otherLines);
-    const originalCross = hvCrossings(originalSeg, otherLines);
-    return detourCross - originalCross;
-  }
-
-  // Try to shift moverIdx's segment segIdx away from its overlap with otherIdx.
-  // Evaluates all independent lanes and picks the valid one minimizing added
-  // crossings, then added length. Returns true only after an in-place splice.
-  function tryShift(rs, moverIdx, segIdx, otherIdx, oldPairLen, budget) {
-    const route = rs[moverIdx];
-    if (!route || !Array.isArray(route.segments)) return false;
-    const segs = route.segments;
-    const seg = segs[segIdx];
-    if (!seg || seg.type !== "line" || !seg.p0 || !seg.p1) return false;
-
-    const p0 = seg.p0, p1 = seg.p1;
-    const dx = p1.x - p0.x, dy = p1.y - p0.y;
-    const L = Math.hypot(dx, dy);
-    if (!(L > SEVERE_LEN)) return false;
-
-    const ux = dx / L, uy = dy / L;
-    const nx = -uy, ny = ux;
-    const isFirst = segIdx === 0;
-    const isLast = segIdx === segs.length - 1;
-    // Preserve the 8/10/24 leads: the rounded jog corner consumes LEAD_RADIUS
-    // from the straight, so place the jog inset at lead + radius.
-    const j0 = isFirst ? leadStart(route) + LEAD_RADIUS : INSET;
-    const j1 = isLast ? leadEnd(route) + LEAD_RADIUS : INSET;
-    if (L < j0 + j1 + MIN_MIDDLE) return false;
-
-    const blockers = blockersFor(route);
-    const beforeTotal = totalOverlapAgainst(rs, moverIdx, segs);
-    const otherRuns = runsOfRoute(rs[otherIdx]);
-
-    let best = null;
-    for (let li = 0; li < LANES.length; li += 1) {
-      const d = LANES[li];
-      budget.tries += 1;
-      if (budget.tries > MAX_TRIES) break;
-
-      const A = { x: p0.x + ux * j0, y: p0.y + uy * j0 };
-      const B = { x: p1.x - ux * j1, y: p1.y - uy * j1 };
-      const ox = nx * d, oy = ny * d;
-      const A2 = { x: A.x + ox, y: A.y + oy };
-      const B2 = { x: B.x + ox, y: B.y + oy };
-      const detour = orthoRoute([p0, A, A2, B2, B, p1], LEAD_RADIUS);
-      if (!detour || detour.length < 3) continue;
-      const dStart = detour[0], dEnd = detour[detour.length - 1];
-      if (!samePoint(dStart.p0, p0) || !samePoint(dEnd.p1, p1)) continue;
-
-      const candidate = segs.slice(0, segIdx).concat(detour, segs.slice(segIdx + 1));
-      if (!candidate.length) continue;
-      if (!samePoint(candidate[0].p0, segs[0].p0)) continue;
-      if (!samePoint(candidate[candidate.length - 1].p1, segs[segs.length - 1].p1)) continue;
-
-      const added = routeLength(detour) - L;
-      if (added < -3 || added > MAX_ADDED) continue;
-      if (routeHitsOwn(candidate, route)) continue;
-      if (selfOverlap(candidate) > 1) continue;
-
-      // Strict margin/port clearance. Tight edge-hugging bus runs are rejected
-      // by ROUTE_MARGIN/ports even when a small parallel nudge clears every box
-      // interior; mirror the relaxed grid rescue: interior-only routeEntersBoxes
-      // re-check accepts when the offset does not enter any text/module/variable.
-      if (orthoBlocked(candidate, blockers) && routeEntersBoxes(candidate, blockers)) continue;
-
-      const detourRuns = runsOfSegments(detour);
-      let pairAfter = 0;
-      for (const a of detourRuns) for (const b of otherRuns) pairAfter += overlapLen(a, b);
-      if (pairAfter > oldPairLen * 0.5 + 1) continue;
-
-      const afterTotal = totalOverlapAgainst(rs, moverIdx, candidate);
-      if (!(afterTotal < beforeTotal - 10)) continue;
-
-      const crossDelta = countAddedCrossings(detour, seg, rs, moverIdx);
-      const score = { detour, candidate, added, crossDelta, d };
-      if (!best
-        || crossDelta < best.crossDelta
-        || (crossDelta === best.crossDelta && added < best.added)
-        || (crossDelta === best.crossDelta && added === best.added && Math.abs(d) < Math.abs(best.d))) {
-        best = score;
-      }
-      // No added crossings and valid: cannot improve on that, stop early.
-      if (best && best.crossDelta <= 0) break;
-    }
-
-    if (!best) return false;
-    const segs2 = best.candidate;
-    segs.splice(0, segs.length);
-    for (let ci = 0; ci < segs2.length; ci += 1) segs.push(segs2[ci]);
-    return true;
-  }
-
-  // Iterative worst-first bounded local moves. No route-level moved lock: when
-  // several edges share a bus, the other edge (and different segments of one
-  // line) may still shift. Exact failed records are deduped; work is bounded.
-  const budget = { moves: 0, tries: 0 };
-  const tried = new Set();
-  for (let iter = 0; iter < MAX_MOVES + 8; iter += 1) {
-    if (budget.moves >= MAX_MOVES || budget.tries >= MAX_TRIES) break;
-    const overlaps = detectOverlaps(routes).slice(0, MAX_RECORDS);
-    if (!overlaps.length) break;
-    let acted = false;
-    for (const rec of overlaps) {
-      if (budget.moves >= MAX_MOVES || budget.tries >= MAX_TRIES) break;
-      const key = rec.i + ":" + rec.j + ":" + rec.ai + ":" + rec.bi;
-      if (tried.has(key)) continue;
-      tried.add(key);
-      if (tryShift(routes, rec.i, rec.ai, rec.j, rec.len, budget)) { budget.moves += 1; acted = true; break; }
-      if (tryShift(routes, rec.j, rec.bi, rec.i, rec.len, budget)) { budget.moves += 1; acted = true; break; }
-    }
-    if (!acted) break;
-  }
+function separateRouteLanes(routes, obstacles) {
+  // Keep the obstacles on the shared snapshot for a second pass when the
+  // user has manually styled one or more branches after automatic routing.
+  if (routes.length) Object.assign(routes[0].obstacles, { ports: obstacles.ports, texts: obstacles.texts });
+  const settled = settleNetRoutes(routes, { obstacles });
+  for (let i = 0; i < routes.length; i++) routes[i] = settled[i];
 }
 
 /**
@@ -735,10 +608,11 @@ function quickSegments(spec, start, end) {
  * `previousRoutes` (the last applied exact plan for the same scope path) is
  * consulted first so unchanged and rigidly nudged edges keep their drawn shape.
  */
-function planQuickRoutesFromSpecs(layout, specs, previousRoutes = []) {
+function planQuickRoutesFromSpecs(layout, specs, previousRoutes, nodes, textBoxes = []) {
   // Same shared obstacle references as planEdgeRoutes: styledRoute needs the
   // current module/variable boxes for manual elbow avoidance.
-  const sharedObstacles = { modules: layout.modules, variables: layout.variables };
+  const { ports } = edgeObstacles(layout, nodes, textBoxes);
+  const sharedObstacles = { modules: layout.modules, variables: layout.variables, ports, texts: textBoxes };
   const previousByKey = new Map();
   if (Array.isArray(previousRoutes)) {
     for (const route of previousRoutes) {
@@ -752,17 +626,18 @@ function planQuickRoutesFromSpecs(layout, specs, previousRoutes = []) {
       }
     }
   }
-  return specs.map((spec) => {
+  const quickRoutes = specs.map((spec) => {
     const { start, end } = quickEndpoints(spec);
     const previous = previousByKey.get(quickRouteKey(spec));
     const segments = (previous && reuseQuickSegments(previous, start, end))
       || quickSegments(spec, start, end);
     return { ...spec, obstacles: sharedObstacles, segments };
   });
+  return settleNetRoutes(quickRoutes, { quick: true });
 }
 
 export function planQuickEdgeRoutes(layout, nodes, previousRoutes = []) {
-  return planQuickRoutesFromSpecs(layout, edgeSpecs(layout, nodes), previousRoutes);
+  return planQuickRoutesFromSpecs(layout, edgeSpecs(layout, nodes), previousRoutes, nodes);
 }
 
 /** Plan exactly one canvas paint: quick routes for a worker settlement, or exact routes otherwise. */
@@ -772,7 +647,7 @@ export function planCanvasRoutes(layout, nodes, textBoxes, previousRoutes = [], 
   return {
     background,
     routes: background
-      ? planQuickRoutesFromSpecs(layout, specs, previousRoutes)
+      ? planQuickRoutesFromSpecs(layout, specs, previousRoutes, nodes, textBoxes)
       : planExactRoutesFromSpecs(layout, nodes, textBoxes, specs),
   };
 }
@@ -1065,6 +940,7 @@ function portPlanRect(port) {
 
 function strictlyInside(x, y, rects) {
   for (const rect of rects) {
+    if (rect.axis) continue; // A directional track is not a solid box.
     if (x <= rect.x + 1e-6) continue;
     if (x >= rect.x + rect.w - 1e-6) continue;
     if (y <= rect.y + 1e-6) continue;
@@ -1137,7 +1013,7 @@ function blockedGrid(xs, ys, rects) {
     const hx1 = firstMiddleAtLeast(xs, right);
     const hy0 = firstGreater(ys, top);
     const hy1 = firstAtLeast(ys, bottom);
-    for (let ix = hx0; ix < hx1; ix += 1) {
+    for (let ix = hx0; rect.axis !== "v" && ix < hx1; ix += 1) {
       hBlocked.fill(1, ix * ny + hy0, ix * ny + hy1);
     }
     // Vertical grid edges: grid-point X, midpoint Y.
@@ -1146,7 +1022,7 @@ function blockedGrid(xs, ys, rects) {
     const vy0 = firstMiddleGreater(ys, top);
     const vy1 = firstMiddleAtLeast(ys, bottom);
     const row = ny - 1;
-    for (let ix = vx0; ix < vx1; ix += 1) {
+    for (let ix = vx0; rect.axis !== "h" && ix < vx1; ix += 1) {
       vBlocked.fill(1, ix * row + vy0, ix * row + vy1);
     }
   }
@@ -1761,17 +1637,7 @@ function routeForEdge(spec, obstacles, channels, planned = [], routeProfiles) {
   // Path direction: variable -> module for inputs, module -> variable for outputs.
   const start = fromVariable ? anchor : port;
   const end = fromVariable ? port : anchor;
-  const blockers = {
-    texts: obstacles.texts,
-    modules: obstacles.modules.filter((module) => module.name !== spec.module.name),
-    variables: obstacles.variables.filter((candidate) => candidate.name !== spec.variable.name),
-    ports: obstacles.ports.filter((candidate) => !(
-      candidate.module === spec.module.name
-      && candidate.kind === spec.side
-      && candidate.index === spec.index
-      && !candidate.append
-    )),
-  };
+  const blockers = routeBlockers(spec, obstacles);
   const cleanCurve = (segments) => routeLength(segments) <= CURVE_SCAN_LIMIT
     && !routeBlocked(segments, blockers) && !routeHitsOwn(segments, spec);
 
@@ -2203,7 +2069,7 @@ function orthoRoute(points, radius = ROUTE_CORNER) {
     if (Math.hypot(start.x - cursor.x, start.y - cursor.y) > 0.01) {
       segments.push(lineSeg(cursor, start));
     }
-    segments.push(quadToCubic(start, corner, end));
+    if (bend > 0) segments.push(quadToCubic(start, corner, end));
     cursor = end;
   }
   const last = clean[clean.length - 1];

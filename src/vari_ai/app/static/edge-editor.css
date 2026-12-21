@@ -37,6 +37,12 @@
 .graph.edge-gesturing { user-select: none; -webkit-user-select: none; }
 .graph.edge-dragging .edge-handle { cursor: grabbing; }
 
+/* A moving path no longer shares its settled trunk or bridge locations. */
+.graph.edge-gesturing .edge, .graph.net-nudging .edge,
+.graph .edge.is-selected { stroke-dasharray: none; }
+.graph.edge-gesturing .edge-net-trunks,
+.graph.net-nudging :is(.edge-net-trunks, .edge-net-issues, .edge-bridges) { display: none; }
+
 /* 端点拖动时跟随光标的实际预览线。 */
 .graph .edge-drag-preview {
   fill: none;

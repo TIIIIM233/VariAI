@@ -14,8 +14,8 @@
  * The default workload guard routes the 4-route, 3000px fixture once while
  * counting Math.hypot calls. The counter is an integer, machine-independent
  * proxy for sampling/crossing work; the old implementation makes 11,958,611
- * calls on that fixture. Geometry is also pinned to the old path snapshot
- * rounded to 1e-5, plus endpoint/lead/clearance, duplicate-port and negative
+ * calls on that fixture. Pin both the original pre-track snapshot and the
+ * single corrected lane (1e-5), plus endpoint/lead/clearance, duplicate-port and negative
  * coordinate checks.
  *
  * Explicit wide benchmark (no hard time limit unless a budget is passed):
@@ -28,6 +28,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
+import { ROUTING_SOURCE, importRoutingTwin } from "./routing-probe.mjs";
 import {
   PORT_APPROACH,
   PORT_RADIUS,
@@ -253,7 +254,7 @@ function pathSnapshot(routes, shiftX = 0, shiftY = 0) {
   }));
 }
 
-const SMALL_PATH_SNAPSHOT = [
+const BEFORE_TRACKS = [
   {
     variable: "v0",
     index: 0,
@@ -312,6 +313,20 @@ const SMALL_PATH_SNAPSHOT = [
   },
 ];
 
+// The old x=2060.5 run passed x=2059 at just 1.5 px. Keep the original
+// snapshot for the pre-track pass and pin the only intentional diversion.
+const { planEdgeRoutes: beforeTracks } = await importRoutingTwin(
+  ROUTING_SOURCE.replace("separateRouteLanes(routes, obstacles);", ""),
+);
+const SMALL_PATH_SNAPSHOT = structuredClone(BEFORE_TRACKS);
+SMALL_PATH_SNAPSHOT[1].segments = [
+  ["line", 116, 155, 2064.5, 155],
+  ["cubic", 2064.5, 155, 2065.83333, 155, 2066.5, 154.33333, 2066.5, 153],
+  ["line", 2066.5, 153, 2066.5, 68],
+  ["cubic", 2066.5, 68, 2066.5, 66.66667, 2067.16667, 66, 2068.5, 66],
+  ["line", 2068.5, 66, 3000, 66],
+];
+
 // --- default tests ---------------------------------------------------------
 
 function countHypot(run) {
@@ -348,14 +363,15 @@ test("4-route 3000px fixture binds duplicate ports to coincident anchors and cle
   assert.notDeepEqual(first.segments, second.segments);
 });
 
-test("4-route 3000px fixture matches the old path snapshot rounded to 1e-5", () => {
+test("4-route 3000px fixture preserves the original before tracks and separates the 1.5px pair", () => {
   const spec = smallFixture();
   const routes = planEdgeRoutes(spec.layout, spec.nodes, spec.textBoxes);
-  assert.deepEqual(pathSnapshot(routes), SMALL_PATH_SNAPSHOT,
-    "old routing geometry should be preserved (rounded to 1e-5)");
+  assert.deepEqual(pathSnapshot(beforeTracks(spec.layout, spec.nodes, spec.textBoxes)), BEFORE_TRACKS);
+  assert.ok(routes.every(route => !route.netIssue));
+  assert.deepEqual(pathSnapshot(routes), SMALL_PATH_SNAPSHOT);
 });
 
-test("negative-coordinate twin stays clean and translates to the same old geometry", () => {
+test("negative-coordinate twin stays clean and translates to the same geometry", () => {
   const spec = smallFixture(NEGATIVE_SHIFT.x, NEGATIVE_SHIFT.y);
   const routes = planEdgeRoutes(spec.layout, spec.nodes, spec.textBoxes);
   assert.equal(routes.length, 4);
