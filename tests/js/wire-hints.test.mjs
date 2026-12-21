@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   emptyDoc, addVariable, addModule, addSubgraph,
 } from "../../src/vari_ai/app/static/doc.mjs";
-import { classifyWireHint, createWireHints } from "../../src/vari_ai/app/static/wire-hints.mjs";
+import { classifyWireHint, createWireHints, builtinLimits } from "../../src/vari_ai/app/static/wire-hints.mjs";
 import { planReconnect } from "../../src/vari_ai/app/static/edge-edit.mjs";
 
 // Draft keys are JSON.stringify([...scopePath, moduleName]); mirrors edge-edit tests.
@@ -40,7 +40,14 @@ test("createWireHints exposes show/clear and clear() is safe before first show",
   assert.equal(typeof h.show, "function");
   assert.equal(typeof h.clear, "function");
   assert.equal(typeof h.viewChanged, "function");
+  assert.equal(typeof h.targetFromPoint, "function");
   h.clear(); // no DOM element yet: must not throw
+});
+
+test("builtinLimits is exported for app-side port limit and draft checks", () => {
+  assert.equal(builtinLimits({ op: "mul" }).inputs.max, 2);
+  assert.equal(builtinLimits({ op: "Splice" }), null);
+  assert.equal(builtinLimits(null), null);
 });
 
 test("locked scope is read-only gray and takes precedence over the target", () => {
@@ -295,6 +302,367 @@ test("new connection: replacing an output writer while its old variable has read
   assert.match(r.label, /读取|失去写入者/);
 });
 
+// ---- 算子输出起拖：既有输出复用绑定变量，追加输出（+）直连输入时自动新建本层变量 ----
+
+const outSource = (module, index, append) => ({ module, kind: "outputs", index, append: append === true });
+
+test("output drag: existing output onto an occupied input follows the normal replace rule", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "a", "op", [], ["x"], {});
+  addModule(doc, [], "b", "op", ["y"], [], {});
+  const r = classifyWireHint({
+    side: "new", edge: null, variable: "x", output: outSource("a", 0, false),
+    target: portTarget("b", "inputs", 0, false), ctx: ctx(doc),
+  });
+  assert.equal(r.tone, "replace");
+  assert.match(r.label, /替换|交换/);
+});
+
+test("output drag: existing output onto an input append slot reuses its bound variable", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "a", "op", [], ["x"], {});
+  addModule(doc, [], "b", "op", ["y"], [], {});
+  const r = classifyWireHint({
+    side: "new", edge: null, variable: "x", output: outSource("a", 0, false),
+    target: portTarget("b", "inputs", 1, true), ctx: ctx(doc),
+  });
+  assert.equal(r.tone, "ok");
+  assert.match(r.label, /追加|连接/);
+});
+
+test("output drag: existing output onto its own module input is red self-read", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "a", "op", ["y"], ["x"], {});
+  const r = classifyWireHint({
+    side: "new", edge: null, variable: "x", output: outSource("a", 0, false),
+    target: portTarget("a", "inputs", 0, false), ctx: ctx(doc),
+  });
+  assert.equal(r.tone, "invalid");
+  assert.match(r.label, /自身|回路|自读/);
+});
+
+test("output drag: shape mismatch keeps an occupied input amber pending", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "a", "op", [], ["x"], {});
+  addModule(doc, [], "b", "op", ["y"], [], {});
+  const r = classifyWireHint({
+    side: "new", edge: null, variable: "x", output: outSource("a", 0, false),
+    target: portTarget("b", "inputs", 0, false),
+    ctx: ctx(doc, { shapes: { x: "float32", y: "int64", z: "float32" } }),
+  });
+  assert.equal(r.tone, "pending");
+  assert.match(r.label, /形状|推导|不一致/);
+});
+
+test("output drag: same output back onto its own variable is a muted no-op", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "a", "op", [], ["x"], {});
+  const r = classifyWireHint({
+    side: "new", edge: null, variable: "x", output: outSource("a", 0, false),
+    target: varTarget("x"), ctx: ctx(doc),
+  });
+  assert.equal(r.tone, "muted");
+  assert.match(r.label, /已写入|无需|已连接/);
+});
+
+test("output drag: existing output onto another free variable chip is blue replace", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "a", "op", [], ["x"], {});
+  const r = classifyWireHint({
+    side: "new", edge: null, variable: "x", output: outSource("a", 0, false),
+    target: varTarget("y"), ctx: ctx(doc),
+  });
+  assert.equal(r.tone, "replace");
+  assert.match(r.label, /替换|写入/);
+});
+
+test("output drag: output onto a variable read by the source module is red self-read", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "a", "op", ["y"], ["x"], {});
+  const r = classifyWireHint({
+    side: "new", edge: null, variable: "x", output: outSource("a", 0, false),
+    target: varTarget("y"), ctx: ctx(doc),
+  });
+  assert.equal(r.tone, "invalid");
+  assert.match(r.label, /已读取|自读|回路/);
+});
+
+test("output drag: output onto a variable with another writer is red", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "a", "op", [], ["x"], {});
+  addModule(doc, [], "c", "op", [], ["y"], {});
+  const r = classifyWireHint({
+    side: "new", edge: null, variable: "x", output: outSource("a", 0, false),
+    target: varTarget("y"), ctx: ctx(doc),
+  });
+  assert.equal(r.tone, "invalid");
+  assert.match(r.label, /写入者|重复写|已有/);
+});
+
+test("output drag: dropping onto another output is red; its own output is a muted no-op", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "a", "op", [], ["x"], {});
+  addModule(doc, [], "b", "op", [], ["z"], {});
+  const cross = classifyWireHint({
+    side: "new", edge: null, variable: "x", output: outSource("a", 0, false),
+    target: portTarget("b", "outputs", 0, false), ctx: ctx(doc),
+  });
+  assert.equal(cross.tone, "invalid");
+  assert.match(cross.label, /输出.*输入|只能/);
+  const own = classifyWireHint({
+    side: "new", edge: null, variable: "x", output: outSource("a", 0, false),
+    target: portTarget("a", "outputs", 0, false), ctx: ctx(doc),
+  });
+  assert.equal(own.tone, "muted");
+  assert.match(own.label, /原端口|无需|不会改动/);
+});
+
+test("output+ drag: direct to an occupied input announces a fresh layer variable (amber pending)", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "a", "op", [], ["x"], {});
+  addModule(doc, [], "b", "op", ["y"], [], {});
+  const r = classifyWireHint({
+    side: "new", edge: null, variable: null, output: outSource("a", 1, true),
+    target: portTarget("b", "inputs", 0, false), ctx: ctx(doc),
+  });
+  assert.equal(r.tone, "pending");
+  assert.match(r.label, /新建|自动/);
+  assert.match(r.label, /替换|形状|推导|服务端/);
+});
+
+test("output+ drag: direct to an input append slot announces a fresh layer variable (amber pending)", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "a", "op", [], ["x"], {});
+  addModule(doc, [], "b", "op", ["y"], [], {});
+  const r = classifyWireHint({
+    side: "new", edge: null, variable: null, output: outSource("a", 1, true),
+    target: portTarget("b", "inputs", 1, true), ctx: ctx(doc),
+  });
+  assert.equal(r.tone, "pending");
+  assert.match(r.label, /新建|自动/);
+  assert.match(r.label, /追加|形状|推导|服务端/);
+});
+
+test("output+ drag: direct back into its own module input is red (same operator)", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "a", "op", ["y"], ["x"], {});
+  for (const target of [portTarget("a", "inputs", 0, false), portTarget("a", "inputs", 1, true)]) {
+    const r = classifyWireHint({
+      side: "new", edge: null, variable: null, output: outSource("a", 1, true),
+      target, ctx: ctx(doc),
+    });
+    assert.equal(r.tone, "invalid");
+    assert.match(r.label, /同一模块|自身|自读|回路/);
+  }
+});
+
+test("output+ drag: direct onto a free variable chip binds the new output to it", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "a", "op", [], ["x"], {});
+  const r = classifyWireHint({
+    side: "new", edge: null, variable: null, output: outSource("a", 1, true),
+    target: varTarget("y"), ctx: ctx(doc),
+  });
+  assert.equal(r.tone, "ok");
+  assert.match(r.label, /输出|写入/);
+});
+
+test("output+ drag: a variable already written elsewhere stays red", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "a", "op", [], ["x"], {});
+  addModule(doc, [], "c", "op", [], ["y"], {});
+  const r = classifyWireHint({
+    side: "new", edge: null, variable: null, output: outSource("a", 1, true),
+    target: varTarget("y"), ctx: ctx(doc),
+  });
+  assert.equal(r.tone, "invalid");
+  assert.match(r.label, /写入者|重复写|已有/);
+});
+
+test("output drag: respect the catalog limit on both append hot spots", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "a", "custom", [], [], {});
+  addModule(doc, [], "b", "custom", [], [], {});
+  for (const full of ["a", "b"]) {
+    const output = outSource("a", 0, true);
+    const target = portTarget("b", "inputs", 0, true);
+    (full === "a" ? output : target).appendReason = "已达到数量上限";
+    const result = classifyWireHint({ side: "new", output, target, ctx: ctx(doc) });
+    assert.equal(result.tone, "invalid");
+    assert.match(result.label, /上限/);
+  }
+});
+
+test("output+ drag: a full source cannot append another output to a free input", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "src", "mul", ["x", "x"], ["y"], {});
+  addModule(doc, [], "dst", "op", [], [], {});
+  const result = classifyWireHint({
+    side: "new", output: outSource("src", 1, true),
+    target: portTarget("dst", "inputs", 0, true), ctx: ctx(doc),
+  });
+  assert.equal(result.tone, "invalid");
+});
+
+test("output+ drag: builtin limits still apply when directly connecting to an input", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "a", "op", [], ["x"], {});
+  addModule(doc, [], "m", "mul", ["x", "y"], [], {});
+  const full = classifyWireHint({
+    side: "new", edge: null, variable: null, output: outSource("a", 1, true),
+    target: portTarget("m", "inputs", 2, true), ctx: ctx(doc),
+  });
+  assert.equal(full.tone, "invalid");
+  assert.match(full.label, /最多|已满|不能.*追加/);
+  doc.modules.m.inputs = ["x"];
+  const short = classifyWireHint({
+    side: "new", edge: null, variable: null, output: outSource("a", 1, true),
+    target: portTarget("m", "inputs", 1, true), ctx: ctx(doc),
+  });
+  assert.equal(short.tone, "pending");
+  assert.match(short.label, /新建|自动/);
+  assert.match(short.label, /至少|补齐|待/);
+});
+
+test("output drag: illegal target shapes are red, not silently muted", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "a", "op", [], ["x"], {});
+  addModule(doc, [], "b", "op", ["y"], [], {});
+  const base = { side: "new", edge: null, variable: "x", output: outSource("a", 0, false), ctx: ctx(doc) };
+  const cases = [
+    { kind: "bogus" },
+    { kind: "variable" },
+    { kind: "port", module: "b", portKind: "bogus", index: 0, append: false },
+    { kind: "port", module: "missing", portKind: "inputs", index: 0, append: false },
+    portTarget("b", "inputs", 5, false),
+    portTarget("b", "inputs", 3, true),
+  ];
+  for (const target of cases) {
+    const r = classifyWireHint({ ...base, target });
+    assert.equal(r.tone, "invalid", JSON.stringify(target));
+    assert.ok(r.label, JSON.stringify(target));
+  }
+});
+
+test("output drag: blank target yields a muted empty hint", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "a", "op", [], ["x"], {});
+  for (const target of [null, { kind: "none" }]) {
+    const r = classifyWireHint({
+      side: "new", edge: null, variable: "x", output: outSource("a", 0, false),
+      target, ctx: ctx(doc),
+    });
+    assert.equal(r.tone, "muted");
+    assert.equal(r.label, "");
+  }
+});
+
+test("output drag: invalid output descriptors and missing source module are red", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "a", "op", [], ["x"], {});
+  addModule(doc, [], "b", "op", ["y"], [], {});
+  const target = portTarget("b", "inputs", 0, false);
+  const cases = [
+    { module: "a", kind: "inputs", index: 0, append: false },
+    { module: "a", kind: "outputs", index: 5, append: false },
+    { module: "a", kind: "outputs", index: 2, append: true },
+    { module: "missing", kind: "outputs", index: 0, append: false },
+    { kind: "outputs", index: 0, append: false },
+  ];
+  for (const output of cases) {
+    const r = classifyWireHint({ side: "new", edge: null, variable: null, output, target, ctx: ctx(doc) });
+    assert.equal(r.tone, "invalid", JSON.stringify(output));
+  }
+});
+
+test("output drag: subgraph boundary sources and targets stay read-only", () => {
+  const doc = baseDoc();
+  addSubgraph(doc, [], "g1");
+  addModule(doc, [], "a", "op", [], ["x"], {});
+  addModule(doc, [], "b", "op", ["y"], [], {});
+  const fromBoundary = classifyWireHint({
+    side: "new", edge: null, variable: null, output: outSource("g1", 0, false),
+    target: portTarget("b", "inputs", 0, false), ctx: ctx(doc),
+  });
+  assert.equal(fromBoundary.tone, "readonly");
+  const toBoundary = classifyWireHint({
+    side: "new", edge: null, variable: "x", output: outSource("a", 0, false),
+    target: portTarget("g1", "inputs", 0, false), ctx: ctx(doc),
+  });
+  assert.equal(toBoundary.tone, "readonly");
+  const boundaryTarget = classifyWireHint({
+    side: "new", edge: null, variable: "x", output: outSource("a", 0, false),
+    target: SUBGRAPH, ctx: ctx(doc),
+  });
+  assert.equal(boundaryTarget.tone, "readonly");
+});
+
+test("createWireHints passes output through show and keys memoization by output", () => {
+  const doc = baseDoc();
+  addModule(doc, [], "a", "op", [], ["x"], {});
+  addModule(doc, [], "b", "op", [], ["z"], {});
+  addModule(doc, [], "c", "op", [], [], {});
+  const group = wireAttrNode();
+  const port = wireAttrNode();
+  const variable = wireAttrNode();
+  const chip = wireAttrNode();
+  group.querySelector = (sel) => (sel === ".port" ? port : null);
+  variable.dataset.name = "y";
+  variable.querySelector = (sel) => (sel === ".chip" ? chip : null);
+  const hit = {
+    dataset: { portModule: "b", portKind: "outputs", portIndex: "0", portAppend: "false" },
+    closest(sel) {
+      if (sel.includes("subgraph-port")) return null;
+      if (sel.includes(".port-hit")) return hit;
+      if (sel === ".port-group") return group;
+      return null;
+    },
+  };
+  const variableHit = {
+    closest(sel) {
+      if (sel.includes("subgraph-port")) return null;
+      if (sel.startsWith(".variable[data-name]")) return variable;
+      return null;
+    },
+  };
+  const svg = { contains: () => true, querySelectorAll: () => [group, port, variable, chip] };
+  let hover = null;
+  const boxes = [];
+  const fakeDocument = {
+    body: { appendChild(child) { boxes.push(child); return child; } },
+    createElement(tag) {
+      return { tagName: tag, style: {}, className: "", textContent: "", offsetWidth: 220, offsetHeight: 34, setAttribute() {} };
+    },
+    elementFromPoint() { return hover; },
+  };
+  const savedDoc = globalThis.document;
+  const savedWin = globalThis.window;
+  globalThis.document = fakeDocument;
+  globalThis.window = { innerWidth: 1280, innerHeight: 800, addEventListener() {} };
+  try {
+    const h = createWireHints({ svg, canvas: { parentElement: fakeDocument.body }, context: () => ctx(doc) });
+    hover = hit;
+    h.show({ side: "new", edge: null, variable: "x", output: { module: "a", kind: "outputs", index: 0, append: false }, clientX: 100, clientY: 100 });
+    assert.equal(group.getAttribute("data-wire-tone"), "invalid");
+    assert.equal(port.getAttribute("data-wire-tone"), "invalid");
+    hover = variableHit;
+    const atVariable = h.targetFromPoint(110, 110);
+    assert.equal(atVariable.kind, "variable");
+    assert.equal(atVariable.name, "y");
+    h.show({ side: "new", edge: null, variable: "x", output: { module: "a", kind: "outputs", index: 0, append: false }, clientX: 110, clientY: 110 });
+    assert.equal(variable.getAttribute("data-wire-tone"), "replace");
+    assert.equal(chip.getAttribute("data-wire-tone"), "replace");
+    // Same payload variable and hover target, only the dragged output changed:
+    // memoization must not reuse the existing output's blue replace verdict.
+    h.show({ side: "new", edge: null, variable: "x", output: { module: "c", kind: "outputs", index: 0, append: true }, clientX: 110, clientY: 110 });
+    assert.equal(variable.getAttribute("data-wire-tone"), "ok");
+    assert.equal(chip.getAttribute("data-wire-tone"), "ok");
+  } finally {
+    if (savedDoc === undefined) delete globalThis.document; else globalThis.document = savedDoc;
+    if (savedWin === undefined) delete globalThis.window; else globalThis.window = savedWin;
+  }
+});
+
 test("new connection: output binding with unknown shapes stays amber pending", () => {
   const doc = baseDoc();
   addModule(doc, [], "d", "op", [], [], {});
@@ -449,6 +817,9 @@ test("createWireHints marks hovered targets and clears on move/clear/blur", () =
   try {
     const h = createWireHints({ svg, canvas: { parentElement: fakeDocument.body }, context: () => ctx(doc) });
     hover = hit;
+    const atPort = h.targetFromPoint(100, 100);
+    assert.equal(atPort.kind, "port");
+    assert.equal(atPort.module, "b");
     h.show({ edge: null, side: "new", variable: "z", clientX: 100, clientY: 100 });
     assert.equal(group.getAttribute("data-wire-tone"), "replace");
     assert.equal(port.getAttribute("data-wire-tone"), "replace");
@@ -473,6 +844,10 @@ test("createWireHints marks hovered targets and clears on move/clear/blur", () =
     assert.equal(group.getAttribute("data-wire-tone"), null);
     assert.equal(port.getAttribute("data-wire-tone"), null);
     assert.equal(boxes.length, 1);
+    hover = variableHit;
+    assert.equal(h.targetFromPoint(110, 110).kind, "variable");
+    hover = null;
+    assert.equal(h.targetFromPoint(120, 120).kind, "none");
   } finally {
     if (savedDoc === undefined) delete globalThis.document; else globalThis.document = savedDoc;
     if (savedWin === undefined) delete globalThis.window; else globalThis.window = savedWin;

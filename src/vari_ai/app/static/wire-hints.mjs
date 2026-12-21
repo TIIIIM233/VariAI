@@ -73,7 +73,7 @@ const BUILTIN_LIMITS = {
   split: { label: "Split", inputs: { min: 1, max: 1 }, outputs: { min: 1, max: null }, derived: true },
 };
 
-function builtinLimits(node) {
+export function builtinLimits(node) {
   if (!node || typeof node.op !== "string") return null;
   const key = node.op.trim().toLowerCase();
   const spec = Object.prototype.hasOwnProperty.call(BUILTIN_LIMITS, key) ? BUILTIN_LIMITS[key] : null;
@@ -380,6 +380,126 @@ function classifyNewOutput({ sourceVar, target, ctx }) {
   return { tone: OK, label: "可以连接到该输出端口（作为新的写入者）" };
 }
 
+// ---- 从算子输出起拖：既有输出复用其绑定变量；追加输出（+）直连输入时新建本层变量 ----
+
+function freshWireName(ctx) {
+  const scope = safeScope(ctx.doc, Array.isArray(ctx.path) ? ctx.path : []);
+  const used = new Set(scope && scope.variables ? Object.keys(scope.variables) : []);
+  if (ctx.shapes && typeof ctx.shapes === "object") {
+    for (const name of Object.keys(ctx.shapes)) used.add(name);
+  }
+  if (scope && scope.modules) {
+    for (const node of Object.values(scope.modules)) {
+      if (!node || isSubgraph(node)) continue;
+      for (const kind of ["inputs", "outputs"]) {
+        for (const name of Array.isArray(node[kind]) ? node[kind] : []) used.add(name);
+      }
+    }
+  }
+  let name = "__wire_new__";
+  while (used.has(name)) name += "_";
+  return name;
+}
+
+function classifyOutputDrag({ variable, output, target, ctx }) {
+  const c = ctx || {};
+  if (!output || typeof output !== "object") {
+    return { tone: INVALID, label: "输出端口描述无效" };
+  }
+  if (output.kind !== "outputs") {
+    return { tone: INVALID, label: "输出端口描述无效：只能从 outputs 起拖" };
+  }
+  if (typeof output.module !== "string" || !output.module) {
+    return { tone: INVALID, label: "输出端口描述无效：缺少模块名" };
+  }
+  const index = output.index;
+  const append = output.append === true;
+  if (!Number.isInteger(index) || index < 0) {
+    return { tone: INVALID, label: "源输出端口下标非法" };
+  }
+  if (!target || target.kind === "none") return { tone: MUTED, label: "" };
+  if (target.kind !== "variable" && target.kind !== "port") {
+    return { tone: INVALID, label: "非法目标：只能放到变量或输入端口上" };
+  }
+
+  const path = Array.isArray(c.path) ? c.path : [];
+  const doc = c.doc;
+  let sourceVar = typeof variable === "string" ? variable : "";
+  if (doc) {
+    const scope = safeScope(doc, path);
+    const node = scope && scope.modules ? scope.modules[output.module] : null;
+    if (!node) return { tone: INVALID, label: `当前图层不存在源模块 "${output.module}"` };
+    if (isSubgraph(node)) return { tone: READONLY, label: "子图边界端口由专门的端口交互处理" };
+    const outputs = Array.isArray(node.outputs) ? node.outputs : [];
+    if (append) {
+      if (index !== outputs.length) {
+        return { tone: INVALID, label: `追加端口下标非法：追加位应在第 ${outputs.length} 个输出端口后` };
+      }
+      const max = builtinLimits(node)?.outputs.max;
+      if (max != null && outputs.length >= max) {
+        return { tone: INVALID, label: `模块 "${output.module}" 最多 ${max} 个输出，不能再追加` };
+      }
+      sourceVar = "";
+    } else {
+      if (index >= outputs.length) {
+        return { tone: INVALID, label: "源输出端口下标非法或不是已有端口" };
+      }
+      sourceVar = outputs[index];
+      if (typeof sourceVar !== "string" || !sourceVar) {
+        return { tone: INVALID, label: "源输出端口未绑定变量" };
+      }
+    }
+  } else if (!append && !sourceVar) {
+    return { tone: INVALID, label: "源输出端口缺少已绑定变量" };
+  }
+
+  // 变量目标：把输出伪装成目标端口，复用“变量 -> 输出端口”的绑定规则。
+  if (target.kind === "variable") {
+    if (typeof target.name !== "string" || !target.name) {
+      return { tone: INVALID, label: "非法目标：变量名缺失" };
+    }
+    return classifyNew({
+      variable: target.name,
+      target: { kind: "port", module: output.module, portKind: "outputs", index, append },
+      ctx: c,
+    });
+  }
+
+  if (typeof target.module !== "string" || !target.module) {
+    return { tone: INVALID, label: "非法目标：端口缺少模块名" };
+  }
+  if (target.portKind !== "inputs" && target.portKind !== "outputs") {
+    return { tone: INVALID, label: "只能连接到模块的输入端口或变量" };
+  }
+  if (doc) {
+    const scope = safeScope(doc, path);
+    const tnode = scope && scope.modules ? scope.modules[target.module] : null;
+    if (tnode && isSubgraph(tnode)) {
+      return { tone: READONLY, label: "子图边界端口由专门的端口交互处理" };
+    }
+  }
+  if (target.portKind === "outputs") {
+    const sameEnd = target.module === output.module
+      && target.index === index
+      && (target.append === true) === append;
+    if (sameEnd) return { tone: MUTED, label: "原端口，松开不会改动" };
+    return { tone: INVALID, label: "输出不能连接到输出端口，只能连到输入端口或变量" };
+  }
+
+  if (append) {
+    if (target.module === output.module) {
+      return { tone: INVALID, label: "不能把输出直接连回同一模块的输入（同模块自读会形成回路）" };
+    }
+    const verdict = classifyNew({ variable: freshWireName(c), target, ctx: c });
+    if (verdict.tone === OK || verdict.tone === PENDING) {
+      return { tone: verdict.tone, label: "将自动新建本层变量并连接：" + verdict.label };
+    }
+    return verdict;
+  }
+  if (!sourceVar) return { tone: INVALID, label: "源输出端口缺少已绑定变量" };
+  return classifyNew({ variable: sourceVar, target, ctx: c });
+}
+
 // ---- 改接已有边：复用 planReconnect 做唯一结构校验 ----
 
 function classifyReconnect({ side, edge, target, ctx }) {
@@ -469,7 +589,7 @@ function classifyReconnect({ side, edge, target, ctx }) {
  * tone 为 ok/replace/pending/invalid/readonly/muted 之一；label 为空表示无需显示。
  */
 export function classifyWireHint(input) {
-  const { side, edge, variable, target, ctx } = input || {};
+  const { side, edge, variable, output, target, ctx } = input || {};
   const c = ctx || {};
 
   if (c.locked) return { tone: READONLY, label: "当前作用域已锁定，连线为只读" };
@@ -478,13 +598,19 @@ export function classifyWireHint(input) {
     return { tone: READONLY, label: "子图边界端口由专门的端口交互处理，不能在此改接" };
   }
 
-  if (side === "new" || !edge) return classifyNew({ variable, target, ctx: c });
+  if (side === "new" || !edge) {
+    const reason = output?.appendReason || target.appendReason;
+    if (reason) return { tone: INVALID, label: reason };
+    if (output) return classifyOutputDrag({ variable, output, target, ctx: c });
+    return classifyNew({ variable, target, ctx: c });
+  }
   return classifyReconnect({ side, edge, target, ctx: c });
 }
 
 /**
  * 浮层工厂。api = { svg, canvas, context, point, notify, act }（与通用扩展工厂一致）。
- * 返回 { show, clear, viewChanged }。show/clear 由 app（新连线）与 edge-ui（端点改接）调用。
+ * 返回 { show, clear, viewChanged, targetFromPoint }。show/clear 由 app（新连线）与 edge-ui（端点改接）调用；
+ * targetFromPoint 暴露给 app 解析输出起拖的落点。
  */
 export function createWireHints(api) {
   const a = api || {};
@@ -558,6 +684,7 @@ export function createWireHints(api) {
         portKind: p.dataset.portKind,
         index: Number(p.dataset.portIndex),
         append: p.dataset.portAppend === "true",
+        appendReason: p.dataset.appendReason,
         hitEl: p,
         groupEl: p.closest(".port-group"),
         portEl: (p.closest(".port-group") && p.closest(".port-group").querySelector)
@@ -572,6 +699,10 @@ export function createWireHints(api) {
     const edge = payload.edge;
     const path = Array.isArray(c.path) ? c.path : [];
     const edgePart = edge ? edgeKey(path, edge) : "new:" + (payload.variable || "");
+    const o = payload.output;
+    const outputPart = o
+      ? "|out:" + o.module + ":" + o.kind + ":" + o.index + ":" + (o.append === true)
+      : "";
     let targetPart = "none";
     if (target.kind === "variable") targetPart = "v:" + target.name;
     else if (target.kind === "port") {
@@ -581,7 +712,7 @@ export function createWireHints(api) {
     }
     const pathTag = JSON.stringify(path);
     const lockTag = c && c.locked ? "locked" : "open";
-    return payload.side + "|" + pathTag + "|" + lockTag + "|" + edgePart + "|" + targetPart;
+    return payload.side + "|" + pathTag + "|" + lockTag + "|" + edgePart + outputPart + "|" + targetPart;
   }
 
   // 临时描边/光晕：只写 data-wire-tone 属性，绝不改 classList/落点/业务状态。
@@ -664,6 +795,7 @@ export function createWireHints(api) {
         side: p.side,
         edge: p.edge || null,
         variable: p.variable,
+        output: p.output || null,
         target,
         ctx: c,
       });
@@ -698,5 +830,5 @@ export function createWireHints(api) {
     window.addEventListener("blur", () => clear(), false);
   }
 
-  return { show, clear, viewChanged };
+  return { show, clear, viewChanged, targetFromPoint };
 }

@@ -202,7 +202,7 @@ import {
   nudgeAnchors,
   translateNudgePositions,
 } from "./nudge-session.mjs";
-import { createWireHints } from "./wire-hints.mjs";
+import { builtinLimits, createWireHints } from "./wire-hints.mjs";
 import { createFlowLens } from "./flow-lens.mjs";
 import { createGraphNav } from "./graph-nav.mjs";
 import { createCanvasMenu } from "./canvas-menu.mjs";
@@ -316,7 +316,7 @@ const state = {
   fieldTarget: null,
   editBase: null,
   putChain: Promise.resolve(),
-  // Drag-from-variable wiring state: {name, line} while a pointer is down.
+  // Active wire from a variable socket or a leaf output port.
   wireDrag: null,
   // Expanded subgraph previews are page-only, keyed by the full path as
   // JSON.stringify([...path, name]). Reloading clears them; previews never
@@ -5256,6 +5256,7 @@ function portHotspots(module, node) {
 function portHotspot(module, x, y, kind, index, name) {
   const title = svgEl("title");
   title.textContent = `${kind === "inputs" ? "输入" : "输出"} ${index + 1}: ${name}（右键打开菜单，选择移除连接）`;
+  if (kind === "outputs") title.textContent += "，可拖到变量或另一个算子的输入口";
   // The transparent hit circle is twice the visual port: easy to grab without
   // making the resting graph look heavy. The visual circle and halo paint below
   // it and never take pointer events.
@@ -5270,6 +5271,7 @@ function portHotspot(module, x, y, kind, index, name) {
     "data-port-append": "false",
   });
   hit.append(title);
+  if (kind === "outputs") bindOutputDrag(hit, module.name, index, name, x, y);
   hit.addEventListener("click", (event) => {
     event.stopPropagation();
     if (state.ignorePortClick) {
@@ -5312,6 +5314,7 @@ function portAppend(module, x, y, kind, index, reason = "") {
   title.textContent = reason
     ? `追加${kind === "inputs" ? "输入" : "输出"}端口（当前不可：${reason}）`
     : `追加${kind === "inputs" ? "输入" : "输出"}端口`;
+  if (!reason && kind === "outputs") title.textContent += "：拖到变量，或拖到另一算子的输入口自动创建变量";
   const hit = svgEl("circle", {
     class: "port-hit",
     cx: round(x),
@@ -5322,8 +5325,10 @@ function portAppend(module, x, y, kind, index, reason = "") {
     "data-port-index": index,
     "data-port-append": "true",
     "data-port-limited": reason ? "true" : null,
+    "data-append-reason": reason || null,
   });
   hit.append(title);
+  if (kind === "outputs") bindOutputDrag(hit, module.name, index, null, x, y, reason);
   hit.addEventListener("click", (event) => {
     event.stopPropagation();
     if (state.ignorePortClick) {
@@ -5540,7 +5545,7 @@ function onSubgraphHintClick(event) {
 function connectSelectedVariable(target) {
   const source = selectedVariable();
   if (!source) {
-    renderErrors([issue("", "先点击一个变量，再点击端口完成连线")]);
+    renderErrors([issue("", "先点击一个变量，再点击端口完成连线；也可以从算子右侧输出拖到变量或另一个算子的输入")]);
     return;
   }
   wireVariable(source.name, target);
@@ -5772,13 +5777,21 @@ function selectAndLocate(item, source = "action") {
   return true;
 }
 
-/** Start dragging a wire from a variable socket toward a port. */
+function bindOutputDrag(hit, module, index, name, x, y, appendReason = "") {
+  const output = { module, index, kind: "outputs", append: name === null, appendReason };
+  hit.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    startWireDrag(name, { x, y, output }, event);
+  });
+}
+
+/** Start dragging a wire from a variable socket or an output hotspot. */
 function startWireDrag(name, origin, event) {
   state.ignoreClick = false;
-  if (state.panDrag || !state.doc || (editBlocked() && !portStageAllowsWireDrag())) {
+  if (state.panDrag || state.pointerDrag || state.marqueeDrag || state.wireDrag
+      || !state.doc || (editBlocked() && !portStageAllowsWireDrag())) {
     return;
   }
-  cancelWireDrag();
   const point = svgPoint(event);
   const line = svgEl("line", {
     class: "drag-edge",
@@ -5789,7 +5802,10 @@ function startWireDrag(name, origin, event) {
   });
   svg.append(line);
   svg.classList.add("wiring");
-  state.wireDrag = { name, line };
+  state.wireDrag = {
+    name, line, output: origin.output, pointerId: event.pointerId,
+    doc: state.doc, path: [...state.path],
+  };
   window.addEventListener("pointermove", onWireDragMove);
   window.addEventListener("pointerup", onWireDragEnd);
   window.addEventListener("pointercancel", onWireDragCancel);
@@ -5798,7 +5814,7 @@ function startWireDrag(name, origin, event) {
 }
 
 function onWireDragMove(event) {
-  if (!state.wireDrag) {
+  if (!state.wireDrag || event.pointerId !== state.wireDrag.pointerId) {
     return;
   }
   const point = svgPoint(event);
@@ -5808,38 +5824,39 @@ function onWireDragMove(event) {
     edge: null,
     side: "new",
     variable: state.wireDrag.name,
+    output: state.wireDrag.output,
     clientX: event.clientX,
     clientY: event.clientY,
   });
 }
 
-/** Drop the wire: a port/append hotspot under the pointer completes it. */
+/** Hit-test the release, not the pointerdown target retained by touch capture. */
 function onWireDragEnd(event) {
   const drag = state.wireDrag;
-  if (!drag) {
-    return;
-  }
-  const target = event.target instanceof Element
-    ? event.target.closest("[data-port-kind]")
-    : null;
-  const hotspot = target && target.dataset.portModule
-    ? {
-      module: target.dataset.portModule,
-      kind: target.dataset.portKind,
-      index: Number(target.dataset.portIndex),
-    }
-    : null;
+  if (!drag || event.pointerId !== drag.pointerId) return;
+  const target = wireHints.targetFromPoint(event.clientX, event.clientY);
   cancelWireDrag();
-  if (!hotspot) {
+  if (drag.doc !== state.doc || !samePath(drag.path, state.path)) return;
+  const output = drag.output;
+  const port = target.kind === "port"
+    ? { module: target.module, kind: target.portKind, index: target.index, append: target.append }
+    : null;
+  // A press and release on the same output is still a click-to-connect.
+  if (output && port && port.kind === "outputs" && port.module === output.module
+      && port.index === output.index) {
+    state.ignorePortClick = false;
     return;
   }
-  // The browser may follow the drop with a click on the hotspot; the drag
-  // already did the wiring, so drop that click.
+  if (!port && !(output && target.kind === "variable")) return;
   state.ignorePortClick = true;
-  setTimeout(() => {
-    state.ignorePortClick = false;
-  }, 0);
-  wireVariable(drag.name, hotspot);
+  if (!output) return wireVariable(drag.name, port);
+  if (!port) return wireVariable(target.name, output);
+  if (port.kind !== "inputs" || port.module === output.module) {
+    renderErrors([issue("", "请从输出端口拖到变量或另一个算子的输入端口")]);
+    return;
+  }
+  // An existing output is a fan-out, never a transfer of its writer.
+  return wireVariable(drag.name, port, output.append ? output : null);
 }
 
 function onWireDragKey(event) {
@@ -5848,13 +5865,16 @@ function onWireDragKey(event) {
   }
 }
 
-function onWireDragCancel() {
+function onWireDragCancel(event) {
+  if (event.pointerId != null && event.pointerId !== state.wireDrag?.pointerId) return;
   cancelWireDrag();
 }
 
 function cancelWireDrag() {
   wireHints.clear();
   if (state.wireDrag) {
+    // A cancelled touch can still click the captured output after pointerup.
+    if (state.wireDrag.output) state.ignorePortClick = true;
     state.wireDrag.line.remove();
     state.wireDrag = null;
   }
@@ -5878,6 +5898,7 @@ function startPan(event) {
   if (!state.panDrag) {
     state.panSuppressClick = false;
     state.ignoreClick = false;
+    if (!state.wireDrag) state.ignorePortClick = false;
   }
   const middleButton = event.button === 1;
   const spaceLeftButton = state.spaceHeld && event.button === 0;
@@ -9631,20 +9652,44 @@ async function applyVariableEdit(event) {
   }
 }
 
-/**
- * Wire one variable into a module port. A draft target is applied locally and
- * then promoted (R7); a real module target is PUT with drafts excluded and
- * reverted when the server rejects it. Every path is guarded by R9's busy
- * state, and the PUT body is built at send time.
- */
-async function wireVariable(variableName, target) {
+/** Create a normal, unpinned v2 variable in the same clone as both edits. */
+function appendWireOutput(draft, output, target) {
+  const { modules } = getScope(draft, state.path);
+  const source = modules[output.module];
+  const sink = modules[target.module];
+  const visible = visibleVariables(draft, state.path);
+  const occupied = [...Object.keys(visible), ...Object.keys(modules)];
+  const name = nextNodeName(`${output.module.slice(0, 48)}_out`, occupied);
+  const neighbours = [source.outputs[0], source.inputs[0], sink.inputs[target.index], sink.inputs[0], sink.outputs[0]];
+  const neighbour = neighbours.find(v => v && visible[v]?.dtype);
+  const dtype = neighbour ? visible[neighbour].dtype : "float32";
+  addVariable(draft, state.path, name, { dtype });
+  setPort(draft, state.path, output.module, "outputs", output.index, name);
+  return name;
+}
+
+/** A new output can fill a draft on either side, but never promote unrelated drafts. */
+function wireDraftReady(draft, name) {
+  const node = getScope(draft, state.path).modules[name];
+  const plan = portPlanAt(draft, state.path, name);
+  if (plan?.constrained) return plan.ready;
+  const limits = builtinLimits(node);
+  // Imported operators without metadata can be sources or sinks. Only the
+  // server knows their arity; do not impose a one-input/one-output minimum.
+  return !limits || (node.inputs.length >= limits.inputs.min && node.outputs.length >= limits.outputs.min);
+}
+
+/** One edit, including both ports when starting from an unbound output. */
+async function wireVariable(variableName, target, output = null) {
   if (!state.doc) {
     renderBusy();
     return;
   }
   // A staged port transition may continue only on the modules it owns; every
   // other mutation stays blocked until it is completed or cancelled.
-  const continuing = state.portStage !== null && portStageAllowsModule(state.path, target.module);
+  const changes = output ? [output, target] : [target];
+  const continuing = state.portStage !== null
+    && changes.every(port => portStageAllowsModule(state.path, port.module));
   if (editBlocked() && !continuing) {
     if (state.portStage) {
       renderErrors([issue("", portStageBlockedMessage())]);
@@ -9652,21 +9697,25 @@ async function wireVariable(variableName, target) {
     renderBusy();
     return;
   }
-  const oldScope = getScope(state.doc, state.path);
-  const oldNode = Object.hasOwn(oldScope.modules, target.module)
-    ? oldScope.modules[target.module]
-    : null;
-  const oldPorts = oldNode && Array.isArray(oldNode[target.kind]) ? oldNode[target.kind] : [];
-  const oldPlan = portPlanAt(state.doc, state.path, target.module);
-  if (target.index === oldPorts.length && oldPlan) {
-    const side = target.kind === "outputs" ? oldPlan.outputs : oldPlan.inputs;
-    if (side && side.appendAllowed === false) {
-      // Refuse the append before touching the document or its lines: limits
-      // are reported, never silently truncated.
-      renderErrors([issue("", side.appendReason || "不能继续追加端口")]);
+  const { modules } = getScope(state.doc, state.path);
+  for (const port of changes) {
+    const node = modules[port.module];
+    const count = node?.[port.kind]?.length;
+    if (port.append && port.index !== count) {
+      renderErrors([issue("", "端口已变化，请重新连线")]);
+      return;
+    }
+    if (port.index !== count) continue;
+    const side = portPlanAt(state.doc, state.path, port.module)?.[port.kind];
+    const max = builtinLimits(node)?.[port.kind]?.max;
+    if (side?.appendAllowed === false || (max != null && count >= max)) {
+      const label = port.kind === "outputs" ? "输出" : "输入";
+      renderErrors([issue("", side?.appendReason || `${port.module} 的${label}端口已满`)]);
       return;
     }
   }
+  const previousVariable = modules[target.module]?.[target.kind]?.[target.index];
+  if (!output && previousVariable === variableName) return;
   const existingStage = state.portStage;
   const undoBefore = existingStage ? existingStage.undoBefore : undoSnapshot();
   const undoEpoch = existingStage ? existingStage.undoEpoch : state.history.epoch;
@@ -9677,11 +9726,7 @@ async function wireVariable(variableName, target) {
   let nextStyles;
   try {
     draft = cloneDoc(state.doc);
-    const oldNodeInDraft = Object.hasOwn(getScope(draft, state.path).modules, target.module)
-      ? getScope(draft, state.path).modules[target.module]
-      : null;
-    const oldPortsInDraft = oldNodeInDraft && Array.isArray(oldNodeInDraft[target.kind]) ? oldNodeInDraft[target.kind] : [];
-    const previousVariable = oldPortsInDraft[target.index];
+    if (output) variableName = appendWireOutput(draft, output, target);
     setPort(draft, state.path, target.module, target.kind, target.index, variableName);
     nextStyles = wireEdgeStyles(previousStyles, state.path, target, previousVariable, variableName);
   } catch (error) {
@@ -9692,7 +9737,7 @@ async function wireVariable(variableName, target) {
   state.edgeStyles = nextStyles;
   renderErrors([]);
   const afterPlan = portPlanAt(state.doc, state.path, target.module);
-  if (isDraft(state.path, target.module)) {
+  if (!output && isDraft(state.path, target.module)) {
     // R7: draft-targeted wiring stays local. A still-incomplete new-mode
     // draft (for example one side of a matchInputs pair) is kept as a draft
     // without sending an invalid PUT.
@@ -9708,8 +9753,20 @@ async function wireVariable(variableName, target) {
     recordUndo("连线", undoBefore, undoPath, undoEpoch);
     return;
   }
+  // Direct wiring may touch two drafts. Include just the newly complete ones in
+  // the same PUT as any formal ports; unfinished operators stay on the canvas.
+  const promote = output ? changes.filter(p => isDraft(state.path, p.module)
+    && wireDraftReady(draft, p.module)) : [];
+  const draftPair = output && changes.every(p => isDraft(state.path, p.module));
+  if (draftPair && !promote.length) {
+    render();
+    recordUndo("连线", undoBefore, undoPath, undoEpoch);
+    return;
+  }
+  const remainingDrafts = new Set(state.drafts);
+  for (const port of promote) remainingDrafts.delete(draftKey(state.path, port.module));
   state.docVersion += 1;
-  if (afterPlan && afterPlan.blocked) {
+  if (!output && afterPlan && afterPlan.blocked) {
     state.doc = restoreLocal(previous, state.doc);
     state.edgeStyles = previousStyles;
     state.docVersion += 1;
@@ -9719,12 +9776,18 @@ async function wireVariable(variableName, target) {
   }
   const remainingAfterWire = portIssuesNow(state.doc);
   if (remainingAfterWire.some((item) => item.plan.blocked)) {
-    state.doc = restoreLocal(previous, state.doc);
+    state.doc = previous.doc;
     state.edgeStyles = previousStyles;
     state.docVersion += 1;
     renderErrors([issue("", portIssuesDetail(remainingAfterWire))]);
     render();
     return;
+  }
+  if (promote.length && (existingStage || remainingAfterWire.length)) {
+    // Both continuing and finishing a staged edit submit via state.drafts.
+    // Cancelling the stage restores the original draft keys from undoBefore.
+    state.drafts = remainingDrafts;
+    omitFactoryNulls(state.doc);
   }
   if (remainingAfterWire.length > 0) {
     // Half of a coupled pair, or one of several leaves driven by a parent
@@ -9753,16 +9816,28 @@ async function wireVariable(variableName, target) {
   const wireVersion = state.docVersion;
   render();
   try {
-    const payload = await putModel(() => withoutDrafts(state.doc), "wire");
+    const payload = await putModel(() => {
+      const body = withoutDrafts(state.doc, remainingDrafts);
+      if (promote.length) omitFactoryNulls(body);
+      return body;
+    }, "wire");
     if (!accepted(payload)) {
+      // Match single-draft promotion: two local drafts can still be missing
+      // required ports unknown to the catalog. Keep both ends editable.
+      if (draftPair && state.docVersion === wireVersion) {
+        renderErrors(payloadErrors(payload, "草稿尚未通过校验，请补齐端口"));
+        recordUndo("连线", undoBefore, undoPath, undoEpoch);
+        return;
+      }
       if (state.docVersion === wireVersion) {
         state.edgeStyles = previousStyles;
       }
-      restoreAfterFailedWire(previous, wireVersion, payloadErrors(payload, "无法连线"));
+      restoreAfterFailedWire(previous, wireVersion, payloadErrors(payload, "无法连线"), Boolean(output));
       return;
     }
     adoptShapes(payload);
     if (state.docVersion === wireVersion) {
+      state.drafts = remainingDrafts;
       state.doc = withDrafts(payload.doc, state.doc);
       state.docVersion += 1;
     }
@@ -9772,14 +9847,14 @@ async function wireVariable(variableName, target) {
     if (state.docVersion === wireVersion) {
       state.edgeStyles = previousStyles;
     }
-    restoreAfterFailedWire(previous, wireVersion, [issue("", `无法连线: ${messageOf(error)}`)]);
+    restoreAfterFailedWire(previous, wireVersion, [issue("", `无法连线: ${messageOf(error)}`)], Boolean(output));
   }
 }
 
-function restoreAfterFailedWire(previous, failedVersion, errors) {
+function restoreAfterFailedWire(previous, failedVersion, errors, restoreBothEnds = false) {
   renderErrors(errors);
   if (state.docVersion === failedVersion) {
-    state.doc = restoreLocal(previous, state.doc);
+    state.doc = restoreBothEnds ? previous.doc : restoreLocal(previous, state.doc);
     state.docVersion += 1;
     render();
   }
