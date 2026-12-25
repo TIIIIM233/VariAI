@@ -4,6 +4,8 @@
 
 **[下载 Windows x64 便携版 · v0.1.0-beta.4（32.5 MiB）](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.4/VariAI-Portable-x64.zip)**　|　[发布说明与全部附件](https://github.com/TIIIIM233/VariAI/releases/tag/v0.1.0-beta.4)　|　[校验值](https://github.com/TIIIIM233/VariAI/releases/download/v0.1.0-beta.4/SHA256SUMS.txt)
 
+**许可证：[MITNC-1.1（MIT + No Capture）](LICENSE)**。除协议列明的排除方外，使用者可按条款使用、修改、分发和商用。该协议属于源码可用许可，不是标准 MIT 许可，也不符合 OSI 的开源定义。
+
 ## 下载与启动
 
 1. 下载 **`VariAI-Portable-x64.zip`**。本版是免安装测试版，选择发布页的这个附件，不要选 GitHub 自动生成的 `Source code`。
